@@ -520,6 +520,7 @@ mod tests {
             },
             elapsed: Duration::from_millis(12),
             implicit_commit: false,
+            log: Vec::new(),
         }
     }
 
@@ -579,6 +580,7 @@ mod tests {
             },
             elapsed: Duration::from_millis(3),
             implicit_commit,
+            log: Vec::new(),
         }
     }
 

@@ -4,6 +4,7 @@
 
 use super::{CliError, ErrorCode};
 use crate::ai::guard::{self, AgentMode, Rejection, Verdict};
+use crate::lang::Language;
 use crate::sql::safety::{destructive, DestructiveReason};
 use crate::sql::Dialect;
 
@@ -87,6 +88,33 @@ pub fn decide(
             }
         }
     }
+}
+
+/// Decides whether and how `sql`, in language `lang`, runs on a connection (`production`)
+/// given the flags. SQL goes through [`decide`]; a MongoDB script always runs read-only,
+/// whatever the flags say, and the session's barrier refuses its writes before any I/O
+/// (plan decision 2).
+pub fn decide_in(
+    lang: Language,
+    sql: &str,
+    production: bool,
+    flags: WriteFlags,
+) -> Result<Plan, CliError> {
+    match lang {
+        Language::Sql(dialect) => decide(sql, dialect, production, flags),
+        Language::MongoShell if crate::mongo::split_statements(sql).is_empty() => {
+            Err(no_statement())
+        }
+        Language::MongoShell => Ok(Plan::ReadOnly),
+    }
+}
+
+/// The error for a MongoDB script without a statement.
+pub(crate) fn no_statement() -> CliError {
+    CliError::new(
+        ErrorCode::Rejected,
+        "Nothing to run: the script has no statement.",
+    )
 }
 
 /// A guard rejection as a CLI error.
@@ -196,6 +224,30 @@ mod tests {
             Ok(Plan::Write {
                 implicit_commit: true
             })
+        );
+    }
+
+    #[test]
+    fn mongo_is_always_read_only_and_needs_a_statement() {
+        let all = WriteFlags {
+            write: true,
+            allow_production: true,
+        };
+        assert_eq!(
+            decide_in(Language::MongoShell, "db.c.insertOne({})", true, all),
+            Ok(Plan::ReadOnly)
+        );
+        let e = decide_in(Language::MongoShell, "  // nada\n", false, all).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Rejected);
+        assert_eq!(e.message, "Nothing to run: the script has no statement.");
+        assert_eq!(
+            decide_in(
+                Language::Sql(Dialect::Postgres),
+                "select 1",
+                false,
+                WriteFlags::default()
+            ),
+            decide("select 1", Dialect::Postgres, false, WriteFlags::default())
         );
     }
 

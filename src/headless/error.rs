@@ -3,6 +3,11 @@
 
 use crate::db::DbError;
 
+/// The hint of a MongoDB write the session's barrier refused: the CLI and the MCP server only
+/// read MongoDB (plan decision 2).
+pub const MONGO_WRITES_LATER: &str = "Writing to MongoDB from the command line and the MCP \
+     server arrives in a later version; nothing was sent.";
+
 /// The kind of a CLI error. [`ErrorCode::as_str`] is part of the CLI's
 /// interface: agents and scripts match on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +86,8 @@ pub struct CliError {
     pub message: String,
     /// One line saying what to do instead.
     pub hint: Option<String>,
+    /// What a MongoDB script printed before it failed (empty otherwise).
+    pub log: Vec<String>,
 }
 
 impl CliError {
@@ -90,12 +97,19 @@ impl CliError {
             code,
             message: message.into(),
             hint: None,
+            log: Vec::new(),
         }
     }
 
     /// The same error with a hint.
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+
+    /// The same error with what the script printed before it failed.
+    pub fn with_log(mut self, log: Vec<String>) -> Self {
+        self.log = log;
         self
     }
 
@@ -117,7 +131,11 @@ impl CliError {
             | DbError::CancelFailed(_)
             | DbError::CancelTimeout => ErrorCode::Database,
         };
-        CliError::new(code, e.localized())
+        let error = CliError::new(code, e.localized());
+        match e {
+            DbError::OpRefused { .. } => error.with_hint(MONGO_WRITES_LATER),
+            _ => error,
+        }
     }
 }
 
@@ -165,6 +183,20 @@ mod tests {
         for (c, s) in all {
             assert_eq!(c.as_str(), s);
         }
+    }
+
+    #[test]
+    fn op_refused_gets_the_writes_later_hint() {
+        let e = CliError::from_db(DbError::OpRefused {
+            op: "db.c.insertOne".into(),
+            class: crate::db::mongo::barrier::OpClass::Write,
+            read_only: true,
+        });
+        assert_eq!(e.code, ErrorCode::ReadOnly);
+        assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
+        assert!(e.log.is_empty());
+        // Other errors keep no hint.
+        assert_eq!(CliError::from_db(DbError::Timeout).hint, None);
     }
 
     #[test]

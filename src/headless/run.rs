@@ -7,14 +7,18 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::access::Plan;
-use super::target::{ensure_supported, Target};
+use super::access::{no_statement, Plan};
+use super::error::MONGO_WRITES_LATER;
+use super::target::Target;
 use super::{CliError, ErrorCode};
+use crate::db::mongo::engine::{is_cut_line, Log};
 use crate::db::types::{
-    Column, DriverKind, ExecSummary, ForeignKey, SchemaInfo, SinkMsg, TableDetail, TableInfo,
-    TxMode, Value,
+    Column, DriverKind, ExecSummary, ForeignKey, Product, SchemaInfo, SinkMsg, TableDetail,
+    TableInfo, TxMode, Value,
 };
 use crate::db::{open_session, ConnectContext, DbError, Release, Session};
+use crate::lang::Language;
+use crate::mongo::split_statements;
 
 /// How long a cancelled statement may take to stop before the CLI gives up
 /// waiting for it.
@@ -51,6 +55,10 @@ pub struct QueryOutcome {
     pub elapsed: Duration,
     /// The statement committed by itself (MySQL/MariaDB DDL).
     pub implicit_commit: bool,
+    /// What a MongoDB script printed, all its statements together, up to
+    /// [`LOG_LIMIT`](crate::db::mongo::engine::LOG_LIMIT) bytes (empty for
+    /// SQL).
+    pub log: Vec<String>,
 }
 
 /// What `describe` returned.
@@ -70,8 +78,6 @@ pub async fn connect(
     timeout: Duration,
     read_only: bool,
 ) -> Result<Box<dyn Session>, CliError> {
-    // An ad-hoc `--url` target never went through `find_saved`.
-    ensure_supported(&target.cfg)?;
     if timeout.is_zero() {
         return Err(Stop::Timeout.error());
     }
@@ -83,8 +89,8 @@ pub async fn connect(
         })
 }
 
-/// Runs one statement accepted by [`super::access::decide`] in a session
-/// of its own.
+/// Runs what [`super::access::decide_in`] accepted in a session of its
+/// own (see [`execute_on`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_query(
     target: &Target,
@@ -116,10 +122,12 @@ pub async fn run_query(
     .await
 }
 
-/// Runs one statement accepted by [`super::access::decide`] in `session`,
-/// which is read-only for [`Plan::ReadOnly`] (it may have run statements
-/// before). A write runs in its own transaction: committed when it
-/// succeeds, rolled back otherwise.
+/// Runs what [`super::access::decide_in`] accepted in `session`, which is
+/// read-only for [`Plan::ReadOnly`] (it may have run statements before).
+/// SQL is one statement; a write runs in its own transaction: committed
+/// when it succeeds, rolled back otherwise. MongoDB is a script, always
+/// read-only (a write plan never reaches the session): every statement
+/// runs on `session` in a fresh context, and the result is the last one's.
 pub async fn execute_on(
     session: &mut dyn Session,
     kind: DriverKind,
@@ -129,6 +137,16 @@ pub async fn execute_on(
     deadline: Instant,
     interrupt: impl Future<Output = ()>,
 ) -> Result<QueryOutcome, CliError> {
+    if Language::for_kind(kind) == Language::MongoShell {
+        return match plan {
+            Plan::ReadOnly => run_script(session, sql, limit, deadline, interrupt).await,
+            Plan::Write { .. } => Err(CliError::new(
+                ErrorCode::ReadOnly,
+                "MongoDB runs read-only here.",
+            )
+            .with_hint(MONGO_WRITES_LATER)),
+        };
+    }
     tokio::pin!(interrupt);
     let read_only = plan == Plan::ReadOnly;
     if let Plan::Write { .. } = plan {
@@ -137,62 +155,28 @@ pub async fn execute_on(
             .await
             .map_err(CliError::from_db)?;
     }
-    let cancel = session.cancel_handle();
-    let cancel_on_limit = read_only && session.release_policy(sql) == Release::CancelThenDrain;
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let mut rx = Some(rx);
-    let mut columns = Vec::new();
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut truncated = false;
+    // SQL prints nothing.
+    let mut log = Log::default();
+    let mut collect = Collector::new(limit, true, &mut log);
     let started = Instant::now();
-    let result: Result<ExecSummary, CliError> = {
-        let exec = session.execute(sql, tx);
-        tokio::pin!(exec);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut interrupt => break Err(stop(&cancel, exec.as_mut(), Stop::Interrupted).await),
-                _ = tokio::time::sleep_until(deadline) => break Err(stop(&cancel, exec.as_mut(), Stop::Timeout).await),
-                msg = async {
-                    match rx.as_mut() {
-                        Some(r) => r.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => match msg {
-                    Some(msg) => {
-                        if take(msg, limit, &mut columns, &mut rows, &mut truncated) {
-                            // A write is never cancelled (that would undo
-                            // it): the session reads and drops the rest.
-                            rx = None;
-                            if cancel_on_limit {
-                                tokio::spawn(cancel.start());
-                            }
-                        }
-                    }
-                    None => rx = None,
-                },
-                res = &mut exec => {
-                    // What the session sent before it ended.
-                    if let Some(r) = rx.as_mut() {
-                        while let Ok(msg) = r.try_recv() {
-                            if take(msg, limit, &mut columns, &mut rows, &mut truncated) {
-                                break;
-                            }
-                        }
-                    }
-                    break match res {
-                    Ok(summary) => Ok(summary),
-                    Err(DbError::Cancelled) if truncated => Ok(ExecSummary {
-                        kind: crate::lang::classify(sql, crate::lang::Language::for_kind(kind)),
-                        rows_affected: None,
-                        extra_results: 0,
-                    }),
-                    Err(e) => Err(CliError::from_db(e)),
-                }},
-            }
-        }
-    };
+    let result = run_one(
+        session,
+        kind,
+        sql,
+        read_only,
+        &mut collect,
+        deadline,
+        interrupt.as_mut(),
+        CliError::from_db,
+    )
+    .await;
     let elapsed = started.elapsed();
+    let Collector {
+        columns,
+        rows,
+        truncated,
+        ..
+    } = collect;
     if let Plan::Write { implicit_commit } = plan {
         return match result {
             Ok(summary) => {
@@ -204,6 +188,7 @@ pub async fn execute_on(
                     summary,
                     elapsed,
                     implicit_commit,
+                    log: Vec::new(),
                 })
             }
             Err(e) => {
@@ -219,41 +204,232 @@ pub async fn execute_on(
         summary,
         elapsed,
         implicit_commit: false,
+        log: Vec::new(),
     })
 }
 
-/// Adds a streamed message to the result. Returns `true` when this message
-/// went past the limit (the rest is not wanted).
-fn take(
-    msg: SinkMsg,
+/// Runs MongoDB script `script` read-only on `session` (plan decisions 3
+/// to 6): each statement [`split_statements`] finds, in order, in a
+/// context fresh at the start and reset again at the end (whatever
+/// happened). A statement before the last has its log kept and its result
+/// dropped at the first column or row (the session then stops reading and
+/// closes its cursor); the last one's result is the outcome, within
+/// `limit`. The log of all the statements is kept up to
+/// [`LOG_LIMIT`](crate::db::mongo::engine::LOG_LIMIT) bytes. The first
+/// failing statement stops the script: its error says where in the script
+/// it failed when the database said where in the statement, and carries
+/// the log so far. The deadline and the interrupt hold for the whole
+/// script.
+async fn run_script(
+    session: &mut dyn Session,
+    script: &str,
     limit: Option<usize>,
-    columns: &mut Vec<Column>,
-    rows: &mut Vec<Vec<Value>>,
-    truncated: &mut bool,
-) -> bool {
-    match msg {
-        SinkMsg::Columns(c) => *columns = c,
-        // Printed text is ignored in this stage.
-        SinkMsg::Log(_) => {}
-        SinkMsg::MoreColumns(more) => {
-            // Rows kept so far have no value for the new columns.
-            let total = columns.len() + more.len();
-            for row in rows.iter_mut() {
-                row.resize(total, Value::Missing);
-            }
-            columns.extend(more);
-        }
-        SinkMsg::Rows(batch) => {
-            for row in batch {
-                if limit.is_some_and(|l| rows.len() >= l) {
-                    *truncated = true;
-                    return true;
-                }
-                rows.push(row);
-            }
+    deadline: Instant,
+    interrupt: impl Future<Output = ()>,
+) -> Result<QueryOutcome, CliError> {
+    let ranges = split_statements(script);
+    let Some(last) = ranges.len().checked_sub(1) else {
+        return Err(no_statement());
+    };
+    tokio::pin!(interrupt);
+    session.reset_context();
+    let mut log = Log::default();
+    let started = Instant::now();
+    let mut result = Err(no_statement());
+    for (i, r) in ranges.iter().enumerate() {
+        let mut collect = Collector::new(limit, i == last, &mut log);
+        let summary = run_one(
+            session,
+            DriverKind::Mongodb,
+            &script[r.clone()],
+            true,
+            &mut collect,
+            deadline,
+            interrupt.as_mut(),
+            |e| script_error(e, script, r.start),
+        )
+        .await;
+        result = summary.map(|summary| (collect.columns, collect.rows, collect.truncated, summary));
+        if result.is_err() {
+            break;
         }
     }
-    false
+    session.reset_context();
+    let log = log.into_lines();
+    match result {
+        Ok((columns, rows, truncated, summary)) => Ok(QueryOutcome {
+            columns,
+            rows,
+            truncated,
+            summary,
+            elapsed: started.elapsed(),
+            implicit_commit: false,
+            log,
+        }),
+        Err(e) => Err(e.with_log(log)),
+    }
+}
+
+/// The error of a script's statement that starts at byte `start` of
+/// `script`: with the line and column (1-based, the column in characters)
+/// in the script of the position the database gave, a byte offset in the
+/// statement.
+fn script_error(e: DbError, script: &str, start: usize) -> CliError {
+    let before = match &e {
+        DbError::Query {
+            position: Some(p), ..
+        } => script.get(..start + p),
+        _ => None,
+    };
+    let mut error = CliError::from_db(e);
+    if let Some(before) = before {
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        error.message = format!("{} (line {line}, column {column})", error.message);
+    }
+    error
+}
+
+/// Runs one statement on `session`, its messages going to `collect`,
+/// until it ends, `deadline` passes or `interrupt` fires (then it is
+/// cancelled). A database error becomes a CLI error through `db_error`.
+#[allow(clippy::too_many_arguments)]
+async fn run_one<I: Future<Output = ()>>(
+    session: &mut dyn Session,
+    kind: DriverKind,
+    sql: &str,
+    read_only: bool,
+    collect: &mut Collector<'_>,
+    deadline: Instant,
+    mut interrupt: std::pin::Pin<&mut I>,
+    db_error: impl Fn(DbError) -> CliError,
+) -> Result<ExecSummary, CliError> {
+    let cancel = session.cancel_handle();
+    let cancel_on_limit =
+        read_only && collect.result && session.release_policy(sql) == Release::CancelThenDrain;
+    // A result nobody wants is dropped at its first message: a small buffer
+    // keeps what the session reads before it sees that.
+    let (tx, rx) = tokio::sync::mpsc::channel(if collect.result { 8 } else { 1 });
+    let mut rx = Some(rx);
+    let exec = session.execute(sql, tx);
+    tokio::pin!(exec);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut interrupt => break Err(stop(&cancel, exec.as_mut(), Stop::Interrupted).await),
+            _ = tokio::time::sleep_until(deadline) => break Err(stop(&cancel, exec.as_mut(), Stop::Timeout).await),
+            msg = async {
+                match rx.as_mut() {
+                    Some(r) => r.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match msg {
+                Some(msg) => {
+                    if collect.take(msg) {
+                        // A write is never cancelled (that would undo it),
+                        // nor a statement before the last of a script: the
+                        // session reads and drops the rest, or stops reading
+                        // once it sees the receiver gone.
+                        rx = None;
+                        if cancel_on_limit {
+                            tokio::spawn(cancel.start());
+                        }
+                    }
+                }
+                None => rx = None,
+            },
+            res = &mut exec => {
+                // What the session sent before it ended.
+                if let Some(r) = rx.as_mut() {
+                    while let Ok(msg) = r.try_recv() {
+                        if collect.take(msg) {
+                            break;
+                        }
+                    }
+                }
+                break match res {
+                    Ok(summary) => Ok(summary),
+                    Err(DbError::Cancelled) if collect.truncated => Ok(ExecSummary {
+                        kind: crate::lang::classify(sql, Language::for_kind(kind)),
+                        rows_affected: None,
+                        extra_results: 0,
+                    }),
+                    Err(e) => Err(db_error(e)),
+                };
+            },
+        }
+    }
+}
+
+/// What a run keeps of the messages one statement sends.
+struct Collector<'a> {
+    /// The most rows kept.
+    limit: Option<usize>,
+    /// The statement's result is wanted (SQL, or the last statement of a
+    /// script); otherwise nothing past its log is.
+    result: bool,
+    /// Result columns.
+    columns: Vec<Column>,
+    /// Rows, at most the limit.
+    rows: Vec<Vec<Value>>,
+    /// More rows existed than the limit.
+    truncated: bool,
+    /// The log of the whole script.
+    log: &'a mut Log,
+    /// The bytes of log this statement sent so far.
+    printed: usize,
+}
+
+impl<'a> Collector<'a> {
+    fn new(limit: Option<usize>, result: bool, log: &'a mut Log) -> Self {
+        Collector {
+            limit,
+            result,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            truncated: false,
+            log,
+            printed: 0,
+        }
+    }
+
+    /// Adds a streamed message. Returns `true` when the rest is not wanted:
+    /// this message went past the limit, or it is the first one of a result
+    /// nobody wants.
+    fn take(&mut self, msg: SinkMsg) -> bool {
+        match msg {
+            SinkMsg::Log(line) => {
+                // A statement the engine cut by itself cuts the script's
+                // log there too, with one cut line.
+                if is_cut_line(&line, self.printed) {
+                    self.log.cut();
+                } else {
+                    self.printed += line.len();
+                    self.log.push(line);
+                }
+            }
+            _ if !self.result => return true,
+            SinkMsg::Columns(c) => self.columns = c,
+            SinkMsg::MoreColumns(more) => {
+                // Rows kept so far have no value for the new columns.
+                let total = self.columns.len() + more.len();
+                for row in self.rows.iter_mut() {
+                    row.resize(total, Value::Missing);
+                }
+                self.columns.extend(more);
+            }
+            SinkMsg::Rows(batch) => {
+                for row in batch {
+                    if self.limit.is_some_and(|l| self.rows.len() >= l) {
+                        self.truncated = true;
+                        return true;
+                    }
+                    self.rows.push(row);
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Cancels the running statement and waits (a bounded time) for it to
@@ -288,6 +464,17 @@ pub fn split_table(arg: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// The schema (if given) and the table of `arg` in language `lang`: SQL
+/// splits `schema.table` ([`split_table`]); a MongoDB collection name is
+/// taken whole, dots included, and its database comes from elsewhere (plan
+/// decision 9).
+pub fn split_name(lang: Language, arg: &str) -> (Option<&str>, &str) {
+    match lang {
+        Language::Sql(_) => split_table(arg),
+        Language::MongoShell => (None, arg),
+    }
+}
+
 /// The schemas of the connection.
 pub async fn list_schemas(s: &mut dyn Session) -> Result<Vec<SchemaInfo>, CliError> {
     s.list_schemas().await.map_err(CliError::from_db)
@@ -308,7 +495,8 @@ pub async fn describe(
         .describe_table(schema, table)
         .await
         .map_err(CliError::from_db)?;
-    if detail.columns.is_empty() {
+    // An empty collection has no fields; a missing one is already an error.
+    if detail.columns.is_empty() && s.server_version().product != Product::Mongodb {
         return Err(
             CliError::new(ErrorCode::Database, format!("No table '{schema}.{table}'."))
                 .with_hint("List them with 'databasetui tables'."),
@@ -327,10 +515,18 @@ pub async fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
+    use crate::config::connections::{
+        ConnectionConfig, ConnectionParams, MongoParams, TlsMode, TxDefault,
+    };
+    use crate::db::mongo::engine::LOG_LIMIT;
+    use crate::db::testing::{fake_mongo_config, register_fake_docs, FakeDocs};
     use crate::db::types::DriverKind;
+    use crate::headless::error::MONGO_WRITES_LATER;
+    use crate::i18n::{tr, with_locale, Locale, Msg};
     use crate::secrets::{MemorySecretStore, Secrets};
+    use crate::sql::Dialect;
     use crate::ssh::{SshEnv, Tunnels};
+    use bson::{doc, Document};
     use sqlx::sqlite::SqliteConnectOptions;
     use sqlx::{ConnectOptions, Connection};
     use std::path::Path;
@@ -628,15 +824,22 @@ mod tests {
             name: name.into(),
             type_name: String::new(),
         };
-        let (mut columns, mut rows, mut truncated) = (Vec::new(), Vec::new(), false);
+        let mut log = Log::default();
+        let mut c = Collector::new(None, true, &mut log);
         for msg in [
             SinkMsg::Columns(vec![col("a")]),
             SinkMsg::Rows(vec![vec![Value::Int(1)]]),
             SinkMsg::MoreColumns(vec![col("b")]),
             SinkMsg::Rows(vec![vec![Value::Int(2), Value::Text("x".into())]]),
         ] {
-            assert!(!take(msg, None, &mut columns, &mut rows, &mut truncated));
+            assert!(!c.take(msg));
         }
+        let Collector {
+            columns,
+            rows,
+            truncated,
+            ..
+        } = c;
         assert_eq!(columns, [col("a"), col("b")]);
         assert_eq!(
             rows,
@@ -661,21 +864,288 @@ mod tests {
         assert_eq!(table, "a,b\n1,\n2,x\n");
     }
 
-    #[tokio::test]
-    async fn connect_refuses_mongodb_before_anything_else() {
-        let mut t = target(Path::new("/unused"));
-        t.cfg.kind = DriverKind::Mongodb;
-        // Even a zero timeout (which would be `Stop::Timeout`) loses to it.
-        let e = connect(&t, None, &ctx(), Duration::ZERO, true)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(e, super::super::target::mongodb_unsupported());
-    }
-
     #[test]
     fn splits_tables() {
         assert_eq!(split_table("public.orders"), (Some("public"), "orders"));
         assert_eq!(split_table("orders"), (None, "orders"));
+    }
+
+    /// A MongoDB connection to the fake document server at `host`, on database `loja`.
+    fn mongo_target(host: &str) -> Target {
+        let mut cfg = fake_mongo_config(host);
+        let ConnectionParams::Network {
+            database,
+            tls,
+            mongo,
+            ..
+        } = &mut cfg.params
+        else {
+            unreachable!("a MongoDB connection is a network one")
+        };
+        *database = Some("loja".into());
+        *tls = TlsMode::Disable;
+        *mongo = Some(MongoParams::default());
+        Target { cfg, ad_hoc: false }
+    }
+
+    /// Runs `script` read-only on a session of its own.
+    async fn mongo_run(
+        host: &str,
+        script: &str,
+        limit: Option<usize>,
+    ) -> Result<QueryOutcome, CliError> {
+        run_query(
+            &mongo_target(host),
+            None,
+            &ctx(),
+            script,
+            Plan::ReadOnly,
+            limit,
+            Instant::now() + Duration::from_secs(10),
+            never(),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_script_returns_the_last_result_and_the_whole_log() {
+        register_fake_docs(FakeDocs::new("fake://run-script").collection(
+            "loja",
+            "c",
+            vec![doc! {"_id": 1, "n": 2}],
+        ));
+        let o = mongo_run(
+            "fake://run-script",
+            "print('a'); var k = 1\nprint('b', k)\ndb.c.find()",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(o.log, ["a", "b 1"]);
+        assert_eq!(
+            o.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["_id", "n"]
+        );
+        assert_eq!(o.rows, [vec![Value::Int(1), Value::Int(2)]]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_an_earlier_cursor_is_dropped() {
+        let docs: Vec<Document> = (0..5000).map(|i| doc! {"_id": i}).collect();
+        let srv = register_fake_docs(
+            FakeDocs::new("fake://run-drop")
+                .collection("loja", "a", docs)
+                .collection("loja", "b", vec![doc! {"_id": "b"}]),
+        );
+        let o = mongo_run(
+            "fake://run-drop",
+            "db.a.find(); print('x'); db.b.find()",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(o.log, ["x"]);
+        assert_eq!(o.rows, [vec![Value::Text("b".into())]]);
+        // The cursor on `a` was dropped after a few batches: reading it all is 50 batches of
+        // 100. (`close loja.a` alone proves nothing: the fake records it on every drop.) A
+        // few: the engine may peek one document, and one batch may be in flight at the drop.
+        assert!(srv.batches("loja.a") < 10, "{}", srv.batches("loja.a"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_each_call_starts_a_fresh_context() {
+        register_fake_docs(FakeDocs::new("fake://run-fresh"));
+        // On one session (as the MCP's cache): `execute_on` twice.
+        let mut s = connect(
+            &mongo_target("fake://run-fresh"),
+            None,
+            &ctx(),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+        execute_on(
+            s.as_mut(),
+            DriverKind::Mongodb,
+            "var x = 1; use outro",
+            Plan::ReadOnly,
+            None,
+            later(),
+            never(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.current_database(),
+            Some("loja"),
+            "the end of a script resets too"
+        );
+        let e = execute_on(
+            s.as_mut(),
+            DriverKind::Mongodb,
+            "x",
+            Plan::ReadOnly,
+            None,
+            later(),
+            never(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.message.contains("x is not defined"), "{e:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_writes_are_refused_by_every_route() {
+        let srv =
+            register_fake_docs(FakeDocs::new("fake://run-writes").collection("loja", "c", vec![]));
+        let e = mongo_run(
+            "fake://run-writes",
+            "print('before'); db.c.insertOne({a: 1})",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::ReadOnly);
+        assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
+        assert_eq!(e.log, ["before"]);
+        // The barrier's refusal cannot be caught (spec decision 31): `catch` never runs.
+        let e = mongo_run(
+            "fake://run-writes",
+            "try { db.c.insertOne({}) } catch (err) { print('caught') }",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::ReadOnly);
+        assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
+        assert!(e.log.is_empty(), "{:?}", e.log);
+        // A write plan never reaches the session.
+        let mut s = connect(
+            &mongo_target("fake://run-writes"),
+            None,
+            &ctx(),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+        let e = execute_on(
+            s.as_mut(),
+            DriverKind::Mongodb,
+            "db.c.find()",
+            WRITE,
+            None,
+            later(),
+            never(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::ReadOnly);
+        assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
+        // Nothing on the collection reached the server.
+        assert!(
+            srv.ops().iter().all(|op| !op.contains("loja.c")),
+            "{:?}",
+            srv.ops()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_script_errors_say_line_and_column_and_keep_the_log() {
+        register_fake_docs(FakeDocs::new("fake://run-error"));
+        let e = mongo_run("fake://run-error", "print('ok')\n  nope()", None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Database);
+        assert!(e.message.ends_with("(line 2, column 3)"), "{}", e.message);
+        assert_eq!(e.log, ["ok"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_script_log_is_capped() {
+        register_fake_docs(FakeDocs::new("fake://run-log"));
+        // Each statement stays under the engine's own cap; together they do not.
+        let script = "print('x'.repeat(600000))\nprint('y'.repeat(600000))\nprint('z')\n1";
+        let o = mongo_run("fake://run-log", script, None).await.unwrap();
+        let bytes: usize = o.log.iter().map(String::len).sum();
+        assert!(bytes <= LOG_LIMIT + 64, "{bytes}");
+        // Translated text: the locale is process-wide in lib tests and may turn pt-BR
+        // midway (another test sets it).
+        let cut = [Locale::En, Locale::PtBr].map(|l| with_locale(l, || tr(Msg::MongoOutputCut)));
+        assert!(
+            cut.contains(&o.log.last().unwrap().as_str()),
+            "{:?}",
+            o.log.last()
+        );
+        assert_eq!(
+            o.log.iter().filter(|l| cut.contains(&l.as_str())).count(),
+            1
+        );
+        assert!(!o.log.iter().any(|l| l == "z"), "nothing after the cut");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_statement_cut_by_the_engine_cuts_the_script_once() {
+        register_fake_docs(FakeDocs::new("fake://run-log-one"));
+        // The first statement alone goes past the engine's cap, which keeps 1 + 4 × 262143
+        // bytes (the next emoji would split): the engine's cut line, three bytes from the
+        // limit, must not leave its `…` in the script's log before a second cut line.
+        let script = "print('a' + '😀'.repeat(300000))\nprint('z')\n1";
+        let o = mongo_run("fake://run-log-one", script, None).await.unwrap();
+        let cut = [Locale::En, Locale::PtBr].map(|l| with_locale(l, || tr(Msg::MongoOutputCut)));
+        assert_eq!(
+            o.log.len(),
+            2,
+            "the kept part and one cut line: {:?}",
+            &o.log[1..]
+        );
+        assert_eq!(o.log[0].len(), LOG_LIMIT - 3);
+        assert!(cut.contains(&o.log[1].as_str()), "{:?}", o.log[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_describe_takes_the_collection_name_whole() {
+        register_fake_docs(
+            FakeDocs::new("fake://run-describe")
+                .collection("outro", "a.b", vec![doc! {"_id": 1, "x": "y"}])
+                .collection("loja", "vazia", vec![]),
+        );
+        let mut s = connect(
+            &mongo_target("fake://run-describe"),
+            Some("outro"),
+            &ctx(),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+        let (schema, name) = split_name(Language::MongoShell, "a.b");
+        assert_eq!((schema, name), (None, "a.b"));
+        let db = default_schema(s.as_mut()).await.unwrap();
+        assert_eq!(db, "outro");
+        let d = describe(s.as_mut(), &db, name).await.unwrap();
+        assert_eq!(
+            d.detail
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["_id", "x"]
+        );
+        // An empty collection is not "No table".
+        assert!(describe(s.as_mut(), "loja", "vazia")
+            .await
+            .unwrap()
+            .detail
+            .columns
+            .is_empty());
+        assert_eq!(
+            split_name(Language::Sql(Dialect::Postgres), "public.t"),
+            (Some("public"), "t")
+        );
     }
 }

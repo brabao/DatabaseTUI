@@ -149,6 +149,7 @@ mod tests {
             },
             elapsed: Duration::from_millis(7),
             implicit_commit: false,
+            log: Vec::new(),
         }
     }
 

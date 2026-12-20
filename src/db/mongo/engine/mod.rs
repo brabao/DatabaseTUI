@@ -331,17 +331,19 @@ fn engine_lost(why: &str) -> DbError {
     DbError::ConnectionLost(why.to_string())
 }
 
-/// What a statement printed so far.
-#[derive(Default)]
-struct Log {
+/// Printed lines kept up to [`LOG_LIMIT`] bytes: what a statement printed so far in the
+/// engine, or what all the statements of a script printed in the CLI and the MCP server.
+#[derive(Debug, Default)]
+pub(crate) struct Log {
     lines: Vec<String>,
     bytes: usize,
     cut: bool,
 }
 
 impl Log {
-    /// Adds a line; past [`LOG_LIMIT`] keeps what fits and ends with one cut line.
-    fn push(&mut self, mut line: String) {
+    /// Adds a line; past [`LOG_LIMIT`] keeps what fits and ends with one cut line, and adds
+    /// nothing after it.
+    pub(crate) fn push(&mut self, mut line: String) {
         if self.cut {
             return;
         }
@@ -356,9 +358,34 @@ impl Log {
             self.bytes += line.len();
             self.lines.push(line);
         }
-        self.lines.push(tr(Msg::MongoOutputCut).to_string());
-        self.cut = true;
+        self.cut();
     }
+
+    /// Ends the log with the cut line (once): nothing is added after it.
+    pub(crate) fn cut(&mut self) {
+        if !self.cut {
+            self.lines.push(tr(Msg::MongoOutputCut).to_string());
+            self.cut = true;
+        }
+    }
+
+    /// Whether the log was cut.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.cut
+    }
+
+    /// The lines kept.
+    pub(crate) fn into_lines(self) -> Vec<String> {
+        self.lines
+    }
+}
+
+/// Whether `line`, sent after `before` bytes of one statement's log, is the cut line the
+/// engine ended that statement's log with. The engine keeps up to [`LOG_LIMIT`] bytes, less
+/// at most three (a character it would split), and sends nothing after its cut line; a line
+/// of the same text the script printed itself never comes that late (it would be cut).
+pub(crate) fn is_cut_line(line: &str, before: usize) -> bool {
+    before + 3 >= LOG_LIMIT && line == tr(Msg::MongoOutputCut)
 }
 
 /// The engine state host functions share. No borrow of it is held while JavaScript runs
@@ -556,7 +583,7 @@ impl Shared {
     /// `undefined`, the rest in relaxed Extended JSON.
     fn print<'js>(&self, ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::Result<()> {
         self.rethrow_kept(ctx)?;
-        if self.log.borrow().cut {
+        if self.log.borrow().is_cut() {
             return Ok(());
         }
         let mut parts = Vec::with_capacity(args.len());
@@ -577,7 +604,7 @@ impl Shared {
     /// `printjson`: one value as indented relaxed Extended JSON.
     fn printjson<'js>(&self, ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Result<()> {
         self.rethrow_kept(ctx)?;
-        if self.log.borrow().cut {
+        if self.log.borrow().is_cut() {
             return Ok(());
         }
         let text = match self.to_bson(ctx, v)? {
@@ -662,7 +689,7 @@ impl Worker {
             Some(err) => Err(err),
             None => result,
         };
-        let log = std::mem::take(&mut *self.shared.log.borrow_mut()).lines;
+        let log = std::mem::take(&mut *self.shared.log.borrow_mut()).into_lines();
         Evaluated { log, result }
     }
 
