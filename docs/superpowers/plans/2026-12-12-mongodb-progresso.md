@@ -372,7 +372,7 @@ Itens menores deixados para a revisão final da etapa 2a:
   os botões de conversa com o bloqueio do Mongo; a guarda extra em `ai/free.rs` não tem
   teste.
 
-## Etapa 2b — navegar: em andamento
+## Etapa 2b — navegar: concluída
 
 Plano `2026-12-13-mongodb-etapa-2b.md` (16 tarefas; revisado por um revisor independente
 antes da execução, correções em `a1e94f5`, seção "Revisão independente do plano").
@@ -423,6 +423,30 @@ Decisões de execução da 2b:
   chave com ponto (`"a.b"`) e o caminho `a` → `b` dão o mesmo nome de coluna (Task 8); os
   caminhos de erro de `describe_table` sem teste (Task 10); a análise do autocomplete do
   Mongo entra em pânico com um cursor fora de um limite de caractere (Task 12).
+
+Revisão final da branch inteira (2b): pronta, sem Critical nem Important, 8 Minors. Um teste
+aleatório do revisor (3000 scripts × 40 edições) achou uma divergência no reaproveitamento dos
+começos de statement, só em template malformado. A onda final `933cc7c`..`ec4e5ca` corrigiu os
+8 Minors e os itens baratos da triagem, com nova revisão limpa:
+
+- nenhum statement termina dentro de `${...}` (o divisor segue a substituição como o lexer, numa
+  função compartilhada); um teste aleatório com semente fixa compara o caminho incremental com a
+  divisão do zero. Código válido divide como antes; em código quebrado, um `)` ou `]` que fecha
+  além de um `${` já não termina o statement;
+- depois de `new`, `await`, `typeof`, `void`, `delete`, `throw`, `case`, `in`, `of`, `yield`,
+  `else` e `do` o autocomplete oferece os globais;
+- a análise do autocomplete aceita qualquer cursor (limita ao texto e ao limite de caractere);
+- a amostra para em `size` documentos; `unique` numérico (drivers antigos) conta como único;
+- classes e `let` chamados `of`, `async` ou `await` rodam de novo, sem `;` dobrado;
+- Tab sem efeito numa aba Mongo não roda a análise; `select_tree_row` em `tests/common`;
+  testes dos caminhos de erro de `describe_table`; docs do motor (pilha) e da conexão
+  (os monitores do driver conectam na hora) corrigidos.
+
+Ficam para o início da 2c: o servidor falso recusar regex e arrays no filtro (a 2c traz testes
+de CLI/MCP com filtros); CLI e MCP lerem `[mongodb]` (decisão 8); `class A extends class {} {}`;
+"unique" sem tradução em pt-BR; `let static`/`let yield` (raros, a nova revisão os achou). A
+chave com ponto (Task 8) fica como limitação documentada. Os demais Minors são cosméticos, só
+de teste ou inalcançáveis pelo app, e ficam como estão.
 
 ## Fork do driver
 
