@@ -204,13 +204,15 @@ impl Rewritten {
 ///
 /// Only the first significant token counts. A `const` or `let` becomes a `var` of the same
 /// length (`let` only when a binding follows: an identifier, `[` or `{`; `let = 1` is plain
-/// JavaScript; `of`, `async` and `await` count as identifiers). A `class X` becomes
-/// `var X = class X`, and, when anything significant other than a `;` follows the `}` that
-/// closes the class body, a `;` goes right after that `}`
+/// JavaScript; `of`, `async`, `await`, `static` and `yield` count as identifiers). A
+/// `class X` becomes `var X = class X` (`of`, `async` and `await` name a class too; `static`
+/// and `yield` do not), and, when anything significant other than a `;` follows the `}`
+/// that closes the class body, a `;` goes right after that `}`
 /// (`class A {} A.x = 1` is one valid line, `var A = class A {} A.x = 1` is not). The body
-/// is the first `{` outside every `()`, `[]` and `{}` after the name, so an `extends`
-/// expression stays out of it. Anonymous classes are left alone. Error positions go back to
-/// the original through [`Rewritten::original`].
+/// is the first `{` outside every `()`, `[]` and `{}` after the name that no `class` or
+/// `function` of an `extends` expression claims: each of those, outside every bracket,
+/// owns the next such `{…}` (`class A extends class {} {}`). Anonymous classes are left
+/// alone. Error positions go back to the original through [`Rewritten::original`].
 pub fn rewrite_declarations(stmt: &str) -> Rewritten {
     let tokens = tokenize(stmt);
     let mut sig = tokens
@@ -223,7 +225,7 @@ pub fn rewrite_declarations(stmt: &str) -> Rewritten {
         "const" => "var  ",
         "let" => {
             let binds = sig.next().is_some_and(|n| {
-                is_binding_name(stmt, n) || matches!(&stmt[n.start..n.end], "[" | "{")
+                is_binding_name(stmt, n, true) || matches!(&stmt[n.start..n.end], "[" | "{")
             });
             if !binds {
                 return Rewritten::unchanged(stmt);
@@ -246,17 +248,23 @@ pub fn rewrite_declarations(stmt: &str) -> Rewritten {
 }
 
 /// Whether `t` can name a binding: an identifier, or one of the words the lexer reads as
-/// keywords that JavaScript still lets name one (`of`, `async`, `await`).
-fn is_binding_name(stmt: &str, t: &Token) -> bool {
+/// keywords that JavaScript still lets name one (`of`, `async`, `await`), plus, when
+/// `for_let` (the name after a `let`, outside strict mode), `static` and `yield`, which
+/// cannot name a class (`class static {}` is a syntax error).
+fn is_binding_name(stmt: &str, t: &Token, for_let: bool) -> bool {
     t.kind == TokenKind::Identifier
         || (t.kind == TokenKind::Keyword
-            && matches!(&stmt[t.start..t.end], "of" | "async" | "await"))
+            && match &stmt[t.start..t.end] {
+                "of" | "async" | "await" => true,
+                "static" | "yield" => for_let,
+                _ => false,
+            })
 }
 
 /// `class X …` starting at byte `at` of `stmt`, with `sig` the significant tokens after
 /// `class`, as `var X = class X …` (see [`rewrite_declarations`]).
 fn rewrite_class<'t>(stmt: &str, at: usize, mut sig: impl Iterator<Item = &'t Token>) -> Rewritten {
-    let Some(name) = sig.next().filter(|n| is_binding_name(stmt, n)) else {
+    let Some(name) = sig.next().filter(|n| is_binding_name(stmt, n, false)) else {
         return Rewritten::unchanged(stmt);
     };
     let prefix = format!("var {} = ", &stmt[name.start..name.end]);
@@ -264,12 +272,23 @@ fn rewrite_class<'t>(stmt: &str, at: usize, mut sig: impl Iterator<Item = &'t To
     // The `}` that closes the body, and whether anything significant follows it.
     let mut depth = 0usize;
     let mut in_body = false;
+    // The `class` and `function` of the `extends` expression, outside every bracket, whose
+    // `{…}` has not come yet: each claims the next `{` outside every bracket.
+    let mut pending = 0usize;
     let mut close = None;
     for t in sig.by_ref() {
+        let text = &stmt[t.start..t.end];
+        if t.kind == TokenKind::Keyword && depth == 0 && matches!(text, "class" | "function") {
+            pending += 1;
+        }
         if t.kind != TokenKind::Punct {
             continue;
         }
-        match &stmt[t.start..t.end] {
+        match text {
+            "{" if depth == 0 && !in_body && pending > 0 => {
+                pending -= 1;
+                depth = 1;
+            }
             "{" if depth == 0 && !in_body => {
                 in_body = true;
                 depth = 1;
@@ -483,6 +502,42 @@ mod tests {
             assert_eq!(class.src, format!("var {name} = class {name} {{}}"));
             let r = rewrite_declarations(&format!("let {name} = 1"));
             assert_eq!(r.src, format!("var {name} = 1"));
+        }
+    }
+
+    #[test]
+    fn a_class_extending_a_class_or_function_expression_gets_its_own_body() {
+        for (src, want) in [
+            (
+                "class A extends class {} {}",
+                "var A = class A extends class {} {}",
+            ),
+            (
+                "class A extends function () {} {}",
+                "var A = class A extends function () {} {}",
+            ),
+            (
+                "class A extends class extends class {} {} {} A.x = 1",
+                "var A = class A extends class extends class {} {} {}; A.x = 1",
+            ),
+            (
+                "class A extends class {} { m() {} } A.x = 1",
+                "var A = class A extends class {} { m() {} }; A.x = 1",
+            ),
+        ] {
+            assert_eq!(rewrite_declarations(src).src, want, "{src}");
+        }
+    }
+
+    #[test]
+    fn let_accepts_static_and_yield_but_class_does_not() {
+        for name in ["static", "yield"] {
+            assert_eq!(
+                rewrite_declarations(&format!("let {name} = 1")).src,
+                format!("var {name} = 1")
+            );
+            let class = format!("class {name} {{}}");
+            assert_eq!(rewrite_declarations(&class).src, class);
         }
     }
 

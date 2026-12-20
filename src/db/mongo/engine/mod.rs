@@ -1108,6 +1108,19 @@ mod tests {
         let src = "class F {} nope";
         let after = pos(e.eval(src, 8).await.result.err());
         assert_eq!(after, src.find("nope").unwrap());
+        assert!(e
+            .eval("class C extends class {} {}", 9)
+            .await
+            .result
+            .is_ok());
+        assert!(e
+            .eval("class C extends class {} {}", 10)
+            .await
+            .result
+            .is_ok());
+        assert!(e.eval("let static = 1", 11).await.result.is_ok());
+        assert!(e.eval("let static = 2", 12).await.result.is_ok());
+        assert_eq!(scalar(&e, "static", 13).await, Bson::Int32(2));
     }
 
     #[tokio::test(flavor = "multi_thread")]
