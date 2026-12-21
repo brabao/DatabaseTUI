@@ -705,6 +705,39 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_mongo_log_is_an_empty_array_in_json_and_no_line_in_jsonl() {
+        let o = outcome_named(&["n"], vec![vec![Value::Int(1)]]);
+        let mut out = Vec::new();
+        query(
+            &mut out,
+            &mut io::sink(),
+            OutFormat::Json,
+            &o,
+            None,
+            Language::MongoShell,
+        )
+        .unwrap();
+        let v: Json = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v.get("log"), Some(&json!([])), "{v}");
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys.last(), Some(&"log"), "{keys:?}");
+        assert_eq!(keys[keys.len() - 2], "elapsed_ms", "{keys:?}");
+        let mut out = Vec::new();
+        query(
+            &mut out,
+            &mut io::sink(),
+            OutFormat::Jsonl,
+            &o,
+            None,
+            Language::MongoShell,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(!text.contains(r#""log""#), "{text}");
+    }
+
+    #[test]
     fn errors_carry_the_log() {
         let e = CliError::new(ErrorCode::Database, "boom").with_log(vec!["a".into()]);
         let mut out = Vec::new();
@@ -1015,6 +1048,9 @@ mod tests {
         assert_eq!(v["foreign_keys"][0]["references_table"], "customers");
         assert_eq!(v["referenced_by"][0]["from_table"], "items");
         assert_eq!(v["indexes"][0]["unique"], true);
+        // An index without those marks still has both keys.
+        assert_eq!(v["indexes"][0].get("ttl_seconds"), Some(&Json::Null), "{v}");
+        assert_eq!(v["indexes"][0].get("partial"), Some(&json!(false)), "{v}");
         let mut out = Vec::new();
         describe(&mut out, OutFormat::Table, &describe_fixture()).unwrap();
         insta::assert_snapshot!(String::from_utf8(out).unwrap());
