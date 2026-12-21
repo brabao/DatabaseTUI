@@ -30,7 +30,7 @@ export const landing = {
     // shows as its heading: all three modes, unlike the <h1>, which keeps the TUI phrase.
     title: 'DatabaseTUI — SQL IDE for your terminal, CLI for your scripts, MCP server for your AI',
     description:
-      'A complete SQL IDE for your terminal, a CLI for your scripts and an MCP server for your AI — PostgreSQL, MySQL, MariaDB and SQLite.',
+      'A complete SQL IDE for your terminal, a CLI for your scripts and an MCP server for your AI — PostgreSQL, MySQL, MariaDB, SQLite and MongoDB.',
     // The opening's three modes, in the order the phrase cycles through them. Each phrase is
     // split to colour its middle; the TUI one reads exactly as strings.en.tagline (the <h1>),
     // and its line below is strings.en.subtagline. `video` says what the mode's demo shows,
@@ -41,7 +41,7 @@ export const landing = {
         name: 'TUI',
         tab: 'SQL IDE in the terminal',
         title: ['A complete ', 'SQL IDE', ' for your terminal.'],
-        sub: 'PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH tunnels and vim mode.',
+        sub: 'PostgreSQL, MySQL, MariaDB, SQLite and MongoDB — with an AI agent, autocomplete, EXPLAIN plans, SSH tunnels and vim mode.',
         video: 'databasetui at work: a query in the editor, completion of table names and the plan of an EXPLAIN ANALYZE',
       },
       cli: {
@@ -99,7 +99,7 @@ export const landing = {
     // [number, what it counts]; checked against docs/en.
     numbers: [
       ['3', 'ways to use it: TUI, CLI and MCP'],
-      ['4', 'databases: PostgreSQL, MySQL, MariaDB and SQLite'],
+      ['5', 'databases: PostgreSQL, MySQL, MariaDB, SQLite and MongoDB'],
       ['8', 'copy and export formats'],
       ['6', 'tools in the MCP server'],
       ['5,000', 'history entries kept'],
@@ -120,14 +120,14 @@ export const landing = {
     badge: 'Código aberto · escrito em Rust',
     title: 'DatabaseTUI — IDE SQL no terminal, CLI para os seus scripts, servidor MCP para a sua IA',
     description:
-      'Uma IDE SQL completa no seu terminal, uma CLI para os seus scripts e um servidor MCP para a sua IA — PostgreSQL, MySQL, MariaDB e SQLite.',
+      'Uma IDE SQL completa no seu terminal, uma CLI para os seus scripts e um servidor MCP para a sua IA — PostgreSQL, MySQL, MariaDB, SQLite e MongoDB.',
     modesLabel: 'Jeitos de usar o databasetui',
     modes: {
       tui: {
         name: 'TUI',
         tab: 'IDE SQL no terminal',
         title: ['Uma ', 'IDE SQL', ' completa no seu terminal.'],
-        sub: 'PostgreSQL, MySQL, MariaDB e SQLite — com agente de IA, autocomplete, planos EXPLAIN, túneis SSH e modo vim.',
+        sub: 'PostgreSQL, MySQL, MariaDB, SQLite e MongoDB — com agente de IA, autocomplete, planos EXPLAIN, túneis SSH e modo vim.',
         video: 'O databasetui em uso: uma consulta no editor, o autocomplete de nomes de tabela e o plano de um EXPLAIN ANALYZE',
       },
       cli: {
@@ -182,7 +182,7 @@ export const landing = {
     numbersLabel: 'Em números',
     numbers: [
       ['3', 'jeitos de usar: TUI, CLI e MCP'],
-      ['4', 'bancos de dados: PostgreSQL, MySQL, MariaDB e SQLite'],
+      ['5', 'bancos de dados: PostgreSQL, MySQL, MariaDB, SQLite e MongoDB'],
       ['8', 'formatos de cópia e exportação'],
       ['6', 'ferramentas no servidor MCP'],
       ['5.000', 'entradas guardadas no histórico'],

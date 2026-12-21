@@ -76,6 +76,17 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
 - Operações que mudam o banco são recusadas por enquanto, e os modos de linha de comando e
   MCP só leem (veja os guias da [CLI](../guides/cli.md) e do [MCP](../guides/mcp.md)); a
   escrita chega numa versão futura.
+- Um script enviado pela linha de comando ou pelo MCP devolve só o resultado do último
+  statement; o que um statement anterior achou não aparece (imprima para ver no `log`).
+- O `describe` (e o `describe_table` do MCP) recebe inteiro um nome de coleção com ponto:
+  `a.b` é a coleção `a.b`, nunca a `b` de um database `a`. Dê o database com `-d` (no MCP,
+  `schema` ou `database`).
+- As coleções `system.*` não aparecem na árvore, no `show collections`, no `tables` nem no
+  `list_tables`, e o `describe` não as descreve.
+- O `log` de uma resposta do MCP para em 16 KB (as primeiras linhas, e depois uma linha
+  dizendo que foi cortado); a linha de comando guarda até 1 MB.
+- Ainda não há explain, modo de transação nem agente de IA em conexões MongoDB, e o Formatar
+  SQL deixa um script do MongoDB como está (veja o [guia do MongoDB](../guides/mongodb.md)).
 
 ## Autocomplete
 

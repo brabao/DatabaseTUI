@@ -471,6 +471,51 @@ vai com a sua task.
 | 11. a frente do MCP | concluída, revisão limpa | `70a948d` |
 | 12. CLI e MCP contra o MongoDB 6.0 e 8.0 | concluída, revisão limpa | `d00fc12` |
 
+O que a 2c entrega: o `databasetui query/tables/schemas/describe` e o servidor MCP abrem
+conexões MongoDB, sempre somente leitura (`decide_in` dá `Plan::ReadOnly`, e a barreira
+recusa o resto antes do I/O, com o código `read_only` e a dica de que a escrita vem depois);
+um script por chamada, com vários statements, o resultado do último e o que o `print`
+escreveu num campo `log`; contexto JavaScript novo a cada chamada (`reset_context`);
+documentos em Extended JSON relaxado no JSON do CLI, do MCP e na exportação JSON da TUI;
+`serde_json` com `preserve_order`; `[mongodb]` lido pelo CLI e pelo MCP; `--url mongodb://`
+e `mongodb+srv://`; `script` como sinônimo de `sql` e `language` no `list_connections`;
+marcas TTL e parcial nos índices; as pendências da 2b (falso estrito, `class extends class`,
+`let static`, "único"); testes contra o MongoDB 6.0 e 8.0; o GIF `docs/media/mongodb.gif`; o
+guia `docs/{en,pt-BR}/guides/mongodb.md`, o README, o site e as emendas 2c do spec.
+
+Decisões de execução da 2c:
+
+- Task 2: o `const` nunca chama `is_binding_name` (vira sempre `var`); só o `let` passa
+  `for_let = true`.
+- Task 8: um tempo esgotado ou uma interrupção no meio do script também devolvem o log até
+  ali (a decisão 6 do plano lida como valendo para todo erro). O teto do log do script
+  reaproveita o `Log` do motor.
+- Task 11: o `cap_log` do MCP conta a linha de corte dentro dos 16 KiB e mede bytes UTF-8, não
+  o JSON escapado: um log só de caracteres de controle pode passar dos 64 KiB da resposta.
+- Task 12: deixar `Policy::check` aceitar escrita não deixa vermelho o teste de que nada foi
+  escrito, porque o shell tem uma segunda guarda (`refuse` em `engine/shell.rs`: não há
+  caminho de escrita nesta etapa). É defesa em profundidade, não falta de teste.
+- Task 13: o seed roda por `mongosh --eval` (por pipe o mongosh age como sessão interativa) e
+  usa datas relativas por causa do índice TTL; a gravação local funcionou na primeira
+  tentativa.
+- Task 14: o `docs/ARCHITECTURE.md` não tinha linha `headless` na tabela de módulos; ela foi
+  criada, com os scripts do MongoDB. A seção `## MongoDB` do README fica depois de "Three
+  ways to use it", cuja última parte é o MCP.
+
+Itens menores das revisões, para a triagem do fim da etapa. Prioritários: uma senha com `/`
+sem codificar (`ana:12/ss@h`) passa por `mongo::uri::parse` e vira host e database (Task 9,
+segurança; vale para o formulário e o `--url`); `run_query` abre a sessão Mongo com
+`read_only = false` num `Plan::Write` que `decide_in` nunca dá (Task 8); `is_cut_line`
+compara texto traduzido (Task 8); falta `# needs: mongo` no cabeçalho de `scripts/demos.sh`
+(Task 13, rodada de correção marcada). Os demais (asserções a mais em testes, comentários,
+o exemplo Mongo na ajuda do `describe`) são cosméticos ou só de teste.
+
+Fica para as próximas etapas: a escrita no Mongo pelo CLI e pelo MCP (`--write`, `execute`,
+produção, transação em replica set e `atomic: false` em standalone) e a confirmação de
+operações destrutivas na TUI (etapa 3); explain, transações da TUI e o agente de IA sobre
+conexões Mongo (etapa 4). Sem etapa: resultados intermediários de um script, a chave de
+documento com ponto (`"a.b"`) e o `describe` de coleções `system.*`.
+
 ## Fork do driver
 
 Não é mais necessário (spec §4.3 e §7.3, decisão 2): o `mongodb` 3.10.x já usa `ring`, e as

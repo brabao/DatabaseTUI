@@ -1,6 +1,6 @@
 ---
 title: Connections
-description: Connect to SQLite, PostgreSQL, MySQL and MariaDB.
+description: Connect to SQLite, PostgreSQL, MySQL, MariaDB and MongoDB.
 ---
 
 Add, edit and test connections in the Databases panel, choose how passwords are kept, pick a database per tab, and see how values, versions and cancelling work on PostgreSQL, MySQL and MariaDB.
@@ -18,7 +18,7 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | Container | With origin `docker`: the container the connection follows; `Enter` picks another |
 | Name | The name shown in the tree and on the tabs |
 | Group | Optional: the folder the connection goes in, such as the company or client it is for; see below |
-| Type | `sqlite`, `postgres`, `mysql`, `mariadb` or `mongodb` (preview: reads only; its guide comes in a future version); changing it suggests the default port (5432, 3306 or 27017) unless you typed one |
+| Type | `sqlite`, `postgres`, `mysql`, `mariadb` or `mongodb` (reads only for now; see the [MongoDB](mongodb.md) guide); changing it suggests the default port (5432, 3306 or 27017) unless you typed one |
 | Path | SQLite only: the database file |
 | Host, Port, User | Where and as whom to connect |
 | Password | Typed masked (`•`). When editing, leave it empty to keep the saved password |
@@ -54,11 +54,12 @@ In `connections.toml` the group is a `group` key of the connection (see
 
 ## Docker containers
 
-When Docker runs a PostgreSQL, MySQL or MariaDB container on this machine, the form starts
-with an Origin row: `✎ manual` or `🐳 docker`. Choosing `docker` lists the containers, the
-running ones (`●`) first, then the stopped ones (`○`): the engine, the Compose project and
-service (`shop · db`) or the container's name, the image, and the address it publishes.
-`↑` / `↓` move, `Enter` (or a click) picks one, `Esc` goes back to the form.
+When Docker runs a PostgreSQL, MySQL, MariaDB or MongoDB container on this machine, the
+form starts with an Origin row: `✎ manual` or `🐳 docker`. Choosing `docker` lists the
+containers, the running ones (`●`) first, then the stopped ones (`○`): the engine, the
+Compose project and service (`shop · db`) or the container's name, the image, and the
+address it publishes. `↑` / `↓` move, `Enter` (or a click) picks one, `Esc` goes back to
+the form.
 
 Picking a container fills in Type, Host, Port, User, Password, Database and, when it is
 empty, Name. User, password and database come from the container's environment

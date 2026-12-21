@@ -9,7 +9,7 @@
 server for your AI.</strong></p>
 
 <p align="center">
-PostgreSQL, MySQL, MariaDB and SQLite, in one binary: <code>databasetui</code>.
+PostgreSQL, MySQL, MariaDB, SQLite and MongoDB, in one binary: <code>databasetui</code>.
 </p>
 
 <p align="center">
@@ -24,9 +24,10 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
 ### TUI: a SQL IDE in your terminal
 
-PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH
-tunnels and vim mode. A SQL editor with tabs, surrounded by a Files panel, a Databases panel
-(the connection tree), an Output panel (the execution history) and a paged Result grid.
+PostgreSQL, MySQL, MariaDB, SQLite and MongoDB — with an AI agent, autocomplete, EXPLAIN
+plans, SSH tunnels and vim mode. A SQL editor with tabs, surrounded by a Files panel, a
+Databases panel (the connection tree), an Output panel (the execution history) and a paged
+Result grid.
 [Overview](docs/en/overview.md)
 
 ![The SQL IDE: a query in the editor, completion of table names and the plan of an EXPLAIN ANALYZE](docs/media/overview.gif)
@@ -55,13 +56,25 @@ claude mcp add databasetui -- databasetui mcp
 
 ![An AI agent with the MCP server: it lists the tables, asks for the top customers and asks for approval before it writes a note on an order](docs/media/mcp.gif)
 
+## MongoDB
+
+A MongoDB connection speaks mongosh-style JavaScript: `db.orders.find({status: "paid"})` in
+the editor, the documents in the grid or as Extended JSON text, each collection's fields and
+indexes in the Databases tree, and the same scripts from the command line and MCP. It only
+reads for now: every operation that would change the database is refused before it is
+sent. MongoDB 6.0 or newer, `mongodb+srv://` and SSH tunnels included.
+[MongoDB](docs/en/guides/mongodb.md)
+
+![A MongoDB connection: a collection's fields and indexes in the tree, a find completed and run into the grid, the documents as text, and a count from the command line](docs/media/mongodb.gif)
+
 ## What's inside
 
 - **Editor:** tabs and consoles, run the statement under the cursor or a selection, query parameters (`${id}`, `:name`, `$1`, `?`) asked when a query pasted from code runs, run just the subquery or CTE under the cursor, find and replace, a command palette. [Editor](docs/en/guides/editor.md)
 - **Results:** one result tab per statement, range selection, copy in eight formats and export. [Results](docs/en/guides/results.md)
 - **Connections:** SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+, with TLS and a real server-side cancel. [Connections](docs/en/guides/connections.md)
+- **MongoDB:** MongoDB 6.0+ with mongosh-style scripts, documents in the grid or as Extended JSON text, read-only for now. [MongoDB](docs/en/guides/mongodb.md)
 - **SSH tunnels:** reach a database through a bastion or a chain of them. [SSH tunnels](docs/en/guides/ssh-tunnels.md)
-- **Docker containers:** pick a PostgreSQL, MySQL or MariaDB container and the connection is filled in; its published port is looked up again on every connect. [Docker containers](docs/en/guides/connections.md#docker-containers)
+- **Docker containers:** pick a PostgreSQL, MySQL, MariaDB or MongoDB container and the connection is filled in; its published port is looked up again on every connect. [Docker containers](docs/en/guides/connections.md#docker-containers)
 - **Transactions:** autocommit or manual mode per tab, with commit and rollback keys. [Transactions](docs/en/guides/transactions.md)
 - **Production safety:** production connections confirm destructive statements. [Production safety](docs/en/guides/production-safety.md)
 - **Autocomplete and snippets:** keywords, functions, schemas, tables, columns, aliases and `JOIN … ON` clauses. [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md)
@@ -113,7 +126,8 @@ this README, so read the pages there.
 
 **Guides**
 
-- [Connections](docs/en/guides/connections.md) — SQLite, PostgreSQL, MySQL and MariaDB: the connection form, TLS, passwords, testing a connection.
+- [Connections](docs/en/guides/connections.md) — SQLite, PostgreSQL, MySQL, MariaDB and MongoDB: the connection form, TLS, passwords, testing a connection.
+- [MongoDB](docs/en/guides/mongodb.md) — connecting with a URI or Atlas, the shell's methods, documents as a grid or text, what may run, the command line and MCP.
 - [SSH tunnels](docs/en/guides/ssh-tunnels.md) — reach a database through a bastion host with the built-in SSH client.
 - [Transactions](docs/en/guides/transactions.md) — autocommit and manual modes, commit, rollback and closing with a transaction open.
 - [Production safety](docs/en/guides/production-safety.md) — mark connections as production and see where errors happened.

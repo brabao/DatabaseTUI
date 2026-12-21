@@ -27,6 +27,7 @@ const sidebar = [
   group('Getting started', 'Para começar', 'getting-started', ['installation', 'first-steps']),
   group('Guides', 'Guias', 'guides', [
     'connections',
+    'mongodb',
     'ssh-tunnels',
     'transactions',
     'production-safety',
@@ -70,7 +71,7 @@ export default defineConfig({
     starlight({
       title: 'DatabaseTUI',
       description:
-        'A complete SQL IDE for your terminal, a CLI for your scripts and an MCP server for your AI — PostgreSQL, MySQL, MariaDB and SQLite.',
+        'A complete SQL IDE for your terminal, a CLI for your scripts and an MCP server for your AI — PostgreSQL, MySQL, MariaDB, SQLite and MongoDB.',
       logo: {
         dark: '../assets/brand/logo-wordmark.svg',
         light: '../assets/brand/logo-wordmark-light.svg',

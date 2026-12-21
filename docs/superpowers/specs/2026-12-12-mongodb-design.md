@@ -2,7 +2,7 @@
 
 Data: 2026-12-12
 Status: aprovado (2026-12-12); etapa 1 implementada; etapa 2a implementada (2026-12-13); etapa 2b
-implementada (2026-12-20)
+implementada (2026-12-20); etapa 2c implementada (2026-12-21)
 Base: v0.12.0 (`89cb511`).
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§5.2, 7.3, 7.4).
 Specs relacionados: M4 (`2026-11-30-m4-bancos-de-rede-design.md`), MCP
@@ -537,6 +537,11 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
   `Timestamp` de coluna `date` vira `{"$date": …}`; `Other` de `objectId` vira
   `{"$oid": …}`; `Missing` omite a chave. É exato para o Extended JSON relaxado, que
   já não distingue int32 de int64. O modo canônico (com `$numberLong`) não é oferecido.
+  (Emenda 2c, 2026-12-20: o Extended JSON vale só para resultados do Mongo e só nos formatos
+  JSON: `-f json`/`jsonl` do CLI, a resposta do MCP e, na TUI, a exportação para arquivo e o
+  "copiar como" em JSON e JSON Lines. CSV, TSV, Markdown, HTML, texto, `table` e `sql` ficam
+  com os valores da grade. Uma fonte só: `db::mongo::convert::document_json`, chamada pelo
+  `Exporter` quando `ExportOptions::documents` está ligado.)
 - **Saída de texto do statement:** `print`, `printjson`, um valor `undefined` e a
   resposta do servidor a uma escrita chegam por uma mensagem nova, `SinkMsg::Log(String)`
   → `SessionEvent::Log`, guardada no `ResultSet` (`log: Vec<String>`, com teto de 1 MB
@@ -726,6 +731,25 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
     que, se o script falhar no meio, o que já foi escrito fica. O modo `--write` não
     muda de nome.
 
+(Emenda 2c, 2026-12-20, decisões 3, 4, 5, 6, 7 e 9 do plano da 2c:
+- o script é dividido com `mongo::split_statements` e cada statement roda na mesma sessão;
+  um statement antes do último guarda o log e larga o resultado no primeiro lote (a sessão
+  fecha o cursor); o prazo e a interrupção valem para o script inteiro;
+- o contexto novo é `Session::reset_context`, chamado no começo e no fim de cada chamada
+  (sucesso ou erro): larga o motor e volta ao database da conexão, então a sessão em cache
+  do MCP pode ser reusada;
+- `log` sempre existe no JSON do Mongo (talvez vazio) e nunca no SQL; em `jsonl` é uma
+  primeira linha `{"log": [...]}` só quando há log; em `table`, acima da grade; nos outros
+  formatos, no stderr. Teto de 1 MiB somado na chamada; no MCP o log é sempre cortado em
+  16 KiB, antes de cortar linhas;
+- um erro de script carrega o log até ali (`"log"` dentro de `error`, só quando não está
+  vazio) e, quando o banco dá a posição, a linha e a coluna no script inteiro;
+- `script` é sinônimo de `sql` em `query` e `execute`, com exatamente um dos dois;
+- o nome da coleção no `describe` é inteiro (`a.b`); o database vem de `-d`, `database` ou
+  `schema`.
+Na 2c tudo isso é somente leitura: `--write`, `--allow-production` e `execute` não mudam
+nada no Mongo, e a recusa da barreira sai com o código `read_only`.)
+
 ### 7.11 Transações (etapa 4)
 
 - Só em replica set ou cluster shardado (`hello` informa). Em standalone,
@@ -903,7 +927,10 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
     depois da recusa e a recusa como resultado do statement, §7.8.)
 32. **Extended JSON escrito pelo app, na ordem das chaves**, porque o `serde_json` sem
     `preserve_order` ordena as chaves, o que mudaria a ordem dos documentos e das
-    especificações de `sort` (§7.6).
+    especificações de `sort` (§7.6). (Emenda 2c, 2026-12-20: o `serde_json` passou a ter
+    `preserve_order` (decisão 15 do plano da 2c), sem crate nova, porque o JSON do CLI e do
+    MCP monta `serde_json::Value`. O escritor de Extended JSON do app continua, mas a ordem
+    deixa de depender dele.)
 33. **Um PR só no fim de todas as etapas**, por pedido do mantenedor; as etapas continuam
     sendo cortes de revisão, com commits que passam sozinhos no CI (§5).
 
@@ -930,3 +957,9 @@ Resolvido no plano da etapa 2b (`docs/superpowers/plans/2026-12-13-mongodb-etapa
 a regra exata da inferência de campos (nível, tipo, `nullable`, ordem e limites, §7.7), as
 marcas de índice no `IndexInfo` (§7.7), os contextos, o filtro e a inserção do autocomplete
 (§7.7) e os nomes e faixas de `[mongodb]` (§7.4).
+
+Resolvido no plano da etapa 2c (`docs/superpowers/plans/2026-12-20-mongodb-etapa-2c.md`):
+o script do CLI e do MCP (divisão, cursores do meio, contexto novo, o campo `log` e o seu
+teto, a posição dos erros, §7.10), o sinônimo `script`, o nome inteiro da coleção no
+`describe`, o `[mongodb]` lido sem a UI, o Extended JSON só nos formatos JSON (§7.6) e o
+`preserve_order` do `serde_json` (decisão 32).

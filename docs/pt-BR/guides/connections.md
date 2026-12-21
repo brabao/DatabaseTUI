@@ -1,6 +1,6 @@
 ---
 title: Conexões
-description: Conectar ao SQLite, PostgreSQL, MySQL e MariaDB.
+description: Conectar ao SQLite, PostgreSQL, MySQL, MariaDB e MongoDB.
 ---
 
 Adicione, edite e teste conexões no painel Bancos, escolha como as senhas são guardadas, selecione uma database por aba e veja como valores, versões e cancelamento funcionam no PostgreSQL, MySQL e MariaDB.
@@ -18,7 +18,7 @@ formulário.
 | Container | Com origem `docker`: o container que a conexão segue; `Enter` escolhe outro |
 | Nome | O nome mostrado na árvore e nas abas |
 | Grupo | Opcional: a pasta em que a conexão fica, como a empresa ou o cliente a que ela pertence; veja abaixo |
-| Tipo | `sqlite`, `postgres`, `mysql`, `mariadb` ou `mongodb` (prévia: só leitura; o guia dele vem numa versão futura); trocá-lo sugere a porta padrão (5432, 3306 ou 27017), a não ser que você tenha digitado uma |
+| Tipo | `sqlite`, `postgres`, `mysql`, `mariadb` ou `mongodb` (só leitura por enquanto; veja o guia do [MongoDB](mongodb.md)); trocá-lo sugere a porta padrão (5432, 3306 ou 27017), a não ser que você tenha digitado uma |
 | Caminho | Só SQLite: o arquivo do banco |
 | Host, Porta, Usuário | Onde e como quem conectar |
 | Senha | Digitada mascarada (`•`). Ao editar, deixe vazia para manter a senha salva |
@@ -53,11 +53,12 @@ No `connections.toml`, o grupo é a chave `group` da conexão (veja
 
 ## Containers Docker
 
-Quando o Docker roda um container PostgreSQL, MySQL ou MariaDB nesta máquina, o formulário
-começa com uma linha Origem: `✎ manual` ou `🐳 docker`. Escolher `docker` lista os
-containers, primeiro os que estão rodando (`●`), depois os parados (`○`): o banco, o
+Quando o Docker roda um container PostgreSQL, MySQL, MariaDB ou MongoDB nesta máquina, o
+formulário começa com uma linha Origem: `✎ manual` ou `🐳 docker`. Escolher `docker` lista
+os containers, primeiro os que estão rodando (`●`), depois os parados (`○`): o banco, o
 projeto e o serviço do Compose (`loja · db`) ou o nome do container, a imagem e o endereço
-que ele publica. `↑` / `↓` andam, `Enter` (ou um clique) escolhe, `Esc` volta ao formulário.
+que ele publica. `↑` / `↓` andam, `Enter` (ou um clique) escolhe, `Esc` volta ao
+formulário.
 
 Escolher um container preenche Tipo, Host, Porta, Usuário, Senha, Database e, se estiver
 vazio, Nome. Usuário, senha e database vêm das variáveis de ambiente do container

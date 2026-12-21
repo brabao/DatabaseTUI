@@ -1,0 +1,165 @@
+---
+title: MongoDB
+description: Connect to MongoDB, run mongosh-style scripts, read documents as a grid or as text, and query from the command line and MCP.
+---
+
+A MongoDB connection speaks the JavaScript of the MongoDB shell instead of SQL: you type
+`db.orders.find({status: "paid"})` as you would in mongosh, and the documents come back in
+the result grid. This page covers connecting, the editor, results, what is allowed to run,
+and the command line and MCP server. For now MongoDB only reads: every operation that would
+change the database is refused before it is sent. MongoDB 6.0 or newer.
+
+![A MongoDB connection: a collection's fields and indexes in the tree, a find completed and run into the grid, the documents as text, and a count from the command line](../../media/mongodb.gif)
+
+## Connect
+
+In the Databases panel, `a` opens the connection form; pick `mongodb` as the Type (the port
+becomes 27017). The quickest way in is the Paste URI field: paste a `mongodb://` or
+`mongodb+srv://` address and it fills Host, Port, User, Database, SRV, Auth source, Replica
+set, TLS and the other Options. A password inside the URI goes to the keyring, or is asked
+for, as the Password mode says; it is never written to `connections.toml`. An option that
+holds a secret, or an authentication other than SCRAM, is refused. Of an address with
+several hosts the form keeps the first, and the driver finds the other members from it.
+
+- **Atlas and other `mongodb+srv://` addresses:** SRV is on, and the driver looks up the
+  members and options of the cluster in DNS. User and Auth source come from the URI.
+- **Database:** where the shell's `db` starts. Empty means `test`, as in mongosh; `use` in a
+  tab or `F6` picks another.
+- **TLS:** `default` follows MongoDB's own rule (TLS with SRV, none without); `disable`,
+  `require` and `verify-full` work as in the [Connections](connections.md) guide, and the
+  system's certificates are trusted, plus a CA file of your own. There is no `verify-ca`:
+  the host name is always checked.
+- **SSH tunnels** work as for the other databases (see [SSH tunnels](ssh-tunnels.md)), and
+  the server's certificate is still checked by its name through the tunnel. An SRV address
+  does not go through a tunnel: turn SRV off and use one member's host.
+- **Docker:** a MongoDB container is in the Origin list like the others (see
+  [Docker containers](connections.md#docker-containers)); its root user comes from
+  `MONGO_INITDB_ROOT_USERNAME`, with `admin` as the Auth source.
+
+`Ctrl+T` tests the connection. A server older than 6.0 gets a warning, and databasetui still
+connects.
+
+## The editor
+
+A tab on a MongoDB connection takes mongosh-style JavaScript. `F5` runs the statement under
+the cursor, or the selection; a statement ends at a `;` or at the end of a line that is
+complete (a line that ends in `.`, `,` or an operator, or a next line that starts with `.`,
+goes on). Variables live as long as the tab: a `const` defined in one run is there for the
+next, and running the same declaration again works.
+
+```js
+use shop
+const since = ISODate("2026-01-01")
+db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
+```
+
+- **Shell commands:** `use <database>`, `show dbs` (or `show databases`), and `show
+  collections` (or `show tables`).
+- **Output:** `print` and `printjson` write above the result, and in the text view.
+- **Database:** `getCollection`, `getCollectionNames`, `getCollectionInfos`, `getSiblingDB`,
+  `getName`, `aggregate`, `stats`, `runCommand` and `adminCommand` (reads only).
+- **Collection:** `find`, `findOne`, `aggregate`, `countDocuments`,
+  `estimatedDocumentCount`, `count`, `distinct`, `getIndexes`, `stats`, `getName` and
+  `getFullName`; the write methods (`insertOne`, `updateMany`, `drop`…) are there but
+  refused for now (see [Safety](#safety)).
+- **Cursors:** `sort`, `limit`, `skip`, `project`, `batchSize`, `hint`, `maxTimeMS`,
+  `toArray`, `forEach`, `map`, `hasNext`, `next`, `count` and `pretty`.
+- **Values:** `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`, `NumberDecimal`, `UUID`,
+  `BinData`, `Timestamp`, `MinKey` and `MaxKey`.
+
+The methods take the arguments of the
+[MongoDB manual](https://www.mongodb.com/docs/manual/reference/method/). Calling a name that
+is not a method gives an error with the list of the real ones. Autocomplete suggests
+collections, methods and databases (see [Autocomplete](autocomplete-snippets.md#mongodb)).
+`F9` cancels a running statement, a loop that never ends included: the engine stops, and the
+server stops the operation as the connection closes. A script that passes the memory or
+stack limit fails and the tab goes on (see [Settings](#settings)).
+
+## Results
+
+A statement that ends in a cursor, a document or an array of documents fills the grid: one
+column per top-level key, `_id` first, a key first seen in a later batch added as a new
+column. A document without a field shows that cell empty and dim, which is not `null`
+(`NULL`). Dates show in ISO 8601, UTC; an ObjectId as `ObjectId("…")`; nested documents and
+arrays as compact JSON, opened indented by the value viewer. Any other value is one `result`
+column, and a statement that only prints opens in text.
+
+`t` in the Result panel switches between the grid and the text view: what the statement
+printed, then each loaded document in relaxed Extended JSON, indented (see
+[Results](results.md)). Copying or exporting as JSON or JSON Lines writes the documents in
+relaxed Extended JSON (`{"$oid": …}`, `{"$date": …}`), in the order of their keys and
+without the fields they lack; the other formats write the grid's text.
+
+## Safety
+
+Every call that reaches the server is classified before anything is sent:
+
+| Class | Examples |
+|---|---|
+| Read | `find`, `aggregate` without `$out`/`$merge`, `countDocuments`, `distinct`, `getIndexes`, `stats`, and `runCommand` of a read command (`ping`, `dbStats`, `collStats`, `listCollections`, `find`…) |
+| Write | `insertOne`, `insertMany`, `updateOne`, `replaceOne`, `deleteOne`, `updateMany` and `deleteMany` with a filter, `findOneAnd…`, `bulkWrite`, `aggregate` with `$out`/`$merge`, `createIndex`, `createCollection` |
+| Destructive | `drop`, `dropDatabase`, `dropIndex`, `renameCollection`, `deleteMany({})`, `updateMany({}, …)` |
+| Admin | any other `runCommand` or `adminCommand`: users, roles, server settings, `killOp` |
+
+In this version only reads run. Anything else is refused before it reaches the server, in
+the TUI, the command line and the MCP server, and the message says which operation and why.
+The refusal ends the statement even inside `try`/`catch`.
+
+The full guarantee is still a database user that cannot write. For the connections you
+browse with databasetui, create one with the `read` role, in mongosh:
+
+```js
+db.getSiblingDB("admin").createUser({
+  user: "reader",
+  pwd: passwordPrompt(),
+  roles: [{role: "read", db: "shop"}]
+})
+```
+
+## Command line and MCP
+
+The [command line](cli.md) and the [MCP server](mcp.md) open MongoDB connections, and only
+read there: `--write`, `--allow-production` and the `execute` tool change nothing, and a
+script that writes ends in `read_only`.
+
+```sh
+databasetui query -c shop "
+const paid = {status: 'paid'}
+print('paid:', db.orders.countDocuments(paid))
+db.orders.find(paid).sort({at: -1}).limit(5)"
+```
+
+- `query` takes a whole script: its statements run in order, and the result is the last
+  one's. What `print` wrote comes back in a `log` array (above the grid in `table`, on
+  stderr in the other text formats).
+- In MCP, the script goes in `script` or in `sql`; `list_connections` says
+  `"language": "mongodb-shell"` for a MongoDB connection.
+- Each call starts with a fresh JavaScript context: a variable or a `use` does not carry
+  over to the next call.
+- `--format json` and `jsonl`, and the MCP replies, write the documents in relaxed
+  Extended JSON, in the order of their keys.
+- `schemas` lists the databases, `tables` the collections, and `describe` a collection's
+  fields and indexes. It takes the whole collection name (`a.b` is the collection `a.b`):
+  pick the database with `-d` (in MCP, `schema` or `database`).
+- `--url` takes `mongodb://` and `mongodb+srv://` addresses (see
+  [Connections and passwords](cli.md#connections-and-passwords)).
+
+## Settings
+
+`[mongodb]` in `config.toml` applies to the TUI, the command line and the MCP server:
+
+```toml
+[mongodb]
+sample_size = 100       # documents sampled to infer a collection's fields
+memory_limit_mb = 256   # memory a tab's JavaScript may use
+stack_limit_kb = 1024   # stack a tab's JavaScript may use
+```
+
+The fields of a collection in the Databases tree come from a sample of its documents, so
+a field few documents have may be missing. The ranges are in the
+[configuration reference](../reference/config.md#mongodb).
+
+## Limitations
+
+What MongoDB does not do yet (writing, transactions, explain, the AI agent, autocomplete of
+fields) is listed in [Known limitations](../reference/limitations.md#mongodb).

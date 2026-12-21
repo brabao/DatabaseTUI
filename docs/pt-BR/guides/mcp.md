@@ -127,7 +127,7 @@ o `group` de cada conexão e, com `group`, lista só aquele grupo.
 | `list_tables` | as tabelas e views de um schema (padrão: o schema padrão da conexão) |
 | `describe_table` | as colunas de uma tabela, as chaves estrangeiras nos dois sentidos e os índices; no MongoDB, os campos e índices de uma coleção |
 | `query` | uma instrução só de leitura, ou um script MongoDB, em `sql` ou `script`; devolve as colunas e as linhas |
-| `execute` | uma instrução que pode escrever (só com `--write`), em `sql` ou `script`; devolve `rows_affected`; no MongoDB só lê |
+| `execute` | uma instrução que pode escrever (só com `--write`), em `sql` ou `script`; devolve `rows_affected`; no MongoDB só lê, como o `query` |
 
 Cada ferramenta recebe `connection` (o nome de uma conexão salva, em qualquer caixa, ou o
 id), um `group` opcional (quando dois grupos têm uma conexão com esse nome) e um `database`

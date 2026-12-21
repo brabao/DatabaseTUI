@@ -17,6 +17,7 @@ section numbers below refer to it.
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the SQL-only features (formatter input, `EXPLAIN`, parameters, the subquery under the cursor, production rules; callers get the dialect with `Language::sql_dialect()`), the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
 | `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let`/`class` rewrite (`mongo::split`), the statement starts an editor tab keeps across edits (`mongo::starts`), the shell commands `use`, `show` and `it` (`mongo::shell`), the method lists of the shell's objects and its global functions, one source for the "not a method" error and autocomplete (`mongo::methods`), the context and the candidates of autocomplete (`mongo::complete`) and the connection URI (`mongo::uri`: a pasted URI into form fields, the string the driver parses, without credentials or TLS options, and the masked drawing of a URI or of its options). See [MongoDB (stage 2a)](#mongodb-stage-2a) and [MongoDB (stage 2b)](#mongodb-stage-2b) |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `structure` for the fields inferred from sampled documents and the conversion of indexes, `backend` for the server operations the shell needs, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
+| `headless` | The core of the command line and the MCP server, without UI: errors and exit codes (`CliError`, `ErrorCode`), the access rules (`headless::access`), connection targets and `--url` (`headless::target`), passwords (`headless::password`), and running statements and MongoDB scripts (`headless::run`). Its front ends are `cli` (the `databasetui` commands) and `mcp` (the MCP server); see [MongoDB (stage 2c)](#mongodb-stage-2c) |
 | `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the key and notice) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets; `ssh::tunnel::socks`, the SOCKS5 front of a lease for the MongoDB driver), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
@@ -837,8 +838,9 @@ the rest is `db::mongo`.
   read only as fast as the worker asks; keys first seen in a later batch go out as
   `MoreColumns` (older rows hold `Missing`); any other value is one `result` column, and
   `undefined` no result at all. `db::mongo::convert` turns BSON into `Value` and is the
-  single writer of relaxed Extended JSON, in key order (`serde_json` without
-  `preserve_order` would sort keys). Rows leave only after the statement's JavaScript ended
+  single writer of relaxed Extended JSON, in key order (written by hand because
+  `serde_json` then sorted keys; since stage 2c it keeps them, see
+  [MongoDB (stage 2c)](#mongodb-stage-2c)). Rows leave only after the statement's JavaScript ended
   (`writes_done_before_rows`), so `lang::classify` answering `Select` for every JavaScript
   statement is a paging hint, never a safety signal.
 - **Cancellation by generation.** Every `execute` runs under a generation, and every server
@@ -925,8 +927,8 @@ methods and databases; `config.toml` gets a `[mongodb]` table. Nothing writes to
   `ttl_seconds` and `partial` (the SQL drivers fill them with `..Default::default()`): the
   columns follow the index's `key` (`a` ascending, `a -1` descending, `a 2dsphere`,
   `a hashed`, ...); a text index lists the fields of its `weights` as `a text` in place of
-  `_fts` and `_ftsx`; `ttl_seconds` comes from `expireAfterSeconds`; `_id_` is unique. The
-  CLI and MCP output do not show the new flags yet.
+  `_fts` and `_ftsx`; `ttl_seconds` comes from `expireAfterSeconds`; `_id_` is unique. Since
+  stage 2c the CLI and MCP output show them too.
 - **The tree** (`ui::db_tree`). A collection has two folders, fields and indexes, and no
   keys folder (a collection has no foreign keys, and `_id` already shows with 🔑 among the
   fields). The fields come from the node's own `describe_table`, never from
@@ -976,7 +978,7 @@ methods and databases; `config.toml` gets a `[mongodb]` table. Nothing writes to
   `stack_limit_kb`), read leniently like `[execution]`: a bad value warns and keeps its
   default, unknown keys are ignored. It travels `Settings` → `App` → `ConnectContext` →
   `ConnectTarget` → `MongoSession`, which keeps the sample size and gives its engine
-  `EngineLimits`. The CLI and the MCP do not read `config.toml` and use the defaults.
+  `EngineLimits`. The CLI and the MCP read `[mongodb]` since stage 2c.
 - **The SOCKS5 front belongs to the `DriverBackend`**, not to the session: `connect::open`
   hands it to the backend, which lives while any clone of the `Arc<dyn MongoBackend>` does
   (the engine, the `CancelHandle`), so a `killOp` never goes out through a closed port. A
@@ -992,3 +994,58 @@ methods and databases; `config.toml` gets a `[mongodb]` table. Nothing writes to
   (`a(); while (x) {}` stays two). The shell's host functions borrow the converted
   arguments (`Shape<'a>`, `Call<'a>`): only the documents of a list are copied, never the
   whole array.
+
+## MongoDB (stage 2c)
+
+Stage 2c opens MongoDB connections from the command line and the MCP server, read-only, and
+writes Extended JSON wherever results leave as JSON. Nothing writes to the server.
+
+- **Access** (`headless::access::decide_in`). SQL goes to `decide` as before; a MongoDB
+  script is always `Plan::ReadOnly`, whatever `--write`, `--allow-production` or the
+  `execute` tool say, or `Rejected` when `mongo::split_statements` finds no statement. The
+  session opens with `read_only = true`, so the barrier's `Policy::ReadOnly` refuses every
+  write, destructive or admin operation before any I/O, with the same rule and text as the
+  TUI. `CliError::from_db` gives `DbError::OpRefused` the code `read_only` and the hint that
+  writing arrives in a later version. One rule (the barrier) decides what writes; the CLI
+  never reads the script.
+- **Scripts** (`headless::run::execute_on` → `run_script`). The script is split with
+  `mongo::split_statements` and each range runs with `session.execute` on the same session,
+  in order. A statement before the last keeps its log and drops its result at the first
+  `Columns` or `Rows` (it runs on a channel of capacity 1 whose receiver is then dropped:
+  the session sees the channel closed and closes its cursor after a few batches); the last runs as a SQL query does, within the row
+  limit. The log of all the statements is summed and cut at `LOG_LIMIT` (1 MiB) with the
+  `MongoOutputCut` line; `elapsed` is the whole script's, `summary` the last statement's.
+  The first failing statement stops the script, and its error keeps the log so far
+  (`CliError::log`) and, when the database gave a position, the line and column in the
+  whole script. The deadline and the interrupt hold for the whole script.
+- **A fresh context per call** (`Session::reset_context`, empty for SQL, forwarded by
+  `db::net::Tunneled`). `MongoSession` interrupts and drops its engine, goes back to the
+  connection's database and forgets that a context was lost (that warning is the TUI's).
+  `run_script` calls it at the start and at the end, whatever happened. That is why the MCP
+  server's cached session (`mcp::sessions`, keyed by connection and database) stays safe to
+  reuse: no variable and no `use` of one call reaches the next, and `describe_table` after
+  a `use` still describes in the connection's database. A timeout or an interruption drops
+  the cached session, so a script stuck in a loop never holds it.
+- **Fronts.** The CLI (`cli::exec`) and the MCP server (`mcp::server`) call the same
+  `run::connect`/`execute_on`; `run::split_name` keeps a MongoDB collection name whole
+  (`a.b`), the database coming from `-d` or `schema`, and `run::describe` accepts a
+  collection without fields. `QueryOutcome::log` becomes the `log` array of the JSON (always
+  there for MongoDB, never for SQL), the first line of `jsonl`, the lines above the `table`
+  grid or stderr in the other formats. The MCP reply cuts its log to `MAX_LOG_BYTES`
+  (16 KiB) before the 64 KiB fit of the rows; `query` and `execute` take `script` as a
+  synonym of `sql`, and `list_connections` gives each connection's `language`. `--url`
+  parses `mongodb://` and `mongodb+srv://` with `mongo::uri::parse` (one host only).
+- **`[mongodb]` without the UI** (`config::settings::MongoSettings::load`). It reads
+  `config.toml` as a `toml::Value` and gives only `[mongodb]` to `from_toml`, so the rest of
+  the file does not matter; a missing file is the defaults, an unreadable or invalid one the
+  defaults and a warning. `headless::mongo_settings` writes the warnings to stderr; the CLI
+  reads it only for a MongoDB target, the MCP server once at start, and the value goes in
+  `ConnectContext::mongo`.
+- **Extended JSON out** (`db::mongo::convert::document_json`, the one writer). The JSON of
+  the CLI and of the MCP, and in the TUI the JSON and JSON Lines exports and "Copy as",
+  write each MongoDB row as a relaxed Extended JSON document rebuilt from its columns
+  (`ExportOptions::documents`): `$oid`, `$date`, `$numberDecimal`, missing fields left out.
+  The other formats keep the grid's text.
+- **`serde_json` keeps insertion order** (`preserve_order`, its `indexmap` already in the
+  tree): documents leave in the server's key order and SQL rows in column order. `Map`
+  equality still ignores order.

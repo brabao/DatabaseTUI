@@ -367,7 +367,7 @@ claude mcp add databasetui -- \\
     mode: 'tui',
     demo: 'connections',
     docs: 'guides/connections',
-    title: { en: 'PostgreSQL, MySQL, MariaDB and SQLite', 'pt-br': 'PostgreSQL, MySQL, MariaDB e SQLite' },
+    title: { en: 'PostgreSQL, MySQL, MariaDB, SQLite and MongoDB', 'pt-br': 'PostgreSQL, MySQL, MariaDB, SQLite e MongoDB' },
     body: {
       en: 'Add, edit and test connections in the Databases panel and browse their schemas as a tree. Connecting runs in the background and never blocks the interface.',
       'pt-br':
@@ -375,14 +375,14 @@ claude mcp add databasetui -- \\
     },
     points: {
       en: [
-        'SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+',
+        'SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ and MongoDB 6.0+',
         'TLS from `disable` to `verify-full`, with a CA file of your own',
         'Passwords in the system keyring, asked for when needed, or none; never written to a file',
         '`Ctrl+T` in the form tests a connection without saving it',
         '`F9` sends the database’s own cancel: `pg_cancel_backend` or `KILL QUERY`',
       ],
       'pt-br': [
-        'SQLite, PostgreSQL 13+, MySQL 8.0+ e MariaDB 10.6+',
+        'SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ e MongoDB 6.0+',
         'TLS de `disable` a `verify-full`, com um arquivo de CA seu',
         'Senhas no keyring do sistema, pedidas quando precisa ou nenhuma; nunca gravadas em arquivo',
         '`Ctrl+T` no formulário testa a conexão sem salvar',

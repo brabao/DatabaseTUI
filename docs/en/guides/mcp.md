@@ -129,7 +129,7 @@ group.
 | `list_tables` | the tables and views of a schema (default: the connection's default schema) |
 | `describe_table` | a table's columns, foreign keys in both directions and indexes; on MongoDB, a collection's fields and indexes |
 | `query` | one read-only statement, or a MongoDB script, in `sql` or `script`; returns the columns and rows |
-| `execute` | one statement that may write (only with `--write`), in `sql` or `script`; returns `rows_affected`; on MongoDB it only reads |
+| `execute` | one statement that may write (only with `--write`), in `sql` or `script`; returns `rows_affected`; on MongoDB it only reads, like `query` |
 
 Each tool takes `connection` (a saved connection's name, in any case, or its id), an
 optional `group` (when two groups have a connection with that name) and an optional

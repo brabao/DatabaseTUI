@@ -20,18 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   databases and collections (`n` on one opens a console in that database), with each
   collection's fields (inferred from a sample of its documents) and its indexes (unique,
   TTL and partial marked). Autocomplete suggests collections, methods and databases.
-  MongoDB 6.0 or newer.
+  MongoDB 6.0 or newer. A guide in English and Portuguese.
 - `[mongodb]` in `config.toml`: how many documents are sampled per collection
   (`sample_size`) and the memory and stack a tab's JavaScript may use (`memory_limit_mb`,
   `stack_limit_kb`).
 - A text view of the result (`t` in the Result panel, or its Text button): the rows as
   JSON, after what the statement printed; MongoDB documents in Extended JSON.
-- MongoDB results exported or copied as JSON or JSON Lines are written in
-  relaxed Extended JSON (`$oid`, `$date`, …), in the order of each document's keys.
-- The command line opens MongoDB connections, read-only: `query` runs a
-  mongosh-style script (several statements; the last one's result; what `print` wrote in
-  `log`), `tables`, `schemas` and `describe` list databases, collections and their fields,
-  and `--url` accepts `mongodb://` and `mongodb+srv://`. `config.toml`'s `[mongodb]` applies.
+- MongoDB results exported or copied as JSON or JSON Lines are written in relaxed Extended
+  JSON (`$oid`, `$date`, …), in the order of each document's keys.
+- The command line opens MongoDB connections, read-only: `query` runs a mongosh-style
+  script (several statements; the last one's result; what `print` wrote in `log`),
+  `tables`, `schemas` and `describe` list databases, collections and their fields, and
+  `--url` accepts `mongodb://` and `mongodb+srv://`. `config.toml`'s `[mongodb]` applies.
 - The MCP server opens MongoDB connections, read-only: `query` (and `execute`, which only
   reads there) takes a mongosh-style script as `script` or `sql`, each call in a fresh
   context, with what `print` wrote in `log`; `list_connections` says each connection's
@@ -39,9 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `describe` (CLI) and `describe_table` (MCP) report `ttl_seconds` and `partial` for each index.
-- JSON from the command line (`--format json`) and from the MCP server keeps each row's keys in column order, and the other objects' keys in a fixed order, instead of sorting them alphabetically.
-- Internal: the core no longer assumes every connection speaks SQL (`lang`, engine capabilities, absent fields and late columns in results), preparing MongoDB support. No visible change.
+- `describe` (CLI) and `describe_table` (MCP) report each index's TTL and whether it is
+  partial (`ttl_seconds` and `partial` in JSON, `TTL 3600s` and `partial` in text).
+- JSON from the command line (`--format json`) and from the MCP server keeps each row's keys
+  in column order, and the other objects' keys in the order they are built, instead of
+  sorting them alphabetically.
+- Internal: the core no longer assumes every connection speaks SQL (`lang`, engine
+  capabilities, absent fields and late columns in results), preparing MongoDB support. No
+  visible change.
 
 ## [0.16.0] - 2026-12-17
 
