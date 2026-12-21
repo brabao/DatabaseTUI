@@ -1004,6 +1004,24 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.message.contains("x is not defined"), "{e:?}");
+        // The reset at the start alone: `y` is defined straight on the session, where
+        // the next statement still sees it, and then `execute_on` does not.
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        s.execute("var y = 1", tx).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        s.execute("y", tx).await.unwrap();
+        let e = execute_on(
+            s.as_mut(),
+            DriverKind::Mongodb,
+            "y",
+            Plan::ReadOnly,
+            None,
+            later(),
+            never(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.message.contains("y is not defined"), "{e:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
