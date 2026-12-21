@@ -4,7 +4,7 @@
 use crate::db::DbError;
 
 /// The hint of a MongoDB write the session's barrier refused: the CLI and the MCP server only
-/// read MongoDB (plan decision 2).
+/// read MongoDB, whatever the flags say.
 pub const MONGO_WRITES_LATER: &str = "Writing to MongoDB from the command line and the MCP \
      server arrives in a later version; nothing was sent.";
 

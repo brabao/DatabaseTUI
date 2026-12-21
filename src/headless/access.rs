@@ -92,8 +92,8 @@ pub fn decide(
 
 /// Decides whether and how `sql`, in language `lang`, runs on a connection (`production`)
 /// given the flags. SQL goes through [`decide`]; a MongoDB script always runs read-only,
-/// whatever the flags say, and the session's barrier refuses its writes before any I/O
-/// (plan decision 2).
+/// whatever the flags say, and the session's barrier refuses its writes before any I/O:
+/// one rule, the barrier's, decides what a write is.
 pub fn decide_in(
     lang: Language,
     sql: &str,

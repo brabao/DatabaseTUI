@@ -223,9 +223,9 @@ fn write_value(out: &mut String, b: &Bson, depth: usize) {
     }
 }
 
-/// A row as relaxed Extended JSON, keys `names` in column order, `Missing` left out
-/// (plan decision 22): `Other("ObjectId(\"…\")")` becomes `{"$oid": …}`,
-/// `Timestamp` `{"$date": …}`, `Uuid` `{"$uuid": …}`, `Bytes` `$binary`
+/// A row as relaxed Extended JSON, keys `names` in column order, `Missing` left out, so
+/// a value keeps its BSON type where JSON has none: `Other("ObjectId(\"…\")")` becomes
+/// `{"$oid": …}`, `Timestamp` `{"$date": …}`, `Uuid` `{"$uuid": …}`, `Bytes` `$binary`
 /// subtype 00 and `Decimal` `$numberDecimal`; `Json` and any other `Other`
 /// text are embedded when they parse as JSON, and are strings otherwise.
 /// Compact; the text view indents it with `export::pretty_json`, which keeps

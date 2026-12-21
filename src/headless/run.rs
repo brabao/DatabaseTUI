@@ -215,8 +215,8 @@ pub async fn execute_on(
     })
 }
 
-/// Runs MongoDB script `script` read-only on `session` (plan decisions 3
-/// to 6): each statement [`split_statements`] finds, in order, in a
+/// Runs MongoDB script `script` read-only on `session`, the result being
+/// the last statement's: each statement [`split_statements`] finds, in order, in a
 /// context fresh at the start and reset again at the end (whatever
 /// happened). A statement before the last has its log kept and its result
 /// dropped at the first column or row (the session then stops reading and
@@ -473,8 +473,9 @@ pub fn split_table(arg: &str) -> (Option<&str>, &str) {
 
 /// The schema (if given) and the table of `arg` in language `lang`: SQL
 /// splits `schema.table` ([`split_table`]); a MongoDB collection name is
-/// taken whole, dots included, and its database comes from elsewhere (plan
-/// decision 9).
+/// taken whole, dots included, and its database comes from elsewhere
+/// (names with dots, such as `logs.2026`, are common, and guessing where
+/// to cut would be wrong without a word).
 pub fn split_name(lang: Language, arg: &str) -> (Option<&str>, &str) {
     match lang {
         Language::Sql(_) => split_table(arg),
