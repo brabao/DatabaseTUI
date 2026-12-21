@@ -8,8 +8,9 @@
 # DATABASETUI_HOME and HOME point at, so nothing of the real user is read or
 # written. A tape with `# needs: pg18` gets the `pg18` service of
 # compose.yaml, seeded with demos/seed/postgres.sql, and one with
-# `# needs: ssh` also `ssh-bastion`; the services this script started are
-# taken down at the end. A tape with
+# `# needs: ssh` also `ssh-bastion`. A tape with `# needs: mongo` gets
+# `mongo60`, seeded with demos/seed/mongo.js. The services this script
+# started are taken down at the end. A tape with
 # `# needs: ai` also gets demos/seed/ai.sql (dropped again after it, with
 # demos/seed/ai-drop.sql) and the replay server of demos/ai_replay.py playing
 # demos/ai/index-advice.json, which the binary reaches through
