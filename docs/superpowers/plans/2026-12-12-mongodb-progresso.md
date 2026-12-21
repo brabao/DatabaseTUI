@@ -448,7 +448,7 @@ de CLI/MCP com filtros); CLI e MCP lerem `[mongodb]` (decisão 8); `class A exte
 chave com ponto (Task 8) fica como limitação documentada. Os demais Minors são cosméticos, só
 de teste ou inalcançáveis pelo app, e ficam como estão.
 
-## Etapa 2c — CLI, MCP e guia: em andamento
+## Etapa 2c — CLI, MCP e guia: concluída
 
 Plano `2026-12-20-mongodb-etapa-2c.md` (14 tarefas; revisado por um revisor independente
 antes da execução, correções em `3a34671`, seção "Revisão independente do plano"). Uma
@@ -504,13 +504,40 @@ Decisões de execução da 2c:
   criada, com os scripts do MongoDB. A seção `## MongoDB` do README fica depois de "Three
   ways to use it", cuja última parte é o MCP.
 
-Itens menores das revisões, para a triagem do fim da etapa. Prioritários: uma senha com `/`
-sem codificar (`ana:12/ss@h`) passa por `mongo::uri::parse` e vira host e database (Task 9,
-segurança; vale para o formulário e o `--url`); `run_query` abre a sessão Mongo com
-`read_only = false` num `Plan::Write` que `decide_in` nunca dá (Task 8); `is_cut_line`
-compara texto traduzido (Task 8); falta `# needs: mongo` no cabeçalho de `scripts/demos.sh`
-(Task 13, rodada de correção marcada). Os demais (asserções a mais em testes, comentários,
-o exemplo Mongo na ajuda do `describe`) são cosméticos ou só de teste.
+Revisão final da etapa 2c inteira (`5c51c96`..`3802612`): pronta com correções. Um item crítico
+de segurança: uma senha com `/`, `?` ou `@` sem codificar (`ana:12/ss@h`) passava por
+`mongo::uri::parse` e virava host, database ou opção, e pelo formulário chegaria ao
+`connections.toml` (o buraco vinha da 2a). Três importantes: a resposta de erro do MCP sem teto de
+log; `is_cut_line` dependendo do idioma (teste instável); `run_query` abrindo o Mongo sem
+`read_only` num caminho inalcançável. A onda final `1586785`..`8f8d0d8` (16 commits) corrigiu os
+quatro e mais:
+- `mongo::uri::parse`, a fonte única do formulário e do `--url`, recusa `@` depois do primeiro `/`
+  ou `?` (o `@` que fecha usuário e senha vem antes deles), com mensagem fixa que não repete a URI;
+  um `@` literal em database ou opção passa a ser escrito `%40`;
+- `mongodb+srv://` com porta é recusado (o spec §7.1 dizia que a porta era ignorada);
+- o erro do MCP corta o log em 16 KiB; a linha de corte do motor é reconhecida pelo tamanho, não
+  pelo texto; toda sessão Mongo do `run_query` abre somente leitura;
+- README, visão geral e site dizem que o MongoDB é só leitura, ainda sem agente nem EXPLAIN;
+- testes e comentários baratos da triagem.
+A nova revisão deu 17/17 resolvidos e passou 31 URIs (IPv6, vários hosts, sem senha, `%40`
+seguido de `/`, srv) sem vazamento. Testes: 2679 passando; integração com MongoDB 6.0 e 8.0,
+PostgreSQL, MySQL e SSH verde.
+
+Decisões do controlador na 2c, com o custo se erradas:
+- a recusa da barreira continua impossível de capturar com `try/catch` (decisão 31 do spec),
+  mesmo no CLI e no MCP — custo: um script que quisesse tratar a recusa não consegue;
+- as 18 correções da varredura de conflitos foram aceitas como propostas (só fazem o plano
+  compilar, passar e testar o que diz) — custo: retrabalho local;
+- o aviso de `[mongodb]` inválido no MCP sai mesmo sem conexão Mongo (só stderr) — custo: um
+  aviso a mais;
+- a mudança extra no `features.ts` da Task 14 ficou — custo: reverter uma linha;
+- os Minors cosméticos ou só de teste ficaram como estão (lote vazio do contador, comentários de
+  `class`, teste do `Tunneled` sem barreira, placeholder `Err(no_statement())`, `localhost` no
+  `--url` dos testes de integração, pôster PNG com a CLI, linhas longas do ARCHITECTURE).
+
+Para o início da etapa 3: nota do invariante de `is_cut_line` (um `MongoContextLost` antes das
+linhas do motor inflaria a conta; inalcançável no CLI e no MCP); emenda no spec §7.1 sobre srv com
+porta recusado; as mensagens de `UriError` são traduzidas, mas o CLI e o MCP iniciam em inglês.
 
 Fica para as próximas etapas: a escrita no Mongo pelo CLI e pelo MCP (`--write`, `execute`,
 produção, transação em replica set e `atomic: false` em standalone) e a confirmação de
