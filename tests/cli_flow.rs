@@ -334,12 +334,16 @@ fn cli_takes_mongodb_scripts_up_to_the_connection() {
     let o = h.run(&[
         "query",
         "--url",
-        "mongodb://ana:pw@h/db",
+        "mongodb://ana:Zq9xK7pw@h/db",
         "db.c.find()",
         "--format",
         "json",
     ]);
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    let message = json(&o)["error"]["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("a password in the URL"), "{message}");
+    let all = format!("{}{}", stdout(&o), stderr(&o));
+    assert!(!all.contains("Zq9xK7pw"), "{all}");
     // A bad [mongodb] is a warning only for MongoDB connections.
     std::fs::write(
         h.config_dir().join("config.toml"),
