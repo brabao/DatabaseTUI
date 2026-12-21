@@ -32,8 +32,11 @@ deliberately awkward test password never shows, and a `shop` schema with custome
 products, orders and order items) and takes down at the end the services it started. The
 tunnel demo reaches `pg18` through `ssh-bastion` with the test-only key of
 [`tests/fixtures/ssh`](../tests/fixtures/ssh/README.md), copied to `~/.ssh/id_ed25519` of
-the demo home, and the `bastion` alias of [`home/.ssh/config`](home/.ssh/config). Every
-credential that shows is a public test credential of this repository.
+the demo home, and the `bastion` alias of [`home/.ssh/config`](home/.ssh/config). A tape
+that says `# needs: mongo` gets the `mongo60` service, loaded with
+[`seed/mongo.js`](seed/mongo.js) (a `shop` database with customers and orders), which the
+`mongo` connection of the demo home reaches without a password. Every credential that shows
+is a public test credential of this repository.
 
 ### The AI demo
 
@@ -90,7 +93,7 @@ from the Actions tab, optionally with a list of names) records them on GitHub an
 | Chrome or Chromium | any recent | used by VHS (it downloads one when none is installed) |
 | JetBrains Mono | 2.304 | the font of the recordings |
 | Python | 3.9 or later | runs `keys.py` (standard library only) |
-| Docker with Compose | v2.20 or later | only for the PostgreSQL and SSH demos |
+| Docker with Compose | v2.20 or later | only for the PostgreSQL, SSH and MongoDB demos |
 
 ## Keys VHS cannot type
 
@@ -139,6 +142,7 @@ turns do.
 | `output` | the Output panel, and going to an error from it | [Output and history](../docs/en/guides/output-history.md) | pg18 |
 | `cli` | the CLI: the tables of a connection, a query from a file as Markdown, a write refused by the read-only default | [Command line](../docs/en/guides/cli.md) | |
 | `mcp` | an AI agent with the MCP server: tables, a query, a write it asks to approve | [MCP server](../docs/en/guides/mcp.md) | |
+| `mongodb` | a MongoDB connection: fields and indexes in the tree, a `find` with autocomplete, the grid and the text view, a query from the command line | [MongoDB](../docs/en/guides/mongodb.md) | mongo60 |
 
 ## Writing a tape
 
