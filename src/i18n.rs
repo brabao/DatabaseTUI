@@ -1002,6 +1002,8 @@ pub enum Msg {
     /// Pasted MongoDB URI: an unencoded `@` after the host, from a `/`, `?` or `@`
     /// left unencoded in the user or password.
     FormUriUnencoded,
+    /// Pasted MongoDB URI: a `mongodb+srv://` URI with a port.
+    FormUriSrvPort,
     /// Connection form field: a MongoDB URI to paste, which fills the fields.
     FormUri,
     /// Connection form field: `mongodb+srv://` on or off.
@@ -3038,6 +3040,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FormUriUnencoded) => {
             "Codifique @, / e ? no usuário e na senha (%40, %2F, %3F), e @ no database e nas opções."
         }
+        (Locale::En, Msg::FormUriSrvPort) => "A mongodb+srv:// URI takes no port.",
+        (Locale::PtBr, Msg::FormUriSrvPort) => "Uma URI mongodb+srv:// não leva porta.",
         (Locale::En, Msg::FormUri) => "Paste URI",
         (Locale::PtBr, Msg::FormUri) => "Colar URI",
         (Locale::En | Locale::PtBr, Msg::FormSrv) => "SRV",

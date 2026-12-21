@@ -18,7 +18,7 @@ pub struct ParsedUri {
     pub srv: bool,
     /// The first host (IPv6 literals without brackets).
     pub host: String,
-    /// The first host's port, if the URI gave one.
+    /// The first host's port, if the URI gave one (never with `srv`).
     pub port: Option<u16>,
     /// Hosts after the first one, dropped (the driver discovers them from the first).
     pub other_hosts: usize,
@@ -101,6 +101,8 @@ pub enum UriError {
     /// or password would otherwise turn part of the password into the host or the
     /// database.
     Unencoded,
+    /// A `mongodb+srv://` URI with a port: SRV records give the ports.
+    SrvPort,
 }
 
 impl UriError {
@@ -114,6 +116,7 @@ impl UriError {
             UriError::Secret(name) => trf(Msg::FormUriSecret, &[("name", name)]),
             UriError::Mechanism(name) => trf(Msg::FormUriMechanism, &[("name", name)]),
             UriError::Unencoded => crate::i18n::tr(Msg::FormUriUnencoded).to_string(),
+            UriError::SrvPort => crate::i18n::tr(Msg::FormUriSrvPort).to_string(),
         }
     }
 }
@@ -273,6 +276,9 @@ pub fn parse(uri: &str) -> Result<ParsedUri, UriError> {
     let first = host_list.next().unwrap_or("");
     let other_hosts = host_list.count();
     let (host, port) = parse_host(first)?;
+    if srv && port.is_some() {
+        return Err(UriError::SrvPort);
+    }
     let database = decode(path)?;
     let database = (!database.is_empty()).then_some(database);
 
@@ -684,6 +690,20 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    #[test]
+    fn srv_uris_take_no_port() {
+        for uri in [
+            "mongodb+srv://c.net:27017/db",
+            "mongodb+srv://app@c.net:1",
+            "MONGODB+SRV://[::1]:27017",
+        ] {
+            assert_eq!(parse(uri), Err(UriError::SrvPort), "{uri}");
+        }
+        assert_eq!(parse("mongodb+srv://c.net/db").unwrap().port, None);
+        assert_eq!(parse("mongodb://c.net:27018").unwrap().port, Some(27018));
+        assert!(UriError::SrvPort.message().contains("mongodb+srv://"));
     }
 
     #[test]
