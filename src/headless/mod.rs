@@ -21,6 +21,7 @@ use crate::config::settings::MongoSettings;
 pub fn mongo_settings(config_dir: &Path, err: &mut dyn Write) -> MongoSettings {
     let (settings, warnings) = MongoSettings::load(&config_dir.join("config.toml"));
     for warning in warnings {
+        // A best-effort warning: a stderr that cannot be written to stops nothing.
         let _ = writeln!(err, "databasetui: warning: {warning}");
     }
     settings
@@ -29,7 +30,6 @@ pub fn mongo_settings(config_dir: &Path, err: &mut dyn Write) -> MongoSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::settings::MongoSettings;
 
     #[test]
     fn mongo_settings_prints_warnings_with_the_cli_prefix() {
