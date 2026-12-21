@@ -381,11 +381,10 @@ impl Log {
 }
 
 /// Whether `line`, sent after `before` bytes of one statement's log, is the cut line the
-/// engine ended that statement's log with. The engine keeps up to [`LOG_LIMIT`] bytes, less
-/// at most three (a character it would split), and sends nothing after its cut line; a line
-/// of the same text the script printed itself never comes that late (it would be cut).
+/// engine ended that statement's log with. The engine never sends a printed line that goes
+/// past [`LOG_LIMIT`] (it cuts it to fit), so the only line that does is its cut line.
 pub(crate) fn is_cut_line(line: &str, before: usize) -> bool {
-    before + 3 >= LOG_LIMIT && line == tr(Msg::MongoOutputCut)
+    before + line.len() > LOG_LIMIT
 }
 
 /// The engine state host functions share. No borrow of it is held while JavaScript runs
