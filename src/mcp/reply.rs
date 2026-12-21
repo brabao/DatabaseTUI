@@ -31,9 +31,12 @@ pub fn ok(v: Json) -> CallToolResult {
     CallToolResult::structured(v)
 }
 
-/// A failed call, as the CLI prints it with `--format json`.
+/// A failed call, as the CLI prints it with `--format json`, its log cut to
+/// [`MAX_LOG_BYTES`].
 pub fn err(e: &CliError) -> CallToolResult {
-    CallToolResult::structured_error(render::error_json(e))
+    let mut e = e.clone();
+    cap_log(&mut e.log);
+    CallToolResult::structured_error(render::error_json(&e))
 }
 
 /// What a render function printed with `--format json`, parsed back.
@@ -262,6 +265,19 @@ mod tests {
             r.structured_content.unwrap()["error"]["log"],
             serde_json::json!(["a"])
         );
+    }
+
+    #[test]
+    fn an_error_log_is_cut_to_the_budget() {
+        let e = CliError::new(ErrorCode::Database, "boom").with_log(vec!["x".repeat(1000); 40]);
+        let r = err(&e);
+        let v = r.structured_content.unwrap();
+        let log = v["error"]["log"].as_array().unwrap();
+        assert_eq!(log.last().unwrap(), LOG_CUT);
+        let bytes: usize = log.iter().map(|l| l.as_str().unwrap().len()).sum();
+        assert!(bytes <= MAX_LOG_BYTES, "{bytes}");
+        assert_eq!(v["error"]["message"], "boom");
+        assert_eq!(e.log.len(), 40, "the error itself keeps its whole log");
     }
 
     #[test]
