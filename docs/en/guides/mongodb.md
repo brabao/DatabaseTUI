@@ -141,7 +141,7 @@ db.orders.find(paid).sort({at: -1}).limit(5)"
 - `schemas` lists the databases, `tables` the collections, and `describe` a collection's
   fields and indexes. It takes the whole collection name (`a.b` is the collection `a.b`):
   pick the database with `-d` (in MCP, `schema` or `database`).
-- `--url` takes `mongodb://` and `mongodb+srv://` addresses (see
+- `--url` takes `mongodb://` and `mongodb+srv://` addresses with one host (see
   [Connections and passwords](cli.md#connections-and-passwords)).
 
 ## Settings
