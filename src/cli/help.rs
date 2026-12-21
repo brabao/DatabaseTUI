@@ -171,7 +171,8 @@ Filter:
              and indexes: give the whole collection name, and the database with -d.",
             "",
             "table, json, jsonl, csv, tsv, markdown",
-            "databasetui describe -c sales public.orders -f json",
+            "databasetui describe -c sales public.orders -f json\n  \
+             databasetui describe -c events orders -d shop",
         ),
         CommandName::Query => (
             "databasetui query (-c <name> | --url <url>) (<sql> | - | --file <path>) [options]",
@@ -239,5 +240,8 @@ mod tests {
             assert!(text.contains(c.as_str()), "{text}");
             assert!(text.contains("Example"), "{text}");
         }
+        // MongoDB takes the whole collection name and the database with -d.
+        assert!(command_help(CommandName::Describe)
+            .contains("\n  databasetui describe -c events orders -d shop"));
     }
 }
