@@ -459,6 +459,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::ReadOnly);
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(crate::headless::error::MONGO_WRITES_LATER)
+        );
         assert!(
             srv.ops().iter().all(|op| !op.contains("loja.c")),
             "{:?}",

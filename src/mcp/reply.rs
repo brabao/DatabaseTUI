@@ -68,6 +68,7 @@ pub fn query(mut o: QueryOutcome, lang: Language) -> Json {
 /// [`MAX_LOG_BYTES`] with the [`LOG_CUT`] line, which ends a cut log. The
 /// first line that does not fit ends it.
 fn cap_log(log: &mut Vec<String>) {
+    // UTF-8 bytes, not JSON (escapes add some): `fit` still holds the reply to 64 KiB on rows.
     if log.iter().map(String::len).sum::<usize>() <= MAX_LOG_BYTES {
         return;
     }
