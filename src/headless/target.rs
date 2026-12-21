@@ -310,80 +310,6 @@ fn decode(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn parses_mongodb_urls() {
-        let c = parse_url(
-            "mongodb://ana@db.local:27018/loja?authSource=admin&tls=true",
-            false,
-        )
-        .unwrap();
-        assert_eq!(c.kind, DriverKind::Mongodb);
-        assert_eq!(c.id, "url:db.local/loja");
-        let ConnectionParams::Network {
-            host,
-            port,
-            user,
-            database,
-            password,
-            tls,
-            mongo,
-            ..
-        } = &c.params
-        else {
-            panic!("not a network connection")
-        };
-        assert_eq!(
-            (host.as_str(), *port, user.as_str()),
-            ("db.local", 27018, "ana")
-        );
-        assert_eq!(database.as_deref(), Some("loja"));
-        assert_eq!(*password, PasswordMode::Ask);
-        // `uri::parse` maps tls=true to VerifyFull.
-        assert_eq!(*tls, TlsMode::VerifyFull);
-        assert_eq!(
-            mongo.as_ref().unwrap().auth_source.as_deref(),
-            Some("admin")
-        );
-
-        let s = parse_url("mongodb+srv://cluster0.example.net/", false).unwrap();
-        let ConnectionParams::Network {
-            port,
-            user,
-            password,
-            tls,
-            mongo,
-            ..
-        } = &s.params
-        else {
-            panic!("not a network connection")
-        };
-        assert!(mongo.as_ref().unwrap().srv);
-        assert_eq!(
-            (*port, user.as_str(), *password),
-            (27017, "", PasswordMode::None)
-        );
-        assert_eq!(*tls, TlsMode::Prefer);
-    }
-
-    #[test]
-    fn mongodb_urls_refuse_a_password_and_several_hosts() {
-        let e = parse_url("mongodb://ana:segredo@h/db", false).unwrap_err();
-        assert_eq!(e.code, ErrorCode::Usage);
-        assert!(e.hint.clone().unwrap().contains("DATABASETUI_PASSWORD"));
-        assert!(
-            !format!("{} {}", e.message, e.hint.clone().unwrap_or_default()).contains("segredo")
-        );
-        let e = parse_url("mongodb://h1,h2,h3/db", false).unwrap_err();
-        assert_eq!(
-            e.message,
-            "invalid --url: 3 hosts; give one host, or a mongodb+srv:// address"
-        );
-        assert!(parse_url("just text", false)
-            .unwrap_err()
-            .message
-            .contains("mongodb+srv://"));
-    }
     use super::*;
 
     fn conn(id: &str, name: &str) -> ConnectionConfig {
@@ -563,6 +489,80 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn parses_mongodb_urls() {
+        let c = parse_url(
+            "mongodb://ana@db.local:27018/loja?authSource=admin&tls=true",
+            false,
+        )
+        .unwrap();
+        assert_eq!(c.kind, DriverKind::Mongodb);
+        assert_eq!(c.id, "url:db.local/loja");
+        let ConnectionParams::Network {
+            host,
+            port,
+            user,
+            database,
+            password,
+            tls,
+            mongo,
+            ..
+        } = &c.params
+        else {
+            panic!("not a network connection")
+        };
+        assert_eq!(
+            (host.as_str(), *port, user.as_str()),
+            ("db.local", 27018, "ana")
+        );
+        assert_eq!(database.as_deref(), Some("loja"));
+        assert_eq!(*password, PasswordMode::Ask);
+        // `uri::parse` maps tls=true to VerifyFull.
+        assert_eq!(*tls, TlsMode::VerifyFull);
+        assert_eq!(
+            mongo.as_ref().unwrap().auth_source.as_deref(),
+            Some("admin")
+        );
+
+        let s = parse_url("mongodb+srv://cluster0.example.net/", false).unwrap();
+        let ConnectionParams::Network {
+            port,
+            user,
+            password,
+            tls,
+            mongo,
+            ..
+        } = &s.params
+        else {
+            panic!("not a network connection")
+        };
+        assert!(mongo.as_ref().unwrap().srv);
+        assert_eq!(
+            (*port, user.as_str(), *password),
+            (27017, "", PasswordMode::None)
+        );
+        assert_eq!(*tls, TlsMode::Prefer);
+    }
+
+    #[test]
+    fn mongodb_urls_refuse_a_password_and_several_hosts() {
+        let e = parse_url("mongodb://ana:segredo@h/db", false).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(e.hint.clone().unwrap().contains("DATABASETUI_PASSWORD"));
+        assert!(
+            !format!("{} {}", e.message, e.hint.clone().unwrap_or_default()).contains("segredo")
+        );
+        let e = parse_url("mongodb://h1,h2,h3/db", false).unwrap_err();
+        assert_eq!(
+            e.message,
+            "invalid --url: 3 hosts; give one host, or a mongodb+srv:// address"
+        );
+        assert!(parse_url("just text", false)
+            .unwrap_err()
+            .message
+            .contains("mongodb+srv://"));
     }
 
     #[test]
