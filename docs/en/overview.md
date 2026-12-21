@@ -5,8 +5,8 @@ description: What DatabaseTUI is, what it can do, which platforms it runs on and
 
 **A complete SQL IDE for your terminal.**
 
-PostgreSQL, MySQL, MariaDB, SQLite and MongoDB — with autocomplete, EXPLAIN plans, SSH
-tunnels and vim mode.
+PostgreSQL, MySQL, MariaDB and SQLite — with autocomplete, EXPLAIN plans, SSH tunnels and
+vim mode. MongoDB too, read-only for now, with no agent or EXPLAIN yet.
 
 DatabaseTUI is a terminal database client written in Rust with [ratatui](https://ratatui.rs).
 It has a Files panel, a Databases panel (the connection tree), an Output panel (the execution

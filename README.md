@@ -24,10 +24,10 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
 ### TUI: a SQL IDE in your terminal
 
-PostgreSQL, MySQL, MariaDB, SQLite and MongoDB — with an AI agent, autocomplete, EXPLAIN
-plans, SSH tunnels and vim mode. A SQL editor with tabs, surrounded by a Files panel, a
-Databases panel (the connection tree), an Output panel (the execution history) and a paged
-Result grid.
+PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH
+tunnels and vim mode. MongoDB too, read-only for now, with no agent or EXPLAIN yet. A SQL
+editor with tabs, surrounded by a Files panel, a Databases panel (the connection tree), an
+Output panel (the execution history) and a paged Result grid.
 [Overview](docs/en/overview.md)
 
 ![The SQL IDE: a query in the editor, completion of table names and the plan of an EXPLAIN ANALYZE](docs/media/overview.gif)

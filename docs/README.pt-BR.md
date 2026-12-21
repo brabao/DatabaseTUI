@@ -24,10 +24,10 @@ Também disponível em: [English](../README.md).
 
 ### TUI: uma IDE SQL no terminal
 
-PostgreSQL, MySQL, MariaDB, SQLite e MongoDB — com agente de IA, autocomplete, planos
-EXPLAIN, túneis SSH e modo vim. Um editor SQL com abas, cercado por um painel de Arquivos, um
-painel de Bancos (a árvore de conexões), um painel de Saída (o histórico de execução) e uma
-grade de Resultado paginada. [Visão geral](pt-BR/overview.md)
+PostgreSQL, MySQL, MariaDB e SQLite — com agente de IA, autocomplete, planos EXPLAIN, túneis
+SSH e modo vim. MongoDB também, por enquanto só leitura, ainda sem agente nem EXPLAIN. Um
+editor SQL com abas, cercado por um painel de Arquivos, um painel de Bancos (a árvore de
+conexões), um painel de Saída (o histórico de execução) e uma grade de Resultado paginada. [Visão geral](pt-BR/overview.md)
 
 ![A IDE SQL: uma consulta no editor, o autocomplete de nomes de tabela e o plano de um EXPLAIN ANALYZE](media/overview.gif)
 
