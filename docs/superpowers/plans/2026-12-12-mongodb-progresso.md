@@ -470,6 +470,7 @@ vai com a sua task.
 | 10. a frente do CLI | concluída, revisão limpa | `2216415` |
 | 11. a frente do MCP | concluída, revisão limpa | `70a948d` |
 | 12. CLI e MCP contra o MongoDB 6.0 e 8.0 | concluída, revisão limpa | `d00fc12` |
+| 13. o GIF do MongoDB | concluída, uma rodada de correção, revisão limpa | `ff2adce`, `2b4fc7f` |
 
 O que a 2c entrega: o `databasetui query/tables/schemas/describe` e o servidor MCP abrem
 conexões MongoDB, sempre somente leitura (`decide_in` dá `Plan::ReadOnly`, e a barreira
