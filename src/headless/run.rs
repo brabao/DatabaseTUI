@@ -89,6 +89,13 @@ pub async fn connect(
         })
 }
 
+/// Whether [`run_query`] opens its session read-only for `plan` on a `kind`
+/// connection: for a read-only plan, and always on MongoDB, which is never
+/// written to here.
+fn opens_read_only(kind: DriverKind, plan: Plan) -> bool {
+    plan == Plan::ReadOnly || Language::for_kind(kind) == Language::MongoShell
+}
+
 /// Runs what [`super::access::decide_in`] accepted in a session of its
 /// own (see [`execute_on`]).
 #[allow(clippy::too_many_arguments)]
@@ -103,7 +110,7 @@ pub async fn run_query(
     interrupt: impl Future<Output = ()>,
 ) -> Result<QueryOutcome, CliError> {
     tokio::pin!(interrupt);
-    let read_only = plan == Plan::ReadOnly;
+    let read_only = opens_read_only(target.cfg.kind, plan);
     let remaining = deadline.saturating_duration_since(Instant::now());
     let mut session = tokio::select! {
         biased;
@@ -1063,6 +1070,17 @@ mod tests {
         assert_eq!(e.code, ErrorCode::Database);
         assert!(e.message.ends_with("(line 2, column 3)"), "{}", e.message);
         assert_eq!(e.log, ["ok"]);
+    }
+
+    #[test]
+    fn a_mongo_session_always_opens_read_only() {
+        let write = Plan::Write {
+            implicit_commit: false,
+        };
+        assert!(opens_read_only(DriverKind::Mongodb, write));
+        assert!(opens_read_only(DriverKind::Mongodb, Plan::ReadOnly));
+        assert!(opens_read_only(DriverKind::Postgres, Plan::ReadOnly));
+        assert!(!opens_read_only(DriverKind::Postgres, write));
     }
 
     #[tokio::test(flavor = "multi_thread")]
