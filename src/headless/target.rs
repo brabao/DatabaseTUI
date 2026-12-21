@@ -564,4 +564,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn mongodb_urls_with_unencoded_separators_in_the_password_are_refused() {
+        // Unencoded, `12/ss` would read as host "ana", port 12 and database "ss@h".
+        let e = parse_url("mongodb://ana:12/ss@h", false).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert_eq!(
+            e.message,
+            format!(
+                "invalid --url: {}",
+                mongo::uri::UriError::Unencoded.message()
+            )
+        );
+        assert_eq!(e.hint, None);
+        // "ss" alone is in the fixed text ("password"); no piece of the URI is.
+        for piece in ["12", "ss@h", "ana", "/ss"] {
+            assert!(!e.message.contains(piece), "{piece}: {}", e.message);
+        }
+        let e = parse_url("mongodb://ana:Zq9/xK@h/db", false).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(
+            !e.message.contains("Zq9") && !e.message.contains("xK"),
+            "{}",
+            e.message
+        );
+    }
 }

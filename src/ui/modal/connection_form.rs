@@ -2059,6 +2059,42 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_uri_with_an_unencoded_password_fills_nothing() {
+        let mut f = mongo_form();
+        let before = (
+            f.host.clone(),
+            f.port.clone(),
+            f.user.clone(),
+            f.database.clone(),
+        );
+        f.field = FormField::Uri;
+        f.paste("mongodb://ana:P@ss/w0rd@h/db");
+        assert_eq!(
+            (
+                f.host.clone(),
+                f.port.clone(),
+                f.user.clone(),
+                f.database.clone()
+            ),
+            before
+        );
+        assert!(f.typed_password().is_none());
+        assert_eq!(
+            f.uri_note,
+            Some((UriError::Unencoded.message(), true)),
+            "the error shows"
+        );
+        // The field keeps the URI, drawn with the whole password hidden.
+        assert_eq!(f.uri, "mongodb://ana:P@ss/w0rd@h/db");
+        assert_eq!(uri::masked(&f.uri), "mongodb://ana:•••••••••@h/db");
+        let debug = format!("{f:?}");
+        assert!(
+            !debug.contains("w0rd") && !debug.contains("P@ss"),
+            "{debug}"
+        );
+    }
+
+    #[test]
     fn secret_options_are_masked_while_typed() {
         let mut f = mongo_form();
         f.field = FormField::MongoOptions;

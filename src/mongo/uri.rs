@@ -97,6 +97,10 @@ pub enum UriError {
     Secret(String),
     /// An authentication mechanism other than SCRAM (its name as written).
     Mechanism(String),
+    /// An `@` in the path or the options: a `/`, `?` or `@` left unencoded in the user
+    /// or password would otherwise turn part of the password into the host or the
+    /// database.
+    Unencoded,
 }
 
 impl UriError {
@@ -109,6 +113,7 @@ impl UriError {
             UriError::BadEncoding => crate::i18n::tr(Msg::FormUriEncoding).to_string(),
             UriError::Secret(name) => trf(Msg::FormUriSecret, &[("name", name)]),
             UriError::Mechanism(name) => trf(Msg::FormUriMechanism, &[("name", name)]),
+            UriError::Unencoded => crate::i18n::tr(Msg::FormUriUnencoded).to_string(),
         }
     }
 }
@@ -244,6 +249,12 @@ pub fn parse(uri: &str) -> Result<ParsedUri, UriError> {
     };
     let (front, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, path) = front.split_once('/').unwrap_or((front, ""));
+    // The `@` that ends the user info comes before the first `/` or `?`. One after them
+    // means a `/` or `?` left unencoded in the user or password, which would turn part
+    // of the password into the host or the database.
+    if path.contains('@') || query.contains('@') {
+        return Err(UriError::Unencoded);
+    }
     let (userinfo, hosts) = match authority.rsplit_once('@') {
         Some((u, h)) => (Some(u), h),
         None => (None, authority),
@@ -315,7 +326,9 @@ pub fn parse(uri: &str) -> Result<ParsedUri, UriError> {
 /// (a password with an unencoded `@`, `/` or `?` is hidden whole, at the cost of hiding
 /// more than the password when an option's value holds an `@`), and the text right after
 /// the scheme reads as an option too (when the text from the scheme to the first `=` has
-/// `password` in it, the value after that `=` is hidden as well).
+/// `password` in it, the value after that `=` is hidden as well). [`parse`] refuses an
+/// `@` after the first `/` or `?` ([`UriError::Unencoded`]), so in a URI it accepts the
+/// last `@` ends the user info and exactly the password is hidden.
 pub fn masked(uri: &str) -> String {
     let start = uri.find("://").map_or(0, |i| i + 3);
     let mut hidden = secret_values(uri, start);
@@ -631,6 +644,45 @@ mod tests {
             let got = masked_options(options);
             assert_eq!(got, want, "{options}");
             assert_eq!(got.chars().count(), options.chars().count(), "{options}");
+        }
+    }
+
+    #[test]
+    fn unencoded_separators_in_the_credentials_are_refused() {
+        for scheme in ["mongodb://", "mongodb+srv://"] {
+            for rest in ["ana:12/ss@h", "ana:P@ss/w0rd@h/db", "ana:12?x@h"] {
+                let uri = format!("{scheme}{rest}");
+                assert_eq!(parse(&uri), Err(UriError::Unencoded), "{uri}");
+            }
+        }
+        // Encoded, the same characters pass.
+        let p = parse("mongodb://h/db?appName=a%40b").unwrap();
+        assert_eq!(
+            (p.host.as_str(), p.database.as_deref(), p.options.as_str()),
+            ("h", Some("db"), "appName=a%40b")
+        );
+        let p = parse("mongodb://ana:p%2Fw@h").unwrap();
+        assert_eq!((p.host.as_str(), p.user.as_str()), ("h", "ana"));
+        assert_eq!(p.password.as_ref().map(Secret::expose), Some("p/w"));
+        // The message names no part of the URI.
+        let m = UriError::Unencoded.message();
+        assert!(
+            m.contains("%40") && !m.contains("ana") && !m.contains("w0rd"),
+            "{m}"
+        );
+        // `masked`, which fails closed on what `parse` refuses, hides exactly the
+        // password of a URI `parse` accepts.
+        for (uri, raw) in [
+            ("mongodb://ana:p%2Fw@h/db?appName=a%40b", "p%2Fw"),
+            ("mongodb://ana:p@q@h:1/db", "p@q"),
+            ("mongodb+srv://ana:a%3Fb@c.net/?w=1", "a%3Fb"),
+        ] {
+            assert!(parse(uri).is_ok(), "{uri}");
+            assert_eq!(
+                masked(uri),
+                uri.replace(raw, &"•".repeat(raw.len())),
+                "{uri}"
+            );
         }
     }
 
