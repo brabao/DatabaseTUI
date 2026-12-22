@@ -561,7 +561,7 @@ Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
 | 8. a pergunta, do motor ao worker | concluída | `98edb63`, `8692d1a`, `d71272c` |
 | 9. a confirmação na TUI | concluída | `9b343e4`, `34dfae7`, `954e904`, `948b233` |
 | 10. transações na sessão | concluída | `844b569`, `b25202b` |
-| 11. escrita sem interface |  | |
+| 11. escrita sem interface | concluída | `4ff541f`, `d6615d9`, `b816de7` |
 | 12. o CLI |  | |
 | 13. o MCP |  | |
 | 14. `mongo80-rs` e os testes de integração |  | |
