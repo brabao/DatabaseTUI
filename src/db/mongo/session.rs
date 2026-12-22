@@ -30,8 +30,8 @@
 //! shares, so the counts survive an engine the watchdog gave up, and a statement that wrote
 //! says so however it ends: its summary has the kind of the strongest operation and the
 //! documents written (a grid it also shows changes nothing), a cancel is
-//! [`DbError::CancelledAfterWrites`], and any other error gets a last log line. Nothing is
-//! undone: there is no transaction.
+//! [`DbError::CancelledAfterWrites`], and any other error gets a last log line, which also
+//! mentions a write the server never answered. Nothing is undone: there is no transaction.
 //!
 //! **Structure.** `describe_table` and `schema_columns` infer a collection's fields from a
 //! sample of its documents (`aggregate` with a single `$sample` stage, under `maxTimeMS`),
@@ -433,9 +433,14 @@ impl Session for MongoSession {
                     affected: writes.affected,
                 })
             }
-            Err(e) if !e.is_cancelled() && writes.done > 0 => {
+            Err(e) if !e.is_cancelled() && (writes.done > 0 || writes.in_flight()) => {
+                let msg = if writes.in_flight() {
+                    Msg::MongoWritesKeptInFlight
+                } else {
+                    Msg::MongoWritesKept
+                };
                 // Last, after every line of the engine's own log (`is_cut_line` counts them).
-                let kept = trf(Msg::MongoWritesKept, &[("n", &writes.done)]);
+                let kept = trf(msg, &[("n", &writes.done)]);
                 out.send(SinkMsg::Log(kept)).await;
                 Err(e)
             }
@@ -1360,6 +1365,24 @@ mod tests {
         let (msgs, res) = run(&mut s, "db.c.insertOne({_id: 1})").await;
         assert!(res.is_err());
         assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    /// A write that got no answer may have been applied, the only one too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_lost_with_the_connection_is_mentioned() {
+        let lost = DbError::ConnectionLost("gone".into());
+        for (nth, done) in [(2, 1), (1, 0)] {
+            let host = format!("fake://sess-lost-write-{nth}");
+            register_fake_docs(FakeDocs::new(&host).fail_write("test", "c", nth, lost.clone()));
+            let mut s = open(&host, false).await;
+            let (msgs, res) = run(&mut s, "db.c.insertOne({}); db.c.insertOne({})").await;
+            assert_eq!(res, Err(lost.clone()), "write {nth}");
+            let line = trf(Msg::MongoWritesKeptInFlight, &[("n", &done)]);
+            assert!(
+                matches!(&msgs[..], [SinkMsg::Log(t)] if *t == line),
+                "write {nth}: {msgs:?}"
+            );
+        }
     }
 
     /// Runs `js`, cancelled once `server` has started `writes` operations.

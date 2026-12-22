@@ -141,7 +141,8 @@
 //! old run the same way (it gets its `Done`/`Failed`), then starts the new
 //! run. Only a pending paginated result (columns sent, page full, waiting
 //! for `FetchMore`) is discarded quietly: no further events are emitted for
-//! the old `run_id`.
+//! the old `run_id`. Not on MongoDB, where the statement may have written
+//! before its rows: it reports its outcome like a running one.
 //! A `Cancel` that arrives while the old run is still being stopped (or its
 //! pending result drained) for a new run cancels the new run instead:
 //! it never starts and reports `Failed { index: 0, error: Cancelled }` at
@@ -214,7 +215,8 @@ use super::types::{
     TableColumns, TableDetail, TableInfo, TxMode, TxState, Value,
 };
 use super::{
-    open_agent_session, open_session, CancelHandle, ConnectContext, DbError, Release, Session,
+    open_agent_session, open_session, side_session_reads_only, CancelHandle, ConnectContext,
+    DbError, Release, Session,
 };
 use crate::config::connections::ConnectionConfig;
 use crate::i18n::Msg;
@@ -605,6 +607,26 @@ impl SessionSpec {
             },
             read_only,
             agent: true,
+        }
+    }
+
+    /// A metadata session on `config` (in `database`, or the connection's
+    /// default): it only reads, so it never needs a transaction of its own,
+    /// and on MongoDB it cannot write ([`side_session_reads_only`]).
+    pub fn metadata(
+        config: ConnectionConfig,
+        database: Option<String>,
+        ctx: ConnectContext,
+        timeout: Duration,
+    ) -> SessionSpec {
+        SessionSpec {
+            read_only: side_session_reads_only(config.kind),
+            config,
+            database,
+            ctx,
+            timeout,
+            mode: TxMode::Auto,
+            agent: false,
         }
     }
 }
@@ -1291,6 +1313,7 @@ impl<'a> Worker<'a> {
                             Paging::OnDemand
                         },
                         kind,
+                        query_may_write: self.lang == Language::MongoShell,
                         writes_done_before_rows: session.writes_done_before_rows(),
                         policy: session.release_policy(&sql),
                     };
@@ -1741,6 +1764,9 @@ struct Statement<'a> {
     paging: Paging,
     /// Classification of the statement.
     kind: StatementKind,
+    /// Whether a query may have written, which only its end says (MongoDB: a
+    /// script is classified as a query to page its rows).
+    query_may_write: bool,
     /// [`Session::writes_done_before_rows`] of the session.
     writes_done_before_rows: bool,
     /// [`Session::release_policy`] when the statement started.
@@ -1796,6 +1822,7 @@ impl Statement<'_> {
         if first {
             p.quiet = pending
                 && self.kind == StatementKind::Select
+                && !self.query_may_write
                 && matches!(next, Abort::Supersede(_));
         }
         let user_cancel = matches!(next, Abort::Cancel);
@@ -2367,15 +2394,20 @@ mod tests {
     }
 
     fn spawn_fake_writes_done(writes_done: bool) -> Harness {
-        spawn_fake_cfg(Vec::new(), writes_done)
+        spawn_fake_in(Language::GENERIC, writes_done)
+    }
+
+    /// Spawns the worker for a connection that speaks `lang`.
+    fn spawn_fake_in(lang: Language, writes_done: bool) -> Harness {
+        spawn_fake_cfg(lang, Vec::new(), writes_done)
     }
 
     /// Spawns the worker with `queued` already in its command channel.
     fn spawn_fake_with(queued: Vec<SessionCommand>) -> Harness {
-        spawn_fake_cfg(queued, false)
+        spawn_fake_cfg(Language::GENERIC, queued, false)
     }
 
-    fn spawn_fake_cfg(queued: Vec<SessionCommand>, writes_done: bool) -> Harness {
+    fn spawn_fake_cfg(lang: Language, queued: Vec<SessionCommand>, writes_done: bool) -> Harness {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (etx, events) = mpsc::channel();
         let (ctx, crx) = tmpsc::unbounded_channel();
@@ -2403,7 +2435,7 @@ mod tests {
             };
             Worker::new(
                 &out,
-                Language::GENERIC,
+                lang,
                 Inbox {
                     early: VecDeque::new(),
                     rx: crx,
@@ -2623,6 +2655,59 @@ mod tests {
         h.handle.send(SessionCommand::Commit);
         done(&h);
         assert!(matches!(h.next(), SessionEvent::TxDone { .. }));
+    }
+
+    /// Metadata sessions cannot write to MongoDB; the SQL ones open as the
+    /// other sessions do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mongo_metadata_session_is_read_only() {
+        use crate::db::mongo::barrier::Policy;
+        use crate::db::testing::{fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://worker-metadata";
+        register_fake_docs(FakeDocs::new(host));
+        let env = crate::ssh::SshEnv::isolated(std::path::Path::new("/nonexistent/dbtui-tests"));
+        let store = Arc::new(crate::secrets::MemorySecretStore::new());
+        let secrets = crate::secrets::Secrets::new(store);
+        let ctx = ConnectContext::headless(secrets, crate::ssh::Tunnels::new(env));
+        let spec = SessionSpec::metadata(fake_mongo_config(host), None, ctx, TIMEOUT);
+        let mut sql = spec.config.clone();
+        sql.kind = crate::db::types::DriverKind::Postgres;
+        let sql = SessionSpec::metadata(sql, None, spec.ctx.clone(), TIMEOUT);
+        assert!(!sql.read_only && !spec.agent);
+        let mut s = open_session(&spec.config, None, &spec.ctx, TIMEOUT, spec.read_only)
+            .await
+            .unwrap();
+        let (tx, _rx) = tmpsc::channel(8);
+        let res = s.execute("db.c.insertOne({})", tx).await;
+        assert!(
+            matches!(
+                res,
+                Err(DbError::OpRefused {
+                    policy: Policy::ReadOnly,
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
+    }
+
+    /// A new run discards the page of a MongoDB statement, whose kind is
+    /// only known when it ends, but not its outcome.
+    #[test]
+    fn a_replaced_mongo_page_reports_its_outcome() {
+        let h = spawn_fake_in(Language::MongoShell, true);
+        first_page_after_writes(&h, &[]);
+        h.handle.send(SessionCommand::Execute {
+            run_id: 2,
+            statements: vec!["quick".into()],
+        });
+        match h.next() {
+            SessionEvent::Failed {
+                run_id: 1, error, ..
+            } => assert_eq!(error, after_writes()),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(h.next(), SessionEvent::Started { run_id: 2, .. }));
     }
 
     #[test]

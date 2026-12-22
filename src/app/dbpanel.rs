@@ -13,7 +13,7 @@ use super::layout::Focus;
 use super::tx::AfterTx;
 use super::{App, PendingConnect};
 use crate::config::connections::{display_order, group_names, ConnectionConfig, ConnectionParams};
-use crate::db::types::{DriverKind, TxMode};
+use crate::db::types::DriverKind;
 use crate::db::worker::{
     spawn_session, MetadataRequest, MetadataResponse, RunKind, SessionCommand, SessionEvent,
     SessionHandle, SessionId, SessionSpec,
@@ -529,20 +529,12 @@ impl App {
             old.handle.send(SessionCommand::Close);
         }
         let id = self.next_session_id();
-        // Metadata never runs in a transaction of its own.
-        let spec = SessionSpec {
-            config: cfg,
-            database: key.database.clone(),
-            ctx: if interactive {
-                self.unattended_ctx()
-            } else {
-                self.quiet_ctx()
-            },
-            timeout: self.connect_timeout,
-            mode: TxMode::Auto,
-            read_only: false,
-            agent: false,
+        let ctx = if interactive {
+            self.unattended_ctx()
+        } else {
+            self.quiet_ctx()
         };
+        let spec = SessionSpec::metadata(cfg, key.database.clone(), ctx, self.connect_timeout);
         let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());
         if replaced.is_some() {
             for a in self.meta_unanswered.get(key).into_iter().flatten() {

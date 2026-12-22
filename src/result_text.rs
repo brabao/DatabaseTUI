@@ -90,6 +90,16 @@ impl TextView {
         }
     }
 
+    /// The view of a statement that failed: at the end of the text, where
+    /// the error is, as a shell leaves it.
+    pub fn at_end(flavor: TextFlavor) -> TextView {
+        TextView {
+            // Drawing stops it at the last page.
+            scroll: usize::MAX,
+            ..TextView::new(flavor)
+        }
+    }
+
     /// Takes in rows loaded since the last call (rows are only ever
     /// appended; a result that has fewer rows than were taken in was
     /// replaced, and is taken in again from the start).

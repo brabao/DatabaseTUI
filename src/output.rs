@@ -248,6 +248,7 @@ impl HistoryEntry {
 
     /// Applies the final outcome `u` (the duration stays as recorded).
     pub fn apply(&mut self, u: &EntryUpdate) {
+        self.kind = u.kind.unwrap_or(self.kind);
         self.status = u.status;
         self.rows = u.rows;
         self.partial = u.partial;
@@ -260,6 +261,9 @@ impl HistoryEntry {
 /// it stays the time to the first page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntryUpdate {
+    /// What the statement turned out to be, when only its end says so (a MongoDB script is
+    /// recorded as a query, and may have written); `None` keeps the kind recorded.
+    pub kind: Option<StatementKind>,
     /// How it ended.
     pub status: RunStatus,
     /// Rows returned or affected, when known.
@@ -318,6 +322,23 @@ async fn has_column(conn: &mut SqliteConnection, name: &str) -> Result<bool> {
     )
 }
 
+/// What a statement of `kind` that ended well did, in a few words: `rows`
+/// returned (`partial`: more exist) or written, when known.
+pub fn outcome_text(kind: StatementKind, rows: Option<u64>, partial: bool) -> String {
+    let n = rows.unwrap_or(0);
+    match kind {
+        StatementKind::Select if partial => trf(Msg::OutputRowsMore, &[("n", &n)]),
+        StatementKind::Select => trf(Msg::OutputRows, &[("n", &n)]),
+        StatementKind::Explain => tr(Msg::OutputPlan).to_string(),
+        // A write whose count is not known did not write 0 rows.
+        _ if rows.is_none() => tr(Msg::OutputOk).to_string(),
+        StatementKind::Insert => trf(Msg::OutputInserted, &[("n", &n)]),
+        StatementKind::Update => trf(Msg::OutputUpdated, &[("n", &n)]),
+        StatementKind::Delete => trf(Msg::OutputDeleted, &[("n", &n)]),
+        _ => tr(Msg::OutputOk).to_string(),
+    }
+}
+
 /// One-line, localized summary of what an execution did.
 pub fn summary_text(e: &HistoryEntry) -> String {
     match e.status {
@@ -332,18 +353,7 @@ pub fn summary_text(e: &HistoryEntry) -> String {
                 .unwrap_or("");
             trf(Msg::OutputError, &[("msg", &first)])
         }
-        RunStatus::Ok => {
-            let n = e.rows.unwrap_or(0);
-            match e.kind {
-                StatementKind::Select if e.partial => trf(Msg::OutputRowsMore, &[("n", &n)]),
-                StatementKind::Select => trf(Msg::OutputRows, &[("n", &n)]),
-                StatementKind::Insert => trf(Msg::OutputInserted, &[("n", &n)]),
-                StatementKind::Update => trf(Msg::OutputUpdated, &[("n", &n)]),
-                StatementKind::Delete => trf(Msg::OutputDeleted, &[("n", &n)]),
-                StatementKind::Explain => tr(Msg::OutputPlan).to_string(),
-                _ => tr(Msg::OutputOk).to_string(),
-            }
-        }
+        RunStatus::Ok => outcome_text(e.kind, e.rows, e.partial),
     }
 }
 
@@ -463,14 +473,18 @@ impl HistoryStore {
     /// Records the final outcome of entry `id` (its duration is kept) and
     /// returns the updated entry. Fails when the entry no longer exists.
     pub async fn update(&mut self, id: i64, u: &EntryUpdate) -> Result<HistoryEntry> {
-        sqlx::query("UPDATE history SET status = ?, rows = ?, partial = ?, error = ? WHERE id = ?")
-            .bind(u.status.as_str())
-            .bind(u.rows.map(|r| i64::try_from(r).unwrap_or(i64::MAX)))
-            .bind(u.partial)
-            .bind(&u.error)
-            .bind(id)
-            .execute(&mut self.conn)
-            .await?;
+        sqlx::query(
+            "UPDATE history SET kind = COALESCE(?, kind), status = ?, rows = ?, partial = ?, \
+             error = ? WHERE id = ?",
+        )
+        .bind(u.kind.map(kind_str))
+        .bind(u.status.as_str())
+        .bind(u.rows.map(|r| i64::try_from(r).unwrap_or(i64::MAX)))
+        .bind(u.partial)
+        .bind(&u.error)
+        .bind(id)
+        .execute(&mut self.conn)
+        .await?;
         let row = sqlx::query(concat!(
             "SELECT ",
             entry_columns!(),
@@ -1069,6 +1083,7 @@ mod tests {
         assert_eq!(r[1].stmt_offset, None);
         // An update keeps them.
         let u = EntryUpdate {
+            kind: None,
             status: RunStatus::Error,
             rows: None,
             partial: false,
@@ -1077,6 +1092,20 @@ mod tests {
         let updated = s.update(r[0].id, &u).await.unwrap();
         assert_eq!(updated.stmt_offset, Some(12));
         assert_eq!(updated.database.as_deref(), Some("app"));
+        // The kind too, unless the update brings one.
+        assert_eq!(updated.kind, StatementKind::Select);
+        let u = EntryUpdate {
+            kind: Some(StatementKind::Insert),
+            status: RunStatus::Ok,
+            rows: Some(1),
+            partial: false,
+            error: None,
+        };
+        let updated = s.update(r[0].id, &u).await.unwrap();
+        assert_eq!(updated.kind, StatementKind::Insert);
+        let mut unsaved = r[0].clone();
+        unsaved.apply(&u);
+        assert_eq!(unsaved, updated);
     }
 
     #[tokio::test]
@@ -1091,6 +1120,7 @@ mod tests {
         n.duration_ms = 12;
         let saved = s.append(n).await.unwrap();
         let u = EntryUpdate {
+            kind: None,
             status: RunStatus::Ok,
             rows: Some(500),
             partial: false,
@@ -1107,6 +1137,7 @@ mod tests {
         assert_eq!(r[0], updated);
 
         let u = EntryUpdate {
+            kind: None,
             status: RunStatus::Error,
             rows: None,
             partial: false,

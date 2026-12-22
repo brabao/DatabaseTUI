@@ -33,7 +33,7 @@ use crate::app::event::AppEvent;
 use crate::config::connections::ConnectionConfig;
 use crate::db::types::{Column, SinkMsg, StatementKind, Value};
 use crate::db::worker::panic_message;
-use crate::db::{open_session, ConnectContext, DbError, Session};
+use crate::db::{open_session, side_session_reads_only, ConnectContext, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::{classify, tokenize, Language, TokenKind};
 
@@ -597,7 +597,7 @@ async fn query_job(
         spec.database.as_deref(),
         &spec.ctx,
         spec.timeout,
-        false,
+        side_session_reads_only(spec.config.kind),
     );
     // Dropping the connect future abandons the attempt.
     let session = tokio::select! {
@@ -701,6 +701,38 @@ mod tests {
                 mongo: None,
             },
         }
+    }
+
+    /// An export never writes: a MongoDB script that would is refused by the session.
+    #[test]
+    fn a_mongo_export_session_is_read_only() {
+        use crate::db::testing::{fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://export-read-only";
+        let server = register_fake_docs(FakeDocs::new(host));
+        let rt = Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(fake_mongo_config(host));
+        let shared = Arc::new(Shared::default());
+        let (tx, _rx) = mpsc::channel();
+        let res = rt.block_on(query_job(
+            1,
+            spec,
+            "db.c.insertOne({_id: 1})".into(),
+            req(dir.path().join("out.csv"), ExportScope::All),
+            shared,
+            Reporter::new(1, tx),
+        ));
+        let refused = DbError::OpRefused {
+            op: "db.c.insertOne".into(),
+            class: crate::db::mongo::barrier::OpClass::Write,
+            policy: crate::db::mongo::barrier::Policy::ReadOnly,
+        };
+        assert!(
+            matches!(&res, Err(Stop::Failed(e)) if *e == refused.localized()),
+            "{:?}",
+            res.is_ok()
+        );
+        assert!(server.docs("test", "c").is_empty());
     }
 
     fn wait_for(what: &str, cond: impl Fn() -> bool) {

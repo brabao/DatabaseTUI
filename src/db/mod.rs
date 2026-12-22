@@ -23,6 +23,7 @@ use futures_util::future::BoxFuture;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
 use crate::config::settings::MongoSettings;
+use crate::lang::Language;
 use crate::plan::RawPlan;
 use crate::secrets::{Secret, Secrets};
 use crate::ssh::prompt::DenyPrompter;
@@ -273,6 +274,15 @@ impl ConnectTarget {
             mongo: self.mongo,
         }
     }
+}
+
+/// Whether a session that only serves reads (metadata, an export) opens as
+/// [`ConnectTarget::read_only`] on a `kind` connection: on MongoDB, where a
+/// script may do anything and the session is what refuses a write. The SQL
+/// ones send only the app's own lookups or a query, and `read_only` would
+/// make them the AI agent's.
+pub fn side_session_reads_only(kind: DriverKind) -> bool {
+    Language::for_kind(kind) == Language::MongoShell
 }
 
 /// Told each stage of opening a connection (for the tab's status).

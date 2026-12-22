@@ -223,6 +223,171 @@ fn f5_writes_and_shows_the_reply() {
     );
 }
 
+/// The entry of the statement run first, once it has `kind`.
+fn first_entry(t: &mut TestApp, kind: StatementKind) -> databasetui::output::HistoryEntry {
+    t.pump_until(&format!("the {kind:?} entry"), TIMEOUT, |a| {
+        a.output().entries.back().is_some_and(|e| e.kind == kind)
+    });
+    t.app.output().entries.back().unwrap().clone()
+}
+
+/// An app on a server whose `test.c` has 600 documents, running `script` up
+/// to its first page.
+fn first_page(name: &str, script: &str) -> (TestApp, databasetui::db::testing::FakeDocsServer) {
+    let docs = (0..600).map(|i| doc! {"_id": i}).collect();
+    let host = format!("fake://{name}");
+    let server = register_fake_docs(FakeDocs::new(&host).collection("test", "c", docs));
+    let mut t = bound(&TOML.replace("fake://mongo-flow", &host));
+    t.type_str(script);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        TestApp::result_rows(a) == 500
+    });
+    (t, server)
+}
+
+/// Waits for a status other than `RunCancelled` that says a document was
+/// written: the statement had ended, or was cancelled after it wrote.
+fn write_said(t: &mut TestApp) {
+    let texts = [
+        trf(
+            Msg::StoppedRunDone,
+            &[("summary", &trf(Msg::OutputInserted, &[("n", &1)]))],
+        ),
+        trf(Msg::MongoCancelledAfterWrites, &[("n", &1)]),
+    ];
+    t.pump_until("the status of the write", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(m, _)| texts.iter().any(|t| t == m))
+    });
+}
+
+const WRITE_THEN_FIND: &str = "{ db.c.insertOne({_id: 1000}); db.c.find() }";
+
+/// `F9` on a loaded page keeps the rows, and says what the statement wrote.
+#[test]
+fn stopping_the_page_of_a_statement_that_wrote_says_so() {
+    let (mut t, server) = first_page("mongo-flow-stop-page", WRITE_THEN_FIND);
+    t.plain(KeyCode::F(9));
+    write_said(&mut t);
+    assert_eq!(TestApp::result_rows(&t.app), 500);
+    assert_eq!(server.docs("test", "c").len(), 601);
+    let e = first_entry(&mut t, StatementKind::Insert);
+    assert_eq!(
+        (e.status, e.rows, e.partial),
+        (RunStatus::Ok, Some(1), false)
+    );
+}
+
+/// A new run that replaces the page does not hide it either.
+#[test]
+fn replacing_the_page_of_a_statement_that_wrote_says_so() {
+    let (mut t, _) = first_page("mongo-flow-replace-page", WRITE_THEN_FIND);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Delete);
+    t.type_str("db.c.countDocuments()");
+    t.plain(KeyCode::F(5));
+    write_said(&mut t);
+    t.pump_until("the new run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    assert_eq!(TestApp::result_rows(&t.app), 1);
+    let e = first_entry(&mut t, StatementKind::Insert);
+    assert_eq!(
+        (e.status, e.rows, e.partial),
+        (RunStatus::Ok, Some(1), false)
+    );
+}
+
+/// Stopping or replacing the page of a statement that only read says what
+/// it always did.
+#[test]
+fn stopping_the_page_of_a_read_keeps_its_rows_in_the_history() {
+    let (mut t, _) = first_page("mongo-flow-stop-read", "db.c.find()");
+    t.plain(KeyCode::F(9));
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::RunCancelled)));
+    // The run's own end is in once the next statement has run; the key
+    // press cleared the status, and nothing else is said.
+    t.plain(KeyCode::F(5));
+    t.pump_until("the page again", TIMEOUT, |a| {
+        TestApp::result_rows(a) == 500 && a.output().entries.len() == 2
+    });
+    assert_eq!(status(&t), None);
+    // Replaced this time.
+    t.plain(KeyCode::F(5));
+    t.pump_until("the page a third time", TIMEOUT, |a| {
+        a.output().entries.len() == 3
+    });
+    assert_eq!(status(&t), None);
+    for e in &t.app.output().entries {
+        assert_eq!(
+            (e.kind, e.status, e.rows, e.partial),
+            (StatementKind::Select, RunStatus::Ok, Some(500), true)
+        );
+    }
+}
+
+/// The entry recorded at the first page, as a query, ends as what the
+/// statement was.
+#[test]
+fn the_history_of_a_paged_statement_ends_with_its_kind() {
+    use databasetui::output::summary_text;
+    // Read to its end: the documents written, not `1 rows` for 601 read.
+    let (mut t, _) = first_page("mongo-flow-history-write", WRITE_THEN_FIND);
+    t.plain(KeyCode::F(3));
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.pump_until("the last rows", TIMEOUT, |a| TestApp::result_rows(a) == 601);
+    let e = first_entry(&mut t, StatementKind::Insert);
+    assert_eq!(summary_text(&e), trf(Msg::OutputInserted, &[("n", &1)]));
+    // Cut at its page by the statement after it: no count of documents.
+    let ddl = "{ db.createCollection('d'); db.c.find() }
+db.c.countDocuments()";
+    let docs = (0..600).map(|i| doc! {"_id": i}).collect();
+    let mut t = app_on("mongo-flow-history-ddl", docs);
+    t.type_str(ddl);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    let e = first_entry(&mut t, StatementKind::Ddl);
+    assert_eq!((e.rows, e.partial), (None, false));
+    assert_eq!(summary_text(&e), tr(Msg::OutputOk));
+    // A read keeps the rows fetched.
+    let (mut t, _) = first_page("mongo-flow-history-read", "db.c.find()");
+    t.plain(KeyCode::F(3));
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.pump_until("the whole read in the history", TIMEOUT, |a| {
+        a.output().entries.back().is_some_and(|e| !e.partial)
+    });
+    let e = first_entry(&mut t, StatementKind::Select);
+    assert_eq!(summary_text(&e), trf(Msg::OutputRows, &[("n", &600)]));
+}
+
+/// What a failed statement wrote, and what it printed, is on screen with
+/// its error, without a key pressed.
+#[test]
+fn a_failed_write_shows_what_stays_and_the_error() {
+    let mut t = app_on("mongo-flow-kept", vec![]);
+    run(&mut t, "{ db.c.insertOne({_id: 1}); throw 1 }");
+    let error = TestApp::result(&t.app).unwrap().error.clone().unwrap();
+    let kept = trf(Msg::MongoWritesKept, &[("n", &1)]);
+    let s = t.screen();
+    assert!(s.contains(&kept), "{s}");
+    let error = format!("{}{error}", tr(Msg::ResultErrorPrefix));
+    assert!(s.contains(error.lines().next().unwrap()), "{s}");
+    // However much it printed before: the end of the text is what shows.
+    let mut t = app_on("mongo-flow-kept-long", vec![]);
+    run(
+        &mut t,
+        "{ for (let i = 0; i < 99; i++) print('n' + i); db.c.insertOne({}); throw 1 }",
+    );
+    let s = t.screen();
+    assert!(s.contains(&kept) && s.contains("n98"), "{s}");
+    assert!(s.contains(error.lines().next().unwrap()), "{s}");
+    // A failure with nothing printed is shown as before.
+    let mut t = app_on("mongo-flow-kept-nothing", vec![]);
+    run(&mut t, "throw 1");
+    assert!(text_view(&t).is_none());
+}
+
 #[test]
 fn a_cancelled_write_is_history_cancelled() {
     use databasetui::editor::RunMark;
@@ -252,7 +417,10 @@ fn a_cancelled_write_is_history_cancelled() {
         vec![(0, RunMark::Cancelled)]
     );
     let e = only_entry(&mut t);
-    assert_eq!((e.status, e.error), (RunStatus::Cancelled, None));
+    assert_eq!(
+        (e.status, e.kind, e.error),
+        (RunStatus::Cancelled, StatementKind::Insert, None)
+    );
     assert_eq!(server.docs("test", "c"), [doc! {"_id": 0}]);
 }
 
@@ -413,8 +581,7 @@ fn failed_statement_shows_its_log_and_error_as_text() {
         .find(|b| b.id == ButtonId::Action(Action::ResultText))
         .expect("the text button");
     assert!(text.enabled);
-    t.plain(KeyCode::F(3));
-    t.plain(KeyCode::Char('t'));
+    // In text by itself, as a statement that printed and ended well.
     assert!(text_view(&t).is_some());
     let s = t.screen();
     assert!(s.lines().any(|l| l.contains("│a ")), "{s}");

@@ -21,7 +21,7 @@ use crate::db::DbError;
 use crate::editor::{Buffer, Pos, RunMark};
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::{split_statements, Language};
-use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
+use crate::output::{outcome_text, EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, GridState, GridVisual, ResultSet};
 use crate::result_text::{TextFlavor, TextView};
 use crate::sql::params::{BoundParams, Origin, RunParams};
@@ -395,8 +395,8 @@ impl App {
             tab.connecting_via = None;
             tab.connecting_hop = None;
         }
-        // A pending page is discarded quietly by the worker: its entry gets
-        // the rows loaded so far now.
+        // A query's pending page is discarded quietly by the worker: its
+        // entry gets the rows loaded so far now.
         let page_update = pending_page_update(tab);
         let evicted = if tab.running.is_some() {
             // The worker reports the old run's outcome.
@@ -574,8 +574,9 @@ impl App {
 
     /// Cancels the active tab's run. When rows are already on screen this
     /// means "stop fetching": the rows stay, the result is marked stopped
-    /// (still partial) and the run's final `Failed { Cancelled }` only
-    /// reaches the history (updating the entry recorded at the first page).
+    /// (still partial) and the run's end only reaches the history (updating
+    /// the entry recorded at the first page), and the status when the
+    /// statement had written (see [`statement_event`]).
     pub(super) fn cancel_run(&mut self) {
         let tab = self.tabs.active_mut();
         let (Some(s), Some(_)) = (&tab.session, tab.running) else {
@@ -1173,6 +1174,7 @@ fn stopped_update(key: u64, rows: u64) -> HistoryCommand {
     HistoryCommand::Update {
         key,
         update: EntryUpdate {
+            kind: None,
             status: RunStatus::Ok,
             rows: Some(rows),
             partial: true,
@@ -1184,15 +1186,20 @@ fn stopped_update(key: u64, rows: u64) -> HistoryCommand {
 /// When the tab's current statement holds a full page waiting for
 /// `FetchMore` and its entry was recorded at the first page, takes that
 /// entry's key and returns its update with the rows loaded so far. Used
-/// before a new run supersedes it: the worker discards a pending page
-/// quietly, so no `Done`/`Failed` will ever update the entry. A run still
-/// fetching is not pending and gets its `Failed { Cancelled }` instead.
+/// before a new run supersedes it: the worker discards a query's pending
+/// page quietly, so no `Done`/`Failed` will ever update the entry. The others
+/// report their end, which updates it: a run still fetching, a write that
+/// returns rows and a MongoDB statement, which may have written.
 fn pending_page_update(tab: &mut EditorTab) -> Option<HistoryCommand> {
     if !tab.page_pending() {
         return None;
     }
     let run = tab.pending.as_mut()?;
-    let key = run.take_entry_key(run.current?)?;
+    let index = run.current?;
+    if run.lang == Language::MongoShell || run.kind(index) != StatementKind::Select {
+        return None;
+    }
+    let key = run.take_entry_key(index)?;
     Some(stopped_update(key, run.rows_seen))
 }
 
@@ -1394,7 +1401,12 @@ fn replaced_runs(tab: &mut EditorTab, run_id: u64) -> Vec<NewEntry> {
 /// History (R13): a statement whose first page fills up while more rows
 /// remain is appended right away, partial, under a fresh key from
 /// `next_key`; its `Done`/`Failed` then updates that entry with the final
-/// outcome. Any other statement is appended once, when it ends.
+/// outcome, its kind included: a MongoDB script only says at its end that it
+/// wrote. Any other statement is appended once, when it ends.
+///
+/// The end of a superseded run (stopped with `F9`, or replaced by a new run)
+/// changes nothing on screen, except the status when the statement wrote:
+/// what it wrote stays, whatever the user was told when it was stopped.
 fn statement_event(
     tab: &mut EditorTab,
     ev: SessionEvent,
@@ -1544,14 +1556,20 @@ fn statement_event(
             elapsed,
             rows_fetched,
         } => {
-            // A MySQL `CALL` may return results the grid does not show.
-            let extra = (summary.extra_results > 0 && current(tab, run_id)).then(|| {
+            let status = if !current(tab, run_id) {
+                // It had its effects before the run was stopped or replaced.
+                let effects =
+                    !matches!(summary.kind, StatementKind::Select | StatementKind::Explain);
+                effects.then(|| {
+                    let text = outcome_text(summary.kind, summary.rows_affected, false);
+                    trf(Msg::StoppedRunDone, &[("summary", &text)])
+                })
+            } else {
+                // A MySQL `CALL` may return results the grid does not show.
                 let n = summary.extra_results;
-                (
-                    trf(Msg::ExtraResultsDropped, &[("n", &n)]),
-                    MessageLevel::Warning,
-                )
-            });
+                (n > 0).then(|| trf(Msg::ExtraResultsDropped, &[("n", &n)]))
+            };
+            let status = status.map(|msg| (msg, MessageLevel::Warning));
             let rows = match summary.kind {
                 StatementKind::Select => Some(rows_fetched),
                 _ => summary.rows_affected,
@@ -1570,12 +1588,14 @@ fn statement_event(
                     // Recorded at its first page: the final count. Rows that
                     // never all arrived (stopped, or cut short because later
                     // statements followed) leave the result partial.
+                    // The count of a write is whole all the same.
                     Some(key) => Some(HistoryCommand::Update {
                         key,
                         update: EntryUpdate {
+                            kind: Some(summary.kind),
                             status: RunStatus::Ok,
                             rows,
-                            partial: !run.rows_complete,
+                            partial: summary.kind == StatementKind::Select && !run.rows_complete,
                             error: None,
                         },
                     }),
@@ -1623,7 +1643,7 @@ fn statement_event(
                     .into_iter()
                     .map(|entry| HistoryCommand::Append { key: None, entry }),
             );
-            (cmds, extra)
+            (cmds, status)
         }
         SessionEvent::Failed {
             run_id,
@@ -1645,15 +1665,43 @@ fn statement_event(
                 DbError::Query { position, .. } => *position,
                 _ => None,
             };
+            // What a cancelled statement had written, which stays.
+            let wrote = match &error {
+                DbError::CancelledAfterWrites {
+                    kind,
+                    affected,
+                    in_flight,
+                    ..
+                } => Some((*kind, *affected, *in_flight)),
+                _ => None,
+            };
             let msg = error.localized();
             let e = tab.run_mut(run_id).and_then(|run| {
                 if let Some(key) = run.take_entry_key(index) {
                     // Recorded at its first page. Stopping a paged query
                     // keeps it `ok`, with the rows loaded and a `+`.
+                    if let Some((kind, rows, in_flight)) = wrote {
+                        // Its rows were being shown, so it had ended well but
+                        // for them, unless a write is still unanswered.
+                        let status = if in_flight {
+                            RunStatus::Cancelled
+                        } else {
+                            RunStatus::Ok
+                        };
+                        let update = EntryUpdate {
+                            kind: Some(kind),
+                            status,
+                            rows,
+                            partial: false,
+                            error: None,
+                        };
+                        return Some(HistoryCommand::Update { key, update });
+                    }
                     if cancelled {
                         return Some(stopped_update(key, run.rows_seen));
                     }
                     let update = EntryUpdate {
+                        kind: None,
                         status: RunStatus::Error,
                         rows: None,
                         partial: false,
@@ -1667,7 +1715,7 @@ fn statement_event(
                     (RunStatus::Error, Some(msg.clone()))
                 };
                 let o = Outcome {
-                    kind: run.kind(index),
+                    kind: wrote.map_or_else(|| run.kind(index), |(kind, ..)| kind),
                     status,
                     rows: None,
                     partial: false,
@@ -1688,6 +1736,12 @@ fn statement_event(
                     .map(|st| st.sql.clone())
                     .unwrap_or_default();
                 tab.results.fail(index, &sql, msg.clone(), Some(elapsed));
+                // What it printed, and what it wrote that stays, is shown as
+                // text, which ends with the error (as for `Done`, only
+                // MongoDB prints).
+                if let Some(t) = tab.results.current_mut().filter(|t| !t.rs.log.is_empty()) {
+                    t.text = Some(TextView::at_end(TextFlavor::Documents));
+                }
                 status = Some(if cancelled {
                     (msg, MessageLevel::Warning)
                 } else {
@@ -1696,6 +1750,8 @@ fn statement_event(
                         MessageLevel::Error,
                     )
                 });
+            } else if wrote.is_some() {
+                status = Some((msg, MessageLevel::Warning));
             }
             // A failure always ends the run: nothing is superseded.
             let _ = finish_statement(tab, run_id, index, true);
@@ -2435,6 +2491,15 @@ mod tests {
         assert_eq!(pending_page_update(tab), Some(stopped_update(key, 1000)));
         // Once only.
         assert_eq!(pending_page_update(tab), None);
+
+        // A MongoDB statement, which may have written, reports its end: that
+        // is what updates the entry.
+        let tab = tabs.active_mut();
+        let key = two_pages_loaded(tab, &mut next_key);
+        tab.pending.as_mut().unwrap().lang = Language::MongoShell;
+        assert_eq!(pending_page_update(tab), None);
+        let run = tab.pending.as_mut().unwrap();
+        assert_eq!(run.take_entry_key(0), Some(key));
 
         // A run still fetching gets its `Failed { Cancelled }`: no update.
         let tab = tabs.active_mut();
