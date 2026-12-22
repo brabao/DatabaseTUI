@@ -769,11 +769,7 @@ impl ConnectionFormState {
         if matches!(self.tls, TlsMode::VerifyCa | TlsMode::VerifyFull) {
             out.push(F::TlsCa);
         }
-        out.push(F::Production);
-        if !mongo {
-            // MongoDB reads have no transaction mode.
-            out.push(F::Transactions);
-        }
+        out.extend([F::Production, F::Transactions]);
         if self.docker_link.is_some() || (mongo && self.mongo_srv) {
             // A container is local, and `mongodb+srv://` does not go
             // through a tunnel.
@@ -963,12 +959,7 @@ impl ConnectionFormState {
             group: normalize_group(&self.group),
             kind: self.kind,
             production: self.production,
-            // MongoDB has no Transactions field: nothing hidden is saved.
-            transactions: if self.kind == DriverKind::Mongodb {
-                TxDefault::Default
-            } else {
-                self.transactions
-            },
+            transactions: self.transactions,
             // Kept by the app when it saves an edit (see `save_connection`).
             ai_notice_accepted: false,
             params,
@@ -1957,6 +1948,7 @@ mod tests {
                 F::MongoOptions,
                 F::Tls,
                 F::Production,
+                F::Transactions,
                 F::Ssh
             ]
         );
@@ -2183,7 +2175,9 @@ mod tests {
         f.mongo_options = "retryWrites=true&w=majority".into();
         f.tls = TlsMode::VerifyFull;
         f.tls_ca = "/etc/ca.pem".into();
+        f.transactions = TxDefault::Manual;
         let (cfg, _) = f.validate(|| "id".into()).unwrap();
+        assert_eq!(cfg.transactions, TxDefault::Manual);
         let e = ConnectionFormState::edit(&cfg);
         assert_eq!(
             (

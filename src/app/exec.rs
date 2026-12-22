@@ -347,8 +347,6 @@ impl App {
             }
         }
         let tab = self.tabs.active();
-        // A MongoDB session is never in a transaction (`TxState::Idle`), so
-        // it never gets here with one open.
         if !aborting_tx
             && !matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb)
             && tab.session.is_some()
@@ -358,7 +356,8 @@ impl App {
         {
             // The new run would cancel the running statement, which
             // aborts the transaction (PostgreSQL `TX!`; SQLite rolls it
-            // back when the statement is a write). Not an EXPLAIN's: the
+            // back when the statement is a write; MongoDB `TX!`, when it
+            // interrupts an operation in it). Not an EXPLAIN's: the
             // network drivers run it under a savepoint that the cancel
             // goes back to, and SQLite's EXPLAIN QUERY PLAN writes nothing.
             self.modal = Some(super::Modal::Confirm {
@@ -374,7 +373,7 @@ impl App {
             });
             return;
         }
-        let mode = self.next_session_mode(tab);
+        let mode = self.wanted_tx_mode(tab);
         let new_session = tab.session.is_none().then(|| self.next_session_id());
         self.next_run += 1;
         let run_id = self.next_run;
@@ -949,6 +948,22 @@ impl App {
     /// (its agent session) or the tab that owns it. The answer to a
     /// Commit/Rollback may end the app (a quit that waited for it).
     pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) -> Control {
+        let Some(asked) = self.tx_asked_in(id) else {
+            return self.on_session_event(id, ev);
+        };
+        let before = self.status.clone();
+        let control = self.on_session_event(id, ev);
+        if self.status != before {
+            // Said again if the dialog's answer finds no transaction.
+            if let Some(tab) = self.tabs.get_mut(asked) {
+                tab.said_while_asking.clone_from(&self.status);
+            }
+        }
+        control
+    }
+
+    /// Does what [`App::on_session`] says.
+    fn on_session_event(&mut self, id: SessionId, ev: SessionEvent) -> Control {
         if let SessionEvent::Connecting {
             stage: ConnectStage::Warnings(warnings),
         } = &ev
@@ -988,7 +1003,14 @@ impl App {
         }
         let mut picked = None;
         match &ev {
-            SessionEvent::Connected { database, .. } => {
+            SessionEvent::Connected {
+                database,
+                manual_tx,
+                tx_limit,
+                ..
+            } => {
+                tab.manual_tx = *manual_tx;
+                tab.tx_limit = *tx_limit;
                 tab.connecting = false;
                 tab.connecting_via = None;
                 tab.connecting_hop = None;
@@ -1069,16 +1091,23 @@ impl App {
         };
         let connected = matches!(&ev, SessionEvent::Connected { .. });
         let asks = matches!(&ev, SessionEvent::ConfirmOp { .. });
+        let mongo = self.language_of(tab_id) == Language::MongoShell;
+        let instead = mongo.then(|| self.mongo_tx_status(tab_id, &ev)).flatten();
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return Control::Continue;
         };
+        let was_idle = tab.tx == TxState::Idle;
         let (cmds, status) = on_tab_event(tab, ev, &mut self.next_entry_key);
         let asks = asks && tab.question.is_some();
+        let opened = mongo && was_idle && tab.tx == TxState::Open;
         for c in cmds {
             self.send_history(c);
         }
-        if let Some((msg, level)) = status {
+        if let Some((msg, level)) = instead.or(status) {
             self.set_status(msg, level);
+        }
+        if opened {
+            self.say_mongo_tx_opened(tab_id);
         }
         if asks {
             // The status bar says that it waits (`App::status_main`), which
@@ -1087,9 +1116,18 @@ impl App {
         }
         if connected {
             self.completion_tab_connected(tab_id);
+            let lacks = |t: &EditorTab| self.lacks_manual_mode(t);
+            if self.tabs.get(tab_id).is_some_and(lacks) {
+                self.append_status(tr(Msg::MongoStandaloneNoTx).into(), MessageLevel::Warning);
+            }
         }
         if ddl {
             self.after_ddl(tab_id);
+            if mongo {
+                // Saved already, whatever the mode: a MongoDB session runs
+                // no DDL in its transaction.
+                self.completion_tx_done(tab_id, TxOp::Commit, true);
+            }
         }
         if let Some((op, result)) = &done {
             self.completion_tx_done(tab_id, *op, result.is_ok());

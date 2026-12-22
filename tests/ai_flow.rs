@@ -1395,6 +1395,49 @@ fn server_ending_the_transaction_is_reported() {
     assert!(!results_sent(&fake, 3)[0].content.contains(TX_ROLLED_BACK));
 }
 
+/// The agent's transaction ends while the dialog about it is open: neither
+/// answer quits or closes the tab as if its writes had been saved.
+#[test]
+fn the_dialog_about_an_agent_transaction_that_ended_does_nothing() {
+    for (key, action, then) in [
+        ('c', 'q', AfterTx::Quit),
+        ('r', 'q', AfterTx::Quit),
+        ('c', 'w', AfterTx::CloseTab),
+    ] {
+        let hold = Arc::new(Notify::new());
+        let (mut t, _fake, server) = fake_ai_app(
+            &format!("ai_dialog_after_the_end_{key}{action}"),
+            |b| lossy(b, Arc::new(Notify::new())),
+            vec![
+                sql_call("c1", "insert 1"),
+                FakeStep::Hold(
+                    hold.clone(),
+                    call("c2", "run_sql", json!({"sql": "insert 2"})),
+                ),
+                FakeStep::Reply(text("ok")),
+            ],
+            |_| {},
+        );
+        toggle_mode(&mut t);
+        ask(&mut t, "escreva");
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+        let id = t.app.tabs().active().id;
+        t.key(KeyCode::Char(action), KeyModifiers::CONTROL);
+        assert_eq!(tx_close(&t.app), Some((id, TxTarget::Agent, then)));
+        hold.notify_one();
+        t.pump_until("the end of the transaction", TIMEOUT, |a| {
+            status_is(a, tr(Msg::TxLost)) && done(a)
+        });
+        assert_eq!(t.plain(KeyCode::Char(key)), Control::Continue);
+        assert!(status_is(&t.app, tr(Msg::TxLost)));
+        t.pump_for(Duration::from_millis(50));
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        assert_eq!(t.app.tabs().active().id, id);
+        assert!(t.app.ai_conversation().is_some());
+        assert_eq!(server.commits(), 0);
+    }
+}
+
 /// The worker reports the state a failure left before the failure, so the
 /// note goes with that failure's result, not again with the next question.
 #[test]

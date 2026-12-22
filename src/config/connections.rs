@@ -45,13 +45,9 @@ pub struct ConnectionConfig {
 impl ConnectionConfig {
     /// The transaction mode a new tab on this connection starts in: an
     /// explicit `auto` or `manual` as is; `default` is manual on production
-    /// connections and autocommit elsewhere. A MongoDB connection always
-    /// starts in autocommit, whatever it says: transactions in the TUI on
-    /// MongoDB arrive in stage 4.
+    /// connections and autocommit elsewhere. A MongoDB server without
+    /// transactions (a standalone one) opens in autocommit all the same.
     pub fn initial_tx_mode(&self) -> TxMode {
-        if self.kind == DriverKind::Mongodb {
-            return TxMode::Auto;
-        }
         match self.transactions {
             TxDefault::Auto => TxMode::Auto,
             TxDefault::Manual => TxMode::Manual,
@@ -892,14 +888,15 @@ container = "legado-mysql"
     }
 
     #[test]
-    fn mongo_always_starts_in_autocommit() {
+    fn initial_tx_mode_is_the_same_on_mongo() {
         for production in [false, true] {
             for transactions in [TxDefault::Default, TxDefault::Auto, TxDefault::Manual] {
-                let mut c = network_conn(production, transactions);
-                c.kind = DriverKind::Mongodb;
+                let sql = network_conn(production, transactions);
+                let mut mongo = sql.clone();
+                mongo.kind = DriverKind::Mongodb;
                 assert_eq!(
-                    c.initial_tx_mode(),
-                    TxMode::Auto,
+                    mongo.initial_tx_mode(),
+                    sql.initial_tx_mode(),
                     "production {production}, {transactions:?}"
                 );
             }

@@ -20,6 +20,7 @@ use crate::lang::{classify, Language};
 use crate::mongo::StatementStarts;
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::result::ResultTabs;
+use crate::ui::statusbar::MessageLevel;
 use crate::workspace::LoadedFile;
 
 /// One statement of a run, as needed to build its history entry.
@@ -235,6 +236,12 @@ impl PendingRun {
             .map_or(StatementKind::Other, |s| classify(&s.sql, self.lang))
     }
 
+    /// Whether the statement that started last has not said how it ended.
+    fn in_flight(&self) -> bool {
+        let st = self.current.and_then(|i| self.statements.get(i));
+        st.is_some_and(|st| !st.recorded || st.entry_key.is_some())
+    }
+
     /// Entry for the statement in flight when its session was lost (or
     /// its worker died): it failed with `error`, unless it never started
     /// or was recorded.
@@ -375,6 +382,25 @@ pub struct EditorTab {
     /// The mode the user chose (palette) for the next session on this
     /// connection id, before one exists. Ignored on another connection.
     pub chosen_mode: Option<(String, TxMode)>,
+    /// Whether sessions on the tab's connection have the manual mode, as the
+    /// last one said once connected
+    /// ([`SessionEvent::Connected`](crate::db::worker::SessionEvent::Connected)):
+    ///
+    /// - `Some(true)`: it has. Every SQL session says so.
+    /// - `Some(false)`: it has not, as on a standalone MongoDB server. Kept
+    ///   when the session is lost: the next one will not have it either.
+    /// - `None`: nobody knows, which is never a no. With a session, the
+    ///   server did not say, or it is still connecting; without one
+    ///   (`session` is `None`), none connected yet.
+    pub manual_tx: Option<bool>,
+    /// How long the server keeps a transaction of the tab's session open, when
+    /// it ends one by itself and said so.
+    pub tx_limit: Option<Duration>,
+    /// What the session last put in the status bar while the
+    /// [`Modal::TxClose`](crate::ui::modal::Modal::TxClose) asks about its
+    /// transaction. An answer that finds the transaction over says it again:
+    /// it is how it ended.
+    pub said_while_asking: Option<(String, MessageLevel)>,
     /// The statements of the last run sent, when the user confirmed them
     /// (as destructive on a production connection, or as writes an EXPLAIN
     /// ANALYZE runs): the run redone after a password prompt does not ask
@@ -502,6 +528,9 @@ impl EditorTab {
             tx: TxState::Idle,
             tx_mode: TxMode::Auto,
             chosen_mode: None,
+            manual_tx: None,
+            tx_limit: None,
+            said_while_asking: None,
             confirmed_run: None,
             run_params: None,
             run_part: None,
@@ -791,9 +820,13 @@ impl EditorTab {
         }
     }
 
-    /// A manual-mode run is going on (executing, or holding a page).
+    /// A manual-mode run is going on (executing, or holding a page). On
+    /// MongoDB also one stopped with `F9` until it says how it ended: it
+    /// may have written before the page it held.
     fn tx_pending_report(&self) -> bool {
-        self.tx_mode == TxMode::Manual && self.running.is_some()
+        let stopping = |r: &PendingRun| r.lang == Language::MongoShell && r.in_flight();
+        self.tx_mode == TxMode::Manual
+            && (self.running.is_some() || self.stale.iter().any(stopping))
     }
 
     /// Stops the worker (if any) and forgets the run state. The worker
@@ -811,6 +844,8 @@ impl EditorTab {
             s.send(SessionCommand::Close);
         }
         self.forget_session_state();
+        // The next session may be on another server.
+        self.manual_tx = None;
         entries
     }
 }
@@ -1230,6 +1265,27 @@ mod tests {
         }
         assert_eq!(tab.stale.len(), MAX_STALE);
         assert!(tab.run_mut(1).is_none());
+    }
+
+    /// A stopped script may hold a transaction until it says how it ended,
+    /// on MongoDB; a statement that did say so holds none, even when its run
+    /// had others that never started.
+    #[test]
+    fn a_stopped_mongo_script_may_hold_a_transaction_until_it_ends() {
+        let mut t = Tabs::new();
+        t.open_console();
+        let tab = t.active_mut();
+        tab.tx_mode = TxMode::Manual;
+        let mut run = started_run(1, &["db.c.find()", "db.c.find()"]);
+        run.statements[0].recorded = true;
+        run.statements[0].entry_key = Some(1);
+        tab.stale.push(run.clone());
+        assert!(!tab.tx_pending_report(), "SQL");
+        run.lang = Language::MongoShell;
+        tab.stale = vec![run];
+        assert!(tab.tx_pending_report());
+        tab.stale[0].statements[0].entry_key = None;
+        assert!(!tab.tx_pending_report());
     }
 
     #[test]

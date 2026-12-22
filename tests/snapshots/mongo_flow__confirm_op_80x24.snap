@@ -3,7 +3,7 @@ source: tests/mongo_flow.rs
 expression: screen
 ---
 ╭ Arquivos ────────────╮ ● 📄  ⠋ console-1●                                      
-│  📄  a.sql            │╭ ● 🍃  mongo ──────────────────────────────────────────╮
+│  📄  a.sql            │╭ ● 🍃  mongo AUTO ─────────────────────────────────────╮
 │                      ││1⠋ db.c.deleteMany({})                                │
 │                      ││                                                      │
 │                      ││                                                      │

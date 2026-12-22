@@ -57,10 +57,15 @@ type HeaderParts = (Vec<Span<'static>>, Vec<(u16, u16, ButtonId, Tip)>);
 /// How often the spinner of a running tab moves.
 const SPIN_EVERY: Duration = Duration::from_millis(250);
 
+/// The transaction indicator of the editor's header on a tab in autocommit
+/// because its server has no manual mode; its tooltip says so.
+const NO_MANUAL: &str = "AUTO";
+
 impl App {
     /// The editor's header (design §7.1): the engine's icon, the active
     /// tab's `connection/database` in bold (after a red `●` on a
-    /// production connection) and its transaction indicator. Without a
+    /// production connection) and its transaction indicator ([`NO_MANUAL`]
+    /// where the manual mode was asked for and there is none). Without a
     /// connection: nothing, or a dim "Choose connection" when the buttons
     /// are on.
     fn editor_header(&self) -> Option<Line<'static>> {
@@ -158,13 +163,22 @@ impl App {
             spans.push(Span::styled(text, Style::default().fg(theme.dim)));
         }
         let shown = tab.shown_tx();
-        if let Some(tx) = tx_indicator(shown, tab.tx_mode) {
+        let lacks_manual = self.lacks_manual_mode(tab);
+        let (tx, tx_style, tx_tip) = if lacks_manual {
+            let style = Style::default().fg(theme.warning);
+            let style = style.add_modifier(Modifier::BOLD);
+            (Some(NO_MANUAL), style, Msg::MongoStandaloneNoTx)
+        } else {
+            let tx = tx_indicator(shown, tab.tx_mode);
+            (tx, tx_indicator_style(shown, theme), Msg::TipTxMode)
+        };
+        if let Some(tx) = tx {
             spans.push(Span::raw(" "));
             let tip = Tip {
                 icon: String::new(),
                 name: tx.to_string(),
                 key: self.bindings.key_of(Action::ToggleTxMode),
-                description: tr(Msg::TipTxMode).to_string(),
+                description: tr(tx_tip).to_string(),
                 enabled: true,
             };
             hits.push((
@@ -173,7 +187,7 @@ impl App {
                 ButtonId::Action(Action::ToggleTxMode),
                 tip,
             ));
-            spans.push(Span::styled(tx, tx_indicator_style(shown, theme)));
+            spans.push(Span::styled(tx, tx_style));
         }
         spans.push(Span::raw(" "));
         Some((spans, hits))

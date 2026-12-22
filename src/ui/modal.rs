@@ -3925,7 +3925,7 @@ mod tests {
         assert!(text.contains(tr(Msg::FormUriHint)), "{text}");
         assert!(text.contains(tr(Msg::FormTlsMongoDefault)), "{text}");
         assert!(!text.contains("verify-ca"), "{text}");
-        assert!(!text.contains(tr(Msg::FormTransactions)), "{text}");
+        assert!(text.contains(tr(Msg::FormTransactions)), "{text}");
         assert!(text.contains(tr(Msg::FormPort)), "{text}");
         assert!(text.contains(tr(Msg::FormSsh)), "{text}");
         insta::assert_snapshot!("mongo_form_80x24", term.backend());

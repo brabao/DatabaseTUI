@@ -13,9 +13,12 @@ use databasetui::app::event::AppEvent;
 use databasetui::app::keys::Action;
 use databasetui::app::layout::Focus;
 use databasetui::app::ssh::PromptReply;
+use databasetui::app::tx::AfterTx;
 use databasetui::app::{App, Control};
 use databasetui::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
-use databasetui::db::types::StatementKind;
+use databasetui::db::types::{Product, ServerVersion, StatementKind, TxMode, TxState};
+use databasetui::db::worker::SessionEvent;
+use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::RunStatus;
 use databasetui::result_text::TextView;
@@ -93,7 +96,7 @@ fn palette(t: &mut TestApp, name: &str) {
 #[test]
 fn sql_features_answer_cleanly_on_a_mongo_tab() {
     let script = "db.c.find({s: `${'x'}`})";
-    let steps: [(&str, Msg, Act); 6] = [
+    let steps: [(&str, Msg, Act); 3] = [
         (
             "explain",
             Msg::MongoExplainLater,
@@ -116,25 +119,6 @@ fn sql_features_answer_cleanly_on_a_mongo_tab() {
                     KeyCode::Char('l'),
                     KeyModifiers::CONTROL | KeyModifiers::ALT,
                 );
-            }),
-        ),
-        (
-            "toggle mode",
-            Msg::MongoNoTransactions,
-            Box::new(|t: &mut TestApp| palette(t, tr(Msg::KeyToggleTxMode))),
-        ),
-        (
-            "commit",
-            Msg::MongoNoTransactions,
-            Box::new(|t: &mut TestApp| {
-                t.plain(KeyCode::F(7));
-            }),
-        ),
-        (
-            "rollback",
-            Msg::MongoNoTransactions,
-            Box::new(|t: &mut TestApp| {
-                t.plain(KeyCode::F(8));
             }),
         ),
     ];
@@ -1696,4 +1680,448 @@ fn a_cancel_that_left_writes_can_be_read_whole() {
     }
     let s = panel(&mut t);
     assert!(s.contains(&end), "{s}");
+}
+
+// --- Transactions: F7/F8, the mode and the dialogs ---
+
+const MANUAL: &str = "transactions = \"manual\"\n";
+
+/// An app whose active tab is on the server of `docs`, with the `extra` TOML
+/// lines on its connection.
+fn tx_app(docs: FakeDocs, extra: &str) -> (TestApp, FakeDocsServer) {
+    let toml = format!("{TOML}{extra}").replace("fake://mongo-flow", docs.host());
+    let server = register_fake_docs(docs);
+    (bound(&toml), server)
+}
+
+/// Like [`tx_app`], on a replica set in manual mode, with a transaction that
+/// `db.c.insertOne({_id: 1})` opened.
+fn open_tx(docs: FakeDocs) -> (TestApp, FakeDocsServer) {
+    let (mut t, server) = tx_app(docs.replica_set(), MANUAL);
+    t.type_str("db.c.insertOne({_id: 1})");
+    run_to(&mut t, TxState::Open);
+    (t, server)
+}
+
+/// Replaces the text of the tab with `script`.
+fn retype(t: &mut TestApp, script: &str) {
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Delete);
+    t.type_str(script);
+}
+
+/// `F5`, then waits for the end of the run and for the transaction `tx`.
+fn run_to(t: &mut TestApp, tx: TxState) {
+    t.plain(KeyCode::F(5));
+    until_tx(t, tx);
+}
+
+fn until_tx(t: &mut TestApp, tx: TxState) {
+    t.pump_until(&format!("{tx:?}"), TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        tab.running.is_none() && tab.tx == tx
+    });
+}
+
+fn until_status(t: &mut TestApp, text: &str) {
+    t.pump_until(text, TIMEOUT, |a| {
+        a.status_message().is_some_and(|(m, _)| m == text)
+    });
+}
+
+fn tx_close(app: &App) -> Option<&AfterTx> {
+    match app.modal() {
+        Some(Modal::TxClose { then, .. }) => Some(then),
+        _ => None,
+    }
+}
+
+fn close_tab(t: &mut TestApp) {
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(tx_close(&t.app), Some(&AfterTx::CloseTab));
+}
+
+fn quit(t: &mut TestApp) {
+    let control = t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert_eq!(control, Control::Continue);
+    assert_eq!(tx_close(&t.app), Some(&AfterTx::Quit));
+}
+
+/// What the status says when a transaction opens that the server keeps for
+/// `secs` seconds.
+fn opened(secs: u64) -> String {
+    trf(
+        Msg::MongoTxOpened,
+        &[("commit", &"F7"), ("rollback", &"F8"), ("secs", &secs)],
+    )
+}
+
+#[test]
+fn mongo_manual_mode_commits_with_f7() {
+    let (mut t, server) = open_tx(FakeDocs::new("fake://mongo-flow-tx-commit"));
+    let screen = t.screen();
+    assert!(screen.contains("console-1● TX "), "{screen}");
+    assert!(server.docs("test", "c").is_empty());
+    t.plain(KeyCode::F(7));
+    until_status(&mut t, tr(Msg::TxCommitted));
+    until_tx(&mut t, TxState::Idle);
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+    let screen = t.screen();
+    assert!(screen.contains("console-1● MANUAL"), "{screen}");
+}
+
+#[test]
+fn mongo_manual_mode_rolls_back_with_f8() {
+    let (mut t, server) = open_tx(FakeDocs::new("fake://mongo-flow-tx-rollback"));
+    t.plain(KeyCode::F(8));
+    until_status(&mut t, tr(Msg::TxRolledBack));
+    until_tx(&mut t, TxState::Idle);
+    assert!(server.docs("test", "c").is_empty());
+    let screen = t.screen();
+    assert!(screen.contains("console-1● MANUAL"), "{screen}");
+}
+
+#[test]
+fn production_starts_in_manual_on_a_replica_set() {
+    let docs = FakeDocs::new("fake://mongo-flow-tx-production").replica_set();
+    let (mut t, server) = tx_app(docs, "production = true\n");
+    let screen = t.screen();
+    assert!(screen.contains(" console-1 MANUAL "), "{screen}");
+    // A read opens nothing.
+    t.type_str("db.c.find()");
+    run_to(&mut t, TxState::Idle);
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Manual);
+    assert_eq!(status(&t), None);
+    retype(&mut t, "db.c.insertOne({_id: 1})");
+    run_to(&mut t, TxState::Open);
+    assert!(server.docs("test", "c").is_empty());
+}
+
+/// The tooltip of the transaction indicator of the editor's header.
+fn indicator_tip(t: &mut TestApp, name: &str) -> String {
+    let screen = t.screen();
+    let hit = (0..120).find_map(|x| {
+        let (_, tip) = t.app.hits().tip_at(x, 1)?;
+        (tip.name == name).then(|| tip.description.clone())
+    });
+    hit.unwrap_or_else(|| panic!("no {name}: {screen}"))
+}
+
+#[test]
+fn a_standalone_stays_in_autocommit_and_says_why() {
+    let why = tr(Msg::MongoStandaloneNoTx);
+    let host = "fake://mongo-flow-tx-standalone";
+    let server = register_fake_docs(FakeDocs::new(host));
+    let toml = format!("{TOML}{MANUAL}").replace("fake://mongo-flow", host);
+    let mut t = TestApp::with_toml_and_settings(&toml, |s| s.buttons = true);
+    bind(&mut t);
+    t.type_str("db.c.insertOne({_id: 1})");
+    run_to(&mut t, TxState::Idle);
+    // Said when it connects: what was written is saved.
+    assert_eq!(status(&t).as_deref(), Some(why));
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Auto);
+    assert_eq!(indicator_tip(&mut t, "AUTO"), why);
+    t.plain(KeyCode::F(7));
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::NoTransaction)));
+    palette(&mut t, tr(Msg::KeyToggleTxMode));
+    assert_eq!(status(&t).as_deref(), Some(why));
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Auto);
+    // Nor does a tab whose session was lost promise what it cannot do.
+    let id = t.app.tabs().active().session.as_ref().unwrap().id;
+    let lost = SessionEvent::Disconnected {
+        error: DbError::ConnectionLost("gone".into()),
+        tx_lost: false,
+    };
+    t.send(AppEvent::Session(id, lost));
+    assert!(t.app.tabs().active().session.is_none());
+    assert_eq!(indicator_tip(&mut t, "AUTO"), why);
+    assert!(!t.screen().contains("MANUAL"), "{}", t.screen());
+}
+
+#[test]
+fn a_standalone_that_nobody_asked_for_manual_says_it_only_when_asked() {
+    let why = tr(Msg::MongoStandaloneNoTx);
+    let host = "mongo-flow-tx-standalone-auto";
+    let mut t = app_on(host, vec![]);
+    run(&mut t, "db.c.find()");
+    assert_eq!(status(&t), None);
+    assert!(!t.screen().contains("AUTO"), "{}", t.screen());
+    palette(&mut t, tr(Msg::KeyToggleTxMode));
+    assert_eq!(status(&t).as_deref(), Some(why));
+    // Asked before anything connected: said once the server is known.
+    let mut t = app_on(host, vec![]);
+    palette(&mut t, tr(Msg::KeyToggleTxMode));
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Manual);
+    run(&mut t, "db.c.find()");
+    assert_eq!(status(&t).as_deref(), Some(why));
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Auto);
+}
+
+/// A server that did not say whether it has transactions is not one that
+/// said no: the toggle asks it again, and claims nothing before the answer.
+#[test]
+fn a_server_that_did_not_say_is_asked_again() {
+    let docs = FakeDocs::new("fake://mongo-flow-tx-unknown").replica_set();
+    let (mut t, _) = tx_app(docs, "");
+    run(&mut t, "db.c.find()");
+    let id = t.app.tabs().active().session.as_ref().unwrap().id;
+    let unknown = |t: &mut TestApp| {
+        let ev = SessionEvent::Connected {
+            version: ServerVersion::new(Product::Mongodb, "8.0.4".into()),
+            has_database_level: false,
+            database: Some("test".into()),
+            manual_tx: None,
+            tx_limit: None,
+        };
+        t.send(AppEvent::Session(id, ev));
+    };
+    unknown(&mut t);
+    palette(&mut t, tr(Msg::KeyToggleTxMode));
+    assert_eq!(status(&t), None);
+    let manual = trf(Msg::TxModeNow, &[("name", &tr(Msg::TxModeManualName))]);
+    until_status(&mut t, &manual);
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Manual);
+    // It did not say how long a transaction lasts either: the default.
+    retype(&mut t, "db.c.insertOne({_id: 1})");
+    run_to(&mut t, TxState::Open);
+    assert_eq!(status(&t), Some(opened(60)));
+
+    // One that fails to answer again: its error, and nothing about it being
+    // standalone.
+    let failed = DbError::Query {
+        message: "hello refused".into(),
+        position: None,
+    };
+    let docs = FakeDocs::new("fake://mongo-flow-tx-hello").fail_tx_support(failed);
+    let (mut t, _) = tx_app(docs, "");
+    run(&mut t, "db.c.find()");
+    palette(&mut t, tr(Msg::KeyToggleTxMode));
+    until_status(&mut t, "hello refused");
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Auto);
+}
+
+#[test]
+fn opening_a_transaction_says_its_limit() {
+    let docs = FakeDocs::new("fake://mongo-flow-tx-limit").tx_lifetime(Duration::from_secs(90));
+    let (mut t, _) = open_tx(docs);
+    assert_eq!(status(&t), Some(opened(90)));
+    // Once per transaction.
+    retype(&mut t, "db.c.insertOne({_id: 2})");
+    run_to(&mut t, TxState::Open);
+    assert_eq!(status(&t), None);
+    // Not on another tab, where the keys are that tab's.
+    t.plain(KeyCode::F(7));
+    until_tx(&mut t, TxState::Idle);
+    retype(&mut t, "db.c.insertOne({_id: 3})");
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pump_until("the transaction behind", TIMEOUT, |a| {
+        a.tabs().iter().any(|t| t.tx == TxState::Open)
+    });
+    assert_eq!(status(&t), None);
+}
+
+#[test]
+fn closing_the_tab_asks_about_the_transaction() {
+    let (mut t, server) = open_tx(FakeDocs::new("fake://mongo-flow-tx-close"));
+    let id = t.app.tabs().active().id;
+    close_tab(&mut t);
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
+    close_tab(&mut t);
+    t.plain(KeyCode::Char('c'));
+    // Then the unsaved console asks as usual.
+    t.pump_until("the discard question", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::Confirm { .. }))
+    });
+    t.plain(KeyCode::Enter);
+    assert!(t.app.tabs().iter().all(|x| x.id != id));
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+}
+
+#[test]
+fn the_close_dialog_after_expiry_does_not_say_saved() {
+    let expired = tr(Msg::MongoTxExpired);
+    let ask: [(&str, Act); 2] = [("close", Box::new(close_tab)), ("quit", Box::new(quit))];
+    for (what, ask) in ask {
+        for key in ['c', 'r'] {
+            let host = format!("fake://mongo-flow-tx-expired-{what}-{key}");
+            let docs = FakeDocs::new(&host).tx_lifetime(Duration::from_millis(50));
+            let (mut t, server) = open_tx(docs);
+            let id = t.app.tabs().active().id;
+            ask(&mut t);
+            server.expire_tx();
+            until_status(&mut t, expired);
+            until_tx(&mut t, TxState::Idle);
+            assert!(tx_close(&t.app).is_some());
+            assert_eq!(t.plain(KeyCode::Char(key)), Control::Continue);
+            assert_eq!(status(&t).as_deref(), Some(expired), "{what} {key}");
+            t.pump_for(Duration::from_millis(50));
+            assert_eq!(status(&t).as_deref(), Some(expired), "{what} {key}");
+            assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+            assert_eq!(t.app.tabs().active().id, id);
+            assert!(server.docs("test", "c").is_empty());
+        }
+    }
+    // Nobody noticed yet: the commit finds out.
+    let (mut t, server) = open_tx(FakeDocs::new("fake://mongo-flow-tx-expired-unnoticed"));
+    let id = t.app.tabs().active().id;
+    close_tab(&mut t);
+    server.expire_tx();
+    t.plain(KeyCode::Char('c'));
+    until_status(&mut t, expired);
+    until_tx(&mut t, TxState::Idle);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(t.app.tabs().active().id, id);
+}
+
+/// A commit that fails and leaves the transaction open leaves the tab too:
+/// there is still something to decide.
+#[test]
+fn a_commit_that_was_not_sent_closes_nothing() {
+    let docs = FakeDocs::new("fake://mongo-flow-tx-not-sent")
+        .tx_lifetime(Duration::from_millis(50))
+        .hold_tx_checks();
+    let (mut t, server) = open_tx(docs);
+    let id = t.app.tabs().active().id;
+    t.pump_until("the check", TIMEOUT, |_| {
+        server.ops().contains(&"check test.c".into())
+    });
+    let ask: [Act; 2] = [Box::new(close_tab), Box::new(quit)];
+    for ask in ask {
+        ask(&mut t);
+        t.plain(KeyCode::Char('c'));
+        until_status(&mut t, tr(Msg::MongoTxCommitNotSent));
+        t.pump_for(Duration::from_millis(50));
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        assert_eq!(t.app.tabs().active().id, id);
+        assert_eq!(t.app.tabs().active().tx, TxState::Open);
+    }
+    server.answer_tx_checks();
+    t.plain(KeyCode::F(7));
+    until_status(&mut t, tr(Msg::TxCommitted));
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+}
+
+#[test]
+fn a_commit_that_fails_closes_nothing() {
+    let refused = DbError::Query {
+        message: "commit refused".into(),
+        position: None,
+    };
+    let docs = FakeDocs::new("fake://mongo-flow-tx-refused").fail_commit(1, refused);
+    let (mut t, server) = open_tx(docs);
+    let id = t.app.tabs().active().id;
+    close_tab(&mut t);
+    t.plain(KeyCode::Char('c'));
+    t.pump_until("the error", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(m, _)| m.contains("commit refused"))
+    });
+    t.pump_for(Duration::from_millis(50));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(t.app.tabs().active().id, id);
+    assert!(server.docs("test", "c").is_empty());
+}
+
+#[test]
+fn running_again_while_a_statement_runs_asks_first() {
+    let (mut t, _) = open_tx(FakeDocs::new("fake://mongo-flow-tx-rerun"));
+    retype(&mut t, "while (true) {}");
+    t.plain(KeyCode::F(5));
+    let run = t.app.tabs().active().running;
+    t.plain(KeyCode::F(5));
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => assert_eq!(message, tr(Msg::RerunAbortsTx)),
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.tabs().active().running, run);
+    t.plain(KeyCode::F(9));
+    t.pump_until("the cancel", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+}
+
+/// Like [`first_page`], on a replica set in manual mode.
+fn first_tx_page(name: &str, script: &str) -> (TestApp, FakeDocsServer) {
+    let docs = (0..600).map(|i| doc! {"_id": i}).collect();
+    let docs = FakeDocs::new(&format!("fake://{name}")).collection("test", "c", docs);
+    let (mut t, server) = tx_app(docs.replica_set(), MANUAL);
+    t.type_str(script);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        a.tabs().active().page_pending()
+    });
+    (t, server)
+}
+
+/// The session has not said yet that the script opened a transaction.
+#[test]
+fn a_page_of_a_script_that_wrote_may_hold_a_transaction() {
+    let (mut t, server) = first_tx_page("mongo-flow-tx-page", WRITE_THEN_FIND);
+    assert_eq!(t.app.tabs().active().tx, TxState::Idle);
+    let screen = t.screen();
+    assert!(screen.contains("console-1● TX? "), "{screen}");
+    close_tab(&mut t);
+    t.plain(KeyCode::Esc);
+    t.plain(KeyCode::F(7));
+    until_status(&mut t, tr(Msg::TxCommitted));
+    until_tx(&mut t, TxState::Idle);
+    assert_eq!(server.docs("test", "c").len(), 601);
+}
+
+/// Nor has it right after `F9` let go of the page.
+#[test]
+fn a_page_just_stopped_may_hold_a_transaction() {
+    let (mut t, server) = first_tx_page("mongo-flow-tx-page-stopped", WRITE_THEN_FIND);
+    t.plain(KeyCode::F(9));
+    assert_eq!(t.app.tabs().active().tx, TxState::Idle);
+    let screen = t.screen();
+    assert!(screen.contains("console-1● TX? "), "{screen}");
+    close_tab(&mut t);
+    t.plain(KeyCode::Esc);
+    until_tx(&mut t, TxState::Open);
+    t.plain(KeyCode::F(7));
+    until_status(&mut t, tr(Msg::TxCommitted));
+    until_tx(&mut t, TxState::Idle);
+    assert_eq!(server.docs("test", "c").len(), 601);
+    let screen = t.screen();
+    assert!(screen.contains("console-1● MANUAL"), "{screen}");
+}
+
+/// A commit with nothing open saved nothing, and does not say it did.
+#[test]
+fn a_commit_behind_the_page_of_a_read_says_nothing_was_open() {
+    let (mut t, _) = first_tx_page("mongo-flow-tx-page-read", "db.c.find()");
+    t.plain(KeyCode::F(7));
+    until_status(&mut t, tr(Msg::NoTransaction));
+    until_tx(&mut t, TxState::Idle);
+    // `F7` twice in a row says what the first one did.
+    retype(&mut t, "db.c.insertOne({_id: 1000})");
+    run_to(&mut t, TxState::Open);
+    t.plain(KeyCode::F(7));
+    t.plain(KeyCode::F(7));
+    until_tx(&mut t, TxState::Idle);
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::TxCommitted)));
+}
+
+/// No transaction takes DDL, so the tree does not wait for a commit.
+#[test]
+fn ddl_in_manual_mode_refreshes_the_tree() {
+    let docs = FakeDocs::new("fake://mongo-flow-tx-ddl").collection("test", "c", vec![]);
+    let (mut t, _) = tx_app(docs.replica_set(), MANUAL);
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    t.select_tree_row("mongo");
+    t.plain(KeyCode::Enter);
+    tree_until(&mut t, "test", true);
+    t.select_tree_row("test");
+    t.plain(KeyCode::Enter);
+    tree_until(&mut t, "c", true);
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    run(&mut t, "db.createCollection('novos')");
+    tree_until(&mut t, "novos", true);
 }

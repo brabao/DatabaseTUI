@@ -4145,6 +4145,73 @@ fn tx_close_commit_fails_keeps_tab() {
     assert_eq!(server.commits(), 0);
 }
 
+/// The transaction ended with its session while the dialog was open: neither
+/// answer closes the tab as if its work had been saved (or undone on request).
+#[test]
+fn the_close_dialog_after_the_connection_is_lost_closes_nothing() {
+    for key in ['c', 'r'] {
+        let name = format!("close_dialog_after_lost_{key}");
+        let (mut t, _server) = fake_pg_app(&name, |b| b);
+        pick_fake_database(&mut t, 0);
+        t.type_str("begin");
+        run_all(&mut t, TxState::Open);
+        let id = t.app.tabs().active().id;
+        let session = tab_session(&t.app).expect("a session");
+        t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+        let lost = SessionEvent::Disconnected {
+            error: DbError::ConnectionLost("gone".into()),
+            tx_lost: true,
+        };
+        t.send(AppEvent::Session(session, lost));
+        let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
+        assert!(said.contains(tr(Msg::TxLost)), "{said}");
+        t.plain(KeyCode::Char(key));
+        assert!(status_is(&t.app, &said), "{:?}", t.app.status_message());
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        assert_eq!(t.app.tabs().active().id, id);
+    }
+}
+
+/// The statement running behind the dialog ended with no transaction open.
+#[test]
+fn the_close_dialog_checks_again_that_there_is_a_transaction() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, server) = fake_pg_app("close_dialog_checks_again", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx(
+                "insert 2",
+                FakeExec::Fail(DbError::Query {
+                    message: "deadlock found".into(),
+                    position: None,
+                }),
+                TxState::Idle,
+            )
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+    gate.notify_one();
+    t.pump_until("the end of the transaction", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().tx == TxState::Idle
+    });
+    assert_eq!(t.plain(KeyCode::Char('c')), Control::Continue);
+    // What ended it, again.
+    let said = t.app.status_message().map(|(m, _)| m.to_string());
+    assert!(said.is_some_and(|m| m.contains("deadlock found")));
+    t.pump_for(Duration::from_millis(50));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(t.app.tabs().active().id, id);
+    assert_eq!(server.commits(), 0);
+}
+
 #[test]
 fn production_opens_manual() {
     let mut t = sqlite_app_with("production = true\n");

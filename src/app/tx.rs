@@ -15,13 +15,23 @@
 //! in the AI tab's Free mode, its agent's (design §5.3), asked about in
 //! that order. Starting a new conversation and going back to Read-only
 //! mode involve only the agent's.
+//!
+//! The transaction may end by itself while its dialog is open (the server
+//! undid it, the connection was lost). Then neither answer does anything:
+//! the status bar says again what happened, and the action is given up, so
+//! that a tab never closes as if its work had been saved.
+//!
+//! A MongoDB tab works the same way where the server has transactions. On a
+//! standalone one there is no manual mode: the tab stays in autocommit and
+//! says why ([`Msg::MongoStandaloneNoTx`]).
 
 use std::time::{Duration, Instant};
 
+use super::keys::Action;
 use super::{App, Control};
 use crate::config::connections::ConnectionConfig;
 use crate::db::types::{TxMode, TxState};
-use crate::db::worker::{SessionCommand, SessionHandle, TxOp};
+use crate::db::worker::{SessionCommand, SessionEvent, SessionHandle, SessionId, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::Language;
@@ -33,6 +43,10 @@ use super::tabs::EditorTab;
 /// How long the dialog's Commit or Rollback may take before the action
 /// that waits for it is given up.
 pub const TX_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a MongoDB transaction stays open when the server did not say:
+/// its default.
+const MONGO_TX_LIMIT: Duration = Duration::from_secs(60);
 
 /// Whose transaction, of an editor tab, a [`Modal::TxClose`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,25 +116,12 @@ impl AfterTx {
 }
 
 impl App {
-    /// On a MongoDB tab, which has no transactions yet, says so and returns
-    /// true: the mode, commit and rollback do nothing there.
-    fn refuse_mongo_tx(&mut self) -> bool {
-        let mongo = self.language_of(self.tabs.active().id) == Language::MongoShell;
-        if mongo {
-            self.set_status(tr(Msg::MongoNoTransactions), MessageLevel::Info);
-        }
-        mongo
-    }
-
     /// `F7` / `F8`: commits or rolls back the active tab's transaction (its
     /// agent's when the AI tab has the focus). The worker answers `TxDone`
     /// (and the new `TxState`).
     pub(super) fn tx_command(&mut self, commit: bool) {
         if self.ai_focused() {
             return self.ai_tx_command(commit);
-        }
-        if self.refuse_mongo_tx() {
-            return;
         }
         let tab = self.tabs.active();
         // Conservative (see `EditorTab::has_open_tx`): during a manual
@@ -135,10 +136,27 @@ impl App {
         }
     }
 
-    /// The mode tab `tab`'s next session starts in: the one the user chose
-    /// for its connection, else the connection's initial mode (manual on
-    /// production by default), else autocommit.
+    /// The mode tab `tab`'s next session starts in, as far as the tab
+    /// knows: the one asked for ([`App::wanted_tx_mode`]), or autocommit
+    /// where there is no manual mode.
     pub(super) fn next_session_mode(&self, tab: &EditorTab) -> TxMode {
+        if tab.manual_tx == Some(false) {
+            return TxMode::Auto;
+        }
+        self.wanted_tx_mode(tab)
+    }
+
+    /// Whether tab `tab` asked for the manual mode on a server that has
+    /// none, and so runs in autocommit.
+    pub(super) fn lacks_manual_mode(&self, tab: &EditorTab) -> bool {
+        tab.manual_tx == Some(false) && self.wanted_tx_mode(tab) == TxMode::Manual
+    }
+
+    /// The mode tab `tab`'s next session is asked to start in (the session
+    /// finds out by itself whether the server has it): the one the user
+    /// chose for its connection, else the connection's initial mode (manual
+    /// on production by default), else autocommit.
+    pub(super) fn wanted_tx_mode(&self, tab: &EditorTab) -> TxMode {
         let Some(conn) = tab.connection_id.as_deref() else {
             return TxMode::Auto;
         };
@@ -178,12 +196,14 @@ impl App {
     }
 
     /// The palette's "Toggle autocommit/manual" on the active tab. Going
-    /// back to autocommit with a transaction open asks first.
+    /// back to autocommit with a transaction open asks first. Where there
+    /// is no manual mode it only says so.
     pub(super) fn toggle_tx_mode(&mut self) {
-        if self.refuse_mongo_tx() {
+        let tab = self.tabs.active();
+        if tab.manual_tx == Some(false) {
+            self.set_status(tr(Msg::MongoStandaloneNoTx), MessageLevel::Warning);
             return;
         }
-        let tab = self.tabs.active();
         if tab.tx_mode == TxMode::Manual && tab.has_open_tx() {
             let id = tab.id;
             let _ = self.after_tx(id, AfterTx::ToggleMode);
@@ -195,6 +215,7 @@ impl App {
     /// Switches the active tab's mode: in its session, or for the next one
     /// on its connection.
     fn toggle_tx_mode_now(&mut self) {
+        let mongo = self.language_of(self.tabs.active().id) == Language::MongoShell;
         let tab = self.tabs.active_mut();
         let next = match tab.tx_mode {
             TxMode::Auto => TxMode::Manual,
@@ -202,7 +223,13 @@ impl App {
         };
         match &tab.session {
             // The tab follows the session's `TxState`.
-            Some(s) => s.send(SessionCommand::SetTxMode(next)),
+            Some(s) => {
+                s.send(SessionCommand::SetTxMode(next));
+                if mongo && next == TxMode::Manual && tab.manual_tx.is_none() {
+                    // The server may have none: its answer says which.
+                    return;
+                }
+            }
             None => {
                 let Some(conn) = tab.connection_id.clone() else {
                     // Nothing to remember it for: the picker comes first.
@@ -257,6 +284,9 @@ impl App {
             return Control::Continue;
         }
         if let Some((tab, target, tab_title)) = asking {
+            if let Some(t) = self.tabs.get_mut(tab) {
+                t.said_while_asking = None;
+            }
             self.modal = Some(Modal::TxClose {
                 tab,
                 tab_title,
@@ -276,8 +306,20 @@ impl App {
         }
     }
 
+    /// The tab the open [`Modal::TxClose`] asks about, when session `id`
+    /// holds the transaction.
+    pub(super) fn tx_asked_in(&self, id: SessionId) -> Option<u64> {
+        let Some(Modal::TxClose { tab, target, .. }) = &self.modal else {
+            return None;
+        };
+        (self.tx_session(*tab, *target)?.id == id).then_some(*tab)
+    }
+
     /// The [`Modal::TxClose`] chose Commit (or Rollback): sends it to the
-    /// session that holds the transaction and waits for its `TxDone`.
+    /// session that holds the transaction and waits for its `TxDone`. When
+    /// the transaction ended while the dialog was open, by itself or with
+    /// its session, there is nothing to commit: says how it ended and gives
+    /// the action up.
     pub(super) fn tx_close_chosen(&mut self, commit: bool) -> Control {
         let Some(Modal::TxClose {
             tab, target, then, ..
@@ -285,9 +327,15 @@ impl App {
         else {
             return Control::Continue;
         };
-        let Some(s) = self.tx_session(tab, target) else {
-            // The session is gone, and its transaction with it.
-            return self.after_tx(tab, then);
+        let open = self.tabs.get(tab).is_some_and(|t| self.tx_open(t, target));
+        let Some(s) = self.tx_session(tab, target).filter(|_| open) else {
+            let said = self.tabs.get_mut(tab);
+            let said = said.and_then(|t| t.said_while_asking.take());
+            let (msg, level) =
+                said.unwrap_or_else(|| (tr(Msg::NoTransaction).into(), MessageLevel::Warning));
+            self.set_status(msg, level);
+            self.tx_given_up();
+            return Control::Continue;
         };
         s.send(if commit {
             SessionCommand::Commit
@@ -304,6 +352,72 @@ impl App {
         });
         self.set_status(tr(Msg::TxBusy), MessageLevel::Info);
         Control::Continue
+    }
+
+    /// What the status bar says of transaction event `ev` of tab `id`, a
+    /// MongoDB one, where it is not what it says on every engine: the answer
+    /// about the manual mode that a server had not given (kept in
+    /// [`EditorTab::manual_tx`]), and a Commit or Rollback that found nothing
+    /// open, which must not say that something was saved.
+    pub(super) fn mongo_tx_status(
+        &mut self,
+        id: u64,
+        ev: &SessionEvent,
+    ) -> Option<(String, MessageLevel)> {
+        let tab = self.tabs.get_mut(id)?;
+        match ev {
+            SessionEvent::TxState {
+                mode: TxMode::Manual,
+                ..
+            } if tab.manual_tx.is_none() => {
+                tab.manual_tx = Some(true);
+                let name = tr(Msg::TxModeManualName);
+                let msg = trf(Msg::TxModeNow, &[("name", &name)]);
+                Some((msg, MessageLevel::Info))
+            }
+            SessionEvent::TxDone {
+                op: TxOp::SetMode,
+                result: Err(DbError::Unsupported(_)),
+            } => {
+                tab.manual_tx = Some(false);
+                Some((tr(Msg::MongoStandaloneNoTx).into(), MessageLevel::Warning))
+            }
+            // The worker reports what a statement opened before it serves
+            // the command: only a page of a read was waiting.
+            SessionEvent::TxDone {
+                op: TxOp::Commit | TxOp::Rollback,
+                result: Ok(()),
+            } if tab.tx == TxState::Idle => {
+                // The key pressed twice: the first one's outcome stays.
+                let ended = [tr(Msg::TxCommitted), tr(Msg::TxRolledBack)];
+                let first = self.status.clone();
+                first
+                    .filter(|(said, _)| ended.contains(&said.as_str()))
+                    .or_else(|| Some((tr(Msg::NoTransaction).into(), MessageLevel::Warning)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Says that tab `id`, a MongoDB one, opened a transaction, with the
+    /// keys that end it and how long the server keeps it. Not when the keys
+    /// are another tab's, nor when its end is already awaited.
+    pub(super) fn say_mongo_tx_opened(&mut self, id: u64) {
+        let tab = self.tabs.active();
+        if tab.id != id || self.tx_waits_on(id, TxTarget::Editor) {
+            return;
+        }
+        let secs = tab.tx_limit.unwrap_or(MONGO_TX_LIMIT).as_secs();
+        let msg = trf(
+            Msg::MongoTxOpened,
+            &[
+                ("commit", &self.bindings.key_hint(Action::Commit)),
+                ("rollback", &self.bindings.key_hint(Action::Rollback)),
+                ("secs", &secs),
+            ],
+        );
+        // What the statement that opened it had to say stays.
+        self.append_status(msg, MessageLevel::Info);
     }
 
     /// `Esc` on the [`Modal::TxClose`]: the action is given up.

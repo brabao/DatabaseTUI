@@ -1036,8 +1036,11 @@ pub enum Msg {
     MongoExplainLater,
     /// MongoDB tab: Format is for SQL only.
     MongoFormatSqlOnly,
-    /// MongoDB tab: no transaction mode, commit or rollback yet.
-    MongoNoTransactions,
+    /// MongoDB tab: a transaction opened; args `commit` and `rollback` (their keys) and `secs`
+    /// (how long the server keeps it).
+    MongoTxOpened,
+    /// MongoDB tab: the server is standalone, so there is no manual transaction mode.
+    MongoStandaloneNoTx,
     /// AI tab: the agent does not work with MongoDB connections yet.
     AiMongoLater,
     /// MongoDB barrier: a non-read was refused in a read-only session (`{op}`, `{class}`).
@@ -3188,11 +3191,17 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoFormatSqlOnly) => {
             "A formatação é para SQL; scripts do MongoDB ficam como estão."
         }
-        (Locale::En, Msg::MongoNoTransactions) => {
-            "Transactions on MongoDB arrive in a later version; each operation is saved on its own."
+        (Locale::En, Msg::MongoTxOpened) => {
+            "Transaction open: {commit} commits, {rollback} rolls back. The server undoes it after about {secs} s."
         }
-        (Locale::PtBr, Msg::MongoNoTransactions) => {
-            "Transações no MongoDB chegam numa versão futura; cada operação é gravada sozinha."
+        (Locale::PtBr, Msg::MongoTxOpened) => {
+            "Transação aberta: {commit} confirma, {rollback} desfaz. O servidor a desfaz após cerca de {secs} s."
+        }
+        (Locale::En, Msg::MongoStandaloneNoTx) => {
+            "This MongoDB server is standalone: only a replica set or a cluster has transactions."
+        }
+        (Locale::PtBr, Msg::MongoStandaloneNoTx) => {
+            "Este servidor MongoDB é standalone: só um replica set ou um cluster tem transações."
         }
         (Locale::En, Msg::AiMongoLater) => "The AI agent does not work with MongoDB connections yet.",
         (Locale::PtBr, Msg::AiMongoLater) => "O agente de IA ainda não funciona com conexões MongoDB.",
