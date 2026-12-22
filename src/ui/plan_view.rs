@@ -95,6 +95,7 @@ fn notes(tab: &PlanTab) -> String {
                 PlanNote::NoAnalyze => Msg::PlanNoteNoAnalyze,
                 PlanNote::NoTree => Msg::PlanNoteNoTree,
                 PlanNote::Unreadable => Msg::PlanNoteUnreadable,
+                PlanNote::OutsideTx => Msg::MongoExplainOutsideTx,
             })
         })
         .collect::<Vec<_>>()
@@ -1085,5 +1086,24 @@ mod tests {
         assert_eq!(skip_columns("ab界cd", 4), "cd");
         assert_eq!(skip_columns("ab", 9), "");
         assert_eq!(skip_columns("a\tb", 1), "  b");
+    }
+
+    /// As many levels as the longest pipeline of MongoDB: nothing here
+    /// recurses too deep.
+    #[test]
+    fn a_very_deep_plan_is_drawn() {
+        let stage = r#"{"$skip": 1, "nReturned": 1, "executionTimeMillisEstimate": 1}"#;
+        let plan = crate::plan::parse(RawPlan {
+            format: PlanFormat::MongoJson,
+            text: format!("{{\"stages\": [{}]}}", vec![stage; 1000].join(",")),
+            analyzed: true,
+            notes: Vec::new(),
+        });
+        let mut tab = PlanTab::new(plan);
+        let term = draw(&mut tab, 80, 10);
+        assert!(term.backend().to_string().contains("$skip"));
+        tab.end();
+        draw(&mut tab, 80, 10);
+        assert_eq!(tab.cursor, 999);
     }
 }

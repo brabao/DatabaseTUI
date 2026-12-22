@@ -21,10 +21,13 @@ use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::RunStatus;
+use databasetui::plan::PlanNote;
+use databasetui::result::PlanTab;
 use databasetui::result_text::TextView;
 use databasetui::ssh::{HopLabel, PromptAnswer, PromptRequest};
 use databasetui::ui::button_bar::ButtonId;
 use databasetui::ui::modal::Modal;
+use databasetui::ui::plan_view;
 
 use common::app::{wait_all, TestApp, TIMEOUT};
 use common::screen::{english_run, rerun_in_english, without_timing};
@@ -96,40 +99,14 @@ fn palette(t: &mut TestApp, name: &str) {
 #[test]
 fn sql_features_answer_cleanly_on_a_mongo_tab() {
     let script = "db.c.find({s: `${'x'}`})";
-    let steps: [(&str, Msg, Act); 3] = [
-        (
-            "explain",
-            Msg::MongoExplainLater,
-            Box::new(|t: &mut TestApp| {
-                t.key(KeyCode::Char('e'), KeyModifiers::CONTROL);
-            }),
-        ),
-        (
-            "explain analyze",
-            Msg::MongoExplainLater,
-            Box::new(|t: &mut TestApp| {
-                t.key(KeyCode::Char('e'), KeyModifiers::ALT);
-            }),
-        ),
-        (
-            "format",
-            Msg::MongoFormatSqlOnly,
-            Box::new(|t: &mut TestApp| {
-                t.key(
-                    KeyCode::Char('l'),
-                    KeyModifiers::CONTROL | KeyModifiers::ALT,
-                );
-            }),
-        ),
-    ];
-    for (what, msg, act) in steps {
-        // A fresh app per step: the status line holds the last message only.
-        let mut t = app();
-        t.type_str(script);
-        act(&mut t);
-        assert_eq!(status(&t).as_deref(), Some(tr(msg)), "{what}");
-        assert_eq!(t.app.tabs().active().buffer.text(), script, "{what}");
-    }
+    let mut t = app();
+    t.type_str(script);
+    t.key(
+        KeyCode::Char('l'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::MongoFormatSqlOnly)));
+    assert_eq!(t.app.tabs().active().buffer.text(), script);
     // The AI tab says why it cannot be used.
     let mut t = app();
     t.key(KeyCode::Char('5'), KeyModifiers::ALT);
@@ -1795,6 +1772,139 @@ fn production_starts_in_manual_on_a_replica_set() {
     retype(&mut t, "db.c.insertOne({_id: 1})");
     run_to(&mut t, TxState::Open);
     assert!(server.docs("test", "c").is_empty());
+}
+
+// --- Explain: the plan in the result panel ---
+
+/// The reply to an explained `find`, measured.
+fn plan_reply() -> Document {
+    doc! {
+        "queryPlanner": {
+            "namespace": "test.c",
+            "winningPlan": {"stage": "COLLSCAN", "filter": {"a": 1}},
+            "rejectedPlans": [],
+        },
+        "executionStats": {
+            "executionSuccess": true,
+            "nReturned": 3,
+            "executionTimeMillis": 7,
+            "totalKeysExamined": 0,
+            "totalDocsExamined": 9,
+            "executionStages": {
+                "stage": "COLLSCAN", "filter": {"a": 1}, "nReturned": 3,
+                "executionTimeMillisEstimate": 7, "docsExamined": 9,
+            },
+        },
+        "ok": 1.0,
+    }
+}
+
+/// `Ctrl+E`, or `Alt+E` when `analyze`, then waits for the end of the run.
+fn explain(t: &mut TestApp, analyze: bool) {
+    let mods = if analyze {
+        KeyModifiers::ALT
+    } else {
+        KeyModifiers::CONTROL
+    };
+    t.key(KeyCode::Char('e'), mods);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert!(t.app.tabs().active().runs_explain(), "{:?}", status(t));
+    until_idle(t);
+}
+
+/// The plan shown.
+fn shown_plan(t: &TestApp) -> &PlanTab {
+    let shown = t.app.tabs().active().results.active();
+    let plan = shown.and_then(|r| r.plan.as_deref());
+    plan.unwrap_or_else(|| panic!("no plan: {:?}", status(t)))
+}
+
+#[test]
+fn ctrl_e_shows_the_plan() {
+    let host = "fake://mongo-flow-explain";
+    let docs = FakeDocs::new(host).collection("test", "c", vec![doc! {"_id": 1}]);
+    let (mut t, server) = tx_app(docs.explained(plan_reply()), "");
+    t.type_str("db.c.find({a: 1})");
+    explain(&mut t, false);
+    let plan = shown_plan(&t);
+    assert_eq!(plan.plan.roots[0].operation, "COLLSCAN");
+    assert!(plan.plan.notes.is_empty(), "{:?}", plan.plan.notes);
+    let screen = t.screen();
+    assert!(screen.contains("COLLSCAN"), "{screen}");
+    let ran = server.commands();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0].1.get_str("verbosity").unwrap(), "queryPlanner");
+    let entry = only_entry(&mut t);
+    assert_eq!(
+        (entry.kind, entry.status),
+        (StatementKind::Explain, RunStatus::Ok)
+    );
+    // The whole reply is there to read.
+    t.key(KeyCode::Char('3'), KeyModifiers::ALT);
+    t.plain(KeyCode::Char('r'));
+    assert!(t.screen().contains("queryPlanner"), "{}", t.screen());
+
+    // What cannot be explained says why.
+    let (mut t, _) = tx_app(FakeDocs::new("fake://mongo-flow-explain-no"), "");
+    t.type_str("db.c.countDocuments()");
+    explain(&mut t, false);
+    let said = status(&t).unwrap_or_default();
+    assert!(said.contains(tr(Msg::MongoExplainNeedsCursor)), "{said}");
+}
+
+/// The query really runs, as `F5` runs it: nobody is asked, and nothing was
+/// undone.
+#[test]
+fn explain_analyze_in_production_asks_nothing() {
+    let docs = FakeDocs::new("fake://mongo-flow-explain-production");
+    let docs = docs.collection("test", "c", vec![doc! {"_id": 1}]);
+    let (mut t, server) = tx_app(docs.explained(plan_reply()), "production = true\n");
+    t.type_str("if (true) db.c.find({a: 1})");
+    explain(&mut t, true);
+    let plan = shown_plan(&t);
+    assert!(plan.plan.analyzed);
+    let title = plan_view::title(plan);
+    assert!(title.contains(tr(Msg::PlanAnalyzedRead)), "{title}");
+    assert!(!title.contains(tr(Msg::PlanAnalyzed)), "{title}");
+    let ran = server.commands();
+    assert_eq!(ran[0].1.get_str("verbosity").unwrap(), "executionStats");
+
+    // It writes nothing: neither asked nor done.
+    retype(&mut t, "db.c.aggregate([{$out: 'x'}])");
+    explain(&mut t, true);
+    let refused = trf(Msg::MongoExplainRefused, &[("op", &"db.c.aggregate")]);
+    let said = status(&t).unwrap_or_default();
+    assert!(said.contains(&refused), "{said}");
+    assert!(server.docs("test", "x").is_empty());
+}
+
+/// The plan is made outside the transaction, which stays, and says so.
+#[test]
+fn explain_leaves_the_transaction_open() {
+    for (i, analyze) in [false, true].into_iter().enumerate() {
+        let docs = FakeDocs::new(&format!("fake://mongo-flow-explain-tx-{i}"));
+        let (mut t, server) = open_tx(docs.explained(plan_reply()));
+        retype(&mut t, "db.c.find()");
+        explain(&mut t, analyze);
+        until_tx(&mut t, TxState::Open);
+        assert_eq!(shown_plan(&t).plan.notes, [PlanNote::OutsideTx]);
+        let screen = t.screen();
+        assert!(screen.contains(tr(Msg::MongoExplainOutsideTx)), "{screen}");
+        assert!(screen.contains("console-1● TX "), "{screen}");
+        assert_ne!(status(&t).as_deref(), Some(tr(Msg::NoTransaction)));
+        // One that fails changes nothing either.
+        retype(&mut t, "db.c.drop()");
+        explain(&mut t, analyze);
+        until_tx(&mut t, TxState::Open);
+        t.plain(KeyCode::F(7));
+        until_status(&mut t, tr(Msg::TxCommitted));
+        until_tx(&mut t, TxState::Idle);
+        assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+        // With none open there is nothing to say.
+        retype(&mut t, "db.c.find()");
+        explain(&mut t, analyze);
+        assert!(shown_plan(&t).plan.notes.is_empty());
+    }
 }
 
 /// The tooltip of the transaction indicator of the editor's header.

@@ -266,12 +266,9 @@ impl App {
             return;
         };
         let lang = self.language_of(self.tabs.active().id);
-        if lang == Language::MongoShell && matches!(kind, RunKind::Explain { .. }) {
-            self.set_status(tr(Msg::MongoExplainLater), MessageLevel::Info);
-            return;
-        }
         // Parameters, EXPLAIN detection and the destructive/ANALYZE
-        // confirmations are SQL features: without a dialect they are skipped.
+        // confirmations are SQL features: without a dialect they are skipped
+        // (a MongoDB explain runs only reads, and refuses the rest).
         let dialect = lang.sql_dialect();
         let part = consent.part.take();
         let mode = self.execution.inside_statement;
@@ -360,7 +357,8 @@ impl App {
             // back when the statement is a write; MongoDB `TX!`, when it
             // interrupts an operation in it). Not an EXPLAIN's: the
             // network drivers run it under a savepoint that the cancel
-            // goes back to, and SQLite's EXPLAIN QUERY PLAN writes nothing.
+            // goes back to, SQLite's EXPLAIN QUERY PLAN writes nothing and
+            // MongoDB's runs outside the transaction.
             self.modal = Some(super::Modal::Confirm {
                 title: tr(Msg::TxCloseTitle).to_string(),
                 message: tr(Msg::RerunAbortsTx).to_string(),

@@ -1035,8 +1035,8 @@ pub enum Msg {
     FormMongoProxySsh,
     /// Validation: the MongoDB options hold a secret or another mechanism.
     FormMongoOptionsRefused,
-    /// MongoDB tab: Explain does not exist yet.
-    MongoExplainLater,
+    /// Note of a MongoDB plan: it was made with a transaction open.
+    MongoExplainOutsideTx,
     /// MongoDB tab: Format is for SQL only.
     MongoFormatSqlOnly,
     /// MongoDB tab: a transaction opened; args `commit` and `rollback` (their keys) and `secs`
@@ -3210,8 +3210,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FormMongoOptionsRefused) => {
             "Opções: tire senhas, arquivos de chave e autenticação que não seja SCRAM."
         }
-        (Locale::En, Msg::MongoExplainLater) => "Explain for MongoDB arrives in a later version.",
-        (Locale::PtBr, Msg::MongoExplainLater) => "O explain do MongoDB chega numa versão futura.",
+        (Locale::En, Msg::MongoExplainOutsideTx) => {
+            "The plan does not see what the open transaction wrote."
+        }
+        (Locale::PtBr, Msg::MongoExplainOutsideTx) => {
+            "O plano não vê o que a transação aberta escreveu."
+        }
         (Locale::En, Msg::MongoFormatSqlOnly) => {
             "Formatting is for SQL; MongoDB scripts are left as they are."
         }

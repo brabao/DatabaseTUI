@@ -1,0 +1,177 @@
+{
+  "explainVersion": "2",
+  "stages": [
+    {
+      "$cursor": {
+        "queryPlanner": {
+          "namespace": "shop.orders",
+          "parsedQuery": {
+            "status": {
+              "$eq": "paid"
+            }
+          },
+          "indexFilterSet": false,
+          "queryHash": "493029BD",
+          "planCacheShapeHash": "493029BD",
+          "planCacheKey": "5B38B8E7",
+          "optimizationTimeMillis": 0,
+          "maxIndexedOrSolutionsReached": false,
+          "maxIndexedAndSolutionsReached": false,
+          "maxScansToExplodeReached": false,
+          "prunedSimilarIndexes": false,
+          "winningPlan": {
+            "isCached": false,
+            "queryPlan": {
+              "stage": "EQ_LOOKUP",
+              "planNodeId": 3,
+              "foreignCollection": "shop.customers",
+              "localField": "customer_id",
+              "foreignField": "_id",
+              "asField": "customer",
+              "strategy": "IndexedLoopJoin",
+              "indexName": "_id_",
+              "indexKeyPattern": {
+                "_id": 1
+              },
+              "scanDirection": "forward",
+              "inputStage": {
+                "stage": "FETCH",
+                "planNodeId": 2,
+                "inputStage": {
+                  "stage": "IXSCAN",
+                  "planNodeId": 1,
+                  "keyPattern": {
+                    "status": 1,
+                    "customer_id": 1
+                  },
+                  "indexName": "status_1_customer_id_1",
+                  "isMultiKey": false,
+                  "multiKeyPaths": {
+                    "status": [],
+                    "customer_id": []
+                  },
+                  "isUnique": false,
+                  "isSparse": false,
+                  "isPartial": false,
+                  "indexVersion": 2,
+                  "direction": "forward",
+                  "indexBounds": {
+                    "status": [
+                      "[\"paid\", \"paid\"]"
+                    ],
+                    "customer_id": [
+                      "[MinKey, MaxKey]"
+                    ]
+                  }
+                }
+              }
+            },
+            "slotBasedPlan": {
+              "slots": "$$RESULT=s33 env: { s5 = {\"status\" : 1, \"customer_id\" : 1} }",
+              "stages": "[3] mkobj s33 s6 [] drop [customer = s32] true false \n[3] nlj inner [s6] [s13] \n    left \n        [3] nlj inner [s6] [s6] \n            left \n                [2] nlj inner [] [s1, s2, s3, s4, s5] \n                    left \n                        [1] ixseek KS(3C70616964000A0104) KS(3C7061696400F0FE04) s4 s1 s2 s3 [] @\"00000000-0000-0000-0000-000000000000\" @\"status_1_customer_id_1\" true \n                    right \n                        [2] limit 1ll \n                        [2] seek s1 s6 s7 s2 s3 s4 s5 none none [] @\"00000000-0000-0000-0000-000000000000\" true false \n            right \n                [3] project [s13 = \n                    if isArrayEmpty(s11) \n                    then [null] \n                    else s11 \n               ] \n                [3] group [] [s11 = addToSet(s9)] spillSlots[s12] mergingExprs[aggSetUnion(s12)] \n                [3] unwind s9 s10 s8 true \n                [3] project [s8 = getField(s6, \"customer_id\")] \n                [3] limit 1ll \n                [3] coscan \n    right \n        [3] limit 1ll \n        [3] union [s32] \n            branch0 [s30] \n                [3] project [s30 = getElement(s28, 0)] \n                [3] group [] [s28 = addToArrayCapped(s26, 104857600)] spillSlots[s29] mergingExprs[aggConcatArraysCapped(s29, 104857600)] \n                [3] filter {traverseF((getField(s26, \"_id\") ?: null), lambda(l1.0) { isMember(l1.0, s13) }, true)} \n                [3] nlj inner [] [s22, s24, s25, s23, s21] \n                    left \n                        [3] nlj inner [s21] [s19, s20] \n                            left \n                                [3] nlj inner [] [s14] \n                                    left \n                                        [3] unwind s14 s15 s13 true \n                                        [3] limit 1ll \n                                        [3] coscan \n                                    right \n                                        [3] project [s19 = ks(1ll, 0, s18, 1ll), s20 = ks(1ll, 0, s18, 2ll), s21 = {\"_id\" : 1}] \n                                        [3] union [s18] \n                                            branch0 [s16] \n                                                [3] filter {(isArray(s14) && !(isMember(s16, s13)))} \n                                                [3] project [s16 = (getElement(s14, 0) ?: undefined)] \n                                                [3] limit 1ll \n                                                [3] coscan \n                                            branch1 [s17] \n                                                [3] project [s17 = s14] \n                                                [3] limit 1ll \n                                                [3] coscan \n                            right \n                                [3] ixseek s19 s20 s23 s22 s24 s25 [] @\"00000000-0000-0000-0000-000000000000\" @\"_id_\" true \n                    right \n                        [3] limit 1ll \n                        [3] seek s22 s26 s27 s24 s25 s23 s21 none none [] @\"00000000-0000-0000-0000-000000000000\" true false \n            branch1 [s31] \n                [3] project [s31 = []] \n                [3] limit 1ll \n                [3] coscan \n"
+            }
+          },
+          "rejectedPlans": []
+        }
+      }
+    },
+    {
+      "$facet": {
+        "by_city": [
+          {
+            "$internalFacetTeeConsumer": {}
+          },
+          {
+            "$group": {
+              "_id": "$customer.city",
+              "count": {
+                "$sum": {
+                  "$const": 1
+                }
+              }
+            }
+          },
+          {
+            "$sort": {
+              "sortKey": {
+                "count": -1
+              }
+            }
+          }
+        ],
+        "top": [
+          {
+            "$internalFacetTeeConsumer": {}
+          },
+          {
+            "$sort": {
+              "sortKey": {
+                "total": -1
+              },
+              "limit": 3
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "queryShapeHash": "EDAE68B47C81C7B0B9A4C285338597E7F51E672790243B05CD9666105211A9D5",
+  "serverInfo": {
+    "host": "mongo",
+    "port": 27017,
+    "version": "8.0.40",
+    "gitVersion": "0000000000000000000000000000000000000000"
+  },
+  "serverParameters": {
+    "internalQueryFacetBufferSizeBytes": 104857600,
+    "internalQueryFacetMaxOutputDocSizeBytes": 104857600,
+    "internalLookupStageIntermediateDocumentMaxSizeBytes": 104857600,
+    "internalDocumentSourceGroupMaxMemoryBytes": 104857600,
+    "internalQueryMaxBlockingSortMemoryUsageBytes": 104857600,
+    "internalQueryProhibitBlockingMergeOnMongoS": 0,
+    "internalQueryMaxAddToSetBytes": 104857600,
+    "internalDocumentSourceSetWindowFieldsMaxMemoryBytes": 104857600,
+    "internalQueryFrameworkControl": "trySbeRestricted",
+    "internalQueryPlannerIgnoreIndexWithCollationForRegex": 1
+  },
+  "command": {
+    "aggregate": "orders",
+    "pipeline": [
+      {
+        "$match": {
+          "status": "paid"
+        }
+      },
+      {
+        "$lookup": {
+          "from": "customers",
+          "localField": "customer_id",
+          "foreignField": "_id",
+          "as": "customer"
+        }
+      },
+      {
+        "$facet": {
+          "by_city": [
+            {
+              "$sortByCount": "$customer.city"
+            }
+          ],
+          "top": [
+            {
+              "$sort": {
+                "total": -1
+              }
+            },
+            {
+              "$limit": 3
+            }
+          ]
+        }
+      }
+    ],
+    "cursor": {},
+    "$db": "shop"
+  },
+  "ok": 1.0
+}

@@ -1,0 +1,141 @@
+{
+  "explainVersion": "1",
+  "stages": [
+    {
+      "$cursor": {
+        "queryPlanner": {
+          "namespace": "shop.orders",
+          "indexFilterSet": false,
+          "parsedQuery": {
+            "total": {
+              "$gt": 500
+            }
+          },
+          "queryHash": "8455F17D",
+          "planCacheKey": "8455F17D",
+          "maxIndexedOrSolutionsReached": false,
+          "maxIndexedAndSolutionsReached": false,
+          "maxScansToExplodeReached": false,
+          "winningPlan": {
+            "stage": "PROJECTION_SIMPLE",
+            "transformBy": {
+              "status": 1,
+              "total": 1,
+              "_id": 0
+            },
+            "inputStage": {
+              "stage": "COLLSCAN",
+              "filter": {
+                "total": {
+                  "$gt": 500
+                }
+              },
+              "direction": "forward"
+            }
+          },
+          "rejectedPlans": []
+        },
+        "executionStats": {
+          "executionSuccess": true,
+          "nReturned": 304,
+          "executionTimeMillis": 0,
+          "totalKeysExamined": 0,
+          "totalDocsExamined": 600,
+          "executionStages": {
+            "stage": "PROJECTION_SIMPLE",
+            "nReturned": 304,
+            "executionTimeMillisEstimate": 0,
+            "works": 601,
+            "advanced": 304,
+            "needTime": 296,
+            "needYield": 0,
+            "saveState": 1,
+            "restoreState": 1,
+            "isEOF": 1,
+            "transformBy": {
+              "status": 1,
+              "total": 1,
+              "_id": 0
+            },
+            "inputStage": {
+              "stage": "COLLSCAN",
+              "filter": {
+                "total": {
+                  "$gt": 500
+                }
+              },
+              "nReturned": 304,
+              "executionTimeMillisEstimate": 0,
+              "works": 601,
+              "advanced": 304,
+              "needTime": 296,
+              "needYield": 0,
+              "saveState": 1,
+              "restoreState": 1,
+              "isEOF": 1,
+              "direction": "forward",
+              "docsExamined": 600
+            }
+          }
+        }
+      },
+      "nReturned": 304,
+      "executionTimeMillisEstimate": 0
+    },
+    {
+      "$group": {
+        "_id": "$status",
+        "total": {
+          "$sum": "$total"
+        }
+      },
+      "maxAccumulatorMemoryUsageBytes": {
+        "total": 320
+      },
+      "totalOutputDataSizeBytes": 980,
+      "usedDisk": false,
+      "spills": 0,
+      "nReturned": 4,
+      "executionTimeMillisEstimate": 0
+    }
+  ],
+  "serverInfo": {
+    "host": "mongo",
+    "port": 27017,
+    "version": "6.0.28",
+    "gitVersion": "0000000000000000000000000000000000000000"
+  },
+  "serverParameters": {
+    "internalQueryFacetBufferSizeBytes": 104857600,
+    "internalQueryFacetMaxOutputDocSizeBytes": 104857600,
+    "internalLookupStageIntermediateDocumentMaxSizeBytes": 104857600,
+    "internalDocumentSourceGroupMaxMemoryBytes": 104857600,
+    "internalQueryMaxBlockingSortMemoryUsageBytes": 104857600,
+    "internalQueryProhibitBlockingMergeOnMongoS": 0,
+    "internalQueryMaxAddToSetBytes": 104857600,
+    "internalDocumentSourceSetWindowFieldsMaxMemoryBytes": 104857600
+  },
+  "command": {
+    "aggregate": "orders",
+    "pipeline": [
+      {
+        "$match": {
+          "total": {
+            "$gt": 500
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": "$status",
+          "total": {
+            "$sum": "$total"
+          }
+        }
+      }
+    ],
+    "cursor": {},
+    "$db": "shop"
+  },
+  "ok": 1.0
+}

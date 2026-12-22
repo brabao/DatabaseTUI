@@ -8,6 +8,7 @@
 //! text and carries [`PlanNote::Unreadable`].
 
 mod mariadb;
+mod mongo;
 mod mysql;
 mod postgres;
 mod sqlite;
@@ -40,6 +41,9 @@ pub enum PlanNote {
     NoTree,
     /// The converter could not read the plan: only the raw text is shown.
     Unreadable,
+    /// The statement ran outside the transaction the user has open, so
+    /// nothing in the plan counts what that one wrote.
+    OutsideTx,
 }
 
 /// A plan exactly as the database returned it.
@@ -124,8 +128,8 @@ const MISESTIMATE_FACTOR: f64 = 10.0;
 
 /// Converts a raw plan into a tree. Never fails: an unreadable plan gives no
 /// roots, keeps the raw text and adds [`PlanNote::Unreadable`]. MySQL's JSON
-/// form ([`PlanFormat::MysqlJson`]) and MongoDB's ([`PlanFormat::MongoJson`])
-/// are not converted: they give no roots and [`PlanNote::NoTree`].
+/// form ([`PlanFormat::MysqlJson`]) is not converted: it gives no roots and
+/// [`PlanNote::NoTree`].
 ///
 /// `analyzed` is true when the tree carries measured numbers; for a plan
 /// without a tree it falls back to [`RawPlan::analyzed`], since the raw text
@@ -134,9 +138,10 @@ pub fn parse(raw: RawPlan) -> Plan {
     let converted = match raw.format {
         PlanFormat::PostgresJson => postgres::convert(&raw.text),
         PlanFormat::MysqlTree => mysql::convert(&raw.text),
-        PlanFormat::MysqlJson | PlanFormat::MongoJson => return text_only(raw, PlanNote::NoTree),
+        PlanFormat::MysqlJson => return text_only(raw, PlanNote::NoTree),
         PlanFormat::MariadbJson => mariadb::convert(&raw.text),
         PlanFormat::SqliteRows => sqlite::convert(&raw.text),
+        PlanFormat::MongoJson => mongo::convert(&raw.text),
     };
     match converted {
         Some(c) => Plan {
@@ -574,6 +579,7 @@ mod tests {
             PlanFormat::MysqlTree,
             PlanFormat::MariadbJson,
             PlanFormat::SqliteRows,
+            PlanFormat::MongoJson,
         ] {
             let plan = parse(RawPlan {
                 format,

@@ -118,7 +118,7 @@ use crate::db::types::{
 use crate::db::{CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, Session};
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{parse, ShellCommand};
-use crate::plan::{PlanFormat, RawPlan};
+use crate::plan::{PlanFormat, PlanNote, RawPlan};
 
 /// How long the session waits for the server to say how long a transaction lasts: whether there
 /// is a manual mode is already known, and does not wait for more.
@@ -397,7 +397,10 @@ impl MongoSession {
             format: PlanFormat::MongoJson,
             text: pretty(&Bson::Document(reply)),
             analyzed: analyze,
-            notes: Vec::new(),
+            notes: match self.tx.state() {
+                TxState::Open => vec![PlanNote::OutsideTx],
+                _ => Vec::new(),
+            },
         })
     }
 

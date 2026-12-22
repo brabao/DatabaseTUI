@@ -1,7 +1,7 @@
 # EXPLAIN fixtures
 
-Real `EXPLAIN` outputs from the server matrix of `compose.yaml`, used by the
-plan converter tests. Each file is exactly the text a driver receives: the
+Real `EXPLAIN` outputs from the server matrix of `compose.yaml` (MongoDB's
+apart, see [MongoDB](#mongodb)), used by the plan converter tests. Each file is exactly the text a driver receives: the
 single result cell for PostgreSQL, MySQL and MariaDB (without its final
 newline), and `id|parent|detail` lines for SQLite.
 
@@ -41,3 +41,55 @@ SQLite files come from the ignored `capture_sqlite_plans` test in
 `tests/sqlite_driver.rs`. Timings and some estimates vary slightly between
 runs, so a recapture produces a noisy diff; do it only when adding a server
 or query.
+
+## MongoDB
+
+| Folder | Server | Files |
+| --- | --- | --- |
+| `mongo60` | MongoDB 6.0.28, a single server | `<query>.<estimate\|analyze>.json` |
+| `mongo80` | MongoDB 8.0.40, a single server | same |
+| `mongo80` | MongoDB 8.0.40, a cluster of two shards, `a` and `b` | `cluster_<query>.<estimate\|analyze>.json` |
+
+Each file is the text the MongoDB session returns: the reply of the `explain`
+command (`queryPlanner` for the estimate, `executionStats` for analyze) in
+relaxed Extended JSON, indented, without its `$clusterTime` and
+`operationTime`. The queries:
+
+| Query | Statement |
+| --- | --- |
+| `collscan` | `db.orders.find({total: {$gt: 500}})` |
+| `index_sort` | `db.orders.find({status: 'paid', customer_id: {$lte: 100}}).sort({total: -1})` |
+| `group` | `db.orders.aggregate([{$match: {total: {$gt: 500}}}, {$group: {_id: '$status', total: {$sum: '$total'}}}])` |
+| `lookup_facet` | `db.orders.aggregate([{$match: {status: 'paid'}}, {$lookup: {from: 'customers', localField: 'customer_id', foreignField: '_id', as: 'customer'}}, {$facet: {by_city: [{$sortByCount: '$customer.city'}], top: [{$sort: {total: -1}}, {$limit: 3}]}}])` |
+
+The slot-based engine runs `group` and the `$lookup` of `lookup_facet` in 8.0,
+and the classic one everything else.
+
+**The files were edited after the capture**, so that they hold nothing of the
+machine they came from: `serverInfo` keeps only the version (the host is
+`mongo`, the port 27017 and `gitVersion` zeros), the shards are at
+`shard-a:27017` and `shard-b:27017`, and the session and collection ids, the
+session's part of `comment`, and the times and signatures of `$clusterTime` are
+zeros (or ones). Nothing else was changed.
+
+To capture them again, load this in `mongosh` on a new server of each kind,
+open a session of the driver on database `shop` with `open_session` and write
+the `text` of `Session::explain` for each statement, with and without
+`analyze`; then make the same edits.
+
+```js
+db = db.getSiblingDB('shop');
+if (db.hello().msg === 'isdbgrid') { // the cluster
+  sh.enableSharding('shop');
+  sh.shardCollection('shop.orders', {_id: 1});
+  sh.splitAt('shop.orders', {_id: 301});
+  sh.moveChunk('shop.orders', {_id: 1}, 'a');
+  sh.moveChunk('shop.orders', {_id: 301}, 'b');
+}
+const status = ['new', 'paid', 'sent', 'done'];
+db.customers.insertMany(Array.from({length: 200}, (_, i) => (
+  {_id: i + 1, city: 'city ' + (i % 10)})));
+db.orders.insertMany(Array.from({length: 600}, (_, i) => (
+  {_id: i + 1, customer_id: i % 200 + 1, status: status[i % 4], total: (i * 37) % 1000})));
+db.orders.createIndex({status: 1, customer_id: 1});
+```

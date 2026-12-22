@@ -1,0 +1,430 @@
+{
+  "queryPlanner": {
+    "winningPlan": {
+      "stage": "SHARD_MERGE_SORT",
+      "shards": [
+        {
+          "explainVersion": "1",
+          "shardName": "a",
+          "connectionString": "a/shard-a:27017",
+          "serverInfo": {
+            "host": "mongo",
+            "port": 27017,
+            "version": "8.0.40",
+            "gitVersion": "0000000000000000000000000000000000000000"
+          },
+          "namespace": "shop.orders",
+          "parsedQuery": {
+            "$and": [
+              {
+                "status": {
+                  "$eq": "paid"
+                }
+              },
+              {
+                "customer_id": {
+                  "$lte": 100
+                }
+              }
+            ]
+          },
+          "indexFilterSet": false,
+          "queryHash": "D5C8CBD9",
+          "planCacheShapeHash": "D5C8CBD9",
+          "planCacheKey": "1532D289",
+          "optimizationTimeMillis": 0,
+          "maxIndexedOrSolutionsReached": false,
+          "maxIndexedAndSolutionsReached": false,
+          "maxScansToExplodeReached": false,
+          "prunedSimilarIndexes": false,
+          "winningPlan": {
+            "isCached": false,
+            "stage": "SORT",
+            "sortPattern": {
+              "total": -1
+            },
+            "memLimit": 104857600,
+            "type": "simple",
+            "inputStage": {
+              "stage": "SHARDING_FILTER",
+              "inputStage": {
+                "stage": "FETCH",
+                "inputStage": {
+                  "stage": "IXSCAN",
+                  "keyPattern": {
+                    "status": 1,
+                    "customer_id": 1
+                  },
+                  "indexName": "status_1_customer_id_1",
+                  "isMultiKey": false,
+                  "multiKeyPaths": {
+                    "status": [],
+                    "customer_id": []
+                  },
+                  "isUnique": false,
+                  "isSparse": false,
+                  "isPartial": false,
+                  "indexVersion": 2,
+                  "direction": "forward",
+                  "indexBounds": {
+                    "status": [
+                      "[\"paid\", \"paid\"]"
+                    ],
+                    "customer_id": [
+                      "[-inf.0, 100]"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "rejectedPlans": []
+        },
+        {
+          "explainVersion": "1",
+          "shardName": "b",
+          "connectionString": "b/shard-b:27017",
+          "serverInfo": {
+            "host": "mongo",
+            "port": 27017,
+            "version": "8.0.40",
+            "gitVersion": "0000000000000000000000000000000000000000"
+          },
+          "namespace": "shop.orders",
+          "parsedQuery": {
+            "$and": [
+              {
+                "status": {
+                  "$eq": "paid"
+                }
+              },
+              {
+                "customer_id": {
+                  "$lte": 100
+                }
+              }
+            ]
+          },
+          "indexFilterSet": false,
+          "queryHash": "D5C8CBD9",
+          "planCacheShapeHash": "D5C8CBD9",
+          "planCacheKey": "1532D289",
+          "optimizationTimeMillis": 0,
+          "maxIndexedOrSolutionsReached": false,
+          "maxIndexedAndSolutionsReached": false,
+          "maxScansToExplodeReached": false,
+          "prunedSimilarIndexes": false,
+          "winningPlan": {
+            "isCached": false,
+            "stage": "SORT",
+            "sortPattern": {
+              "total": -1
+            },
+            "memLimit": 104857600,
+            "type": "simple",
+            "inputStage": {
+              "stage": "SHARDING_FILTER",
+              "inputStage": {
+                "stage": "FETCH",
+                "inputStage": {
+                  "stage": "IXSCAN",
+                  "keyPattern": {
+                    "status": 1,
+                    "customer_id": 1
+                  },
+                  "indexName": "status_1_customer_id_1",
+                  "isMultiKey": false,
+                  "multiKeyPaths": {
+                    "status": [],
+                    "customer_id": []
+                  },
+                  "isUnique": false,
+                  "isSparse": false,
+                  "isPartial": false,
+                  "indexVersion": 2,
+                  "direction": "forward",
+                  "indexBounds": {
+                    "status": [
+                      "[\"paid\", \"paid\"]"
+                    ],
+                    "customer_id": [
+                      "[-inf.0, 100]"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "rejectedPlans": []
+        }
+      ]
+    }
+  },
+  "executionStats": {
+    "nReturned": 75,
+    "executionTimeMillis": 1,
+    "totalKeysExamined": 75,
+    "totalDocsExamined": 75,
+    "executionStages": {
+      "stage": "SHARD_MERGE_SORT",
+      "nReturned": 75,
+      "executionTimeMillis": 1,
+      "totalKeysExamined": 75,
+      "totalDocsExamined": 75,
+      "totalChildMillis": 0,
+      "shards": [
+        {
+          "shardName": "a",
+          "executionSuccess": true,
+          "nReturned": 50,
+          "executionTimeMillis": 0,
+          "totalKeysExamined": 50,
+          "totalDocsExamined": 50,
+          "executionStages": {
+            "isCached": false,
+            "stage": "SORT",
+            "nReturned": 50,
+            "executionTimeMillisEstimate": 0,
+            "works": 102,
+            "advanced": 50,
+            "needTime": 51,
+            "needYield": 0,
+            "saveState": 0,
+            "restoreState": 0,
+            "isEOF": 1,
+            "sortPattern": {
+              "total": -1
+            },
+            "memLimit": 104857600,
+            "type": "simple",
+            "totalDataSizeSorted": 4550,
+            "usedDisk": false,
+            "spills": 0,
+            "spilledDataStorageSize": 0,
+            "inputStage": {
+              "stage": "SHARDING_FILTER",
+              "nReturned": 50,
+              "executionTimeMillisEstimate": 0,
+              "works": 51,
+              "advanced": 50,
+              "needTime": 0,
+              "needYield": 0,
+              "saveState": 0,
+              "restoreState": 0,
+              "isEOF": 1,
+              "chunkSkips": 0,
+              "inputStage": {
+                "stage": "FETCH",
+                "nReturned": 50,
+                "executionTimeMillisEstimate": 0,
+                "works": 51,
+                "advanced": 50,
+                "needTime": 0,
+                "needYield": 0,
+                "saveState": 0,
+                "restoreState": 0,
+                "isEOF": 1,
+                "docsExamined": 50,
+                "alreadyHasObj": 0,
+                "inputStage": {
+                  "stage": "IXSCAN",
+                  "nReturned": 50,
+                  "executionTimeMillisEstimate": 0,
+                  "works": 51,
+                  "advanced": 50,
+                  "needTime": 0,
+                  "needYield": 0,
+                  "saveState": 0,
+                  "restoreState": 0,
+                  "isEOF": 1,
+                  "keyPattern": {
+                    "status": 1,
+                    "customer_id": 1
+                  },
+                  "indexName": "status_1_customer_id_1",
+                  "isMultiKey": false,
+                  "multiKeyPaths": {
+                    "status": [],
+                    "customer_id": []
+                  },
+                  "isUnique": false,
+                  "isSparse": false,
+                  "isPartial": false,
+                  "indexVersion": 2,
+                  "direction": "forward",
+                  "indexBounds": {
+                    "status": [
+                      "[\"paid\", \"paid\"]"
+                    ],
+                    "customer_id": [
+                      "[-inf.0, 100]"
+                    ]
+                  },
+                  "keysExamined": 50,
+                  "seeks": 1,
+                  "dupsTested": 0,
+                  "dupsDropped": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "shardName": "b",
+          "executionSuccess": true,
+          "nReturned": 25,
+          "executionTimeMillis": 0,
+          "totalKeysExamined": 25,
+          "totalDocsExamined": 25,
+          "executionStages": {
+            "isCached": false,
+            "stage": "SORT",
+            "nReturned": 25,
+            "executionTimeMillisEstimate": 0,
+            "works": 52,
+            "advanced": 25,
+            "needTime": 26,
+            "needYield": 0,
+            "saveState": 0,
+            "restoreState": 0,
+            "isEOF": 1,
+            "sortPattern": {
+              "total": -1
+            },
+            "memLimit": 104857600,
+            "type": "simple",
+            "totalDataSizeSorted": 2275,
+            "usedDisk": false,
+            "spills": 0,
+            "spilledDataStorageSize": 0,
+            "inputStage": {
+              "stage": "SHARDING_FILTER",
+              "nReturned": 25,
+              "executionTimeMillisEstimate": 0,
+              "works": 26,
+              "advanced": 25,
+              "needTime": 0,
+              "needYield": 0,
+              "saveState": 0,
+              "restoreState": 0,
+              "isEOF": 1,
+              "chunkSkips": 0,
+              "inputStage": {
+                "stage": "FETCH",
+                "nReturned": 25,
+                "executionTimeMillisEstimate": 0,
+                "works": 26,
+                "advanced": 25,
+                "needTime": 0,
+                "needYield": 0,
+                "saveState": 0,
+                "restoreState": 0,
+                "isEOF": 1,
+                "docsExamined": 25,
+                "alreadyHasObj": 0,
+                "inputStage": {
+                  "stage": "IXSCAN",
+                  "nReturned": 25,
+                  "executionTimeMillisEstimate": 0,
+                  "works": 26,
+                  "advanced": 25,
+                  "needTime": 0,
+                  "needYield": 0,
+                  "saveState": 0,
+                  "restoreState": 0,
+                  "isEOF": 1,
+                  "keyPattern": {
+                    "status": 1,
+                    "customer_id": 1
+                  },
+                  "indexName": "status_1_customer_id_1",
+                  "isMultiKey": false,
+                  "multiKeyPaths": {
+                    "status": [],
+                    "customer_id": []
+                  },
+                  "isUnique": false,
+                  "isSparse": false,
+                  "isPartial": false,
+                  "indexVersion": 2,
+                  "direction": "forward",
+                  "indexBounds": {
+                    "status": [
+                      "[\"paid\", \"paid\"]"
+                    ],
+                    "customer_id": [
+                      "[-inf.0, 100]"
+                    ]
+                  },
+                  "keysExamined": 25,
+                  "seeks": 1,
+                  "dupsTested": 0,
+                  "dupsDropped": 0
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "queryShapeHash": "D516B9512B560EE033CF3A37EC85DC4AD54F5B63BC9F07994FD08D406F94EE50",
+  "serverInfo": {
+    "host": "mongo",
+    "port": 27017,
+    "version": "8.0.40",
+    "gitVersion": "0000000000000000000000000000000000000000"
+  },
+  "serverParameters": {
+    "internalQueryFacetBufferSizeBytes": 104857600,
+    "internalQueryFacetMaxOutputDocSizeBytes": 104857600,
+    "internalLookupStageIntermediateDocumentMaxSizeBytes": 104857600,
+    "internalDocumentSourceGroupMaxMemoryBytes": 104857600,
+    "internalQueryMaxBlockingSortMemoryUsageBytes": 104857600,
+    "internalQueryProhibitBlockingMergeOnMongoS": 0,
+    "internalQueryMaxAddToSetBytes": 104857600,
+    "internalDocumentSourceSetWindowFieldsMaxMemoryBytes": 104857600,
+    "internalQueryFrameworkControl": "trySbeRestricted",
+    "internalQueryPlannerIgnoreIndexWithCollationForRegex": 1
+  },
+  "command": {
+    "find": "orders",
+    "filter": {
+      "status": "paid",
+      "customer_id": {
+        "$lte": 100
+      }
+    },
+    "sort": {
+      "total": -1
+    },
+    "comment": "dbtui:0000000000000000:4",
+    "$db": "shop",
+    "lsid": {
+      "id": {
+        "$binary": {
+          "base64": "AAAAAAAAAAAAAAAAAAAAAA==",
+          "subType": "04"
+        }
+      }
+    },
+    "$clusterTime": {
+      "clusterTime": {
+        "$timestamp": {
+          "t": 1,
+          "i": 1
+        }
+      },
+      "signature": {
+        "hash": {
+          "$binary": {
+            "base64": "AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "subType": "00"
+          }
+        },
+        "keyId": 0
+      }
+    }
+  },
+  "ok": 1.0
+}

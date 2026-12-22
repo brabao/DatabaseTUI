@@ -9,12 +9,16 @@ use bson::doc;
 use super::*;
 use crate::db::testing::{fake_mongo_config, register_fake_docs, FakeDocs, FakeDocsServer};
 use crate::db::{open_session, ConnectContext};
-use crate::plan::PlanFormat;
+use crate::plan::{PlanFormat, PlanNote};
 use crate::secrets::{MemorySecretStore, Secrets};
 use crate::ssh::{SshEnv, Tunnels};
 
 /// A session on the fake at `host`: of an editor tab (`attended`), else of the CLI.
 async fn open(host: &str, attended: bool) -> Box<dyn Session> {
+    open_with(host, attended, false).await
+}
+
+async fn open_with(host: &str, attended: bool, read_only: bool) -> Box<dyn Session> {
     let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
     let env = SshEnv::isolated(Path::new("/nonexistent/dbtui-tests"));
     let ctx = ConnectContext {
@@ -22,7 +26,7 @@ async fn open(host: &str, attended: bool) -> Box<dyn Session> {
         ..ConnectContext::headless(secrets, Tunnels::new(env))
     };
     let timeout = Duration::from_secs(10);
-    open_session(&fake_mongo_config(host), None, &ctx, timeout, false)
+    open_session(&fake_mongo_config(host), None, &ctx, timeout, read_only)
         .await
         .unwrap()
 }
@@ -191,6 +195,19 @@ async fn explain_refuses_a_write() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_session_explains() {
+    let host = "fake://explain-read-only";
+    let server = register_fake_docs(FakeDocs::new(host));
+    let mut s = open_with(host, true, true).await;
+    for analyze in [false, true] {
+        let plan = s.explain("db.c.find()", analyze).await.unwrap();
+        assert_eq!(plan.analyzed, analyze);
+        assert!(plan.notes.is_empty());
+    }
+    assert_eq!(server.ops(), ["command test explain"; 2]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn explain_needs_a_cursor() {
     let host = "fake://explain-cursor";
     let docs = FakeDocs::new(host).collection("test", "c", vec![doc! {"_id": 1}, doc! {"_id": 2}]);
@@ -260,7 +277,8 @@ async fn explain_stays_out_of_the_transaction() {
         s.explain(explain, true).await.unwrap();
         // Outside, a read does not see what the transaction wrote.
         let seen = "if (db.c.countDocuments() !== 0) throw new Error('seen'); db.c.find()";
-        s.explain(seen, false).await.unwrap();
+        let plan = s.explain(seen, false).await.unwrap();
+        assert_eq!(plan.notes, [PlanNote::OutsideTx]);
         assert_eq!(s.tx_state(), TxState::Open);
         // One that fails, wherever it does.
         s.explain("db.a.findOne({x: {$gt: 1}}); db.c.find()", false)
