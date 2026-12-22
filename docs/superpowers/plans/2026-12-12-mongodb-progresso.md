@@ -556,7 +556,7 @@ Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
 | 3. o servidor falso escreve | concluída | `0ad8b9e`, `5a1e4f7`, `dfc39a1` |
 | 4. políticas e recusas | concluída | `252ec07` |
 | 5. escrita de documentos no motor | concluída | `b1a8711`, `03aa79d`, `ca11fb0`, `6fb2857`, `992b91e`, `8574f6f` |
-| 6. `bulkWrite`, DDL, `$out`/`$merge` e `runCommand` |  | |
+| 6. `bulkWrite`, DDL, `$out`/`$merge` e `runCommand` | concluída | `2a544b1`, `fa7e213`, `84a75bc`, `341ce9f` |
 | 7. a sessão escreve |  | |
 | 8. a pergunta, do motor ao worker |  | |
 | 9. a confirmação na TUI |  | |
