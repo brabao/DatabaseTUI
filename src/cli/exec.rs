@@ -436,7 +436,8 @@ impl Work {
     }
 }
 
-/// The history entry of a `query` run (also of one that failed).
+/// The history entry of a `query` run (also of one that failed). Its time is the one the result
+/// says; `elapsed`, how long the whole call took, is for one that failed, which says none.
 pub(crate) fn history_entry(
     target: &Target,
     database: Option<String>,
@@ -447,6 +448,7 @@ pub(crate) fn history_entry(
     source: RunSource,
 ) -> NewEntry {
     let lang = Language::for_kind(target.cfg.kind);
+    let elapsed = result.as_ref().map_or(elapsed, |o| o.elapsed);
     let (kind, status, rows, partial, error) = match result {
         Ok(o) => (
             o.summary.kind,
@@ -676,15 +678,8 @@ mod tests {
         script: &str,
     ) -> (i32, String, String) {
         let dir = tempfile::tempdir().unwrap();
-        let paths = AppPaths {
-            config_dir: dir.path().join("config"),
-            data_dir: dir.path().to_owned(),
-            workspace_dir: dir.path().join("workspace"),
-        };
-        let ctx = ConnectContext::headless(
-            Secrets::new(Arc::new(MemorySecretStore::new())),
-            Tunnels::new(SshEnv::isolated(Path::new("/nonexistent/dbtui-tests"))),
-        );
+        let paths = paths_in(dir.path());
+        let ctx = headless();
         let query = Query {
             paths: &paths,
             peers: &[],
@@ -708,6 +703,57 @@ mod tests {
             code,
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// The history has the time the result says: the query's, not the cancel's after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_history_has_the_time_of_the_result() {
+        let host = "fake://cli-cut-time";
+        let docs = (0..5000).map(|i| bson::doc! {"_id": i}).collect();
+        let fake = FakeDocs::new(host).collection("loja", "c", docs);
+        register_fake_docs(fake.kill_ops_after("never"));
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let target = mongo_target(host, false);
+        let query = Query {
+            paths: &paths,
+            peers: &[],
+            target: &target,
+            ctx: &headless(),
+            database: None,
+            sql: "db.c.find()",
+            flags: WriteFlags::default(),
+            limit: Some(1),
+            timeout: Duration::from_secs(2),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let started = Instant::now();
+        query
+            .run(OutFormat::Json, &mut out, &mut err)
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let path = dir.path().join("history.sqlite");
+        let mut store = HistoryStore::open(&path, HISTORY_CAP).await.unwrap();
+        let entries = store.recent(1).await.unwrap();
+        assert_eq!(v["elapsed_ms"], entries[0].duration_ms, "{v}");
+    }
+
+    /// Paths of their own in `dir`.
+    fn paths_in(dir: &Path) -> AppPaths {
+        AppPaths {
+            config_dir: dir.join("config"),
+            data_dir: dir.to_owned(),
+            workspace_dir: dir.join("workspace"),
+        }
+    }
+
+    fn headless() -> ConnectContext {
+        ConnectContext::headless(
+            Secrets::new(Arc::new(MemorySecretStore::new())),
+            Tunnels::new(SshEnv::isolated(Path::new("/nonexistent/dbtui-tests"))),
         )
     }
 

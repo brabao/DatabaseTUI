@@ -356,6 +356,7 @@ pub(super) mod tests {
     use crate::db::types::{DriverKind, Value};
     use crate::db::ConnectContext;
     use crate::i18n::{trf, with_locale, Locale, Msg};
+    use crate::output::{HistoryStore, HISTORY_CAP};
     use crate::secrets::{MemorySecretStore, Secrets};
     use crate::ssh::{SshEnv, Tunnels};
     use bson::doc;
@@ -553,6 +554,11 @@ pub(super) mod tests {
         assert_eq!(fake.cancels(), 1, "the call ended before its cancel");
         // The wait is not time the query took.
         assert!(v["elapsed_ms"].as_u64().unwrap() < 900, "{v}");
+        let path = s.paths.data_dir.join("history.sqlite");
+        let mut store = HistoryStore::open(&path, HISTORY_CAP).await.unwrap();
+        let entries = store.recent(1).await.unwrap();
+        assert_eq!(v["elapsed_ms"], entries[0].duration_ms, "{v}");
+        store.close().await.unwrap();
         // Nothing to cancel, nothing to wait for; and the session is the same.
         let v = call(&s, first_rows("select 1")).await.unwrap();
         assert_eq!(v["rows"].as_array().unwrap().len(), 1, "{v}");
