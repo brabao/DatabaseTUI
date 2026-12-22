@@ -685,6 +685,7 @@ fn write_error(e: &Error, secret: &Option<Secret>) -> WriteError {
             e.kind.as_ref(),
             ErrorKind::Write(WriteFailure::WriteConcernError(_))
         ),
+        refused: matches!(e.kind.as_ref(), ErrorKind::InvalidArgument { .. }),
         inserted: 0,
     }
 }
@@ -707,6 +708,8 @@ fn insert_many_error(
     WriteError {
         error: op_error(e, secret),
         applied: inserted > 0,
+        // Not after a batch that went.
+        refused: false,
         inserted: inserted as u64,
     }
 }
@@ -1923,6 +1926,7 @@ mod tests {
                 position: None,
             },
             applied,
+            refused: false,
             inserted,
         };
 
@@ -1957,6 +1961,13 @@ mod tests {
             many(doc! {"writeConcernError": timeout}, true),
             failed(&not_met, true, 10)
         );
+        // What the driver never sends, as every write of a connection with `w=0`.
+        let unsent = CollationStrength::try_from(9).unwrap_err();
+        assert!(matches!(
+            unsent.kind.as_ref(),
+            ErrorKind::InvalidArgument { .. }
+        ));
+        assert!(write_error(&unsent, &None).refused);
         // Any other failure is what it is elsewhere, with nothing known to be written.
         let lost = Error::from(ErrorKind::Shutdown);
         assert_eq!(
@@ -2053,6 +2064,7 @@ mod tests {
                     position: None
                 },
                 applied: true,
+                refused: false,
                 inserted: 0
             }
         );

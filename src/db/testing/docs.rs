@@ -1084,6 +1084,7 @@ impl FakeDocsBackend {
             return Err(WriteError {
                 error: fake_query(&trf(Msg::MongoWriteConcernFailed, &[("error", &late)])),
                 applied: true,
+                refused: false,
                 inserted: match reply {
                     WriteReply::InsertedMany(ids) => ids.len() as u64,
                     _ => 0,
@@ -1971,6 +1972,7 @@ impl DocsData {
             Some(error) => Err(WriteError {
                 error,
                 applied: !ids.is_empty(),
+                refused: false,
                 inserted: ids.len() as u64,
             }),
         }

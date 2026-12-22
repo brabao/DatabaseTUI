@@ -105,6 +105,7 @@ impl Shared {
                     error: DbError::Query { message, .. },
                     applied,
                     inserted,
+                    ..
                 }) => {
                     if self.tx.is_open() {
                         return Err(throw_error(ctx, false, &message));

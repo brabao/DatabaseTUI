@@ -531,6 +531,7 @@ fn check_concern(reply: WriteReply) -> Result<WriteReply, WriteError> {
             position: None,
         },
         applied: true,
+        refused: false,
         inserted: 0,
     })
 }
@@ -555,14 +556,15 @@ fn affected(reply: &WriteReply) -> Option<u64> {
 /// Counts a failed write in `log`. One known to have changed data counts as done: the
 /// document of an `insertOne` (`one_document`), those of an `insertMany`, and for the rest no
 /// number, which the server did not say. One the server failed may have changed some documents
-/// if it writes to many (`halfway`, [`WriteOp::may_fail_halfway`]). One that ends the statement without the server's
+/// if it writes to many (`halfway`, [`WriteOp::may_fail_halfway`]); one that was never sent
+/// ([`WriteError::refused`]) changed none. One that ends the statement without the server's
 /// answer (a lost connection) has no end: it may have been applied.
 fn count_failure(log: &WriteLog, one_document: bool, halfway: bool, e: &WriteError, tx: bool) {
     if e.applied {
         let inserted = if one_document { 1 } else { e.inserted };
         log.done((inserted > 0).then_some(inserted), tx);
     } else if matches!(e.error, DbError::Query { .. }) {
-        log.failed(e.inserted, halfway, tx);
+        log.failed(e.inserted, halfway && !e.refused, tx);
     }
 }
 
@@ -1400,6 +1402,7 @@ mod tests {
             let given = WriteError {
                 error,
                 applied,
+                refused: false,
                 inserted,
             };
             count_failure(&log, one, !one, &given, false);
@@ -1413,6 +1416,16 @@ mod tests {
             assert_eq!(got, want, "{given:?}");
             assert_eq!(counts.kept, counts.done);
         }
+        // The driver did not send it: an `updateMany` changed no document.
+        let log = WriteLog::default();
+        log.start(StatementKind::Update, false);
+        let refused = WriteError {
+            refused: true,
+            ..query("no").into()
+        };
+        count_failure(&log, false, true, &refused, false);
+        let counts = log.take();
+        assert_eq!((counts.ended, counts.may_be_partial), (1, false));
     }
 
     #[tokio::test]

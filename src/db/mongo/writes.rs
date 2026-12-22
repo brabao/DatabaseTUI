@@ -276,6 +276,8 @@ pub struct WriteError {
     /// `deleteMany` or a `$merge` that fails halfway, nor of a connection lost meanwhile:
     /// they are `false` here.
     pub applied: bool,
+    /// Whether the driver refused the operation without sending it: it changed nothing.
+    pub refused: bool,
     /// How many documents of an [`WriteOp::InsertMany`] were inserted; 0 for the others.
     ///
     /// The driver splits an `insertMany` over 100,000 documents, or past the message size, in
@@ -292,6 +294,7 @@ impl From<DbError> for WriteError {
         WriteError {
             error,
             applied: false,
+            refused: false,
             inserted: 0,
         }
     }
