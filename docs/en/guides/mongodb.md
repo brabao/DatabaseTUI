@@ -55,6 +55,8 @@ db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
 - **Shell commands:** `use <database>`, `show dbs` (or `show databases`), and `show
   collections` (or `show tables`).
 - **Output:** `print` and `printjson` write above the result, and in the text view.
+- **Promises:** an error in an `async` function nobody waits for ends the script too. A
+  `catch` counts only when it is attached in the statement that made the promise.
 - **Database:** `getCollection`, `getCollectionNames`, `getCollectionInfos`, `getSiblingDB`,
   `getName`, `aggregate`, `stats`, `createCollection`, `createView`, `dropDatabase`,
   `runCommand` and `adminCommand`.
@@ -116,8 +118,11 @@ has them (see [Command line and MCP](#command-line-and-mcp)).
   running, it may have been applied, and the message says that too. A failed statement says
   the same before its error. An `updateMany` that stops at a duplicate key has changed the
   documents before it, and how many is not known: when an `updateMany`, a `deleteMany` (in a
-  `bulkWrite` too), an `$out` or a `$merge` fails, one more line says
+  `bulkWrite` too), an `$out` or a `$merge` fails and the statement ends in an error, one
+  more line says
   `The operation that failed may have changed some documents before the error.`
+  In the [Output](output-history.md), the entry of a script that left something behind
+  starts with `partial:`.
 - **`bulkWrite`** checks all its items before it sends the first one, then sends them one by
   one. In order, it stops at the first error, a failed write concern included. With
   `{ordered: false}` it runs the others and reports only the first error, with how many

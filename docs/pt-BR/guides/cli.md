@@ -99,7 +99,8 @@ Coloque o script entre aspas simples: entre aspas duplas, o shell expandiria o `
 Num replica set ou num cluster shardado, o script inteiro roda numa transação, confirmada
 no final: um erro, o tempo esgotado ou `Ctrl+C` desfazem o que ele escreveu. O servidor
 limita quanto tempo uma transação dura (60 segundos, se não for configurado de outro jeito).
-Algumas coisas rodam sem transação:
+Um comando encerrado por qualquer outro sinal deixa a transação aberta até esse limite; nada
+dela fica. Algumas coisas rodam sem transação:
 
 - toda escrita num servidor standalone, que não tem transações;
 - `createCollection`, `createView`, `createIndex`, `drop`, `dropIndex`, `dropDatabase`,
@@ -148,13 +149,15 @@ Um script que tentou escrever diz qual foi o caso em `atomic`:
 ```
 
 A contagem é de operações completas. Quando um `updateMany`, um `deleteMany`, um `$out` ou
-um `$merge` falha fora de uma transação, o `log` termina com mais uma linha:
+um `$merge` falha fora de uma transação e o script termina em erro, o `log` termina com mais
+uma linha:
 `A operação que falhou pode ter mudado alguns documentos antes do erro.`
 
 `atomic` não aparece quando o script não enviou nenhuma escrita, quando um commit ficou sem resposta
 (a mensagem então diz que as escritas podem ter sido aplicadas) e no SQL. Nos outros
 formatos, `false` vira uma nota: abaixo do resultado no `table` e no stderr nos demais, para
-que um pipe receba só os dados.
+que um pipe receba só os dados. Um erro com `atomic` igual a `true` vem seguido de
+`Nothing the script wrote was kept.`
 
 Todo `query` que chega ao banco fica registrado no Output da TUI, marcado `[CLI]`.
 

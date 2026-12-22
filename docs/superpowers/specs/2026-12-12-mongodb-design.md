@@ -525,12 +525,18 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
   aplicada. A contagem é de operações completas: um `updateMany` que para numa chave
   duplicada já mudou os documentos anteriores, e o driver não diz quantos. Por isso a falha
   de um `updateMany`, um `deleteMany`, um `$out` ou um `$merge` fora de uma transação ganha
-  mais uma linha no log, mesmo com N zero (um `insertMany` já diz quantos entraram). Custo:
+  mais uma linha no log quando o statement ou o script termina em erro (um que captura a falha
+  e segue não a mostra), mesmo com N zero (um `insertMany` já diz quantos entraram). Custo:
   a linha também aparece quando o servidor recusou a operação antes de começar; uma variante
   a mais, que todo `== Cancelled` precisa conhecer (`is_cancelled()`);
 - um **statement que falha com log abre a visão em texto**, no fim, que termina com o erro,
   como num shell: o painel só mostrava o erro, e a linha do que ficou gravado ninguém via.
-  Custo: uma janela a mais depois de um script que imprimiu e falhou.)
+  Custo: uma janela a mais depois de um script que imprimiu e falhou;
+- uma **rejeição de promise que ninguém trata encerra o statement com esse erro** (revisão
+  final): um `throw` num callback `async` sem `await` sumia, e o script era confirmado como
+  sucesso. O erro próprio do statement, uma recusa e um cancelamento têm prioridade. Custo: um
+  `catch` ligado só num statement seguinte chega tarde, e um script que contava com o silêncio
+  passa a falhar.)
 
 ### 7.6 Resultado: grade e texto
 
@@ -836,7 +842,12 @@ nada no Mongo, e a recusa da barreira sai com o código `read_only`.)
   escrita, de uma leitura, de um lote de cursor ou da consulta que decide onde a escrita roda. O
   servidor não garante isso (ele recusa alguns comandos antes de entrar na transação, e o commit
   seguinte daria certo com metade do script; medido). Uma falha fora dela não encerra nada.
-  Custo: um script que captura de propósito uma leitura que falha perde o que escreveu.)
+  Custo: um script que captura de propósito uma leitura que falha perde o que escreveu;
+- **o fim da entrada do servidor MCP interrompe na hora as chamadas em andamento** e espera
+  o rollback delas, com prazo, antes de sair (revisão final, vale também para SQL): o processo
+  saía antes, e a transação ficava aberta, com os locks, até o limite do servidor. Custo: um
+  cliente que envia os pedidos por um pipe e fecha a entrada logo em seguida não recebe mais o
+  resultado das chamadas que ainda rodavam; elas voltam como interrompidas.)
 
 ### 7.11 Transações (etapa 4)
 

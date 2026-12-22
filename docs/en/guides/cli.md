@@ -98,7 +98,9 @@ Put the script in single quotes: inside double quotes the shell would expand `$s
 
 On a replica set or a sharded cluster the whole script runs in one transaction, committed at
 its end: an error, a timeout or `Ctrl+C` undoes what it wrote. The server limits how long a
-transaction lasts (60 seconds unless configured otherwise). Some things run without one:
+transaction lasts (60 seconds unless configured otherwise). A command killed by any other
+signal leaves its transaction open until that limit; nothing of it is kept. Some things run
+without one:
 
 - every write on a standalone server, which has no transactions;
 - `createCollection`, `createView`, `createIndex`, `drop`, `dropIndex`, `dropDatabase`,
@@ -149,12 +151,14 @@ and `false` that something may have:
 ```
 
 The count is of whole operations. When an `updateMany`, a `deleteMany`, an `$out` or a
-`$merge` fails outside a transaction, the `log` ends with one more line:
+`$merge` fails outside a transaction and the script ends in an error, the `log` ends with one
+more line:
 `The operation that failed may have changed some documents before the error.`
 
 `atomic` is absent when the script sent no write, when a commit got no answer (the message
 then says the writes may have been applied) and on SQL. In the other formats, `false` is a
-note: below the result in `table`, on stderr in the rest, so a pipe gets only the data.
+note: below the result in `table`, on stderr in the rest, so a pipe gets only the data. An
+error whose `atomic` is `true` is followed by `Nothing the script wrote was kept.`
 
 Every `query` that reaches the database is recorded in the TUI's Output, marked `[CLI]`.
 

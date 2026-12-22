@@ -58,6 +58,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - JSON from the command line (`--format json`) and from the MCP server keeps each row's keys
   in column order, and the other objects' keys in the order they are built, instead of
   sorting them alphabetically.
+- When a statement had already changed data by the time its run was stopped or replaced, the
+  status bar says so: `The stopped statement had completed: …`, with what it did.
+- The time shown for a query cancelled while it waited for you to load more rows no longer
+  counts that wait.
+- The MCP server interrupts the calls still running when its client closes the connection,
+  and undoes what they were writing, before it exits. A client that sends requests and closes
+  the input at once gets the answers of those calls as interrupted: keep it open until they
+  arrive.
+
+### Fixed
+
+- MCP server: after a query cut at its row limit, the next statement on the same connection
+  could fail as cancelled.
 
 ## [0.16.0] - 2026-12-17
 

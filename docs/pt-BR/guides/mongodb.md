@@ -55,6 +55,8 @@ db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
 - **Comandos do shell:** `use <database>`, `show dbs` (ou `show databases`) e `show
   collections` (ou `show tables`).
 - **Saída:** `print` e `printjson` escrevem acima do resultado, e na visão de texto.
+- **Promises:** um erro numa função `async` que ninguém espera também encerra o script. Um
+  `catch` só conta quando é ligado no statement que criou a promise.
 - **Database:** `getCollection`, `getCollectionNames`, `getCollectionInfos`, `getSiblingDB`,
   `getName`, `aggregate`, `stats`, `createCollection`, `createView`, `dropDatabase`,
   `runCommand` e `adminCommand`.
@@ -117,8 +119,11 @@ A linha de comando e o MCP rodam o script inteiro numa transação quando o serv
   estava rodando, ela pode ter sido aplicada, e a mensagem também diz isso. Um statement que
   falha diz o mesmo antes do erro. Um `updateMany` que para numa chave duplicada já mudou os
   documentos anteriores, e não dá para saber quantos: quando um `updateMany`, um
-  `deleteMany` (também num `bulkWrite`), um `$out` ou um `$merge` falha, mais uma linha diz
+  `deleteMany` (também num `bulkWrite`), um `$out` ou um `$merge` falha e o statement
+  termina em erro, mais uma linha diz
   `A operação que falhou pode ter mudado alguns documentos antes do erro.`
+  Na [Saída](output-history.md), a entrada de um script que deixou algo gravado começa com
+  `parcial:`.
 - **`bulkWrite`** confere todos os itens antes de enviar o primeiro, e então os envia um a
   um. Em ordem, ele para no primeiro erro, inclusive uma falha de write concern. Com
   `{ordered: false}` ele roda os outros e informa só o primeiro erro, com quantos
