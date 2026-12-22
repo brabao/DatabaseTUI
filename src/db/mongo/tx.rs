@@ -206,6 +206,7 @@ impl TxControl {
     ) -> Result<WriteReply, WriteError> {
         let tx = self.inside(self.place(&op, comment).await)?;
         let one_document = matches!(op, WriteOp::InsertOne { .. });
+        let halfway = op.may_fail_halfway();
         self.writes.start(kind, tx);
         let mut answer = self.backend.write(op, tx, comment).await;
         if kind == StatementKind::Ddl {
@@ -218,7 +219,7 @@ impl TxControl {
         }
         match &answer {
             Ok(reply) => self.writes.done(affected(reply), tx),
-            Err(e) => count_failure(&self.writes, one_document, e, tx),
+            Err(e) => count_failure(&self.writes, one_document, halfway, e, tx),
         }
         answer
     }
@@ -553,14 +554,15 @@ fn affected(reply: &WriteReply) -> Option<u64> {
 
 /// Counts a failed write in `log`. One known to have changed data counts as done: the
 /// document of an `insertOne` (`one_document`), those of an `insertMany`, and for the rest no
-/// number, which the server did not say. One that ends the statement without the server's
+/// number, which the server did not say. One the server failed may have changed some documents
+/// if it writes to many (`halfway`, [`WriteOp::may_fail_halfway`]). One that ends the statement without the server's
 /// answer (a lost connection) has no end: it may have been applied.
-fn count_failure(log: &WriteLog, one_document: bool, e: &WriteError, tx: bool) {
+fn count_failure(log: &WriteLog, one_document: bool, halfway: bool, e: &WriteError, tx: bool) {
     if e.applied {
         let inserted = if one_document { 1 } else { e.inserted };
         log.done((inserted > 0).then_some(inserted), tx);
     } else if matches!(e.error, DbError::Query { .. }) {
-        log.failed(e.inserted, tx);
+        log.failed(e.inserted, halfway, tx);
     }
 }
 
@@ -1380,16 +1382,18 @@ mod tests {
     #[test]
     fn a_failure_counts_what_it_changed() {
         let lost = DbError::ConnectionLost("gone".into());
-        // error, applied, inserted, insertOne -> affected, done, ended
+        // error, applied, inserted, insertOne -> affected, done, ended, may be partial
         for (error, applied, inserted, one, want) in [
-            (query("no"), false, 0, true, (None, 0, 1)),
+            (query("no"), false, 0, true, (None, 0, 1, false)),
+            // One that writes to many documents.
+            (query("dup"), false, 0, false, (None, 0, 1, true)),
             // Only the write concern failed.
-            (query("late"), true, 0, true, (Some(1), 1, 1)),
-            (query("late"), true, 0, false, (None, 1, 1)),
+            (query("late"), true, 0, true, (Some(1), 1, 1, false)),
+            (query("late"), true, 0, false, (None, 1, 1, false)),
             // An `insertMany` that stopped halfway.
-            (query("dup"), true, 2, false, (Some(2), 1, 1)),
+            (query("dup"), true, 2, false, (Some(2), 1, 1, false)),
             // No answer.
-            (lost, false, 0, false, (None, 0, 0)),
+            (lost, false, 0, false, (None, 0, 0, false)),
         ] {
             let log = WriteLog::default();
             log.start(StatementKind::Insert, false);
@@ -1398,9 +1402,14 @@ mod tests {
                 applied,
                 inserted,
             };
-            count_failure(&log, one, &given, false);
+            count_failure(&log, one, !one, &given, false);
             let counts = log.take();
-            let got = (counts.affected, counts.done, counts.ended);
+            let got = (
+                counts.affected,
+                counts.done,
+                counts.ended,
+                counts.may_be_partial,
+            );
             assert_eq!(got, want, "{given:?}");
             assert_eq!(counts.kept, counts.done);
         }

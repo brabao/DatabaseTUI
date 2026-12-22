@@ -9,8 +9,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::access::Plan;
-pub(crate) use super::script::is_kept_line;
 use super::script::run_script;
+pub(crate) use super::script::take_what_stayed;
+use super::script::{is_kept_line, is_partial_line};
 use super::target::Target;
 use super::{CliError, ErrorCode};
 use crate::db::mongo::engine::{is_cut_line, Log};
@@ -306,10 +307,11 @@ pub(super) struct Collector<'a> {
     log: &'a mut Log,
     /// The bytes of log this statement sent so far.
     printed: usize,
-    /// The last line, when it reads as the one a session ends a failed
-    /// statement's log with: out of `log`, whose limit could cut it, until
-    /// the statement goes on ([`Collector::release`]) or fails.
-    pub(super) kept_line: Option<String>,
+    /// The last lines, when they read as the ones a session ends a failed
+    /// statement's log with (the count, what may be partial, or both in
+    /// this order): out of `log`, whose limit could cut them, until the
+    /// statement goes on ([`Collector::release`]) or fails.
+    pub(super) held: Vec<String>,
 }
 
 impl<'a> Collector<'a> {
@@ -322,13 +324,13 @@ impl<'a> Collector<'a> {
             truncated: false,
             log,
             printed: 0,
-            kept_line: None,
+            held: Vec::new(),
         }
     }
 
-    /// Puts the line held back in the log: the script printed it.
+    /// Puts the lines held back in the log: the script printed them.
     pub(super) fn release(&mut self) {
-        if let Some(line) = self.kept_line.take() {
+        for line in std::mem::take(&mut self.held) {
             self.printed += line.len();
             self.log.push(line);
         }
@@ -338,9 +340,15 @@ impl<'a> Collector<'a> {
     /// this message went past the limit, or it is the first one of a result
     /// nobody wants.
     fn take(&mut self, msg: SinkMsg) -> bool {
-        self.release();
+        let second = matches!(&msg, SinkMsg::Log(line) if is_partial_line(line))
+            && matches!(&self.held[..], [first] if is_kept_line(first));
+        if !second {
+            self.release();
+        }
         match msg {
-            SinkMsg::Log(line) if is_kept_line(&line) => self.kept_line = Some(line),
+            SinkMsg::Log(line) if is_kept_line(&line) || is_partial_line(&line) => {
+                self.held.push(line)
+            }
             SinkMsg::Log(line) => {
                 // A statement the engine cut by itself cuts the script's
                 // log there too, with one cut line.

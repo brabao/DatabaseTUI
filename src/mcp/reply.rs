@@ -12,7 +12,7 @@ use super::tools::Policy;
 use crate::cli::{render, OutFormat};
 use crate::config::connections::{display_order, ConnectionConfig};
 use crate::db::types::{SchemaInfo, TableInfo};
-use crate::headless::run::{is_kept_line, Describe, QueryOutcome};
+use crate::headless::run::{take_what_stayed, Describe, QueryOutcome};
 use crate::headless::CliError;
 use crate::lang::Language;
 
@@ -35,14 +35,12 @@ pub fn ok(v: Json) -> CallToolResult {
 /// [`MAX_LOG_BYTES`].
 pub fn err(e: &CliError) -> CallToolResult {
     let mut e = e.clone();
-    // The line that says what a failed script left on the server ends its log: the cut
-    // keeps it.
-    let kept = e.log.pop_if(|line| is_kept_line(line));
-    cap_log_to(
-        &mut e.log,
-        MAX_LOG_BYTES.saturating_sub(kept.as_ref().map_or(0, String::len)),
-    );
-    e.log.extend(kept);
+    // The lines that say what a failed script left on the server end its log: the cut
+    // keeps them.
+    let stayed = take_what_stayed(&mut e.log);
+    let bytes: usize = stayed.iter().map(String::len).sum();
+    cap_log_to(&mut e.log, MAX_LOG_BYTES.saturating_sub(bytes));
+    e.log.extend(stayed);
     CallToolResult::structured_error(render::error_json(&e))
 }
 
@@ -176,7 +174,7 @@ mod tests {
     use crate::db::types::{Column, DriverKind, ExecSummary, StatementKind, Value};
     use crate::headless::run::QueryOutcome;
     use crate::headless::{CliError, ErrorCode};
-    use crate::i18n::{trf, Msg};
+    use crate::i18n::{tr, trf, Msg};
     use crate::sql::Dialect;
     use std::time::Duration;
 
@@ -429,21 +427,30 @@ mod tests {
         assert_eq!(list[1]["access"], "read", "{v}");
     }
 
-    /// The line that says what a failed script left on the server is not what a long log
+    /// The lines that say what a failed script left on the server are not what a long log
     /// loses.
     #[test]
     fn a_cut_error_log_keeps_what_stayed() {
         let kept = trf(Msg::MongoWritesKept, &[("n", &1)]);
-        let mut log = vec!["x".repeat(1024); 40];
-        log.push(kept.clone());
-        let e = CliError::new(ErrorCode::Database, "dup")
-            .with_log(log)
-            .with_atomic(Some(false));
-        let v = err(&e).structured_content.unwrap();
-        let log = v["error"]["log"].as_array().unwrap();
-        assert_eq!(log[log.len() - 1], json!(kept), "{v}");
-        assert_eq!(log[log.len() - 2], json!(LOG_CUT), "{v}");
-        let bytes: usize = log.iter().map(|l| l.as_str().unwrap().len()).sum();
-        assert!(bytes <= MAX_LOG_BYTES, "{bytes}");
+        let partial = tr(Msg::MongoMayBePartial).to_owned();
+        for said in [
+            vec![kept.clone()],
+            vec![partial.clone()],
+            vec![kept, partial],
+        ] {
+            let mut log = vec!["x".repeat(1024); 40];
+            log.extend(said.clone());
+            let e = CliError::new(ErrorCode::Database, "dup")
+                .with_log(log)
+                .with_atomic(Some(false));
+            let v = err(&e).structured_content.unwrap();
+            let log = v["error"]["log"].as_array().unwrap();
+            let log: Vec<&str> = log.iter().map(|l| l.as_str().unwrap()).collect();
+            let (cut, end) = log.split_at(log.len() - said.len());
+            assert_eq!(end, said, "{v}");
+            assert_eq!(cut.last(), Some(&LOG_CUT), "{v}");
+            let bytes: usize = log.iter().map(|l| l.len()).sum();
+            assert!(bytes <= MAX_LOG_BYTES, "{bytes}");
+        }
     }
 }

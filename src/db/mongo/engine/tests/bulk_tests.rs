@@ -68,6 +68,7 @@ async fn bulk_write_runs_its_items_in_order() {
             outside: 4,
             kept: 4,
             commit_unknown: false,
+            may_be_partial: false,
         }
     );
     let js = "db.c.bulkWrite([ \

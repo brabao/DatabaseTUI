@@ -118,6 +118,7 @@ async fn ddl_sends_the_commands() {
                 outside: 1,
                 kept: 1,
                 commit_unknown: false,
+                may_be_partial: false,
             },
             "{js}"
         );
@@ -321,6 +322,7 @@ async fn out_runs_even_when_nobody_reads_the_cursor() {
             outside: 1,
             kept: 1,
             commit_unknown: false,
+            may_be_partial: false,
         }
     );
     // It ran, once, and its cursor has nothing left.
@@ -485,6 +487,7 @@ async fn admin_commands_run_only_when_free() {
                 outside: 1,
                 kept: 1,
                 commit_unknown: false,
+                may_be_partial: false,
             }
         );
     }

@@ -136,6 +136,17 @@ pub enum WriteOp {
     },
 }
 
+/// The commands that write to many documents.
+const MANY_DOCUMENTS_COMMANDS: &[&str] = &[
+    "aggregate",
+    "bulkWrite",
+    "delete",
+    "insert",
+    "mapReduce",
+    "mapreduce",
+    "update",
+];
+
 impl WriteOp {
     /// The name of the operation in the shell, or of the command.
     pub fn name(&self) -> &str {
@@ -179,6 +190,22 @@ impl WriteOp {
     pub fn in_tx(&self) -> bool {
         self.documents_of()
             .is_some_and(|ns| !is_reserved(&ns.db, &ns.coll))
+    }
+
+    /// Whether it changes documents one by one and, when the server fails it, may have changed
+    /// some without saying so: a write to many documents, `$merge` and `$out`, or a user's
+    /// command that is one of those. The error of an [`WriteOp::InsertMany`] has the count.
+    pub fn may_fail_halfway(&self) -> bool {
+        match self {
+            WriteOp::Update { many, .. } | WriteOp::Delete { many, .. } => *many,
+            WriteOp::Aggregate { .. } => true,
+            WriteOp::Command { .. } => MANY_DOCUMENTS_COMMANDS.contains(&self.name()),
+            WriteOp::InsertOne { .. }
+            | WriteOp::InsertMany { .. }
+            | WriteOp::Replace { .. }
+            | WriteOp::FindAndModify { .. }
+            | WriteOp::Drop { .. } => false,
+        }
     }
 
     /// The user's options; `None` for the operations that take none.
@@ -439,6 +466,10 @@ pub struct WriteCounts {
     /// Whether a commit was sent and its outcome is not known: what the transaction wrote may
     /// be there, and is not in `kept`.
     pub commit_unknown: bool,
+    /// Whether the server failed an operation outside a transaction that may have changed some
+    /// documents before that ([`WriteOp::may_fail_halfway`]): nobody knows, and it is not in
+    /// `kept`.
+    pub may_be_partial: bool,
 }
 
 impl WriteCounts {
@@ -460,6 +491,7 @@ impl WriteCounts {
         self.outside += other.outside;
         self.kept += other.kept;
         self.commit_unknown |= other.commit_unknown;
+        self.may_be_partial |= other.may_be_partial;
     }
 
     /// Keeps `kind` if it is stronger than the one there.
@@ -517,11 +549,13 @@ impl WriteLog {
     }
 
     /// The operation sent last, in a transaction (`tx`) or not, failed, having changed
-    /// `affected` documents.
-    pub fn failed(&self, affected: u64, tx: bool) {
+    /// `affected` documents. `halfway` is whether it may have changed others
+    /// ([`WriteOp::may_fail_halfway`]).
+    pub fn failed(&self, affected: u64, halfway: bool, tx: bool) {
         let mut counts = self.lock();
         counts.count((affected > 0).then_some(affected));
         counts.ended += u64::from(!tx);
+        counts.may_be_partial |= halfway && !tx;
     }
 
     /// A commit is about to be sent: until one of the next two is called, nobody knows whether
@@ -569,7 +603,7 @@ mod tests {
         log.start(StatementKind::Other, false);
         log.done(None, false);
         log.start(StatementKind::Delete, false);
-        log.failed(0, false);
+        log.failed(0, false, false);
         let shared = log.clone();
         let counts = shared.take();
         assert_eq!(
@@ -583,6 +617,7 @@ mod tests {
                 outside: 2,
                 kept: 1,
                 commit_unknown: false,
+                may_be_partial: false,
             }
         );
         assert!(!counts.in_flight());
@@ -603,6 +638,7 @@ mod tests {
             outside: 2,
             kept: 1,
             commit_unknown: false,
+            may_be_partial: false,
         };
         let mut sum = WriteCounts::default();
         for (more, kind, affected) in [
@@ -627,6 +663,13 @@ mod tests {
             });
             assert!(sum.commit_unknown);
         }
+        for partial in [true, false] {
+            sum.add(WriteCounts {
+                may_be_partial: partial,
+                ..WriteCounts::default()
+            });
+            assert!(sum.may_be_partial);
+        }
     }
 
     #[test]
@@ -636,8 +679,9 @@ mod tests {
         assert!(!log.counts().in_flight(), "it goes with its transaction");
         log.done(Some(1), true);
         log.start(StatementKind::Insert, true);
-        log.failed(0, true);
+        log.failed(0, true, true);
         let counts = log.counts();
+        assert!(!counts.may_be_partial, "all of it is undone");
         assert_eq!((counts.started, counts.done), (2, 1));
         assert_eq!((counts.outside, counts.kept), (0, 0));
         log.committing();
@@ -649,6 +693,26 @@ mod tests {
         log.committed(1);
         assert!(!log.counts().commit_unknown);
         assert_eq!(log.take().kept, 1);
+    }
+
+    /// The commands of the engine's own (`createIndexes`, `renameCollection`) change no
+    /// document; the user's may.
+    #[test]
+    fn commands_that_write_to_many_documents_may_fail_halfway() {
+        for (name, may) in [
+            ("aggregate", true),
+            ("mapReduce", true),
+            ("update", true),
+            ("findAndModify", false),
+            ("createIndexes", false),
+            ("explain", false),
+        ] {
+            let op = WriteOp::Command {
+                db: "loja".into(),
+                cmd: bson::doc! {name: "c"},
+            };
+            assert_eq!(op.may_fail_halfway(), may, "{name}");
+        }
     }
 
     #[test]

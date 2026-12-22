@@ -1136,6 +1136,8 @@ pub enum Msg {
     /// MongoDB: a statement failed after `{n}` write operations had run, with one more that
     /// got no answer.
     MongoWritesKeptInFlight,
+    /// MongoDB log: a write to many documents failed, and nobody knows how many it had changed.
+    MongoMayBePartial,
     /// A statement stopped or replaced by a new run had already run to its end: `{summary}`.
     StoppedRunDone,
     /// A statement that a new run replaced was cancelled after it had written: `{msg}` says
@@ -3378,6 +3380,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::MongoWritesKeptInFlight) => {
             "Operações de escrita completadas antes do erro: {n}. Mais uma ficou sem resposta e pode ter sido aplicada. O que foi gravado fica."
+        }
+        (Locale::En, Msg::MongoMayBePartial) => {
+            "The operation that failed may have changed some documents before the error."
+        }
+        (Locale::PtBr, Msg::MongoMayBePartial) => {
+            "A operação que falhou pode ter mudado alguns documentos antes do erro."
         }
         (Locale::En, Msg::ReplacedRunCancelled) => "Previous statement: {msg}",
         (Locale::PtBr, Msg::ReplacedRunCancelled) => "Statement anterior: {msg}",

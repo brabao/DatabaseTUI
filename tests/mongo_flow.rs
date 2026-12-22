@@ -440,6 +440,22 @@ fn a_failed_write_shows_what_stays_and_the_error() {
     assert!(text_view(&t).is_none());
 }
 
+/// The same for a write to many documents that failed, with nothing else
+/// written before it.
+#[test]
+fn a_failed_write_to_many_documents_shows_that_some_may_have_changed() {
+    let boom = databasetui::db::DbError::Query {
+        message: "boom".into(),
+        position: None,
+    };
+    register_fake_docs(FakeDocs::new("fake://mongo-flow-partial").fail_write("test", "c", 1, boom));
+    let mut t = bound(&TOML.replace("mongo-flow", "mongo-flow-partial"));
+    run(&mut t, "db.c.updateMany({}, {$set: {a: 1}})");
+    let s = t.screen();
+    assert!(s.contains(tr(Msg::MongoMayBePartial)), "{s}");
+    assert!(s.contains("boom"), "{s}");
+}
+
 #[test]
 fn a_cancelled_write_is_history_cancelled() {
     use databasetui::editor::RunMark;

@@ -1181,7 +1181,11 @@ async fn options_that_fail_on_the_server_say_why() {
                 assert_eq!(count, left, "{js}");
             } else {
                 assert!(e.contains("not replicated"), "{}: {js}: {e}", t.name);
-                assert!(sent.log.is_empty(), "{}: {js}: {:?}", t.name, sent.log);
+                // The server refused it before it began, but its error does not say so.
+                let many = ["updateMany", "deleteMany", "aggregate"];
+                let many = many.iter().any(|op| call.starts_with(op));
+                let said = many.then(|| tr(Msg::MongoMayBePartial).to_owned());
+                assert_eq!(sent.log, Vec::from_iter(said), "{}: {js}", t.name);
                 assert_eq!(count, 1, "{}: {js}", t.name);
             }
         }
@@ -1399,6 +1403,58 @@ async fn a_failed_insert_many_says_how_many_went_in() {
             assert!(e.contains("E11000") && e.ends_with(&end), "{what}: {e}");
             assert_eq!(ids(&t, name).await.len(), inserted, "{what}");
             assert_eq!(out.log, [trf(Msg::MongoWritesKept, &[("n", &1)])], "{what}");
+        }
+    }
+}
+
+/// A duplicate key on the fifth document of an `updateMany`: the four before it changed, and
+/// the server does not say how many. In a transaction nothing stays, and nothing is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_many_that_fails_halfway_says_that_some_may_have_changed() {
+    let partial = tr(Msg::MongoMayBePartial);
+    for t in targets() {
+        let scratch = Scratch::new(&t, "half_update");
+        let name = scratch.name();
+        let five = (1..=5).map(|n| doc! {"_id": n, "k": n}).collect();
+        seed(&t, DB, name, five).await;
+        let mut s = open(&t).await;
+        let index = format!("db.{name}.createIndex({{k: 1}}, {{unique: true}})");
+        run(&mut s, &index).await.unwrap();
+        // 11, 12, 13, 14 and 14 again.
+        let set = "[{$set: {k: {$min: [{$add: ['$_id', 10]}, 14]}}}]";
+        let update = format!("db.{name}.updateMany({{}}, {set})");
+        let item = format!("{{updateMany: {{filter: {{k: {{$lt: 10}}}}, update: {set}}}}}");
+        let count = trf(Msg::MongoWritesKept, &[("n", &1)]);
+        let changed = || async {
+            let have = docs(&t, name).await;
+            have.iter()
+                .filter(|d| !matches!(d.get("k"), Some(Bson::Int32(1..=5))))
+                .count()
+        };
+        if t.name == MONGO_RS {
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            let (out, ended) = run_answering(&mut s, &update, false).await;
+            assert!(message(ended.unwrap_err()).contains("E11000"), "{}", t.name);
+            assert!(out.log.is_empty(), "{}: {:?}", t.name, out.log);
+            s.rollback().await.unwrap();
+            s.set_tx_mode(TxMode::Auto).await.unwrap();
+            assert_eq!(changed().await, 0, "{}", t.name);
+        }
+        let put_back = format!("db.{name}.updateMany({{}}, [{{$set: {{k: '$_id'}}}}])");
+        for (js, want) in [
+            (update.clone(), vec![partial]),
+            (
+                format!("db.{name}.deleteOne({{_id: 0}}); {update}"),
+                vec![&count, partial],
+            ),
+            (format!("db.{name}.bulkWrite([{item}])"), vec![partial]),
+        ] {
+            let (out, ended) = run_answering(&mut s, &js, false).await;
+            let e = message(ended.unwrap_err());
+            assert!(e.contains("E11000"), "{}: {js}: {e}", t.name);
+            assert_eq!(out.log, want, "{}: {js}", t.name);
+            assert_eq!(changed().await, 4, "{}: {js}", t.name);
+            run(&mut s, &put_back).await.unwrap();
         }
     }
 }
@@ -1630,6 +1686,7 @@ async fn summaries_and_counts_of_what_a_session_wrote() {
             outside: 9,
             kept: 9,
             commit_unknown: false,
+            may_be_partial: false,
         };
         assert_eq!(s.write_counts(), want, "{}", t.name);
         s.reset_context();

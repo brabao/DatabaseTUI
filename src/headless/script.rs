@@ -51,7 +51,7 @@ pub(super) async fn run_script(
     session.reset_context();
     let mut log = Log::default();
     let mut result = Err(no_statement());
-    let mut kept_line = None;
+    let mut held = Vec::new();
     let begun = if write {
         begin_script(session, deadline, interrupt.as_mut()).await
     } else {
@@ -77,11 +77,11 @@ pub(super) async fn run_script(
                 if summary.is_ok() {
                     collect.release();
                 }
-                let held = collect.kept_line;
+                let last_lines = collect.held;
                 result = summary
                     .map(|summary| (collect.columns, collect.rows, collect.truncated, summary));
                 if result.is_err() {
-                    kept_line = held;
+                    held = last_lines;
                     break;
                 }
             }
@@ -103,9 +103,16 @@ pub(super) async fn run_script(
     let counts = session.write_counts();
     session.reset_context();
     let atomic = atomic(&counts, result.is_ok());
-    if let Some(line) = kept_line.filter(|_| !stays(&counts)) {
-        // Nothing stayed: it was the script that printed it.
-        log.push(line);
+    for line in held {
+        let sessions = if is_partial_line(&line) {
+            counts.may_be_partial
+        } else {
+            stays(&counts)
+        };
+        // One that says what did not happen is the script's own.
+        if !sessions {
+            log.push(line);
+        }
     }
     let mut log = log.into_lines();
     match result {
@@ -185,22 +192,23 @@ fn atomic(counts: &WriteCounts, succeeded: bool) -> Option<bool> {
     Some(counts.outside == 0 && (succeeded || counts.kept == 0))
 }
 
-/// Whether a script that wrote `counts` and failed left something on the
-/// server, or may have.
+/// Whether a script that wrote `counts` and failed left on the server
+/// operations that were done, or one that got no answer.
 fn stays(counts: &WriteCounts) -> bool {
     counts.kept > 0 || counts.in_flight()
 }
 
 /// Says what a failed script left on the server: in the error of one that
-/// was stopped or whose commit has no known outcome, else in the last line
+/// was stopped or whose commit has no known outcome, else in the last lines
 /// of its log, even past the log's limit. The count is the script's, unlike
 /// that of the line the session adds, which counts one statement and is
-/// left out ([`Collector::kept_line`]).
+/// left out ([`Collector::held`]).
 fn say_what_stayed(mut e: CliError, counts: &WriteCounts, log: &mut Vec<String>) -> CliError {
     let in_flight = counts.in_flight();
+    let stopped = matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted);
     if stays(counts) {
         let n = &[("n", &counts.kept as &dyn std::fmt::Display)];
-        if matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted) {
+        if stopped {
             let msg = if in_flight {
                 Msg::MongoCancelledInFlight
             } else {
@@ -216,6 +224,14 @@ fn say_what_stayed(mut e: CliError, counts: &WriteCounts, log: &mut Vec<String>)
             log.push(trf(msg, n));
         }
     }
+    if counts.may_be_partial {
+        let partial = tr(Msg::MongoMayBePartial);
+        if stopped {
+            e.message = format!("{} {partial}", e.message);
+        } else {
+            log.push(partial.to_owned());
+        }
+    }
     let unknown = tr(Msg::MongoCommitUnknown);
     if counts.commit_unknown && counts.started > 0 && !e.message.contains(unknown) {
         e.message = format!("{} {unknown}", e.message);
@@ -223,9 +239,24 @@ fn say_what_stayed(mut e: CliError, counts: &WriteCounts, log: &mut Vec<String>)
     e
 }
 
-/// Whether `line` is the one a session ends a failed statement's log with,
-/// whatever the count in it: nothing else stands between its two ends.
-pub(crate) fn is_kept_line(line: &str) -> bool {
+/// Takes from the end of the `log` of a failed script the lines that say
+/// what it left on the server ([`say_what_stayed`]): none, one or two.
+pub(crate) fn take_what_stayed(log: &mut Vec<String>) -> Vec<String> {
+    let partial = log.pop_if(|line| is_partial_line(line));
+    let kept = log.pop_if(|line| is_kept_line(line));
+    kept.into_iter().chain(partial).collect()
+}
+
+/// Whether `line` is the one a session ends a failed statement's log with
+/// when a write may have changed some documents before it failed.
+pub(super) fn is_partial_line(line: &str) -> bool {
+    line == tr(Msg::MongoMayBePartial)
+}
+
+/// Whether `line` is the one a session ends a failed statement's log with
+/// for what was written, whatever the count in it: nothing else stands
+/// between its two ends.
+pub(super) fn is_kept_line(line: &str) -> bool {
     [Msg::MongoWritesKept, Msg::MongoWritesKeptInFlight]
         .into_iter()
         .filter_map(|msg| tr(msg).split_once("{n}"))
@@ -724,6 +755,121 @@ mod tests {
         // Nothing written, nothing said.
         let e = mongo_write(host, "print('a'); nope()").await.unwrap_err();
         assert_eq!((e.log, e.atomic), (vec!["a".into()], None));
+    }
+
+    /// A write to many documents that failed may have changed some: the log says so in one
+    /// more line, after the count, and keeps both when it is full.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_failed_write_to_many_documents_is_said() {
+        let count = |n: u64| trf(Msg::MongoWritesKept, &[("n", &n)]);
+        let partial = || tr(Msg::MongoMayBePartial).to_owned();
+        let full = format!("print('x'.repeat({}))", 2 * LOG_LIMIT);
+        let update = "db.c.updateMany({}, {$set: {a: 1}})";
+        for (i, (script, replica, want, atomic)) in [
+            (update.to_owned(), false, vec![partial()], Some(false)),
+            (
+                format!("db.a.insertOne({{}})\n{update}"),
+                false,
+                vec![count(1), partial()],
+                Some(false),
+            ),
+            (
+                format!("{{ {full}; db.a.insertOne({{}}); {update} }}"),
+                false,
+                vec![count(1), partial()],
+                Some(false),
+            ),
+            (
+                format!("{{ {full}; {update} }}"),
+                false,
+                vec![partial()],
+                Some(false),
+            ),
+            // The error came later, and not in the same statement.
+            (
+                format!("try {{ {update} }} catch (e) {{}}\nnope()"),
+                false,
+                vec![partial()],
+                Some(false),
+            ),
+            // The script printed the same lines before.
+            (
+                format!("print({:?}); {update}", count(7)),
+                false,
+                vec![count(7), partial()],
+                Some(false),
+            ),
+            (
+                format!("print({:?}); {update}", partial()),
+                false,
+                vec![partial(), partial()],
+                Some(false),
+            ),
+            (
+                format!("print({:?}); nope()", partial()),
+                false,
+                vec![partial()],
+                None,
+            ),
+            // In a transaction, all undone.
+            (
+                format!("db.a.insertOne({{}})\n{update}"),
+                true,
+                vec![],
+                Some(true),
+            ),
+            (
+                "db.a.insertOne({}); db.a.aggregate([{$merge: 'c'}])".into(),
+                true,
+                vec![count(1), partial()],
+                Some(false),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let host = format!("fake://run-partial-{i}");
+            let mut docs = FakeDocs::new(&host).fail_write("loja", "c", 1, server_error("boom"));
+            if replica {
+                docs = docs.replica_set();
+            }
+            register_fake_docs(docs);
+            let short: String = script.chars().take(80).collect();
+            let e = mongo_write(&host, &script).await.unwrap_err();
+            let said = |line: &&String| is_kept_line(line) || is_partial_line(line);
+            let said: Vec<_> = e.log.iter().filter(said).cloned().collect();
+            assert_eq!(said, want, "{i}: {short}");
+            assert!(e.log.ends_with(&want), "{i}: {short}");
+            assert_eq!(e.atomic, atomic, "{i}: {short}");
+        }
+    }
+
+    /// A stopped script has no such line in its log: its error says it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_stopped_script_says_a_failed_write_to_many_documents() {
+        let host = "fake://run-partial-stopped";
+        let srv = register_fake_docs(
+            FakeDocs::new(host)
+                .fail_write("loja", "c", 1, server_error("boom"))
+                .hold_write("loja", "held", 1),
+        );
+        let e = mongo_write_until(
+            host,
+            "try { db.c.deleteMany({}) } catch (e) {}; db.held.insertOne({})",
+            None,
+            30,
+            once(&srv, "insertOne loja.held"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Interrupted);
+        let in_flight = trf(Msg::MongoCancelledInFlight, &[("n", &0)]);
+        let partial = tr(Msg::MongoMayBePartial);
+        assert!(
+            e.message.ends_with(&format!("{in_flight} {partial}")),
+            "{e:?}"
+        );
+        assert!(e.log.is_empty(), "{:?}", e.log);
     }
 
     #[tokio::test(flavor = "multi_thread")]

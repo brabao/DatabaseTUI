@@ -539,6 +539,43 @@ fn mongo_cli_a_failed_script_says_what_stayed() {
     }
 }
 
+/// An `updateMany` that stops at a duplicate key leaves what it had changed, if there is no
+/// transaction, and the log says that it may have.
+#[test]
+fn mongo_cli_an_update_many_that_fails_halfway() {
+    for t in mongo_targets() {
+        let scratch = Scratch::new(&t, "cli_half_update");
+        let name = scratch.name();
+        let in_tx = t.name == MONGO_RS;
+        let five = (1..=5).map(|n| doc! {"_id": n, "k": n}).collect();
+        block_on(seed(&t, DB, name, five));
+        let index = format!("db.{name}.createIndex({{k: 1}}, {{unique: true}})");
+        let (code, v) = mongo_write(&t, "", &index, &[]);
+        assert_eq!(code, Some(0), "{v}");
+        let update = format!(
+            "db.{name}.updateMany({{}}, [{{$set: {{k: {{$min: [{{$add: ['$_id', 10]}}, 14]}}}}}}])"
+        );
+        let (code, v) = mongo_write(&t, "", &update, &[]);
+        assert_eq!(code, Some(1), "{}: {v}", t.name);
+        assert_eq!(v["error"]["atomic"], in_tx, "{}: {v}", t.name);
+        let log = v["error"].get("log").and_then(|l| l.as_array()).cloned();
+        let want = (!in_tx).then(|| vec![tr(Msg::MongoMayBePartial).into()]);
+        assert_eq!(log.filter(|l| !l.is_empty()), want, "{}: {v}", t.name);
+        let (_, v) = mongo_write(
+            &t,
+            "",
+            &format!("db.{name}.countDocuments({{k: {{$gt: 10}}}})"),
+            &[],
+        );
+        let changed = if in_tx { 0 } else { 4 };
+        assert!(
+            v["rows"].to_string().contains(&format!("{changed}")),
+            "{}: {v}",
+            t.name
+        );
+    }
+}
+
 #[test]
 fn mongo_cli_production_rules() {
     for t in mongo_targets() {

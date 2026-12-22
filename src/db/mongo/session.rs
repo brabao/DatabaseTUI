@@ -480,15 +480,22 @@ impl Session for MongoSession {
                     affected: writes.affected.filter(|_| writes.outside == writes.started),
                 })
             }
-            Err(e) if !e.is_cancelled() && (writes.kept > 0 || writes.in_flight()) => {
-                let msg = if writes.in_flight() {
-                    Msg::MongoWritesKeptInFlight
-                } else {
-                    Msg::MongoWritesKept
-                };
-                // Last, after every line of the engine's own log (`is_cut_line` counts them).
-                let kept = trf(msg, &[("n", &writes.kept)]);
-                out.send(SinkMsg::Log(kept)).await;
+            Err(e) if !e.is_cancelled() => {
+                // Last, after every line of the engine's own log (`is_cut_line` counts them),
+                // and in this order (`Collector::held`).
+                if writes.kept > 0 || writes.in_flight() {
+                    let msg = if writes.in_flight() {
+                        Msg::MongoWritesKeptInFlight
+                    } else {
+                        Msg::MongoWritesKept
+                    };
+                    let kept = trf(msg, &[("n", &writes.kept)]);
+                    out.send(SinkMsg::Log(kept)).await;
+                }
+                if writes.may_be_partial {
+                    let partial = tr(Msg::MongoMayBePartial).to_owned();
+                    out.send(SinkMsg::Log(partial)).await;
+                }
                 Err(e)
             }
             result => result,
@@ -1471,6 +1478,86 @@ mod tests {
         let (msgs, res) = run(&mut s, "db.c.insertOne({_id: 1})").await;
         assert!(res.is_err());
         assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    /// The server does not say how many documents a write to many of them changed before it
+    /// failed: the statement says that there may be some, even with nothing else kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_write_to_many_documents_may_have_changed_some() {
+        let boom = DbError::Query {
+            message: "boom".into(),
+            position: None,
+        };
+        let count = |n: u64| trf(Msg::MongoWritesKept, &[("n", &n)]);
+        let partial = || tr(Msg::MongoMayBePartial).to_owned();
+        for (i, (js, want)) in [
+            ("$c.updateMany({}, {$set: {a: 1}})", vec![partial()]),
+            ("$c.deleteMany({})", vec![partial()]),
+            ("db.a.aggregate([{$merge: 'c'}])", vec![partial()]),
+            ("db.a.aggregate([{$out: 'c'}])", vec![partial()]),
+            // The count of a `bulkWrite` is of whole operations.
+            (
+                "$c.bulkWrite([{updateMany: {filter: {}, update: {$set: {a: 1}}}}])",
+                vec![partial()],
+            ),
+            (
+                "db.b.insertOne({}); $c.deleteMany({})",
+                vec![count(1), partial()],
+            ),
+            (
+                "try { $c.deleteMany({}) } catch (e) {} nope()",
+                vec![partial()],
+            ),
+            // One document, or a message with the count.
+            ("$c.updateOne({}, {$set: {a: 1}})", vec![]),
+            ("$c.replaceOne({}, {a: 1})", vec![]),
+            ("$c.deleteOne({})", vec![]),
+            ("$c.findOneAndDelete({})", vec![]),
+            ("$c.insertOne({})", vec![]),
+            ("$c.insertMany([{}, {}])", vec![]),
+            (
+                "$c.bulkWrite([{insertOne: {document: {}}}, {insertOne: {document: {}}}])",
+                vec![],
+            ),
+            ("$c.bulkWrite([{deleteOne: {filter: {}}}])", vec![]),
+            // Nothing was sent.
+            ("$c.updateMany({}, {a: 1})", vec![]),
+            ("$c.deleteMany({}, {nope: 1})", vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for manual in [false, true] {
+                let host = format!("fake://sess-partial-{i}-{manual}");
+                let mut docs = FakeDocs::new(&host)
+                    .collection("test", "a", vec![doc! {"_id": 1}])
+                    .fail_write("test", "c", 1, boom.clone());
+                if manual {
+                    docs = docs.replica_set();
+                }
+                register_fake_docs(docs);
+                let mut s = open(&host, false).await;
+                if manual {
+                    s.set_tx_mode(TxMode::Manual).await.unwrap();
+                }
+                let (msgs, res) = run(&mut s, &js.replace("$c", "db.c")).await;
+                assert!(matches!(res, Err(DbError::Query { .. })), "{js}: {res:?}");
+                let log: Vec<String> = msgs
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        SinkMsg::Log(line) => Some(line),
+                        _ => None,
+                    })
+                    .collect();
+                // A transaction undoes it all; `$merge` and `$out` never run in one.
+                let undone = manual && !js.contains("aggregate");
+                assert_eq!(
+                    log,
+                    if undone { vec![] } else { want.clone() },
+                    "{js} {manual}"
+                );
+            }
+        }
     }
 
     /// A write that got no answer may have been applied, the only one too.
