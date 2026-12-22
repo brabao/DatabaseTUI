@@ -419,6 +419,8 @@ struct TxStream {
 #[async_trait]
 impl DocStream for TxStream {
     async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
+        // The server would only say that there is no transaction, not what ended it.
+        self.tx.check_not_over()?;
         let batch = self.stream.next_batch(max).await;
         self.tx.inside(batch)
     }
@@ -1181,6 +1183,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn every_read_that_fails_ends_it() {
         let host = "fake://tx-reads-fail";
+        let why = "fake: unsupported filter";
         for read in [
             "countDocuments({$bad: 1})",
             "distinct('k', {$bad: 1})",
@@ -1188,12 +1191,12 @@ mod tests {
         ] {
             let (server, mut s) = manual(host, FakeDocs::new(host).replica_set()).await;
             let js = format!(
-                "db.c.insertOne({{_id: 1}}); try {{ db.c.{read} }} catch (e) {{ print('x') }}"
+                "db.c.insertOne({{_id: 1}}); try {{ db.c.{read} }} catch (e) {{ print(e.message) }}"
             );
             let (lines, ended) = run(&mut s, &js).await;
             ended.unwrap();
-            assert_eq!(lines, ["x"], "{read}");
-            assert!(s.commit().await.is_err(), "{read}");
+            assert_eq!(lines, [why], "{read}");
+            assert_eq!(s.commit().await, Err(undone(why)), "{read}");
             assert!(!sent(&server).contains(&"commit".to_string()), "{read}");
         }
     }
@@ -1208,6 +1211,24 @@ mod tests {
         let fake = fake.fail_batch("test", "many", 30, query("CursorNotFound"));
         let lines = commit_refused(host, fake, js, "CursorNotFound").await;
         assert_eq!(lines, ["true CursorNotFound"]);
+    }
+
+    /// A cursor opened before something else ended the transaction says what ended it, and
+    /// asks the server nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_cursor_says_what_ended_the_transaction() {
+        let host = "fake://tx-cursor-after";
+        let docs = (0..1000).map(|i| doc! {"_id": i}).collect();
+        let fake = FakeDocs::new(host)
+            .collection("test", "many", docs)
+            .fail_write("test", "d", 1, query("too big"));
+        let js = "const q = db.many.find().batchSize(10); q.next(); db.c.insertOne({_id: 1}); \
+                  try { db.d.insertOne({}) } catch (e) { print(e.message) } \
+                  let n = 0; try { while (q.hasNext()) { q.next(); n++ } } \
+                  catch (e) { print(n < 1000, e.message) }";
+        let lines = commit_refused(host, fake, js, "too big").await;
+        let failed = trf(Msg::MongoTxFailed, &[("error", &"too big")]);
+        assert_eq!(lines, ["too big".to_owned(), format!("true {failed}")]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
