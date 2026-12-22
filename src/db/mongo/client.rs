@@ -48,8 +48,8 @@ use mongodb::options::{
     Acknowledgment, AggregateOptions, ClientOptions, CountOptions, DeleteOptions, DistinctOptions,
     EstimatedDocumentCountOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions,
     FindOneAndUpdateOptions, FindOptions, Hint, InsertManyOptions, InsertOneOptions,
-    ListDatabasesOptions, ReadPreference, ReplaceOptions, ReturnDocument, RunCursorCommandOptions,
-    SelectionCriteria, UpdateModifications, UpdateOptions, WriteConcern,
+    ListDatabasesOptions, ReadConcernLevel, ReadPreference, ReplaceOptions, ReturnDocument,
+    RunCursorCommandOptions, SelectionCriteria, UpdateModifications, UpdateOptions, WriteConcern,
 };
 use mongodb::results::UpdateResult;
 use mongodb::{Client, ClientSession, Collection, Cursor, SessionCursor};
@@ -62,7 +62,7 @@ use super::backend::{
     CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
     Verbosity, DEFAULT_TX_LIFETIME, READ_CONCERN_LEVELS,
 };
-use super::barrier::pipeline_writes;
+use super::barrier::{pipeline_writes, writing_stage};
 use super::tx::interrupted;
 use super::writes::{
     keys_of, options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply, BULK_OPTIONS,
@@ -974,7 +974,8 @@ fn check_acknowledged(op: &str, concern: Option<WriteConcern>) -> Result<(), DbE
 /// Refuses with a [`DbError::Query`] a write that would fail before it is sent: an option
 /// that is unknown or of the wrong type, and what the driver checks by itself (an update that
 /// is not made of operators, a replacement that is, no documents to insert, a write concern
-/// with no answer).
+/// with no answer), or the server only once the transaction open was saved for it (a
+/// `linearizable` pipeline that writes).
 pub(crate) fn validate(op: &WriteOp) -> Result<(), DbError> {
     let bad = |msg| bad_option(trf(msg, &[("op", &op.name())]));
     let check_update = |update: &UpdateSpec| match update {
@@ -1024,7 +1025,19 @@ pub(crate) fn validate(op: &WriteOp) -> Result<(), DbError> {
             }
             Change::Delete => find_one_and_delete_options(options)?.write_concern,
         },
-        WriteOp::Aggregate { options, .. } => aggregate_options(options)?.write_concern,
+        WriteOp::Aggregate {
+            pipeline, options, ..
+        } => {
+            let options = aggregate_options(options)?;
+            let level = options.read_concern.map(|concern| concern.level);
+            if let (Some(ReadConcernLevel::Linearizable), Some(stage)) =
+                (level, writing_stage(pipeline))
+            {
+                let message = trf(Msg::MongoReadConcernWrites, &[("stage", &stage)]);
+                return Err(bad_option(message));
+            }
+            options.write_concern
+        }
         WriteOp::Drop { .. } | WriteOp::Command { .. } => None,
     };
     check_acknowledged(op.name(), concern)

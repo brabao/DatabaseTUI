@@ -382,6 +382,19 @@ async fn a_failed_execution_is_an_error() {
             ]}}]},
             error.clone(),
         ),
+        // Inside a `$facet`, whose first stages answer without a plan.
+        (
+            doc! {"splitPipeline": {"shardsPart": [], "mergerPart": [
+                {"$mergeCursors": {}},
+                {"$facet": {"b": [{"$teeConsumer": {}}], "a": [
+                    {"$teeConsumer": {}},
+                    {"$unionWith": {"coll": "d", "pipeline": {
+                        "shards": {"a": {"executionStats": failed.clone()}},
+                    }}},
+                ]}},
+            ]}},
+            error.clone(),
+        ),
         (
             doc! {"splitPipeline": null, "shards": {"a": {"executionStats": succeeded.clone()}}},
             Ok(()),

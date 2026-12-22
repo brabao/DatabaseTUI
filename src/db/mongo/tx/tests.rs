@@ -1597,7 +1597,23 @@ async fn a_read_concern_in_the_transaction_is_refused_and_ends_nothing() {
             ended.unwrap();
             assert_eq!(lines, [why], "{read}");
         }
+        // The server refuses it with a stage that writes, but only after what came before is saved.
+        for stage in ["$out", "$merge"] {
+            let concern = "{readConcern: {level: 'linearizable'}}";
+            let js = format!("db.c.aggregate([{{{stage}: 'x'}}], {concern})");
+            let message = trf(Msg::MongoReadConcernWrites, &[("stage", &stage)]);
+            match run(
+                &mut s,
+                &format!("try {{ {js} }} catch (e) {{ print(e.message) }}"),
+            )
+            .await
+            {
+                (lines, Ok(_)) => assert_eq!(lines, [message], "{js}"),
+                (_, Err(e)) => panic!("{js}: {e:?}"),
+            }
+        }
         assert_eq!(s.tx_state(), TxState::Open);
+        assert!(server.docs("test", "x").is_empty());
         // Those run outside; the last one saves what came before.
         for outside in [
             format!("db.c.estimatedDocumentCount({concern})"),

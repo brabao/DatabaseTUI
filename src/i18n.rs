@@ -1126,6 +1126,9 @@ pub enum Msg {
     MongoReadConcernInScript,
     /// MongoDB shell: the `readConcern` of `{op}` has a `{level}` outside `{list}`.
     MongoReadConcernLevel,
+    /// MongoDB shell: a pipeline that writes, with stage `{stage}`, got a `linearizable`
+    /// `readConcern`.
+    MongoReadConcernWrites,
     /// MongoDB shell: a read of a cursor whose transaction ended.
     MongoCursorTxEnded,
     /// MongoDB: a commit got no definite answer.
@@ -3388,6 +3391,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::MongoReadConcernLevel) => {
             "{op}: nível de readConcern desconhecido {level} (aceita: {list})"
+        }
+        (Locale::En, Msg::MongoReadConcernWrites) => {
+            "aggregate: a pipeline with {stage} takes no linearizable readConcern."
+        }
+        (Locale::PtBr, Msg::MongoReadConcernWrites) => {
+            "aggregate: um pipeline com {stage} não aceita readConcern linearizable."
         }
         (Locale::En, Msg::MongoCursorTxEnded) => {
             "This cursor was read in a transaction that ended; read it whole first, with toArray()."

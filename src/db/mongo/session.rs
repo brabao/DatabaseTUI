@@ -984,11 +984,16 @@ fn failed_plan(stats: &Document) -> Option<DbError> {
 }
 
 /// [`failed_execution`] of the stages of a pipeline that have a plan: the `$cursor` it reads,
-/// and each `$unionWith`, whose own pipeline is a whole reply or a list of stages.
+/// and each `$unionWith`, whose own pipeline is a whole reply or a list of stages. The ones in
+/// the pipelines of a `$facet` count too.
 fn failed_stages(stages: &[Bson]) -> Option<DbError> {
     let failed = |stage: &Document| {
         if let Ok(cursor) = stage.get_document("$cursor") {
             return failed_execution(cursor);
+        }
+        if let Ok(facets) = stage.get_document("$facet") {
+            let mut pipelines = facets.values().filter_map(Bson::as_array);
+            return pipelines.find_map(|stages| failed_stages(stages));
         }
         match stage.get_document("$unionWith").ok()?.get("pipeline")? {
             Bson::Document(reply) => failed_execution(reply),
