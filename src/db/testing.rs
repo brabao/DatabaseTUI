@@ -1126,6 +1126,8 @@ struct DocColl {
     name: String,
     docs: Vec<Document>,
     view: bool,
+    /// A view made by a command, whose pipeline the fake cannot answer: reading it fails.
+    unreadable: bool,
 }
 
 /// What a fake document server holds: all that a write changes, in one value.
@@ -1164,8 +1166,9 @@ struct WriteFault {
 /// - `findOneAnd*`: a one-key `sort` over numbers or strings, `projection`, `returnDocument`
 ///   and `returnNewDocument`.
 /// - `aggregate` ending in `$out`, after the stages reads take; no `$merge`.
-/// - Commands: `create` (also a view, which holds no documents whatever its pipeline),
-///   `createIndexes`, `dropIndexes`, `renameCollection` (on `admin`, `dropTarget`),
+/// - Commands: `create` (also a view, which the fake cannot read: every read of it is
+///   `fake: unsupported view read`, unlike a view declared with [`FakeDocs::view`], which is
+///   empty), `createIndexes`, `dropIndexes`, `renameCollection` (on `admin`, `dropTarget`),
 ///   `dropDatabase`, and any `fakeAdmin...`, which does nothing; each answers `{ok: 1.0}`.
 ///
 /// Filters are the ones reads take. The options `hint`, `maxTimeMS`, `writeConcern`,
@@ -1223,6 +1226,7 @@ impl FakeDocs {
             name: name.to_owned(),
             docs,
             view: false,
+            unreadable: false,
         });
         self
     }
@@ -1234,6 +1238,7 @@ impl FakeDocs {
             name: name.to_owned(),
             docs: Vec::new(),
             view: true,
+            unreadable: false,
         });
         self
     }
@@ -1352,6 +1357,11 @@ impl DocsState {
 
     fn docs_of(&self, db: &str, coll: &str) -> Vec<Document> {
         lock(&self.data).docs_of(db, coll)
+    }
+
+    /// The documents a read of `db.coll` answers from.
+    fn read(&self, db: &str, coll: &str) -> Result<Vec<Document>, DbError> {
+        lock(&self.data).read(db, coll)
     }
 
     /// Pends forever when the server holds reads.
@@ -1528,12 +1538,30 @@ fn check_projection(projection: &Document) -> Result<(), DbError> {
     }
 }
 
-/// Equality as the server sees it: numbers compare by value across types.
+/// Whether two documents are the same down to the order of their fields, which `==` ignores
+/// and the server does not.
+fn same_doc(a: &Document, b: &Document) -> bool {
+    matches!(
+        (bson::serialize_to_vec(a), bson::serialize_to_vec(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// Equality as the server sees it: numbers compare by value across types, and the order of
+/// the fields of a subdocument counts.
 fn bson_eq(a: &Bson, b: &Bson) -> bool {
     match (as_f64(a), as_f64(b)) {
         (Some(x), Some(y)) => x == y,
-        _ => a == b,
+        _ => same_doc(&doc! {"v": a.clone()}, &doc! {"v": b.clone()}),
     }
+}
+
+/// Whether two index keys are the same: the same fields, in order, with equal values.
+fn same_key(a: &Document, b: &Document) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((k, v), (j, w))| k == j && bson_eq(v, w))
 }
 
 fn matches_filter(doc: &Document, filter: &Document) -> bool {
@@ -1713,17 +1741,18 @@ impl MongoBackend for FakeDocsBackend {
                 self.0.record(format!("find {db}.{coll}"), comment);
                 (
                     format!("{db}.{coll}"),
-                    run_find(self.0.docs_of(db, coll), spec)?,
+                    run_find(self.0.read(db, coll)?, spec)?,
                 )
             }
             CursorRequest::Aggregate {
                 db, coll, pipeline, ..
             } => {
                 let (ns, docs) = match coll {
-                    Some(c) => (format!("{db}.{c}"), self.0.docs_of(db, c)),
-                    None => (db.clone(), Vec::new()),
+                    Some(c) => (format!("{db}.{c}"), self.0.read(db, c)),
+                    None => (db.clone(), Ok(Vec::new())),
                 };
                 self.0.record(format!("aggregate {ns}"), comment);
+                let docs = docs?;
                 if let Some(error) = coll
                     .as_ref()
                     .and_then(|c| failure(&self.0.spec.aggregate_failures, db, c))
@@ -1753,12 +1782,12 @@ impl MongoBackend for FakeDocsBackend {
             limit: limit.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
             ..Default::default()
         };
-        Ok(run_find(self.0.docs_of(db, coll), &spec)?.len() as u64)
+        Ok(run_find(self.0.read(db, coll)?, &spec)?.len() as u64)
     }
 
     async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError> {
         self.0.record(format!("count {db}.{coll}"), comment);
-        Ok(self.0.docs_of(db, coll).len() as u64)
+        Ok(self.0.read(db, coll)?.len() as u64)
     }
 
     async fn distinct(
@@ -1771,7 +1800,7 @@ impl MongoBackend for FakeDocsBackend {
     ) -> Result<Vec<Bson>, DbError> {
         self.0.record(format!("distinct {db}.{coll}"), comment);
         self.0.maybe_hold().await;
-        let docs = self.0.docs_of(db, coll);
+        let docs = self.0.read(db, coll)?;
         check_filter_over(&filter, &docs)?;
         let mut out: Vec<Bson> = Vec::new();
         for d in docs {
@@ -1797,7 +1826,9 @@ impl MongoBackend for FakeDocsBackend {
         if let Some(error) = failure(&self.0.spec.list_indexes_failures, db, coll) {
             return Err(error.clone());
         }
-        Ok(lock(&self.0.data).indexes_of(db, coll))
+        let data = lock(&self.0.data);
+        data.read(db, coll)?;
+        Ok(data.indexes_of(db, coll))
     }
 
     async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError> {
@@ -1818,7 +1849,7 @@ impl MongoBackend for FakeDocsBackend {
             }
             "collStats" => Ok(doc! {
                 "ns": format!("{db}.{target}"),
-                "count": self.0.docs_of(db, &target).len() as i64,
+                "count": self.0.read(db, &target)?.len() as i64,
                 "ok": 1.0,
             }),
             _ => Err(fake_query("fake: unsupported command")),
@@ -2080,7 +2111,7 @@ impl<'a> Modify<'a> {
                         }
                     }
                 }
-                if old_id.is_some() && new.get("_id") != old_id {
+                if old_id.is_some_and(|old| new.get("_id").is_none_or(|id| !bson_eq(old, id))) {
                     return Err(immutable_id());
                 }
                 new
@@ -2170,6 +2201,14 @@ impl DocsData {
             .unwrap_or_default()
     }
 
+    /// Like [`DocsData::docs_of`], for a read: a view made by a command has no answer.
+    fn read(&self, db: &str, coll: &str) -> Result<Vec<Document>, DbError> {
+        if self.coll(db, coll).is_some_and(|c| c.unreadable) {
+            return Err(fake_query("fake: unsupported view read"));
+        }
+        Ok(self.docs_of(db, coll))
+    }
+
     /// The documents of `db.coll`, which is created when it is not there.
     fn docs_mut(&mut self, db: &str, coll: &str) -> &mut Vec<Document> {
         let found = self.colls.iter().position(|c| c.db == db && c.name == coll);
@@ -2179,6 +2218,7 @@ impl DocsData {
                 name: coll.to_owned(),
                 docs: Vec::new(),
                 view: false,
+                unreadable: false,
             });
             self.colls.len() - 1
         });
@@ -2304,7 +2344,7 @@ impl DocsData {
                 .map(|i| Ok((*i, change.apply(&docs[*i])?)))
                 .collect::<Result<Vec<_>, DbError>>()?;
             for (i, new) in changed {
-                if docs[i] != new {
+                if !same_doc(&docs[i], &new) {
                     docs[i] = new;
                     modified += 1;
                 }
@@ -2468,7 +2508,7 @@ impl DocsData {
                     return Err(fake_query("fake: unsupported stage").into());
                 };
                 self.check_writable(&to_db, &to_coll)?;
-                let docs = run_pipeline(self.docs_of(&db, &from), &pipeline, oversample)?
+                let docs = run_pipeline(self.read(&db, &from)?, &pipeline, oversample)?
                     .into_iter()
                     .map(with_id)
                     .collect::<Result<Vec<_>, _>>()?;
@@ -2522,6 +2562,7 @@ impl DocsData {
                 self.docs_mut(db, coll);
                 if let Some(c) = self.colls.last_mut() {
                     c.view = cmd.contains_key("viewOn");
+                    c.unreadable = c.view;
                 }
             }
             "createIndexes" => {
@@ -2555,12 +2596,19 @@ impl DocsData {
             let (Ok(key), Ok(name)) = (spec.get_document("key"), spec.get_str("name")) else {
                 return Err(unsupported());
             };
-            let clash = indexes.iter().find(|i| {
-                i.get_str("name").ok() == Some(name) || i.get_document("key").ok() == Some(key)
-            });
+            let same_keys = |i: &Document| i.get_document("key").is_ok_and(|k| same_key(k, key));
+            let clash = indexes
+                .iter()
+                .find(|i| i.get_str("name").ok() == Some(name) || same_keys(i));
             if let Some(old) = clash {
-                // Asking again for an index that is there changes nothing.
-                let same = spec.iter().all(|(k, v)| old.get(k) == Some(v));
+                // Asking again for the very index that is there changes nothing.
+                let options = |d: &Document| d.keys().filter(|k| *k != "v").count();
+                let same = options(old) == options(spec)
+                    && same_keys(old)
+                    && spec
+                        .iter()
+                        .filter(|(k, _)| *k != "v" && *k != "key")
+                        .all(|(k, v)| old.get(k).is_some_and(|have| bson_eq(have, v)));
                 if !same {
                     return Err(fake_query("fake: unsupported index conflict"));
                 }
@@ -2583,6 +2631,7 @@ impl DocsData {
         if self.coll(db, coll).is_none() {
             return Err(fake_query(&format!("ns not found {db}.{coll}")));
         }
+        self.check_not_view(db, coll)?;
         let mut indexes = self.indexes_of(db, coll);
         let wanted = match index {
             Bson::Array(names) => names.clone(),
@@ -2597,7 +2646,7 @@ impl DocsData {
                 .iter()
                 .position(|i| match &want {
                     Bson::String(name) => i.get_str("name").ok() == Some(name.as_str()),
-                    Bson::Document(key) => i.get_document("key").ok() == Some(key),
+                    Bson::Document(key) => i.get_document("key").is_ok_and(|k| same_key(k, key)),
                     _ => false,
                 })
                 .ok_or_else(|| fake_query(&format!("index not found with name [{want}]")))?;
@@ -3539,5 +3588,185 @@ mod tests {
         b.write(insert_one("p", doc! {"_id": 4}), "c")
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_keeps_field_order() {
+        let (server, b) = fake(
+            "fake://docs-order",
+            vec![doc! {"_id": 1, "s": {"a": 1, "b": 2}}],
+        );
+        let order = || {
+            let doc = server.docs("loja", "p").remove(0);
+            let sub = doc.get_document("s").unwrap();
+            sub.keys().cloned().collect::<Vec<_>>()
+        };
+        let set = doc! {"$set": {"s": {"b": 2, "a": 1}}};
+        let op = update(doc! {}, set, false, doc! {});
+        assert_eq!(b.write(op, "c").await.unwrap(), updated(1, 1, None));
+        assert_eq!(order(), ["b", "a"]);
+        let op = WriteOp::Replace {
+            ns: ns("p"),
+            filter: doc! {},
+            replacement: doc! {"s": {"a": 1, "b": 2}},
+            options: doc! {},
+        };
+        assert_eq!(b.write(op, "c").await.unwrap(), updated(1, 1, None));
+        assert_eq!(order(), ["a", "b"]);
+        // Equality of subdocuments minds the order too.
+        let filter = doc! {"s": {"b": 2, "a": 1}};
+        let count = b.count_documents("loja", "p", filter, None, None, "c");
+        assert_eq!(count.await.unwrap(), 0);
+
+        let create = doc! {"createIndexes": "p", "indexes": [
+            {"key": {"a": 1, "b": 1}, "name": "ab"},
+        ]};
+        b.write(command("loja", create), "c").await.unwrap();
+        let reordered = doc! {"createIndexes": "p", "indexes": [
+            {"key": {"b": 1, "a": 1}, "name": "ab"},
+        ]};
+        assert!(refused(&b, command("loja", reordered))
+            .await
+            .contains("fake: unsupported index conflict"));
+        let drop = doc! {"dropIndexes": "p", "index": {"b": 1, "a": 1}};
+        assert!(refused(&b, command("loja", drop))
+            .await
+            .contains("index not found"));
+        let drop = doc! {"dropIndexes": "p", "index": {"a": 1, "b": 1}};
+        b.write(command("loja", drop), "c").await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_refuses_to_recreate_an_index_without_its_options() {
+        let (_, b) = fake("fake://docs-index-options", vec![]);
+        for option in [
+            doc! {"unique": true},
+            doc! {"sparse": true},
+            doc! {"expireAfterSeconds": 60},
+        ] {
+            let mut index = doc! {"key": {"k": 1}, "name": "k_1"};
+            let plain = doc! {"createIndexes": "p", "indexes": [index.clone()]};
+            index.extend(option.clone());
+            let full = doc! {"createIndexes": "p", "indexes": [index]};
+            b.write(command("loja", full.clone()), "c").await.unwrap();
+            // The same index again changes nothing.
+            b.write(command("loja", full), "c").await.unwrap();
+            let message = refused(&b, command("loja", plain)).await;
+            assert!(
+                message.contains("fake: unsupported index conflict"),
+                "{option}: {message}"
+            );
+            let drop = doc! {"dropIndexes": "p", "index": "*"};
+            b.write(command("loja", drop), "c").await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_refuses_to_read_a_created_view() {
+        register_fake_docs(
+            FakeDocs::new("fake://docs-made-view")
+                .collection("loja", "p", vec![doc! {"_id": 1}])
+                .view("loja", "declared"),
+        );
+        let b = fake_docs_backend("fake://docs-made-view").unwrap();
+        let create = doc! {"create": "v", "viewOn": "p", "pipeline": []};
+        b.write(command("loja", create), "c").await.unwrap();
+        let find = |coll: &str| CursorRequest::Find {
+            db: "loja".into(),
+            coll: coll.into(),
+            spec: FindSpec::default(),
+        };
+        let aggregate = CursorRequest::Aggregate {
+            db: "loja".into(),
+            coll: Some("v".into()),
+            pipeline: vec![],
+            batch_size: None,
+            max_time_ms: None,
+            hint: None,
+        };
+        let out = WriteOp::Aggregate {
+            db: "loja".into(),
+            coll: Some("v".into()),
+            pipeline: vec![doc! {"$out": "q"}],
+            options: doc! {},
+        };
+        let errors = [
+            b.open_cursor(&find("v"), "c").await.err().unwrap(),
+            b.open_cursor(&aggregate, "c").await.err().unwrap(),
+            b.count_documents("loja", "v", doc! {}, None, None, "c")
+                .await
+                .unwrap_err(),
+            b.estimated_count("loja", "v", "c").await.unwrap_err(),
+            b.distinct("loja", "v", "_id", doc! {}, "c")
+                .await
+                .unwrap_err(),
+            b.list_indexes("loja", "v", "c").await.unwrap_err(),
+            b.run_command("loja", doc! {"collStats": "v"})
+                .await
+                .unwrap_err(),
+            b.write(out, "c").await.unwrap_err().error,
+        ];
+        for e in errors {
+            assert!(e.to_string().contains("fake: unsupported view read"), "{e}");
+        }
+        // A view the test declared stays an empty one.
+        assert!(b.open_cursor(&find("declared"), "c").await.is_ok());
+        for coll in ["v", "declared"] {
+            let drop = doc! {"dropIndexes": coll, "index": "*"};
+            assert!(refused(&b, command("loja", drop))
+                .await
+                .contains("fake: unsupported write to a view"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_find_one_and_picks_by_sort_and_returns_as_asked() {
+        let (server, b) = fake(
+            "fake://docs-find-and",
+            vec![
+                doc! {"_id": 1, "n": 2},
+                doc! {"_id": 2, "n": 3},
+                doc! {"_id": 3, "n": 1},
+            ],
+        );
+        let inc = || Change::Update(UpdateSpec::Document(doc! {"$inc": {"n": 10}}));
+        let found = |doc: Document| WriteReply::Found(Some(doc));
+        let op = find_and(doc! {}, inc(), doc! {"sort": {"n": -1}});
+        assert_eq!(
+            b.write(op, "c").await.unwrap(),
+            found(doc! {"_id": 2, "n": 3})
+        );
+        let op = find_and(
+            doc! {},
+            inc(),
+            doc! {"sort": {"n": 1}, "returnNewDocument": true},
+        );
+        assert_eq!(
+            b.write(op, "c").await.unwrap(),
+            found(doc! {"_id": 3, "n": 11})
+        );
+        let op = find_and(doc! {}, Change::Delete, doc! {"sort": {"n": 1}});
+        assert_eq!(
+            b.write(op, "c").await.unwrap(),
+            found(doc! {"_id": 1, "n": 2})
+        );
+        assert_eq!(server.docs("loja", "p").len(), 2);
+
+        let upsert = |id: i32, returned: &str| {
+            find_and(
+                doc! {"_id": id},
+                inc(),
+                doc! {"upsert": true, "returnDocument": returned},
+            )
+        };
+        assert_eq!(
+            b.write(upsert(8, "before"), "c").await.unwrap(),
+            WriteReply::Found(None)
+        );
+        assert_eq!(
+            b.write(upsert(9, "after"), "c").await.unwrap(),
+            found(doc! {"_id": 9, "n": 10})
+        );
+        assert_eq!(server.docs("loja", "p").len(), 4);
     }
 }
