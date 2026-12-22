@@ -654,7 +654,7 @@ decididas:
 | 1. a transação da TUI na sessão | concluída | `aea740a`, `68cbb57`, `31241ab` |
 | 2. o worker e o modo manual | concluída | `a98372a`, `7cbe77a` |
 | 3. a transação que o servidor encerra | concluída | `fd5d020`, `5e7025d`, `2c9606a` |
-| 4. modo manual na TUI | pendente | |
+| 4. modo manual na TUI | concluída | `823b01a`, `203d97b`, `63b9d3e` |
 | 5. o comando `explain` | pendente | |
 | 6. o plano na tela | pendente | |
 | 7. a política do agente | pendente | |
