@@ -341,6 +341,16 @@ pub fn outcome_text(kind: StatementKind, rows: Option<u64>, partial: bool) -> St
 
 /// One-line, localized summary of what an execution did.
 pub fn summary_text(e: &HistoryEntry) -> String {
+    let outcome = outcome_of(e);
+    if says_may_have_stayed(e) {
+        // First: a row of the Output panel may have no room for the rest.
+        return format!("{}{outcome}", tr(Msg::OutputPartial));
+    }
+    outcome
+}
+
+/// [`summary_text`] without its marker.
+fn outcome_of(e: &HistoryEntry) -> String {
     match e.status {
         RunStatus::Cancelled if says_may_have_stayed(e) => format!(
             "{}{}",
@@ -366,6 +376,15 @@ pub fn summary_text(e: &HistoryEntry) -> String {
 /// put a prefix of the app's own before it.
 pub(crate) fn without_js_prefix(message: &str) -> &str {
     message.strip_prefix("Error: ").unwrap_or(message)
+}
+
+/// The error text the history keeps of a run whose writes stayed, or may have: `message`, its
+/// first line (the one the Output panel shows) saying so.
+pub(crate) fn may_have_stayed(message: &str) -> String {
+    let end = message.find('\n').unwrap_or(message.len());
+    let mut noted = message.to_owned();
+    noted.insert_str(end, tr(Msg::HistoryMayHaveStayed));
+    noted
 }
 
 /// Whether the first line of the stored error says that something the run wrote may have
@@ -1242,10 +1261,19 @@ mod tests {
             assert_eq!(
                 summary_text(&e),
                 format!(
-                    "{}{}",
+                    "{}{}{}",
+                    tr(Msg::OutputPartial),
                     tr(Msg::OutputCancelled),
                     tr(Msg::HistoryMayHaveStayed)
                 )
+            );
+            let mut failed = e.clone();
+            failed.status = RunStatus::Error;
+            let first = format!("Interrupted.{note}");
+            let error = trf(Msg::OutputError, &[("msg", &first)]);
+            assert_eq!(
+                summary_text(&failed),
+                format!("{}{error}", tr(Msg::OutputPartial))
             );
         }
     }

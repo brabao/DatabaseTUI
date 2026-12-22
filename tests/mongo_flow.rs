@@ -485,9 +485,10 @@ fn a_cancelled_write_is_history_cancelled() {
         vec![(0, RunMark::Cancelled)]
     );
     let e = only_entry(&mut t);
+    let stored = format!("{msg}{}", tr(Msg::HistoryMayHaveStayed));
     assert_eq!(
         (e.status, e.kind, e.error),
-        (RunStatus::Cancelled, StatementKind::Insert, None)
+        (RunStatus::Cancelled, StatementKind::Insert, Some(stored))
     );
     assert_eq!(server.docs("test", "c"), [doc! {"_id": 0}]);
 }
@@ -881,7 +882,10 @@ fn esc_stops_the_script_there() {
     t.plain(KeyCode::Esc);
     assert!(t.app.modal().is_none());
     until_idle(&mut t);
-    assert_eq!(outcome(&mut t), declined("db.b.drop"));
+    // The first one stays.
+    let (status, error) = declined("db.b.drop");
+    let error = error.map(|e| format!("{e}{}", tr(Msg::HistoryMayHaveStayed)));
+    assert_eq!(outcome(&mut t), (status, error));
     assert_eq!(left(&server), "bc");
     assert!(server.docs("test", "d").is_empty());
     // What had run is said.
@@ -1557,4 +1561,106 @@ fn the_status_says_that_the_script_waits() {
     }
     answer(&mut t, 'y');
     until_idle(&mut t);
+}
+
+/// The history and the Output panel say that a script left writes behind, with the kind of
+/// what it wrote.
+#[test]
+fn the_history_says_what_a_failed_script_left() {
+    use databasetui::output::summary_text;
+    let note = tr(Msg::HistoryMayHaveStayed);
+    let boom = databasetui::db::DbError::Query {
+        message: "boom".into(),
+        position: None,
+    };
+    let lost = databasetui::db::DbError::ConnectionLost("gone".into());
+    let many = "db.c.updateMany({}, {$set: {a: 1}})";
+    for (i, (script, fault, kind)) in [
+        // It wrote, and failed after.
+        (
+            "{ db.d.insertOne({}); db.c.find({$bad: 1}).toArray() }",
+            None,
+            StatementKind::Insert,
+        ),
+        (
+            "{ db.createCollection('d'); throw 1 }",
+            None,
+            StatementKind::Ddl,
+        ),
+        // It may have written.
+        (many, Some(boom), StatementKind::Update),
+        ("db.c.insertOne({})", Some(lost), StatementKind::Insert),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let host = format!("mongo-flow-left-{i}");
+        let mut fake = FakeDocs::new(&format!("fake://{host}"));
+        if let Some(error) = fault {
+            fake = fake.fail_write("test", "c", 1, error);
+        }
+        register_fake_docs(fake);
+        let mut t = bound(&TOML.replace("mongo-flow", &host));
+        run(&mut t, script);
+        let e = only_entry(&mut t);
+        assert_eq!((e.status, e.kind), (RunStatus::Error, kind), "{script}");
+        let stored = e.error.clone().unwrap();
+        assert!(
+            stored.lines().next().unwrap().ends_with(note),
+            "{script}: {stored}"
+        );
+        // The panel says it before the error, which may be cut.
+        let summary = summary_text(&e);
+        let marker = tr(Msg::OutputPartial);
+        assert!(summary.starts_with(marker), "{script}: {summary}");
+        t.plain(KeyCode::F(4));
+        // Next to the other panels, in 55 of the 80 columns.
+        let screen = t.screen_sized(80, 24);
+        let word = marker.trim_end().trim_end_matches(':');
+        assert!(
+            screen.contains(&format!("ms  {word}")),
+            "{script}\n{screen}"
+        );
+    }
+    // Nothing was written, or the script says so itself.
+    let kept = trf(Msg::MongoWritesKept, &[("n", &1)]);
+    let said = format!("{{ print({kept:?}); throw 1 }}");
+    for (i, script) in ["throw 1", &said].into_iter().enumerate() {
+        let mut t = app_on(&format!("mongo-flow-left-nothing-{i}"), vec![]);
+        run(&mut t, script);
+        let e = only_entry(&mut t);
+        assert_eq!(e.kind, StatementKind::Select, "{script}");
+        assert!(!e.error.unwrap().contains(note), "{script}");
+    }
+}
+
+/// One that failed while its rows were being read is recorded by then: its entry says it too.
+#[test]
+fn the_history_of_a_shown_result_says_what_it_left() {
+    let gone = databasetui::db::DbError::Query {
+        message: "CursorNotFound".into(),
+        position: None,
+    };
+    let docs = (0..1200).map(|i| doc! {"_id": i}).collect();
+    register_fake_docs(
+        FakeDocs::new("fake://mongo-flow-left-page")
+            .collection("test", "c", docs)
+            .fail_batch("test", "c", 6, gone),
+    );
+    let mut t = bound(&TOML.replace("mongo-flow", "mongo-flow-left-page"));
+    t.type_str("{ db.d.insertOne({}); db.c.find() }");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        TestApp::result_rows(a) == 500
+    });
+    t.plain(KeyCode::F(3));
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.pump_until("the failure in the history", TIMEOUT, |a| {
+        let last = a.output().entries.back();
+        last.is_some_and(|e| e.status == RunStatus::Error)
+    });
+    let e = only_entry(&mut t);
+    assert_eq!(e.kind, StatementKind::Insert);
+    let want = format!("CursorNotFound{}", tr(Msg::HistoryMayHaveStayed));
+    assert_eq!(e.error.unwrap().lines().next(), Some(want.as_str()));
 }

@@ -253,6 +253,11 @@ pub enum SinkMsg {
     /// The statement waits for a person to say whether an operation may run
     /// (MongoDB on a production connection). Dropping it is a no.
     Confirm(OpQuestion),
+    /// The statement is about to fail and what it wrote stays, or may: the
+    /// strongest kind of its writes (MongoDB). Sent before the lines of the
+    /// log that say so, and not for one that is cancelled, whose error is
+    /// [`DbError::CancelledAfterWrites`](super::DbError::CancelledAfterWrites).
+    Wrote(StatementKind),
 }
 
 /// A question of a running statement, which waits for the answer. The first

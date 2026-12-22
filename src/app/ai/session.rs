@@ -322,7 +322,7 @@ impl App {
                 }
             }
             // The agent has no use for printed text in this stage.
-            SessionEvent::Log { .. } => {}
+            SessionEvent::Log { .. } | SessionEvent::Wrote { .. } => {}
             SessionEvent::MoreColumns { run_id, columns } => {
                 if let Some(run) = self.ai_run_mut(tab_id, run_id) {
                     // Rows kept so far have no value for the new columns.

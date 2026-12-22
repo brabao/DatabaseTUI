@@ -21,7 +21,7 @@ use crate::db::DbError;
 use crate::editor::{Buffer, Pos, RunMark};
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::{split_statements, Language};
-use crate::output::{outcome_text, EntryUpdate, NewEntry, RunSource, RunStatus};
+use crate::output::{may_have_stayed, outcome_text, EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, GridState, GridVisual, ResultSet};
 use crate::result_text::{TextFlavor, TextView};
 use crate::sql::params::{BoundParams, Origin, RunParams};
@@ -1567,6 +1567,7 @@ fn statement_event(
                 run.current = Some(index);
                 run.rows_seen = 0;
                 run.rows_complete = false;
+                run.wrote = None;
                 if let Some(st) = run.statements.get_mut(index) {
                     st.at = Some(Timestamp::now());
                     st.started = Some(Instant::now());
@@ -1605,6 +1606,12 @@ fn statement_event(
                 if let Some(t) = tab.results.current_mut() {
                     t.rs.log.push(text);
                 }
+            }
+            (Vec::new(), None)
+        }
+        SessionEvent::Wrote { run_id, kind } => {
+            if let Some(run) = tab.run_mut(run_id) {
+                run.wrote = Some(kind);
             }
             (Vec::new(), None)
         }
@@ -1793,23 +1800,29 @@ fn statement_event(
             };
             let msg = error.localized();
             let e = tab.run_mut(run_id).and_then(|run| {
+                // What stays of a statement that did not end well, or may.
+                let left = wrote.map(|(kind, ..)| kind).or(run.wrote);
+                let stored = match left {
+                    Some(_) => Some(may_have_stayed(&msg)),
+                    None => (!cancelled).then(|| msg.clone()),
+                };
                 if let Some(key) = run.take_entry_key(index) {
                     // Recorded at its first page. Stopping a paged query
                     // keeps it `ok`, with the rows loaded and a `+`.
                     if let Some((kind, rows, in_flight)) = wrote {
                         // Its rows were being shown, so it had ended well but
                         // for them, unless a write is still unanswered.
-                        let status = if in_flight {
-                            RunStatus::Cancelled
+                        let (status, error) = if in_flight {
+                            (RunStatus::Cancelled, stored)
                         } else {
-                            RunStatus::Ok
+                            (RunStatus::Ok, None)
                         };
                         let update = EntryUpdate {
                             kind: Some(kind),
                             status,
                             rows,
                             partial: false,
-                            error: None,
+                            error,
                         };
                         return Some(HistoryCommand::Update { key, update });
                     }
@@ -1817,26 +1830,25 @@ fn statement_event(
                         return Some(stopped_update(key, run.rows_seen));
                     }
                     let update = EntryUpdate {
-                        kind: None,
+                        kind: left,
                         status: RunStatus::Error,
                         rows: None,
                         partial: false,
-                        error: Some(msg.clone()),
+                        error: stored,
                     };
                     return Some(HistoryCommand::Update { key, update });
                 }
-                let (status, error) = if cancelled {
-                    (RunStatus::Cancelled, None)
-                } else {
-                    (RunStatus::Error, Some(msg.clone()))
-                };
                 let o = Outcome {
-                    kind: wrote.map_or_else(|| run.kind(index), |(kind, ..)| kind),
-                    status,
+                    kind: left.unwrap_or_else(|| run.kind(index)),
+                    status: if cancelled {
+                        RunStatus::Cancelled
+                    } else {
+                        RunStatus::Error
+                    },
                     rows: None,
                     partial: false,
                     elapsed,
-                    error,
+                    error: stored,
                 };
                 run.record(index, o).map(|mut entry| {
                     entry.error_pos = position;

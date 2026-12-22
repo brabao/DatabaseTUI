@@ -24,7 +24,7 @@ use crate::headless::target::{self, Target};
 use crate::headless::{self, password, CliError, ErrorCode};
 use crate::i18n::{self, Locale};
 use crate::lang::{classify, Language};
-use crate::output::{HistoryStore, NewEntry, RunSource, RunStatus, HISTORY_CAP};
+use crate::output::{may_have_stayed, HistoryStore, NewEntry, RunSource, RunStatus, HISTORY_CAP};
 use crate::paths::AppPaths;
 use crate::secrets::{KeyringStore, Secrets};
 use crate::ssh::env::SshEnv;
@@ -489,15 +489,14 @@ pub(crate) fn history_entry(
     }
 }
 
-/// The error text the history keeps: the message, its first line (the one the Output panel
-/// shows) saying so when what a script wrote may have stayed.
+/// The error text the history keeps: the message, which says so when what a script wrote may
+/// have stayed.
 fn history_error(e: &CliError) -> String {
-    let mut text = e.message.clone();
     if e.may_have_stayed() {
-        let end = text.find('\n').unwrap_or(text.len());
-        text.insert_str(end, i18n::tr(i18n::Msg::HistoryMayHaveStayed));
+        may_have_stayed(&e.message)
+    } else {
+        e.message.clone()
     }
-    text
 }
 
 /// Appends `entry` to the TUI's history file.

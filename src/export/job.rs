@@ -500,6 +500,8 @@ fn write_stream(
             }
             // Printed text is not part of an export.
             SinkMsg::Log(_) => {}
+            // Nor does an export write.
+            SinkMsg::Wrote(_) => {}
             // An export runs nothing that needs a yes: dropping the question is a no.
             SinkMsg::Confirm(question) => drop(question),
             SinkMsg::Rows(rows) => {

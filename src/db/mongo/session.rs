@@ -481,9 +481,14 @@ impl Session for MongoSession {
                 })
             }
             Err(e) if !e.is_cancelled() => {
+                let stays = writes.kept > 0 || writes.in_flight();
+                if stays || writes.may_be_partial || writes.commit_unknown {
+                    let kind = writes.kind.unwrap_or(StatementKind::Other);
+                    out.send(SinkMsg::Wrote(kind)).await;
+                }
                 // Last, after every line of the engine's own log (`is_cut_line` counts them),
                 // and in this order (`Collector::held`).
-                if writes.kept > 0 || writes.in_flight() {
+                if stays {
                     let msg = if writes.in_flight() {
                         Msg::MongoWritesKeptInFlight
                     } else {
@@ -1223,6 +1228,7 @@ mod tests {
                 SinkMsg::Rows(r) => format!("rows {}", r.len()),
                 SinkMsg::Log(t) => format!("log {t}"),
                 SinkMsg::Confirm(q) => format!("confirm {}", q.op),
+                SinkMsg::Wrote(kind) => format!("wrote {kind:?}"),
             })
             .collect();
         assert_eq!(shape, ["columns 2", "rows 100", "more extra", "rows 50"]);
@@ -1464,14 +1470,16 @@ mod tests {
         );
         // The line of the session goes after the engine's own.
         assert!(
-            matches!(&msgs[..], [SinkMsg::Log(a), SinkMsg::Log(b)] if a == "a" && *b == kept(1)),
+            matches!(&msgs[..], [SinkMsg::Log(a), SinkMsg::Wrote(StatementKind::Insert), SinkMsg::Log(b)]
+                if a == "a" && *b == kept(1)),
             "{msgs:?}"
         );
         // A refusal by the server is not a write; the one before it is.
         let (msgs, res) = run(&mut s, "db.c.insertOne({_id: 2}); db.c.insertOne({_id: 1})").await;
         assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
         assert!(
-            matches!(&msgs[..], [SinkMsg::Log(t)] if *t == kept(1)),
+            matches!(&msgs[..], [SinkMsg::Wrote(StatementKind::Insert), SinkMsg::Log(t)]
+                if *t == kept(1)),
             "{msgs:?}"
         );
         // Nothing written, nothing said.
@@ -1542,6 +1550,7 @@ mod tests {
                 }
                 let (msgs, res) = run(&mut s, &js.replace("$c", "db.c")).await;
                 assert!(matches!(res, Err(DbError::Query { .. })), "{js}: {res:?}");
+                let wrote = msgs.iter().any(|m| matches!(m, SinkMsg::Wrote(_)));
                 let log: Vec<String> = msgs
                     .into_iter()
                     .filter_map(|m| match m {
@@ -1549,6 +1558,7 @@ mod tests {
                         _ => None,
                     })
                     .collect();
+                assert_eq!(wrote, !log.is_empty(), "{js} {manual}");
                 // A transaction undoes it all; `$merge` and `$out` never run in one.
                 let undone = manual && !js.contains("aggregate");
                 assert_eq!(
@@ -1572,7 +1582,8 @@ mod tests {
             assert_eq!(res, Err(lost.clone()), "write {nth}");
             let line = trf(Msg::MongoWritesKeptInFlight, &[("n", &done)]);
             assert!(
-                matches!(&msgs[..], [SinkMsg::Log(t)] if *t == line),
+                matches!(&msgs[..], [SinkMsg::Wrote(StatementKind::Insert), SinkMsg::Log(t)]
+                    if *t == line),
                 "write {nth}: {msgs:?}"
             );
         }
@@ -1729,6 +1740,7 @@ mod tests {
                         details.push(q.detail);
                     }
                     SinkMsg::Log(line) => log.push(line),
+                    SinkMsg::Wrote(kind) => assert_eq!(kind, StatementKind::Ddl),
                     other => panic!("{other:?}"),
                 }
             }

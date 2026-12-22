@@ -475,6 +475,14 @@ pub enum SessionEvent {
         /// The text.
         text: String,
     },
+    /// The current statement is about to fail, and what it wrote stays, or
+    /// may ([`SinkMsg::Wrote`]).
+    Wrote {
+        /// Run the statement belongs to.
+        run_id: u64,
+        /// The strongest kind of its writes.
+        kind: StatementKind,
+    },
     /// A batch of rows of the current statement.
     Rows {
         /// Run the statement belongs to.
@@ -2200,6 +2208,10 @@ impl Statement<'_> {
             SinkMsg::Log(text) => self.out.emit(SessionEvent::Log {
                 run_id: self.run_id,
                 text,
+            }),
+            SinkMsg::Wrote(kind) => self.out.emit(SessionEvent::Wrote {
+                run_id: self.run_id,
+                kind,
             }),
             SinkMsg::Rows(rows) => p.carry.extend(rows),
             SinkMsg::Confirm(question) => {

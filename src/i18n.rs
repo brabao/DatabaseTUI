@@ -104,6 +104,9 @@ pub enum Msg {
     /// History: after a failed or cancelled MongoDB script that may have left something,
     /// with a leading space.
     HistoryMayHaveStayed,
+    /// Output: before the outcome of a run that says [`Msg::HistoryMayHaveStayed`], with a
+    /// trailing space.
+    OutputPartial,
     /// Title of the Files panel.
     FilesTitle,
     /// Hint shown when the workspace has no files.
@@ -2032,6 +2035,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::OutputCancelled) => "cancelada",
         (Locale::En, Msg::HistoryMayHaveStayed) => " (some of what it wrote may have stayed)",
         (Locale::PtBr, Msg::HistoryMayHaveStayed) => " (parte do que gravou pode ter ficado)",
+        (Locale::En, Msg::OutputPartial) => "partial: ",
+        (Locale::PtBr, Msg::OutputPartial) => "parcial: ",
         (Locale::En, Msg::ResultErrorPrefix) => "Error: ",
         (Locale::PtBr, Msg::ResultErrorPrefix) => "Erro: ",
         (Locale::En, Msg::KeyRun) => "Run statement",

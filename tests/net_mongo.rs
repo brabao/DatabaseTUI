@@ -127,6 +127,7 @@ async fn run_answering(
                     out.columns.extend(c.into_iter().map(|c| c.name))
                 }
                 SinkMsg::Rows(r) => out.rows.extend(r),
+                SinkMsg::Wrote(_) => {}
                 SinkMsg::Confirm(q) => {
                     q.answer(allow);
                     out.questions.push(q.detail);

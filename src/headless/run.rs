@@ -361,6 +361,8 @@ impl<'a> Collector<'a> {
             }
             // Nobody is there to answer: dropping the question is a no.
             SinkMsg::Confirm(question) => drop(question),
+            // The counts of the whole script say it.
+            SinkMsg::Wrote(_) => {}
             _ if !self.result => return true,
             SinkMsg::Columns(c) => self.columns = c,
             SinkMsg::MoreColumns(more) => {

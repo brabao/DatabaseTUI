@@ -59,6 +59,7 @@ async fn query(
                 SinkMsg::MoreColumns(_) => unreachable!("SQL drivers never send late columns"),
                 SinkMsg::Log(_) => unreachable!("SQL drivers never print"),
                 SinkMsg::Confirm(_) => unreachable!("SQL drivers never ask"),
+                SinkMsg::Wrote(_) => unreachable!("SQL drivers never say it"),
             }
         }
         (cols, rows)

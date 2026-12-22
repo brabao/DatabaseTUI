@@ -97,6 +97,9 @@ pub struct PendingRun {
     /// Whether the current statement's result set ended (a
     /// `Rows { complete: true }` arrived).
     pub rows_complete: bool,
+    /// What the current statement, about to fail, wrote and stays, or may:
+    /// the strongest kind ([`SessionEvent::Wrote`](crate::db::worker::SessionEvent::Wrote)).
+    pub wrote: Option<StatementKind>,
     /// The user cancelled the run (`F9`): the worker ends it after the
     /// statement it reports next, even one that is not the last.
     pub cancel_requested: bool,
@@ -145,6 +148,7 @@ impl PendingRun {
             current: None,
             rows_seen: 0,
             rows_complete: false,
+            wrote: None,
             cancel_requested: false,
             buffer_version: 0,
             database: None,
