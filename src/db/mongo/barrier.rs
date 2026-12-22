@@ -107,9 +107,9 @@ pub fn class_of(op: Op<'_>) -> OpClass {
 /// The class of `op` run on database `db`, where `colls` are the collections it names (its
 /// own, and the one it makes or renames to).
 ///
-/// A write to a database or a collection of the server's own ([`is_reserved`]) is
-/// administrative whatever the method: deleting a document of `admin.system.users` deletes a
-/// user. An aggregate writes where its `$out` or `$merge` says.
+/// A write to a database (`admin`, `config`, `local`) or a collection (`system.*`) of the
+/// server's own is administrative whatever the method: deleting a document of
+/// `admin.system.users` deletes a user. An aggregate writes where its `$out` or `$merge` says.
 pub fn class_at(op: Op<'_>, db: &str, colls: &[&str]) -> OpClass {
     let class = class_of(op);
     let reserved = match (class, op) {
