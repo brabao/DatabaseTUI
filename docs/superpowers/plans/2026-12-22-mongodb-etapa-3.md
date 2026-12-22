@@ -232,7 +232,8 @@ pub enum WriteReply {
 /// The options `op` takes, sorted.
 pub fn options_of(op: &WriteOp) -> &'static [&'static str];
 ```
-- `MongoBackend::write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, DbError>`; a doc do trait e do módulo deixa de dizer que nada escreve.
+- `pub struct WriteError { pub error: DbError, pub applied: bool, pub inserted: u64 }`, com `From<DbError>` (`applied: false`): `error` traz só o texto do servidor; `applied` diz se a operação mudou dados assim mesmo (write concern que falhou, `insertMany` parcial); `inserted` é quantos documentos de um `insertMany` entraram. A frase `MongoInsertManyFailed` é montada pelo motor, que sabe se há transação.
+- `MongoBackend::write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError>`; a doc do trait e do módulo deixa de dizer que nada escreve.
 
 Opções aceitas (todas aceitam também `comment`, que é trocado pelo da sessão, e `writeConcern`;
 `options_of` traz as duas, então o teste abaixo cobre `writeConcern` em cada tipo):
@@ -254,7 +255,7 @@ Opções aceitas (todas aceitam também `comment`, que é trocado pelo da sessã
 - [ ] **Step 1: testes que falham** em `client.rs` (sem servidor; funções puras `insert_one_options(&Document) -> Result<InsertOneOptions, DbError>` e irmãs, uma por tipo do driver):
   - `every_accepted_option_reaches_the_driver`: para cada linha da tabela, um documento com todas as opções da linha, cada uma com valor diferente do padrão, e asserção campo a campo no tipo do driver (`max_time == Some(Duration::from_millis(5))` incluído). O teste também confere que as chaves usadas são exatamente `options_of` menos `comment`: uma opção nova na lista sem asserção faz o teste falhar.
   - `a_badly_typed_option_is_a_query_error`: `{upsert: 1}` → `DbError::Query` com a mensagem do bson.
-  - `write_errors_say_what_happened`, sobre `describe`: `WriteFailure::WriteError` → a mensagem do servidor; `WriteConcernError` → `trf(MongoWriteConcernFailed, error)`; `InsertMany` com `write_errors[0].index == 3` e `ordered` → `trf(MongoInsertManyFailed, error, n = 3)`. Se um tipo do driver não puder ser construído fora dele, desserializar de BSON; se nem isso, cobrir na Task 14 e dizer no relatório.
+  - `write_errors_say_what_happened`, sobre `describe`: `WriteFailure::WriteError` → a mensagem do servidor; `WriteConcernError` → `trf(MongoWriteConcernFailed, error)`; `InsertMany` com `write_errors[0].index == 3` e `ordered` → a mensagem do servidor, `applied: true`, `inserted: 3`. Se um tipo do driver não puder ser construído fora dele, desserializar de BSON; se nem isso, cobrir na Task 14 e dizer no relatório.
 - [ ] **Step 2:** `cargo test --lib -- db::mongo::client` → FAIL.
 - [ ] **Step 3:** implementar tipos, trait e `DriverBackend::write`. `Drop` usa o comando `drop` e responde `Dropped(false)` no erro 26 (`NamespaceNotFound`, o 6.0) e numa resposta sem `ns` (o 8.0). `Aggregate` abre o cursor e o lê até o fim (`Ran`). `Command` insere `comment` e responde `Command(reply)`. Documentos sem `_id` recebem o do driver, que volta em `InsertedOne`/`InsertedMany` na ordem dos documentos. `count` de `InsertMany` com erro: `ordered` → índice do primeiro erro; senão total menos os erros. O falso responde `Err(fake_query("fake: unsupported write"))` até a Task 3.
 - [ ] **Step 4:** testes passam; nenhum caminho do motor chama `write` ainda.
@@ -346,12 +347,12 @@ Respostas (documentos na ordem das chaves): `insertOne` `{acknowledged: true, in
   - `crud_replies_have_the_shell_shape`: uma chamada de cada método, resposta comparada como BSON inteiro, e `server.docs` depois.
   - `counts_add_up`: `insertMany` de 3 + `updateMany` que muda 2 + `deleteOne` → `kind == Delete`, `affected == Some(6)`, `started == done == 3`.
   - `a_refused_write_wins_over_bad_arguments`: `ReadOnly`, `db.c.updateOne()` → `OpRefused`; com `Free` → `TypeError` de argumento, nada enviado.
-  - `an_unknown_option_is_refused_before_the_server`: `db.c.updateOne({}, {$set: {a: 1}}, {upsret: true})` → erro capturável com `trf(MongoUnknownOption, op, name, list)`; `ops()` vazio.
+  - `an_unknown_option_is_refused_before_the_server`: `db.c.updateOne({}, {$set: {a: 1}}, {upsret: true})` → erro capturável com `trf(MongoUnknownOption, op, name, list)`; `ops()` vazio. O mesmo para uma chave desconhecida dentro de `writeConcern` (aceita `j`, `w`, `wtimeout`, `wtimeoutMS`) e de `collation`, com o nome `writeConcern.x`: o driver também as ignoraria.
   - `a_write_error_is_catchable`: `_id` duplicado em `try/catch`, o `catch` roda, `done == 0`, `ended == 1`.
   - `a_getter_is_read_once`: um objeto com getter que devolve `{}` na segunda leitura do filtro; o filtro classificado é o enviado.
   - `the_same_comment_goes_on_writes`: `options: {comment: "meu"}` → `comments()` só tem `op_comment`.
   - `a_final_write_reply_is_log_not_grid`: `db.c.insertOne({_id: 1})` como valor final → `Final::Nothing` e a resposta indentada como última linha de `log`; `[r]` ou `r.insertedId` continuam grade; a resposta de um statement anterior guardada em variável e devolvida depois também é log.
-- [ ] **Step 2:** FAIL. **Step 3:** implementar. `Shared::run` monta o `WriteOp` em `engine/writes.rs`, chama `backend.write` por `io` e converte a resposta. `start` roda **dentro** do future passado a `io`, na primeira vez que ele é consultado: uma operação cancelada antes de sair não conta. O prelúdio ganha `shell.reply(obj)` (marca e devolve) e `shell.isReply(v)`, com `WeakSet` e métodos guardados antes do código do usuário. Filtro obrigatório em update, replace, delete e `findOneAnd*` (`MongoArgDocument`). Todo erro de `io` passa por `failed`; um aborto (cancelamento, conexão perdida) **não** conta como `ended`.
+- [ ] **Step 2:** FAIL. **Step 3:** implementar. `Shared::run` monta o `WriteOp` em `engine/writes.rs`, chama `backend.write` por `io` e converte a resposta. `start` roda **dentro** do future passado a `io`, na primeira vez que ele é consultado: uma operação cancelada antes de sair não conta. O prelúdio ganha `shell.reply(obj)` (marca e devolve) e `shell.isReply(v)`, com `WeakSet` e métodos guardados antes do código do usuário. Filtro obrigatório em update, replace, delete e `findOneAnd*` (`MongoArgDocument`). `failed` recebe o `inserted` do `WriteError`, e um erro com `applied` conta também como feito; `MongoInsertManyFailed` entra na mensagem quando `inserted > 0`. Todo erro de `io` passa por `failed`; um aborto (cancelamento, conexão perdida) **não** conta como `ended`.
 - [ ] **Step 4:** passam. **Step 5: Commit** `feat(mongo): document writes in the shell engine`
 
 Mensagem: `MongoUnknownOption` "{op}: unknown option {name} (it takes: {list})" / "{op}: opção desconhecida {name} (aceita: {list})".
@@ -364,7 +365,7 @@ Mensagem: `MongoUnknownOption` "{op}: unknown option {name} (it takes: {list})" 
 **Interfaces:**
 - Consumes: Task 5. Produces: `aggregate(pipeline, opções)` lê as opções da tabela da Task 2, em leituras (`CursorRequest::Aggregate` ganha `options: Document`; `batchSize`, `hint` e `maxTimeMS` vão para os campos que já existem) e em `$out`/`$merge`; todos os métodos de escrita de `src/mongo/methods.rs` rodam; `Shared::refuse` some.
 
-Comandos enviados: `createIndex(keys, opts)` → `createIndexes: coll, indexes: [{key, name, …opts}]` (nome padrão `a_1_b_-1`), responde o nome; `createIndexes([keys…], opts)` → a lista de nomes; `dropIndex(nome|chaves)` e `dropIndexes()` (`"*"`)/`dropIndexes(nome|chaves|lista)` → a resposta do servidor; `renameCollection(novo, dropTarget?)` em `admin`, com `db.a` e `db.novo` → `{ok: 1}`; `createCollection(nome, opts)` → `{ok: 1}`; `createView(nome, origem, pipeline, opts)` → `{ok: 1}`; `drop()` → booleano; `dropDatabase()` → `{ok: 1, dropped: db}`. Tipo `Ddl`; `runCommand`/`adminCommand` da classe `Admin` → `Other`; `$out`/`$merge` → `Insert`, `affected` sem valor.
+Comandos enviados: `createIndex(keys, opts)` → `createIndexes: coll, indexes: [{key, name, …opts}]` (nome padrão `a_1_b_-1`), responde o nome; `createIndexes([keys…], opts)` → a lista de nomes; `dropIndex(nome|chaves)` e `dropIndexes()` (`"*"`)/`dropIndexes(nome|chaves|lista)` → a resposta do servidor; `renameCollection(novo, dropTarget?)` em `admin`, com `db.a` e `db.novo` → `{ok: 1}`; `createCollection(nome, opts)` → `{ok: 1}`; `createView(nome, origem, pipeline, opts)` → `{ok: 1}`; `drop()` → booleano; `dropDatabase()` → `{ok: 1, dropped: db}`. Tipo `Ddl`; `runCommand`/`adminCommand` da classe `Admin` → `Other`; `$out`/`$merge` → `Insert`, `affected` sem valor. Uma resposta de DDL com `writeConcernError` é o erro `MongoWriteConcernFailed`, contada como feita; a de um `runCommand` do usuário aparece como o servidor a deu.
 
 `bulkWrite` responde `{acknowledged: true, insertedCount, insertedIds, matchedCount, modifiedCount, deletedCount, upsertedCount, upsertedIds}`; os ids são chaveados pela posição do item.
 
@@ -478,7 +479,7 @@ impl TxControl {
     pub fn set_manual(&self, manual: bool); pub fn is_open(&self) -> bool;
     /// Whether a read goes in the transaction, opening it when it is the first operation.
     pub async fn read(&self, in_tx: bool) -> Result<bool, DbError>;
-    pub async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, DbError>;
+    pub async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError>;
     pub async fn commit(&self) -> Result<(), DbError>; pub async fn rollback(&self) -> Result<(), DbError>;
 }
 /// Whether the server takes this read in a transaction.
