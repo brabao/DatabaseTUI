@@ -3192,16 +3192,16 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "A formatação é para SQL; scripts do MongoDB ficam como estão."
         }
         (Locale::En, Msg::MongoTxOpened) => {
-            "Transaction open: {commit} commits, {rollback} rolls back. The server undoes it after about {secs} s."
+            "Transaction open for about {secs} s: {commit} commits, {rollback} rolls back."
         }
         (Locale::PtBr, Msg::MongoTxOpened) => {
-            "Transação aberta: {commit} confirma, {rollback} desfaz. O servidor a desfaz após cerca de {secs} s."
+            "Transação aberta por cerca de {secs} s: {commit} confirma, {rollback} desfaz."
         }
         (Locale::En, Msg::MongoStandaloneNoTx) => {
-            "This MongoDB server is standalone: only a replica set or a cluster has transactions."
+            "Standalone MongoDB server: no transactions, writes are saved at once."
         }
         (Locale::PtBr, Msg::MongoStandaloneNoTx) => {
-            "Este servidor MongoDB é standalone: só um replica set ou um cluster tem transações."
+            "MongoDB standalone: sem transações, cada escrita é salva na hora."
         }
         (Locale::En, Msg::AiMongoLater) => "The AI agent does not work with MongoDB connections yet.",
         (Locale::PtBr, Msg::AiMongoLater) => "O agente de IA ainda não funciona com conexões MongoDB.",
@@ -3328,10 +3328,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "O servidor não confirmou o commit: o script pode ter sido aplicado. Confira os dados antes de rodar de novo."
         }
         (Locale::En, Msg::MongoTxCommitNotSent) => {
-            "The commit was not sent: the server is not answering about this transaction. Try again, or roll back."
+            "Commit not sent: the server is not answering. Try again, or roll back."
         }
         (Locale::PtBr, Msg::MongoTxCommitNotSent) => {
-            "A confirmação não foi enviada: o servidor não responde sobre esta transação. Tente de novo ou desfaça."
+            "Confirmação não enviada: o servidor não responde. Tente de novo ou desfaça."
         }
         (Locale::En, Msg::MongoTxFailed) => "The transaction failed: {error}",
         (Locale::PtBr, Msg::MongoTxFailed) => "A transação falhou: {error}",
@@ -3340,16 +3340,16 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::MongoTxInterrupted) => "an operation in it was interrupted",
         (Locale::PtBr, Msg::MongoTxInterrupted) => "uma operação dela foi interrompida",
         (Locale::En, Msg::MongoTxExpired) => {
-            "The server ended the transaction (by default it does after 60 seconds): nothing in it was saved."
+            "Nothing saved: the server ended the transaction (60 s limit by default)."
         }
         (Locale::PtBr, Msg::MongoTxExpired) => {
-            "O servidor encerrou a transação (por padrão, depois de 60 segundos): nada dela foi salvo."
+            "Nada foi salvo: o servidor encerrou a transação (limite padrão de 60 s)."
         }
         (Locale::En, Msg::MongoTxCheckFailed) => {
-            "The transaction failed and was undone: nothing in it was saved."
+            "Nothing saved: the transaction failed and was undone."
         }
         (Locale::PtBr, Msg::MongoTxCheckFailed) => {
-            "A transação falhou e foi desfeita: nada dela foi salvo."
+            "Nada foi salvo: a transação falhou e foi desfeita."
         }
         (Locale::En, Msg::MongoNotBound) => "'{name}' must be called on {kind}.",
         (Locale::PtBr, Msg::MongoNotBound) => "'{name}' precisa ser chamado em {kind}.",
@@ -4300,6 +4300,30 @@ mod tests {
             let title = format_template(text(l, Msg::ResultTitle), &args);
             let output = format_template(text(l, Msg::OutputRowsMore), &[("n", &500)]);
             assert!(title.contains(&output), "{title:?} vs {output:?}");
+        }
+    }
+
+    /// What the status bar says of MongoDB transactions fits a terminal of
+    /// 80 columns, with the default keys.
+    #[test]
+    fn mongo_transaction_texts_fit_the_status_bar() {
+        let keys = crate::app::keys::Bindings::defaults();
+        let commit = keys.key_hint(crate::app::keys::Action::Commit);
+        let rollback = keys.key_hint(crate::app::keys::Action::Rollback);
+        let args: [(&str, &dyn Display); 3] =
+            [("commit", &commit), ("rollback", &rollback), ("secs", &60)];
+        for l in [Locale::En, Locale::PtBr] {
+            for msg in [
+                Msg::MongoTxOpened,
+                Msg::MongoStandaloneNoTx,
+                Msg::MongoTxExpired,
+                Msg::MongoTxCheckFailed,
+                Msg::MongoTxCommitNotSent,
+            ] {
+                let said = format_template(text(l, msg), &args);
+                let width = crate::result::text_width(&said);
+                assert!(width <= 76, "{width}: {said}");
+            }
         }
     }
 

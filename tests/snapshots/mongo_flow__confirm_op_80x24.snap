@@ -10,10 +10,10 @@ expression: screen
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
-╰──────────────────────╯│                                                      │
 ╭ Conexão de produção · mongo ─────────────────────────────────────────────────╮
 │ test.c.deleteMany({})                                                        │
 │ destrutiva                                                                   │
+│ MongoDB standalone: sem transações, cada escrita é salva na hora.            │
 │                                                                              │
 │ O script está esperando. Rodar esta operação?                                │
 ╰ y roda · n/Esc para o script ────────────────────────────────────────────────╯

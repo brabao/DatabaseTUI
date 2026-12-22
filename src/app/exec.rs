@@ -10,6 +10,7 @@ use super::history::HistoryCommand;
 use super::layout::{compute, BottomTab, Focus};
 use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun, TabQuestion};
+use super::tx::TxNews;
 use super::{App, Control, PendingConnect};
 use crate::config::connections::ConnectionConfig;
 use crate::config::settings::InsideStatement;
@@ -638,6 +639,7 @@ impl App {
                     .unwrap_or_default(),
                 q.detail.clone(),
                 q.class,
+                self.lacks_manual_mode(tab),
             ));
         }
         if let Some(m) = self.modal.as_mut() {
@@ -664,6 +666,9 @@ impl App {
                 question: q.question,
                 allow,
             });
+        }
+        if tab.no_tx_unsaid.take() == Some(self.status_count) {
+            self.set_status(tr(Msg::MongoStandaloneNoTx), MessageLevel::Warning);
         }
     }
 
@@ -948,16 +953,21 @@ impl App {
     /// (its agent session) or the tab that owns it. The answer to a
     /// Commit/Rollback may end the app (a quit that waited for it).
     pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) -> Control {
-        let Some(asked) = self.tx_asked_in(id) else {
-            return self.on_session_event(id, ev);
-        };
-        let before = self.status.clone();
-        let control = self.on_session_event(id, ev);
-        if self.status != before {
-            // Said again if the dialog's answer finds no transaction.
-            if let Some(tab) = self.tabs.get_mut(asked) {
-                tab.said_while_asking.clone_from(&self.status);
+        let news = TxNews::of(&ev);
+        let agreed = self.ai_commit_agreed(id);
+        let count = self.status_count;
+        // Its tab, when what the event says does not tell which it is about.
+        let unnamed = match &ev {
+            SessionEvent::TxNotice(Msg::MongoTxExpired | Msg::MongoTxCheckFailed) => {
+                self.tabs.by_session(id).map(|t| t.id)
             }
+            _ => None,
+        };
+        let control = self.on_session_event(id, ev);
+        let said = self.status.clone().filter(|_| self.status_count != count);
+        self.tell_asked_txs(id, news, said.as_ref(), agreed);
+        if let Some(tab) = unnamed {
+            self.name_tab_in_status(tab);
         }
         control
     }
@@ -1096,12 +1106,16 @@ impl App {
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return Control::Continue;
         };
-        let was_idle = tab.tx == TxState::Idle;
+        let was = tab.tx;
         let (cmds, status) = on_tab_event(tab, ev, &mut self.next_entry_key);
         let asks = asks && tab.question.is_some();
-        let opened = mongo && was_idle && tab.tx == TxState::Open;
+        let opened = mongo && was == TxState::Idle && tab.tx == TxState::Open;
+        let over = mongo && was == TxState::Open && tab.tx != TxState::Open;
         for c in cmds {
             self.send_history(c);
+        }
+        if over {
+            self.unsay_mongo_tx_opened(tab_id);
         }
         if let Some((msg, level)) = instead.or(status) {
             self.set_status(msg, level);
@@ -1111,14 +1125,20 @@ impl App {
         }
         if asks {
             // The status bar says that it waits (`App::status_main`), which
-            // an older message would hide.
-            self.status = None;
+            // an older message would hide. That the server has no
+            // transactions, the dialog says meanwhile.
+            let no_tx = tr(Msg::MongoStandaloneNoTx);
+            let hidden = self.status.take().is_some_and(|(m, _)| m.contains(no_tx));
+            let count = self.status_count;
+            if let Some(tab) = self.tabs.get_mut(tab_id).filter(|_| hidden) {
+                tab.no_tx_unsaid = Some(count);
+            }
         }
         if connected {
             self.completion_tab_connected(tab_id);
             let lacks = |t: &EditorTab| self.lacks_manual_mode(t);
             if self.tabs.get(tab_id).is_some_and(lacks) {
-                self.append_status(tr(Msg::MongoStandaloneNoTx).into(), MessageLevel::Warning);
+                self.prepend_status(tr(Msg::MongoStandaloneNoTx).into(), MessageLevel::Warning);
             }
         }
         if ddl {
@@ -1133,6 +1153,7 @@ impl App {
             self.completion_tx_done(tab_id, *op, result.is_ok());
         }
         if let Some(op) = typed_tx {
+            self.asked_tx_ends_typed(tab_id);
             self.completion_tx_done(tab_id, op, true);
         }
         match done {

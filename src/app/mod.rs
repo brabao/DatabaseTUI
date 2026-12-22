@@ -278,6 +278,12 @@ pub struct App {
     /// The action whose Commit/Rollback succeeded while the user had a
     /// modal open: it goes on (from its tab) once no modal is open.
     tx_resume: Option<(u64, tx::AfterTx)>,
+    /// The transactions the action of the open [`Modal::TxClose`] (or of
+    /// [`App::tx_wait`] or [`App::tx_resume`]) is about, watched since it was
+    /// asked for.
+    tx_asked: Vec<tx::AskedTx>,
+    /// How many times the status bar was given something to say.
+    status_count: u64,
     /// The connection form whose save waits for a transaction to end
     /// (`AfterTx::EditConnection`): it comes back if the save is given up.
     tx_form: Option<ConnectionFormState>,
@@ -543,6 +549,8 @@ impl App {
             search_budget: crate::result::SEARCH_BUDGET,
             tx_wait: None,
             tx_resume: None,
+            tx_asked: Vec::new(),
+            status_count: 0,
             tx_form: None,
             confirming_run: None,
             confirming_params: None,
@@ -848,6 +856,17 @@ impl App {
             Some((old, old_level)) => (format!("{old} · {msg}"), old_level.max(level)),
             None => (msg, level),
         });
+        self.status_count += 1;
+    }
+
+    /// Like [`App::append_status`], with `msg` first: the status bar cuts
+    /// what does not fit at its end.
+    fn prepend_status(&mut self, msg: String, level: MessageLevel) {
+        self.status = Some(match self.status.take() {
+            Some((old, old_level)) => (format!("{msg} · {old}"), old_level.max(level)),
+            None => (msg, level),
+        });
+        self.status_count += 1;
     }
 
     /// Shows a startup warning (such as an invalid `config.toml`) in the
@@ -935,6 +954,7 @@ impl App {
 
     fn set_status(&mut self, msg: impl Into<String>, level: MessageLevel) {
         self.status = Some((msg.into(), level));
+        self.status_count += 1;
     }
 
     fn next_session_id(&mut self) -> SessionId {

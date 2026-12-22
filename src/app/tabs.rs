@@ -20,7 +20,6 @@ use crate::lang::{classify, Language};
 use crate::mongo::StatementStarts;
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::result::ResultTabs;
-use crate::ui::statusbar::MessageLevel;
 use crate::workspace::LoadedFile;
 
 /// One statement of a run, as needed to build its history entry.
@@ -396,11 +395,13 @@ pub struct EditorTab {
     /// How long the server keeps a transaction of the tab's session open, when
     /// it ends one by itself and said so.
     pub tx_limit: Option<Duration>,
-    /// What the session last put in the status bar while the
-    /// [`Modal::TxClose`](crate::ui::modal::Modal::TxClose) asks about its
-    /// transaction. An answer that finds the transaction over says it again:
-    /// it is how it ended.
-    pub said_while_asking: Option<(String, MessageLevel)>,
+    /// The user asked a MongoDB session for the manual mode before it was
+    /// known whether the server has it: the answer is still to be said.
+    pub manual_asked: bool,
+    /// The question on screen took from the status bar that the server has
+    /// no transactions, when it had been given so many messages: said again
+    /// once it is answered, unless another one came.
+    pub no_tx_unsaid: Option<u64>,
     /// The statements of the last run sent, when the user confirmed them
     /// (as destructive on a production connection, or as writes an EXPLAIN
     /// ANALYZE runs): the run redone after a password prompt does not ask
@@ -530,7 +531,8 @@ impl EditorTab {
             chosen_mode: None,
             manual_tx: None,
             tx_limit: None,
-            said_while_asking: None,
+            manual_asked: false,
+            no_tx_unsaid: None,
             confirmed_run: None,
             run_params: None,
             run_part: None,
@@ -790,6 +792,8 @@ impl EditorTab {
         self.stale.clear();
         self.fetching = false;
         self.question = None;
+        self.manual_asked = false;
+        self.no_tx_unsaid = None;
         self.draining = None;
         self.tx = TxState::Idle;
         self.session_database = None;

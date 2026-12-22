@@ -264,6 +264,9 @@ pub enum Modal {
         detail: String,
         /// What the operation does.
         class: OpClass,
+        /// The tab wanted manual transactions and the server has none: the
+        /// dialog says that writes are saved at once.
+        no_tx: bool,
         /// When its silence ends, if no other key comes; `None` while the
         /// dialog is not on screen.
         answers_from: Option<Instant>,
@@ -1795,7 +1798,7 @@ impl ModalView<'_> {
                 let rows = wrapped_rows(&destructive_lines(items, self.theme), inner);
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
-            Modal::ConfirmOp { detail, .. } => return confirm_op_rect(area, detail),
+            Modal::ConfirmOp { detail, no_tx, .. } => return confirm_op_rect(area, detail, *no_tx),
             Modal::ConfirmAnalyze {
                 items,
                 production,
@@ -2194,7 +2197,9 @@ impl Widget for ModalView<'_> {
             | Modal::ConfirmAnalyze { .. }
             | Modal::AiNotice { .. }
             | Modal::AiConfirm { .. } => tr(Msg::ConfirmHint),
-            Modal::ConfirmOp { detail, .. } if confirm_op::max_scroll(area, detail) > 0 => {
+            Modal::ConfirmOp { detail, no_tx, .. }
+                if confirm_op::max_scroll(area, detail, *no_tx) > 0 =>
+            {
                 tr(Msg::MongoConfirmOpScrollHint)
             }
             Modal::ConfirmOp { .. } => tr(Msg::MongoConfirmOpHint),
@@ -2272,10 +2277,11 @@ impl Widget for ModalView<'_> {
             Modal::ConfirmOp {
                 detail,
                 class,
+                no_tx,
                 scroll,
                 ..
             } => {
-                let view = confirm_op_view(area, detail, *class, *scroll, t);
+                let view = confirm_op_view(area, detail, *class, *no_tx, *scroll, t);
                 self.scroll_marks(rect, buf, view.up, view.down);
                 view.lines
             }
@@ -4510,7 +4516,7 @@ mod tests {
 
     /// A [`Modal::ConfirmOp`] about `detail`, seen since `now`.
     fn confirm_op_at(detail: &str, now: Instant) -> Modal {
-        let mut m = Modal::confirm_op(7, 1, "p".into(), detail.into(), OpClass::Destructive);
+        let mut m = Modal::confirm_op(7, 1, "p".into(), detail.into(), OpClass::Destructive, false);
         m.set_confirm_op_seen(true, now, None);
         m
     }
@@ -4569,7 +4575,7 @@ mod tests {
     fn confirm_op_is_silent_until_seen() {
         let start = Instant::now();
         let ms = |n| start + Duration::from_millis(n);
-        let mut m = Modal::confirm_op(7, 1, "p".into(), "x".into(), OpClass::Admin);
+        let mut m = Modal::confirm_op(7, 1, "p".into(), "x".into(), OpClass::Admin, false);
         assert!(m.is_silent(ms(60_000)));
         m.set_confirm_op_seen(true, ms(100), None);
         assert!(m.is_silent(ms(499)) && !m.is_silent(ms(500)));
@@ -4590,7 +4596,7 @@ mod tests {
     fn confirm_op_takes_a_y_only_a_second_after_the_last_one() {
         let start = Instant::now();
         let ms = |n| start + Duration::from_millis(n);
-        let mut m = Modal::confirm_op(7, 1, "p".into(), "x".into(), OpClass::Admin);
+        let mut m = Modal::confirm_op(7, 1, "p".into(), "x".into(), OpClass::Admin, false);
         m.set_confirm_op_seen(true, ms(100), Some(start));
         let press = |m: &Modal, c, at| m.clone().handle_key_at(key(KeyCode::Char(c)), 0, at);
         for c in ['y', 'Y'] {
@@ -4645,6 +4651,35 @@ mod tests {
         assert_eq!(foot[0].trim_end(), tr(Msg::MongoClassDestructive));
         assert_eq!(foot[1].trim_end(), "");
         assert_eq!(foot[2].trim_end(), tr(Msg::MongoConfirmOp));
+    }
+
+    /// The note about a server without transactions takes a row of its own,
+    /// not one of the operation's, whether or not that one scrolls.
+    #[test]
+    fn confirm_op_notes_a_server_without_transactions() {
+        init(Locale::PtBr);
+        for detail in ["loja.c.drop()".to_string(), "abcdefghij".repeat(300)] {
+            let class = OpClass::Destructive;
+            let mut m = Modal::confirm_op(7, 1, "p".into(), detail.clone(), class, true);
+            let mut seen = String::new();
+            for step in 0.. {
+                let (rows, up, down) = confirm_op_rows(&m, 80, 24, false);
+                assert_eq!(up, step > 0);
+                let (shown, foot) = rows.split_at(rows.len() - 4);
+                let foot: Vec<&str> = foot.iter().map(|r| r.trim_end()).collect();
+                let note = tr(Msg::MongoStandaloneNoTx);
+                let question = tr(Msg::MongoConfirmOp);
+                assert_eq!(foot, [class.localized().as_str(), note, "", question]);
+                if !down {
+                    seen.push_str(shown.concat().trim_end());
+                    break;
+                }
+                seen.push_str(&shown[0]);
+                m.handle_key(key(KeyCode::Down), 0);
+                m.clamp_confirm_op(Rect::new(0, 0, 80, 24));
+            }
+            assert_eq!(seen, detail);
+        }
     }
 
     #[test]

@@ -38,12 +38,15 @@ pub const CONFIRM_OP_GRACE: Duration = Duration::from_millis(400);
 pub const CONFIRM_OP_Y_GRACE: Duration = Duration::from_secs(1);
 
 /// The rows below the operation, always in view: its class, a blank line
-/// and the question.
-const FOOT_ROWS: u16 = 3;
+/// and the question; with `no_tx`, also that the server has no transactions.
+fn foot_rows(no_tx: bool) -> u16 {
+    3 + u16::from(no_tx)
+}
 
 impl Modal {
     /// The dialog about question `question` of tab `tab`, whose script runs
-    /// on connection `connection`. It takes no answer until
+    /// on connection `connection`. `no_tx`: a transaction was expected
+    /// there, and the server has none. It takes no answer until
     /// [`Modal::set_confirm_op_seen`] says it is on screen.
     pub fn confirm_op(
         tab: u64,
@@ -51,6 +54,7 @@ impl Modal {
         connection: String,
         detail: String,
         class: OpClass,
+        no_tx: bool,
     ) -> Modal {
         Modal::ConfirmOp {
             tab,
@@ -58,6 +62,7 @@ impl Modal {
             connection,
             detail,
             class,
+            no_tx,
             answers_from: None,
             last_y: None,
             scroll: 0,
@@ -133,8 +138,14 @@ impl Modal {
     /// Keeps the scroll of a [`Modal::ConfirmOp`] within what a frame of
     /// `area` can show.
     pub fn clamp_confirm_op(&mut self, area: Rect) {
-        if let Modal::ConfirmOp { detail, scroll, .. } = self {
-            *scroll = (*scroll).min(max_scroll(area, detail));
+        if let Modal::ConfirmOp {
+            detail,
+            no_tx,
+            scroll,
+            ..
+        } = self
+        {
+            *scroll = (*scroll).min(max_scroll(area, detail, *no_tx));
         }
     }
 }
@@ -162,25 +173,25 @@ fn detail_rows(area: Rect, detail: &str) -> ViewLines {
 }
 
 /// The rectangle of the dialog in `area`.
-pub(super) fn confirm_op_rect(area: Rect, detail: &str) -> Rect {
+pub(super) fn confirm_op_rect(area: Rect, detail: &str, no_tx: bool) -> Rect {
     let rows = u16::try_from(detail_rows(area, detail).len()).unwrap_or(u16::MAX);
     // The borders.
-    let height = rows.saturating_add(FOOT_ROWS + 2);
+    let height = rows.saturating_add(foot_rows(no_tx) + 2);
     centered(area, CONFIRM_WIDTH, height)
 }
 
 /// How many rows of the operation a dialog on `area` shows at a time.
-fn shown_rows(area: Rect, detail: &str) -> usize {
-    let height = confirm_op_rect(area, detail).height;
-    usize::from(height.saturating_sub(FOOT_ROWS + 2).max(1))
+fn shown_rows(area: Rect, detail: &str, no_tx: bool) -> usize {
+    let height = confirm_op_rect(area, detail, no_tx).height;
+    usize::from(height.saturating_sub(foot_rows(no_tx) + 2).max(1))
 }
 
 /// Largest useful scroll of the dialog on `area`: 0 when the whole
 /// operation is in view.
-pub(super) fn max_scroll(area: Rect, detail: &str) -> usize {
+pub(super) fn max_scroll(area: Rect, detail: &str, no_tx: bool) -> usize {
     detail_rows(area, detail)
         .len()
-        .saturating_sub(shown_rows(area, detail))
+        .saturating_sub(shown_rows(area, detail, no_tx))
 }
 
 /// What the dialog shows, and whether the operation goes on above and
@@ -197,21 +208,23 @@ pub(super) fn confirm_op_view(
     area: Rect,
     detail: &str,
     class: OpClass,
+    no_tx: bool,
     scroll: usize,
     t: &Theme,
 ) -> ConfirmOpView {
-    let max = max_scroll(area, detail);
+    let max = max_scroll(area, detail, no_tx);
     let first = scroll.min(max);
     let rows = detail_rows(area, detail);
     let text = Style::default().fg(t.text);
     let mut lines: Vec<Line> = (first..rows.len())
-        .take(shown_rows(area, detail))
+        .take(shown_rows(area, detail, no_tx))
         .map(|i| Line::styled(rows.line(i).to_string(), text))
         .collect();
-    lines.push(Line::styled(
-        class.localized(),
-        Style::default().fg(t.warning),
-    ));
+    let warning = Style::default().fg(t.warning);
+    lines.push(Line::styled(class.localized(), warning));
+    if no_tx {
+        lines.push(Line::styled(tr(Msg::MongoStandaloneNoTx), warning));
+    }
     lines.push(Line::default());
     lines.push(Line::styled(
         tr(Msg::MongoConfirmOp),

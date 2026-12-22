@@ -10,10 +10,10 @@ expression: screen
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
-╰──────────────────────╯│                                                      │
 ╭ Production connection · mongo ───────────────────────────────────────────────╮
 │ test.c.deleteMany({})                                                        │
 │ destructive                                                                  │
+│ Standalone MongoDB server: no transactions, writes are saved at once.        │
 │                                                                              │
 │ The script is waiting. Run this operation?                                   │
 ╰ y run · n/Esc stop the script ───────────────────────────────────────────────╯

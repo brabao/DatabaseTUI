@@ -18,7 +18,7 @@ use crate::app::tx::{AfterTx, TxTarget};
 use crate::app::{App, Control};
 use crate::config::connections::ConnectionParams;
 use crate::db::types::TxState;
-use crate::db::worker::{SessionCommand, SessionHandle, TxOp};
+use crate::db::worker::{SessionCommand, SessionHandle, SessionId, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::ui::ai_panel::AiBlocker;
@@ -59,6 +59,23 @@ impl App {
             .get(&tab_id)
             .and_then(|c| c.session.as_ref())
             .is_some_and(AgentSession::tx_open)
+    }
+
+    /// The state of tab `tab_id`'s agent transaction, if it has a session:
+    /// open too when a statement wrote and the worker has not reported yet.
+    pub(in crate::app) fn ai_tx_state(&self, tab_id: u64) -> Option<TxState> {
+        let s = self.ai.convs.get(&tab_id)?.session.as_ref()?;
+        Some(match s.tx {
+            TxState::Idle if s.held_tx() => TxState::Open,
+            tx => tx,
+        })
+    }
+
+    /// Whether the last statement of agent session `id` was one the user let
+    /// commit its transaction.
+    pub(in crate::app) fn ai_commit_agreed(&self, id: SessionId) -> bool {
+        let mut sessions = self.ai.convs.values().filter_map(|c| c.session.as_ref());
+        sessions.any(|s| s.handle.id == id && s.implicit_commit)
     }
 
     /// The active tab's agent transaction: how many statements wrote in
@@ -143,6 +160,7 @@ impl App {
             c.tx_note = true;
         }
         self.set_status(tr(Msg::TxLost), MessageLevel::Error);
+        self.asked_agent_tx_lost(tab_id);
     }
 
     /// Tab `tab_id`'s agent transaction ended: nothing is pending in it

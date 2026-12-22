@@ -4212,6 +4212,198 @@ fn the_close_dialog_checks_again_that_there_is_a_transaction() {
     assert_eq!(server.commits(), 0);
 }
 
+/// Feeds what arrives for a while: none of it ends the app.
+fn stays_open(t: &mut TestApp) {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while let Ok(ev) =
+        t.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        assert_eq!(t.app.handle(ev), Control::Continue);
+    }
+}
+
+/// The transaction asked about ended, and another one is open by the time
+/// the dialog is answered: the answer is not about that one.
+#[test]
+fn the_close_dialog_answers_only_for_the_transaction_it_asked_about() {
+    for key in ['c', 'r'] {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (mut t, server) = fake_pg_app(&format!("close_dialog_other_tx_{key}"), |b| {
+            b.respond("select gated", FakeExec::Gated(gate.clone()))
+                .respond_tx("insert 2", FakeExec::Affected(1), TxState::Idle)
+        });
+        pick_fake_database(&mut t, 0);
+        t.type_str("begin");
+        run_all(&mut t, TxState::Open);
+        let id = t.app.tabs().active().id;
+        t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        t.type_str("select gated; insert 2; begin;");
+        t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        t.plain(KeyCode::F(5));
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+        gate.notify_one();
+        t.pump_until("the second transaction", TIMEOUT, |a| {
+            a.tabs().active().running.is_none() && a.tabs().active().tx == TxState::Open
+        });
+        assert_eq!(t.plain(KeyCode::Char(key)), Control::Continue);
+        assert!(status_is(&t.app, tr(Msg::NoTransaction)));
+        stays_open(&mut t);
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        assert_eq!(t.app.tabs().active().id, id);
+        assert_eq!(t.app.tabs().active().tx, TxState::Open);
+        assert_eq!((server.commits(), server.rollbacks()), (0, 0));
+    }
+}
+
+/// A `COMMIT` typed in the run behind the dialog lost nothing: the answer
+/// is about the transaction open after it.
+#[test]
+fn the_close_dialog_goes_on_after_a_typed_commit() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, server) = fake_pg_app("close_dialog_typed_commit", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; commit; begin;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+    gate.notify_one();
+    t.pump_until("the second transaction", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().tx == TxState::Open
+    });
+    t.plain(KeyCode::Char('c'));
+    // Then the unsaved console asks as usual.
+    t.pump_until("the discard question", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::Confirm { .. }))
+    });
+    assert_eq!(server.commits(), 1);
+}
+
+/// The answer came first, and waits for a statement that ends the
+/// transaction: the commit after it has nothing to commit.
+#[test]
+fn a_commit_answered_before_the_transaction_ended_closes_nothing() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, _server) = fake_pg_app("close_dialog_answered_first", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx(
+                "insert 2",
+                FakeExec::Fail(DbError::Query {
+                    message: "deadlock found".into(),
+                    position: None,
+                }),
+                TxState::Idle,
+            )
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('c'));
+    assert!(status_is(&t.app, tr(Msg::TxBusy)));
+    gate.notify_one();
+    t.pump_until("the end of the run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    stays_open(&mut t);
+    let said = t.app.status_message().map(|(m, _)| m.to_string());
+    assert!(
+        said.as_ref().is_some_and(|m| m.contains("deadlock found")),
+        "{said:?}"
+    );
+    assert_eq!(t.app.tabs().active().id, id);
+}
+
+/// Two tabs in a transaction on the same connection; the first is asked
+/// about, the second loses its session meanwhile: the action stops there.
+#[test]
+fn a_session_lost_while_its_transaction_waits_stops_the_action() {
+    for delete in [true, false] {
+        let name = format!("tx_waiting_lost_{delete}");
+        let (mut t, server) = fake_pg_app(&name, |b| b);
+        for _ in 0..2 {
+            t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+            pick_fake_database(&mut t, 0);
+            t.type_str("begin");
+            run_all(&mut t, TxState::Open);
+        }
+        let title = t.app.tabs().active().title.clone();
+        let session = tab_session(&t.app).expect("a session");
+        if delete {
+            t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+            t.select_tree_row("fake");
+            t.plain(KeyCode::Char('d'));
+            t.plain(KeyCode::Enter);
+        } else {
+            t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        }
+        let asked = tx_close(&t.app).map(|(tab, _)| tab).expect("the question");
+        assert_ne!(asked, t.app.tabs().active().id);
+        let lost = SessionEvent::Disconnected {
+            error: DbError::ConnectionLost("gone".into()),
+            tx_lost: true,
+        };
+        t.send(AppEvent::Session(session, lost));
+        t.plain(KeyCode::Char('c'));
+        t.pump_until("the first transaction's end", TIMEOUT, |a| {
+            a.tabs().get(asked).unwrap().tx == TxState::Idle
+        });
+        stays_open(&mut t);
+        let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
+        assert!(said.starts_with(&format!("{title}: ")), "{said}");
+        assert!(said.contains(tr(Msg::TxLost)), "{said}");
+        assert_eq!(server.commits(), 1);
+        assert_eq!(t.app.tabs().len(), 3);
+        let conn = t.app.tabs().active().connection_id.as_deref();
+        assert_eq!(conn, Some("f1"), "deleted");
+    }
+}
+
+/// A statement running in manual mode may hold a transaction, so it waits
+/// for its turn too; when it held none, nothing was lost and the app quits.
+#[test]
+fn a_read_that_ends_while_it_waits_its_turn_stops_nothing() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, _server) = fake_pg_app("tx_waiting_read", |b| {
+        b.respond_tx("select gated", FakeExec::Gated(gate.clone()), TxState::Idle)
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    pick_fake_database(&mut t, 0);
+    palette_action(&mut t, Msg::KeyToggleTxMode);
+    t.type_str("select gated");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the statement", TIMEOUT, |a| !a.tabs().active().connecting);
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+    gate.notify_one();
+    t.pump_until("the end of the read", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    t.plain(KeyCode::Char('c'));
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ev = t.rx.recv_timeout(left).expect("the app quits");
+        if t.app.handle(ev) == Control::Quit {
+            break;
+        }
+    }
+}
+
 #[test]
 fn production_opens_manual() {
     let mut t = sqlite_app_with("production = true\n");
