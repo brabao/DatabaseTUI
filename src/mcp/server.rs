@@ -515,9 +515,13 @@ mod tests {
         call(&s, execute("db.c.insertOne({_id: 2})")).await.unwrap();
         assert_eq!(s.sessions.opened(), 1);
         assert_eq!(srv.docs("loja", "c").len(), 2);
+        let v = call(&s, query("db.c.find()")).await.unwrap();
+        assert_eq!(v["rows"], json!([{"_id": 1}, {"_id": 2}]));
+        assert_eq!(s.sessions.opened(), 1, "the kept session sees both");
         let h = history(&s).await;
         let want = |kind: &str| (kind.to_owned(), "ok".to_owned(), "mcp".to_owned());
-        assert_eq!(h, [want("insert"), want("select"), want("insert")]);
+        let kinds = ["insert", "select", "insert", "select"];
+        assert_eq!(h, kinds.map(want));
     }
 
     #[tokio::test(flavor = "multi_thread")]

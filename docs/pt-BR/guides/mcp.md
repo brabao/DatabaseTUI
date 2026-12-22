@@ -68,11 +68,12 @@ databasetui` mostra). As opções abaixo vão depois de `mcp`, como mais argumen
 | `databasetui mcp --write` | escrita permitida, pelo `execute` | só leitura |
 | `databasetui mcp --write --allow-production` | escrita permitida | escrita permitida, menos as instruções destrutivas |
 
-As leituras sempre rodam numa sessão somente leitura, então o próprio banco recusa uma
-escrita mandada para o `query`. Instruções destrutivas (`DROP`, `TRUNCATE`, e
-`DELETE`/`UPDATE` sem `WHERE`) nunca rodam em produção pelo MCP: rode-as pela TUI, que pede
-confirmação. Cada chamada SQL é uma instrução na sua própria transação: confirmada quando
-dá certo, desfeita num erro, num tempo esgotado ou num cancelamento.
+As leituras sempre rodam numa sessão somente leitura. No SQL o próprio banco garante a
+somente leitura; um script MongoDB que escreve é recusado antes de a escrita ser enviada.
+Instruções destrutivas (`DROP`, `TRUNCATE`, e `DELETE`/`UPDATE` sem `WHERE`) nunca rodam
+em produção pelo MCP: rode-as pela TUI, que pede confirmação. Cada chamada SQL é uma
+instrução na sua própria transação: confirmada quando dá certo, desfeita num erro, num
+tempo esgotado ou num cancelamento.
 
 Em conexões MongoDB o `query` também só lê: um script que escreve (`insertOne`,
 `updateMany`, `drop` e afins, mesmo dentro de `try`/`catch`) é recusado antes de a escrita
@@ -185,7 +186,8 @@ No MongoDB, o `query` e o `execute` recebem um script no estilo do mongosh, em `
 escreveu num array `log`. Cada chamada começa com um contexto JavaScript novo no database
 da conexão, então uma variável ou um `use` não passa para a chamada seguinte. O `log` de
 uma resposta guarda as primeiras linhas até 16 KiB, e depois uma linha dizendo que foi
-cortado. Os documentos voltam em Extended JSON relaxado (`{"$oid": ...}`, `{"$date":
+cortado (num erro, a linha “Write operations completed before the error…” ainda pode vir
+depois dela). Os documentos voltam em Extended JSON relaxado (`{"$oid": ...}`, `{"$date":
 ...}`), com os campos na ordem do documento. O `describe_table` recebe o nome inteiro da
 coleção (`a.b` é a coleção `a.b`, nunca a `b` de um database `a`); o database vai em
 `schema` ou `database`.

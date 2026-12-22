@@ -196,8 +196,8 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
             "query",
             "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...), or on a \
              MongoDB connection a mongosh-style JavaScript script, and return its columns and \
-             rows as JSON. The database itself enforces read-only: a statement that writes is \
-             refused before it runs. Select only the columns you need.",
+             rows as JSON. On SQL the database itself enforces read-only; a MongoDB script that \
+             writes is refused before the write is sent. Select only the columns you need.",
             schema(
                 &[
                     conn.clone(),
@@ -232,7 +232,11 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
                      statement's result and, in log, what print() wrote. On a replica set or \
                      sharded cluster the whole script is one transaction: committed at its end, \
                      rolled back on an error or a timeout, even if the script catches the error of \
-                     an operation in it. Some operations cannot be in a transaction: \
+                     an operation in it. Some reads (getIndexes, estimatedDocumentCount, stats, collection \
+                     listings, a read runCommand, db.aggregate or a pipeline with a stage such as \
+                     $indexStats or $unionWith, and distinct on a sharded cluster) run outside the \
+                     transaction and do not see what the script has not committed yet. Some \
+                     operations cannot be in a transaction: \
                      createCollection, createView, createIndex, drop, dropIndex, dropDatabase, \
                      renameCollection, $out, $merge and writes to capped or time-series \
                      collections; a standalone server has no transactions at all. What the script \

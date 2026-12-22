@@ -104,7 +104,7 @@ fn rows_line(o: &QueryOutcome, limit: Option<usize>) -> String {
 
 /// Said of a MongoDB script that wrote outside a transaction (`atomic: false`).
 const NOT_ATOMIC: &str = "Note: not atomic: this server has no transactions, or an operation \
-                          cannot run in one. If a script fails, what it wrote stays.";
+                          cannot run in one. If a script fails, some of what it wrote may stay.";
 
 /// Said of one that also failed, after its error.
 const NOT_ATOMIC_ERROR: &str = "Some of what the script wrote before the error may have stayed.";
@@ -821,7 +821,7 @@ mod tests {
     }
 
     const NOTE: &str = "Note: not atomic: this server has no transactions, or an operation cannot \
-                        run in one. If a script fails, what it wrote stays.";
+                        run in one. If a script fails, some of what it wrote may stay.";
     const ERROR_NOTE: &str = "Some of what the script wrote before the error may have stayed.";
     const ALL_FORMATS: [OutFormat; 8] = [
         OutFormat::Table,

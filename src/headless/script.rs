@@ -224,12 +224,17 @@ fn say_what_stayed(mut e: CliError, counts: &WriteCounts, log: &mut Vec<String>)
 }
 
 /// Whether `line` is the one a session ends a failed statement's log with,
-/// whatever the count in it.
+/// whatever the count in it: nothing else stands between its two ends.
 pub(crate) fn is_kept_line(line: &str) -> bool {
     [Msg::MongoWritesKept, Msg::MongoWritesKeptInFlight]
         .into_iter()
         .filter_map(|msg| tr(msg).split_once("{n}"))
-        .any(|(before, after)| line.starts_with(before) && line.ends_with(after))
+        .any(|(before, after)| {
+            let middle = line
+                .strip_prefix(before)
+                .and_then(|l| l.strip_suffix(after));
+            middle.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// The error of a script's statement that starts at byte `start` of
@@ -1097,6 +1102,27 @@ mod tests {
         ] {
             let e = mongo_write(host, script).await.unwrap_err();
             assert_eq!(e.kind, kind, "{script}: {e:?}");
+        }
+    }
+
+    /// Only a count stands between the two ends of the line: a script that prints both
+    /// around anything else printed a line of its own.
+    #[test]
+    fn a_kept_line_holds_only_a_count() {
+        for l in [Locale::En, Locale::PtBr] {
+            with_locale(l, || {
+                for msg in [Msg::MongoWritesKept, Msg::MongoWritesKeptInFlight] {
+                    let (before, after) = tr(msg).split_once("{n}").unwrap();
+                    for n in ["0", "1", "12345"] {
+                        let line = trf(msg, &[("n", &n)]);
+                        assert!(is_kept_line(&line), "{line}");
+                    }
+                    for middle in ["", "x", "1 and 2", &"long ".repeat(10_000)] {
+                        let line = format!("{before}{middle}{after}");
+                        assert!(!is_kept_line(&line), "{msg:?} {l:?} {}", middle.len());
+                    }
+                }
+            });
         }
     }
 

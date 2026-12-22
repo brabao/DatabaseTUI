@@ -68,11 +68,12 @@ databasetui` prints it). The options below go after `mcp`, as more arguments.
 | `databasetui mcp --write` | writes allowed, through `execute` | read-only |
 | `databasetui mcp --write --allow-production` | writes allowed | writes allowed, except destructive statements |
 
-Reads always run in a read-only session, so the database itself refuses a write sent to
-`query`. Destructive statements (`DROP`, `TRUNCATE`, and `DELETE`/`UPDATE` without
-`WHERE`) never run on production through MCP: run them from the TUI, which asks for
-confirmation. Each SQL call is one statement in its own transaction: committed when it
-succeeds, rolled back on an error, a timeout or a cancel.
+Reads always run in a read-only session. On SQL the database itself enforces read-only; a
+MongoDB script that writes is refused before the write is sent. Destructive statements
+(`DROP`, `TRUNCATE`, and `DELETE`/`UPDATE` without `WHERE`) never run on production
+through MCP: run them from the TUI, which asks for confirmation. Each SQL call is one
+statement in its own transaction: committed when it succeeds, rolled back on an error, a
+timeout or a cancel.
 
 On MongoDB connections `query` only reads too: a script that writes (`insertOne`,
 `updateMany`, `drop` and the like, even inside `try`/`catch`) is refused before the write
@@ -184,11 +185,12 @@ On MongoDB, `query` and `execute` take a mongosh-style script, as `script` or `s
 statements run in order, and the result is the last one's, with what `print` wrote in a
 `log` array. Each call starts with a fresh JavaScript context on the connection's
 database, so a variable or a `use` does not carry over to the next call. A reply's `log`
-keeps its first lines up to 16 KiB, then a line saying it was cut. Documents come back
-as relaxed Extended JSON (`{"$oid": ...}`, `{"$date": ...}`), with their fields in the
-document's order. `describe_table` takes the whole collection name (`a.b` is the
-collection `a.b`, never `b` in a database `a`); the database goes in `schema` or
-`database`.
+keeps its first lines up to 16 KiB, then a line saying it was cut (in an error, the
+"Write operations completed before the error…" line may still follow that one).
+Documents come back as relaxed Extended JSON (`{"$oid": ...}`, `{"$date": ...}`), with
+their fields in the document's order. `describe_table` takes the whole collection name
+(`a.b` is the collection `a.b`, never `b` in a database `a`); the database goes in
+`schema` or `database`.
 
 The permissions stop an agent from writing where you did not allow it, and a password
 kept in the keyring or in the client's configuration stays out of the agent's
