@@ -195,7 +195,8 @@
 //! `Rollback`, `SetTxMode`, `UseDatabase`) and the first-page cut above. How
 //! depends on [`Session::release_handle`], asked at that moment:
 //!
-//! - [`Release::CancelThenDrain`], or a `Rollback`: the statement is cancelled
+//! - [`Release::CancelThenDrain`], or a `Rollback` (but not one sent after the
+//!   new run that releases the result): the statement is cancelled
 //!   (and the cancel awaited, as above), then drained;
 //! - [`Release::DrainOnly`] (cancelling would abort the open transaction, on
 //!   PostgreSQL and MongoDB): the worker emits `Draining { run_id }` and
@@ -218,7 +219,11 @@
 //!
 //! `LoadMetadata`, `Commit`, `Rollback`, `SetTxMode` and `UseDatabase` are
 //! served between runs; when they arrive during a run they are queued and
-//! served, in order, once the run ends or is released. A transaction command
+//! served, in order, once the run ends or is released. The order is the one
+//! they were sent in, runs included: behind a new run that still waits for
+//! the old one to stop, they wait for the new one too, so a `Commit` is of
+//! everything sent before it. (When a `Cancel` drops that new run, or a later
+//! run replaces it, they do not wait for it.) A transaction command
 //! does not wait for `FetchMore`: queued behind a pending result, it releases
 //! the session at once. Each transaction command answers
 //! `TxDone { op, result }`, then `TxState` and `DatabaseChanged` as they
@@ -1066,6 +1071,9 @@ struct RunRequest {
     run_id: u64,
     statements: Vec<String>,
     kind: RunKind,
+    /// How many of the commands waiting for the session were sent before it: it starts once
+    /// they were served, and the others wait for its end.
+    behind: usize,
 }
 
 /// Whether `cmd` starts a run.
@@ -1076,13 +1084,15 @@ fn is_run(cmd: &SessionCommand) -> bool {
     )
 }
 
-/// The run `cmd` asks for; the command itself otherwise.
-fn run_request(cmd: SessionCommand) -> Result<RunRequest, SessionCommand> {
+/// The run `cmd` asks for, sent after the `behind` commands that wait; the command itself
+/// otherwise.
+fn run_request(cmd: SessionCommand, behind: usize) -> Result<RunRequest, SessionCommand> {
     match cmd {
         SessionCommand::Execute { run_id, statements } => Ok(RunRequest {
             run_id,
             statements,
             kind: RunKind::Query,
+            behind,
         }),
         SessionCommand::Explain {
             run_id,
@@ -1092,6 +1102,7 @@ fn run_request(cmd: SessionCommand) -> Result<RunRequest, SessionCommand> {
             run_id,
             statements,
             kind: RunKind::Explain { analyze },
+            behind,
         }),
         other => Err(other),
     }
@@ -1229,7 +1240,8 @@ struct Worker<'a> {
     out: &'a Emitter,
     lang: Language,
     cmds: Inbox,
-    /// Commands waiting for the current run to end, in arrival order.
+    /// Commands waiting for the current run to end, in arrival order. When another run waits
+    /// too, some may have been sent before it ([`RunRequest::behind`]).
     queue: VecDeque<Queued>,
     /// The current transaction mode.
     mode: TxMode,
@@ -1253,8 +1265,13 @@ impl<'a> Worker<'a> {
     async fn serve(mut self, session: &mut dyn Session) {
         let mut next: Option<RunRequest> = None;
         loop {
-            // What waited for the session, in order, before anything new.
-            while let Some(q) = self.queue.pop_front() {
+            // What waited for the session, in order, before anything new; not what was sent
+            // after the run that waits too.
+            let first = next.as_ref().map_or(usize::MAX, |req| req.behind);
+            for _ in 0..first {
+                let Some(q) = self.queue.pop_front() else {
+                    break;
+                };
                 if let Err(e) = self.serve_queued(session, q).await {
                     return self.lose(session, e);
                 }
@@ -1271,7 +1288,7 @@ impl<'a> Worker<'a> {
             let Some(cmd) = self.cmds.recv().await else {
                 return;
             };
-            let cmd = match run_request(cmd) {
+            let cmd = match run_request(cmd, 0) {
                 Ok(req) => {
                     next = Some(req);
                     continue;
@@ -1407,6 +1424,7 @@ impl<'a> Worker<'a> {
             run_id,
             statements,
             kind,
+            behind: _,
         } = req;
         let last = statements.len().saturating_sub(1);
         for (index, sql) in statements.into_iter().enumerate() {
@@ -1705,7 +1723,7 @@ fn mid_command(cmd: Option<SessionCommand>, queue: &mut VecDeque<Queued>) -> Mid
     let Some(cmd) = cmd else {
         return MidCommand::Abort(Abort::Close);
     };
-    let cmd = match run_request(cmd) {
+    let cmd = match run_request(cmd, queue.len()) {
         Ok(req) => return MidCommand::Abort(Abort::Supersede(req)),
         Err(cmd) => cmd,
     };
@@ -2191,8 +2209,10 @@ impl Statement<'_> {
                     }
                     MidCommand::TxQueued { rollback } => {
                         // Not pending: it waits for the run to end. A
-                        // Rollback behind a drain cancels it.
-                        if rollback && p.draining {
+                        // Rollback behind a drain cancels it, unless a new
+                        // run was sent before it: it is that one's.
+                        let superseded = matches!(p.abort, Some(Abort::Supersede(_)));
+                        if rollback && p.draining && !superseded {
                             self.stop(&mut p, Abort::Release { rollback }, cancels);
                         }
                     }

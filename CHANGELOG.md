@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - MCP server: after a query cut at its row limit, the next statement on the same connection
   could fail as cancelled.
+- A commit or a rollback sent right after a statement that was waiting for the previous
+  result to be released ran before that statement: it said that it had committed, and what
+  the statement wrote stayed in an open transaction.
 
 ## [0.16.0] - 2026-12-17
 

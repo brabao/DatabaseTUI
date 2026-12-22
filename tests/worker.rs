@@ -12,8 +12,8 @@ use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
 };
 use databasetui::db::testing::{
-    register_fake, register_fake_docs, register_fake_ssh, FakeBehaviour, FakeDocs, FakeDocsServer,
-    FakePlan, FakeSsh,
+    fake_docs_backend, register_fake, register_fake_docs, register_fake_ssh, FakeBehaviour,
+    FakeDocs, FakeDocsServer, FakePlan, FakeSsh,
 };
 use databasetui::db::tx::Tracker;
 use databasetui::db::types::*;
@@ -1404,6 +1404,83 @@ fn tx_command_during_a_running_statement_waits_for_it() {
     assert_eq!(probe.count("cancel"), 0);
 }
 
+/// Behind a page that waits, `sent` is served in the order it was sent; what the session was
+/// asked after the page's own statement, and the events until every command was answered.
+fn behind_a_page(sent: Vec<SessionCommand>) -> (Vec<String>, Vec<SessionEvent>) {
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.release(Release::DrainOnly).tx(TxState::Open);
+    // It is still being drained when the last command arrives.
+    let (_rt, h, rx) = pending_page(fake, "rows 1200 drain 300");
+    let mut left = sent.len();
+    for cmd in sent {
+        left -= usize::from(cmd == SessionCommand::Cancel);
+        h.send(cmd);
+    }
+    let evs = collect_until(
+        &rx,
+        |e| {
+            left -= usize::from(is_tx_done(e) || is_end(e, 2));
+            left == 0
+        },
+        TIMEOUT,
+    );
+    (probe.log()[2..].to_vec(), evs)
+}
+
+fn run_2(statement: &str) -> SessionCommand {
+    SessionCommand::Execute {
+        run_id: 2,
+        statements: vec![statement.into()],
+    }
+}
+
+/// A commit is of everything sent before it, the run that waits for the old page included; a
+/// rollback undoes it.
+#[test]
+fn a_transaction_command_waits_for_the_run_sent_before_it() {
+    for (cmd, line) in [
+        (SessionCommand::Commit, "commit"),
+        (SessionCommand::Rollback, "rollback"),
+    ] {
+        // Nor does a rollback cancel the page, which another run is replacing.
+        let (log, _) = behind_a_page(vec![run_2("insert 1"), cmd.clone()]);
+        assert_eq!(log, ["execute:insert 1", line]);
+        // The one sent before the run does not wait for it.
+        let (mut log, _) = behind_a_page(vec![cmd, run_2("insert 1")]);
+        log.retain(|l| l != "cancel");
+        assert_eq!(log, [line, "execute:insert 1"]);
+    }
+    let around = vec![
+        SessionCommand::UseDatabase("other".into()),
+        run_2("insert 1"),
+        SessionCommand::Commit,
+        SessionCommand::UseDatabase("app".into()),
+    ];
+    let (log, _) = behind_a_page(around);
+    assert_eq!(log, ["use:other", "execute:insert 1", "commit", "use:app"]);
+}
+
+#[test]
+fn a_commit_releases_the_page_of_the_run_sent_before_it() {
+    let (log, evs) = behind_a_page(vec![run_2("rows 1200"), SessionCommand::Commit]);
+    assert_eq!(log, ["execute:rows 1200", "commit"]);
+    let page = PAGE_SIZE as u64;
+    let done = |e: &SessionEvent| matches!(e, SessionEvent::Done { run_id: 2, rows_fetched, .. } if *rows_fetched == page);
+    assert!(evs.iter().any(done), "{evs:?}");
+}
+
+/// A `Cancel` drops the run that waits, and what was sent after that run is served.
+#[test]
+fn a_cancel_drops_the_waiting_run_and_not_the_commit() {
+    let (log, evs) = behind_a_page(vec![
+        run_2("insert 1"),
+        SessionCommand::Commit,
+        SessionCommand::Cancel,
+    ]);
+    assert_eq!(log, ["commit"]);
+    assert!(evs.contains(&dropped(2)), "{evs:?}");
+}
+
 #[test]
 fn refused_statement_fails_without_running() {
     let rt = Runtime::new().unwrap();
@@ -2746,6 +2823,13 @@ const IDLE_MANUAL: SessionEvent = SessionEvent::TxState {
     mode: TxMode::Manual,
 };
 
+fn run_9(script: &str) -> SessionCommand {
+    SessionCommand::Execute {
+        run_id: 9,
+        statements: vec![script.into()],
+    }
+}
+
 fn is_commit(e: &SessionEvent) -> bool {
     matches!(
         e,
@@ -2937,6 +3021,10 @@ fn releasing_a_page_leaves_the_transaction_open() {
             let (server, h, rx) = mongo_manual(&rt, &host);
             mongo_page(&h, &rx, scripts);
             h.send(release.clone());
+            if matches!(release, SessionCommand::Execute { .. }) {
+                // Another run cancels it, and with it the transaction, once it started.
+                collect_until(&rx, |e| is_end(e, 9), TIMEOUT);
+            }
             // In autocommit with the transaction still open, a page is as delicate.
             exec(&h, 10, &["db.getSiblingDB('test').big.find()"]);
             collect_rows(&rx, 10, PAGE_SIZE);
@@ -3066,4 +3154,92 @@ fn a_cancel_in_the_transaction_reports_failed() {
     };
     assert_eq!(state, &IDLE_MANUAL);
     assert!(server.docs("test", "c").is_empty());
+}
+
+/// The same order on MongoDB: a commit saves the run sent before it, which waited for the old
+/// page, and nothing of the one sent after.
+#[test]
+fn a_mongo_commit_waits_for_the_run_sent_before_it() {
+    let rt = Runtime::new().unwrap();
+    let ids = |server: &FakeDocsServer| -> Vec<i32> {
+        let docs = server.docs("test", "c");
+        docs.iter().map(|d| d.get_i32("_id").unwrap()).collect()
+    };
+    let insert = || run_9("db.c.insertOne({_id: 2})");
+    let paged = || run_9("db.c.insertOne({_id: 2}); db.big.find()");
+    let (commit, rollback) = (SessionCommand::Commit, SessionCommand::Rollback);
+    let idle = TxState::Idle;
+    for (i, (cmds, saved, state)) in [
+        ([insert(), commit.clone()], vec![1, 2], idle),
+        ([insert(), rollback.clone()], vec![], idle),
+        ([paged(), commit.clone()], vec![1, 2], idle),
+        ([commit, insert()], vec![1], TxState::Open),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (j, scripts) in PAGE_IN_TX.into_iter().enumerate() {
+            let host = format!("fake://worker-mongo-behind-{i}-{j}");
+            let (server, h, rx) = mongo_manual(&rt, &host);
+            mongo_page(&h, &rx, scripts);
+            for cmd in cmds.clone() {
+                h.send(cmd);
+            }
+            let mut left = cmds.len();
+            let mut evs = collect_until(
+                &rx,
+                |e| {
+                    left -= usize::from(is_tx_done(e) || is_end(e, 9));
+                    left == 0
+                },
+                TIMEOUT,
+            );
+            evs.extend(rx.recv_timeout(QUIET).map(|(_, e)| e));
+            assert!(evs.iter().any(|e| is_done(e, 9)), "{cmds:?} {evs:?}");
+            let last = evs.iter().rev().find_map(|e| match e {
+                SessionEvent::TxState { state, .. } => Some(*state),
+                _ => None,
+            });
+            assert_eq!(
+                (ids(&server), last),
+                (saved.clone(), Some(state)),
+                "{cmds:?}"
+            );
+        }
+    }
+}
+
+/// A `Cancel` behind both drops the run and leaves the commit.
+#[test]
+fn a_mongo_cancel_drops_the_waiting_run_and_not_the_commit() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-behind-cancel";
+    let big = (0..1200).map(|i| bson::doc! {"_id": i}).collect();
+    // The page's own cancel is answered once somebody lists the databases.
+    let docs = FakeDocs::new(host).replica_set();
+    let docs = docs
+        .collection("test", "big", big)
+        .kill_ops_after("listDatabases");
+    let server = register_fake_docs(docs);
+    let (h, rx, _) = open_spec(&rt, mongo_tab(host, TxMode::Manual));
+    mongo_page(&h, &rx, &["db.big.find()"]);
+    let insert = run_9("db.c.insertOne({_id: 2})");
+    for cmd in [insert, SessionCommand::Commit, SessionCommand::Cancel] {
+        h.send(cmd);
+    }
+    let other = fake_docs_backend(host).unwrap();
+    rt.block_on(other.list_databases("")).unwrap();
+    let evs = collect_until(&rx, is_commit, TIMEOUT);
+    let cancelled = |e: &SessionEvent| {
+        matches!(
+            e,
+            SessionEvent::Failed {
+                run_id: 9,
+                error: DbError::Cancelled,
+                ..
+            }
+        )
+    };
+    assert!(evs.iter().any(cancelled), "{evs:?}");
+    assert!(!server.ops().contains(&"insertOne test.c".into()));
 }
