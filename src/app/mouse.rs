@@ -721,7 +721,13 @@ impl App {
                     t @ (Target::ModalButton(_) | Target::ModalClose | Target::ModalField(_)),
                 ) = target
                 {
-                    self.mouse.press = Some(Press { target: t, count });
+                    // A press on a dialog that opened just now was meant for
+                    // what was there before: no click, even if released later.
+                    let early = matches!(t, Target::ModalButton(_))
+                        && self.modal.as_ref().is_some_and(|m| m.in_grace());
+                    if !early {
+                        self.mouse.press = Some(Press { target: t, count });
+                    }
                 } else if let Some(Target::ModalItem(i)) = target {
                     let conns = self.store.connections.len();
                     let chosen = self.modal.as_mut().is_some_and(|m| m.select_item(i, conns));
@@ -755,6 +761,7 @@ impl App {
                             | crate::ui::modal::Modal::RunPart(_)
                             | crate::ui::modal::Modal::Help { .. }
                             | crate::ui::modal::Modal::TextView(_)
+                            | crate::ui::modal::Modal::ConfirmOp { .. }
                     )
                 });
                 if !scrolls {

@@ -19,12 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   updates, replacements and deletes, `bulkWrite`, `findOneAnd*`, indexes, collections and
   views, `$out` and `$merge`. The reply is shown as text, the summary and the history count
   the documents written, and a statement that fails or is cancelled says how many write
-  operations had completed, since what they wrote stays. On a production connection,
-  destructive and administrative operations are refused before they are sent. The
-  Databases tree lists databases and collections (`n` on one opens a console in that
-  database), with each collection's fields (inferred from a sample of its documents) and
-  its indexes (unique, TTL and partial marked). Autocomplete suggests collections, methods
-  and databases. MongoDB 6.0 or newer. A guide in English and Portuguese.
+  operations had completed, since what they wrote stays. On a production connection, the
+  script stops before each destructive or administrative operation and asks: `y` runs it,
+  `n` or `Esc` ends the script there. The Databases tree lists databases and collections
+  (`n` on one opens a console in that database), with each collection's fields (inferred
+  from a sample of its documents) and its indexes (unique, TTL and partial marked).
+  Autocomplete suggests collections, methods and databases. MongoDB 6.0 or newer. A guide
+  in English and Portuguese.
 - `[mongodb]` in `config.toml`: how many documents are sampled per collection
   (`sample_size`) and the memory and stack a tab's JavaScript may use (`memory_limit_mb`,
   `stack_limit_kb`).

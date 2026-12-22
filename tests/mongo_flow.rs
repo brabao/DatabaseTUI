@@ -4,20 +4,28 @@
 
 mod common;
 
+use std::time::Duration;
+
 use bson::spec::BinarySubtype;
 use bson::{doc, oid::ObjectId, Binary, DateTime, Document};
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use databasetui::app::event::AppEvent;
 use databasetui::app::keys::Action;
 use databasetui::app::layout::Focus;
-use databasetui::db::testing::{register_fake_docs, FakeDocs};
+use databasetui::app::ssh::PromptReply;
+use databasetui::app::{App, Control};
+use databasetui::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
 use databasetui::db::types::StatementKind;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::RunStatus;
 use databasetui::result_text::TextView;
+use databasetui::ssh::{HopLabel, PromptAnswer, PromptRequest};
 use databasetui::ui::button_bar::ButtonId;
 use databasetui::ui::modal::Modal;
 
-use common::app::{TestApp, TIMEOUT};
+use common::app::{wait_all, TestApp, TIMEOUT};
 use common::screen::{english_run, rerun_in_english, without_timing};
 
 /// The saved MongoDB connection `mongo`, on the fake server `mongo-flow`.
@@ -55,13 +63,18 @@ fn app_with(toml: &str, name: &str, docs: Vec<Document>) -> TestApp {
 /// one on a fake server already registered.
 fn bound(toml: &str) -> TestApp {
     let mut t = TestApp::with_connections_toml(toml);
+    bind(&mut t);
+    t
+}
+
+/// Puts the active tab on the first connection.
+fn bind(t: &mut TestApp) {
     t.plain(KeyCode::F(6));
     t.plain(KeyCode::Enter);
     // The database step: `Enter` before the list loads takes the default.
     t.plain(KeyCode::Enter);
     assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
     assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("m"));
-    t
 }
 
 /// One key press (or palette command) on the app.
@@ -530,22 +543,458 @@ fn a_production_connection_connects_and_queries() {
     assert!(t.screen().contains("_id"), "{}", t.screen());
 }
 
-/// Nobody is asked yet: the operation is declined at once, and the tab goes on.
+/// The TOML of [`TOML`]'s connection, on the fake server `fake://{name}`,
+/// marked as production.
+fn production_toml(name: &str) -> String {
+    format!("{TOML}production = true\n").replace("mongo-flow", name)
+}
+
+/// The fake server `fake://{name}`, whose collections `a`, `b` and `c` of
+/// `test` hold a document each.
+fn abc(name: &str) -> FakeDocsServer {
+    let one = || vec![doc! {"_id": 1}];
+    register_fake_docs(
+        FakeDocs::new(&format!("fake://{name}"))
+            .collection("test", "a", one())
+            .collection("test", "b", one())
+            .collection("test", "c", one()),
+    )
+}
+
+/// An app whose active tab is on a production connection to [`abc`].
+fn production(name: &str) -> (TestApp, FakeDocsServer) {
+    let server = abc(name);
+    (bound(&production_toml(name)), server)
+}
+
+/// Which of [`abc`]'s collections still hold their document.
+fn left(server: &FakeDocsServer) -> String {
+    ["a", "b", "c"]
+        .into_iter()
+        .filter(|c| !server.docs("test", c).is_empty())
+        .collect()
+}
+
+/// What the confirmation shown is about, when it is the dialog open.
+fn asked(app: &App) -> Option<&str> {
+    match app.modal() {
+        Some(Modal::ConfirmOp { detail, .. }) => Some(detail),
+        _ => None,
+    }
+}
+
+/// Runs `script` until it asks about `detail`.
+fn run_until_asked(t: &mut TestApp, script: &str, detail: &str) {
+    t.type_str(script);
+    t.plain(KeyCode::F(5));
+    until_asked(t, detail);
+}
+
+fn until_asked(t: &mut TestApp, detail: &str) {
+    t.pump_until(detail, TIMEOUT, |a| asked(a) == Some(detail));
+}
+
+/// Waits until the confirmation shown takes an answer.
+fn after_grace(t: &TestApp) {
+    assert!(asked(&t.app).is_some(), "{:?}", t.app.modal());
+    while t.app.modal().is_some_and(Modal::in_grace) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Answers the confirmation shown with the letter `c`.
+fn answer(t: &mut TestApp, c: char) {
+    after_grace(t);
+    t.plain(KeyCode::Char(c));
+}
+
+/// Waits until the first tab's run ends.
+fn until_idle(t: &mut TestApp) {
+    t.pump_until("the end of the run", TIMEOUT, |a| {
+        a.tabs().iter().next().is_some_and(|t| t.running.is_none())
+    });
+    assert!(asked(&t.app).is_none(), "{:?}", t.app.modal());
+}
+
+/// How the last run ended in the history: its status and its error.
+fn outcome(t: &mut TestApp) -> (RunStatus, Option<String>) {
+    let e = only_entry(t);
+    (e.status, e.error)
+}
+
+/// The end of a script whose operation `op` was not confirmed.
+fn declined(op: &str) -> (RunStatus, Option<String>) {
+    let msg = trf(Msg::MongoOpDeclined, &[("op", &op)]);
+    (RunStatus::Error, Some(msg))
+}
+
 #[test]
-fn a_destructive_operation_on_production_does_not_run() {
-    let server = register_fake_docs(FakeDocs::new("fake://mongo-flow-ask").collection(
-        "test",
-        "c",
-        vec![doc! {"_id": 1}],
-    ));
-    let toml = format!("{TOML}production = true\n").replace("mongo-flow", "mongo-flow-ask");
-    let mut t = bound(&toml);
-    run(&mut t, "{ db.c.drop(); db.d.insertOne({}) }");
-    let e = only_entry(&mut t);
-    let declined = trf(Msg::MongoOpDeclined, &[("op", &"db.c.drop")]);
-    assert_eq!((e.status, e.error), (RunStatus::Error, Some(declined)));
-    assert_eq!(server.docs("test", "c").len(), 1);
+fn production_drop_asks_and_y_runs_it() {
+    let (mut t, server) = production("mongo-flow-ask-yes");
+    run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+    // Waiting is still running.
+    assert!(t.app.tabs().active().is_busy());
+    let screen = t.screen_sized(80, 24);
+    for text in [
+        tr(Msg::ProductionTitle),
+        "test.c.drop()",
+        tr(Msg::MongoClassDestructive),
+        tr(Msg::MongoConfirmOp),
+        tr(Msg::MongoConfirmOpHint),
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert_eq!(left(&server), "abc");
+    answer(&mut t, 'y');
+    assert!(t.app.modal().is_none());
+    until_idle(&mut t);
+    assert_eq!(left(&server), "ab");
+    assert_eq!(outcome(&mut t), (RunStatus::Ok, None));
+}
+
+#[test]
+fn enter_does_not_confirm() {
+    let (mut t, server) = production("mongo-flow-ask-enter");
+    run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+    after_grace(&t);
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Char(' '));
+    t.key(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    // Neither does a text that starts with the right letter.
+    t.send(AppEvent::Input(Event::Paste("yes".into())));
+    // Nor a key held down since before the dialog.
+    let held =
+        KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    t.send(AppEvent::Input(Event::Key(held)));
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(asked(&t.app), Some("test.c.drop()"));
+    assert_eq!(left(&server), "abc");
+    assert_eq!(t.app.tabs().active().buffer.text(), "db.c.drop()");
+    answer(&mut t, 'n');
+    until_idle(&mut t);
+    assert_eq!(outcome(&mut t), declined("db.c.drop"));
+    assert_eq!(left(&server), "abc");
+}
+
+#[test]
+fn a_key_already_being_typed_does_not_confirm() {
+    let (mut t, server) = production("mongo-flow-ask-typing");
+    run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+    // Part of a word meant for the editor: neither an answer nor text.
+    t.type_str("yny");
+    t.send(AppEvent::Input(Event::Paste("y".into())));
+    assert_eq!(asked(&t.app), Some("test.c.drop()"));
+    assert_eq!(t.app.tabs().active().buffer.text(), "db.c.drop()");
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(left(&server), "abc");
+    answer(&mut t, 'y');
+    until_idle(&mut t);
+    assert_eq!(left(&server), "ab");
+}
+
+#[test]
+fn a_click_on_run_obeys_the_same_wait() {
+    let server = abc("mongo-flow-ask-click");
+    let mut t = TestApp::with_toml_and_settings(&production_toml("mongo-flow-ask-click"), |s| {
+        s.buttons = true;
+    });
+    bind(&mut t);
+    run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+    let (x, y) = t.find_on_screen(tr(Msg::BtnRunAnyway));
+    t.click(x, y);
+    assert_eq!(asked(&t.app), Some("test.c.drop()"));
+    // Pressed too early, released in time: still no click.
+    let mouse = |kind| {
+        AppEvent::Input(Event::Mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }))
+    };
+    t.mouse_wait(1000);
+    t.send(mouse(MouseEventKind::Down(MouseButton::Left)));
+    after_grace(&t);
+    t.send(mouse(MouseEventKind::Up(MouseButton::Left)));
+    assert_eq!(asked(&t.app), Some("test.c.drop()"));
+    assert_eq!(left(&server), "abc");
+    t.click(x, y);
+    assert!(t.app.modal().is_none());
+    until_idle(&mut t);
+    assert_eq!(left(&server), "ab");
+}
+
+#[test]
+fn esc_stops_the_script_there() {
+    let (mut t, server) = production("mongo-flow-ask-esc");
+    let script = "{ db.a.drop(); db.b.drop(); db.d.insertOne({}) }";
+    run_until_asked(&mut t, script, "test.a.drop()");
+    answer(&mut t, 'y');
+    until_asked(&mut t, "test.b.drop()");
+    // At once: a no needs no grace period.
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    until_idle(&mut t);
+    assert_eq!(outcome(&mut t), declined("db.b.drop"));
+    assert_eq!(left(&server), "bc");
     assert!(server.docs("test", "d").is_empty());
+    // What had run is said.
+    let kept = trf(Msg::MongoWritesKept, &[("n", &1)]);
+    let rs = TestApp::result(&t.app).expect("the declined statement's tab");
+    assert_eq!(rs.log, [kept]);
+}
+
+#[test]
+fn a_loop_of_drops_asks_each_time() {
+    let (mut t, server) = production("mongo-flow-ask-loop");
+    let script = "for (const c of ['a', 'b', 'c']) db.getCollection(c).drop()";
+    run_until_asked(&mut t, script, "test.a.drop()");
+    for (next, rest) in [("test.b.drop()", "bc"), ("test.c.drop()", "c")] {
+        answer(&mut t, 'y');
+        until_asked(&mut t, next);
+        assert_eq!(left(&server), rest);
+        // Each question has its own grace period: a second `y` in a row
+        // does not answer it.
+        assert!(t.app.modal().is_some_and(Modal::in_grace));
+        t.plain(KeyCode::Char('y'));
+        assert_eq!(asked(&t.app), Some(next));
+    }
+    answer(&mut t, 'y');
+    until_idle(&mut t);
+    assert_eq!(left(&server), "");
+    assert_eq!(outcome(&mut t), (RunStatus::Ok, None));
+}
+
+/// Whether the first tab has a question waiting.
+fn first_tab_asks(app: &App) -> bool {
+    app.tabs()
+        .iter()
+        .next()
+        .is_some_and(|t| t.question.is_some())
+}
+
+/// Runs `script` in the first tab and leaves for a new console before it
+/// asks; ends with its question waiting there.
+fn ask_in_background(t: &mut TestApp, script: &str) {
+    t.type_str(script);
+    t.plain(KeyCode::F(5));
+    palette(t, tr(Msg::KeyNewConsole));
+    assert_eq!(t.app.tabs().active_index(), 1);
+    t.pump_until("the question", TIMEOUT, first_tab_asks);
+}
+
+#[test]
+fn a_question_waits_for_its_tab() {
+    let (mut t, server) = production("mongo-flow-ask-tab");
+    ask_in_background(&mut t, "db.c.drop()");
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    let title = t.app.tabs().iter().next().unwrap().title.clone();
+    let waiting = trf(Msg::MongoQuestionWaiting, &[("title", &title)]);
+    assert!(t.status_line().contains(&waiting), "{}", t.status_line());
+    // What is typed here stays here, and the text goes on saying so.
+    t.type_str("yes");
+    assert_eq!(t.app.tabs().active().buffer.text(), "yes");
+    assert!(t.status_line().contains(&waiting), "{}", t.status_line());
+    palette(&mut t, tr(Msg::KeyPrevTab));
+    assert_eq!(asked(&t.app), Some("test.c.drop()"));
+    // It opened now, whenever the script asked.
+    assert!(t.app.modal().is_some_and(Modal::in_grace));
+    assert!(!t.status_line().contains(&waiting), "{}", t.status_line());
+    answer(&mut t, 'y');
+    until_idle(&mut t);
+    assert_eq!(left(&server), "ab");
+}
+
+#[test]
+fn another_modal_first() {
+    let (mut t, server) = production("mongo-flow-ask-palette");
+    t.type_str("db.c.drop()");
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.pump_until("the question", TIMEOUT, first_tab_asks);
+    t.type_str("y");
+    assert!(
+        matches!(t.app.modal(), Some(Modal::Palette(p)) if p.query == "y"),
+        "{:?}",
+        t.app.modal()
+    );
+    t.plain(KeyCode::Esc);
+    assert_eq!(asked(&t.app), Some("test.c.drop()"));
+    assert!(t.app.modal().is_some_and(Modal::in_grace));
+    answer(&mut t, 'y');
+    until_idle(&mut t);
+    assert_eq!(left(&server), "ab");
+}
+
+#[test]
+fn an_ssh_question_in_front_starts_the_wait_again() {
+    let (mut t, server) = production("mongo-flow-ask-ssh");
+    run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+    after_grace(&t);
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    t.send(AppEvent::SshPrompt {
+        id: 1,
+        request: PromptRequest::HostKey {
+            hop: HopLabel {
+                user: "u".into(),
+                host: "h".into(),
+                port: 22,
+                via: None,
+            },
+            host_key_name: "h".into(),
+            algorithm: "ssh-ed25519".into(),
+            fingerprint_sha256: "SHA256:x".into(),
+            save_to: "/k".into(),
+        },
+        reply: PromptReply::new(tx),
+    });
+    assert!(matches!(t.app.modal(), Some(Modal::SshHostKey { .. })));
+    // Two in a row: the second one lands on the dialog that comes back.
+    t.type_str("yy");
+    assert!(matches!(rx.try_recv(), Ok(PromptAnswer::Trust)));
+    assert_eq!(asked(&t.app), Some("test.c.drop()"));
+    answer(&mut t, 'n');
+    until_idle(&mut t);
+    assert_eq!(left(&server), "abc");
+}
+
+#[test]
+fn f9_cancels_the_script_that_asks() {
+    let (mut t, server) = production("mongo-flow-ask-f9");
+    run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+    t.plain(KeyCode::F(9));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    until_idle(&mut t);
+    assert_eq!(outcome(&mut t), (RunStatus::Cancelled, None));
+    assert_eq!(left(&server), "abc");
+}
+
+#[test]
+fn a_new_run_takes_the_question_of_the_old_one_away() {
+    let question = |a: &App| a.tabs().active().question.as_ref().map(|q| q.question);
+    let (mut t, server) = production("mongo-flow-ask-replaced");
+    t.type_str("db.c.drop()");
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.pump_until("the question", TIMEOUT, first_tab_asks);
+    let old = question(&t.app);
+    // The palette runs the statement again.
+    t.type_str(tr(Msg::KeyRun));
+    t.plain(KeyCode::Enter);
+    assert_eq!(question(&t.app), None);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    until_asked(&mut t, "test.c.drop()");
+    assert_ne!(question(&t.app), old);
+    assert_eq!(left(&server), "abc");
+    answer(&mut t, 'y');
+    until_idle(&mut t);
+    assert_eq!(left(&server), "ab");
+}
+
+#[test]
+fn closing_the_tab_confirms_nothing() {
+    let (mut t, server) = production("mongo-flow-ask-close");
+    ask_in_background(&mut t, "db.c.drop()");
+    palette(&mut t, tr(Msg::KeyPrevTab));
+    assert_eq!(asked(&t.app), Some("test.c.drop()"));
+    t.plain(KeyCode::Esc);
+    until_idle(&mut t);
+    // Asked again, with the palette in front.
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.pump_until("the question", TIMEOUT, first_tab_asks);
+    t.type_str(tr(Msg::KeyCloseTab));
+    t.plain(KeyCode::Enter);
+    // Its text is not saved: that is asked first.
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(t.app.tabs().iter().count(), 1);
+    t.pump_for(Duration::from_millis(100));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(left(&server), "abc");
+}
+
+#[test]
+fn deleting_the_connection_confirms_nothing() {
+    let (mut t, server) = production("mongo-flow-ask-delete");
+    ask_in_background(&mut t, "db.c.drop()");
+    palette(&mut t, tr(Msg::KeyDeleteConnection));
+    assert!(
+        matches!(t.app.modal(), Some(Modal::Confirm { .. })),
+        "{:?}",
+        t.app.modal()
+    );
+    t.plain(KeyCode::Enter);
+    assert!(!first_tab_asks(&t.app));
+    palette(&mut t, tr(Msg::KeyPrevTab));
+    t.pump_for(Duration::from_millis(100));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(left(&server), "abc");
+}
+
+#[test]
+fn quitting_with_a_question_does_not_hang() {
+    let (mut t, server) = production("mongo-flow-ask-quit");
+    run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+    assert_eq!(t.send(AppEvent::InputClosed(None)), Control::Quit);
+    let TestApp { app, _rt, .. } = t;
+    wait_all(&_rt, app.shutdown());
+    drop(_rt);
+    assert_eq!(left(&server), "abc");
+}
+
+#[test]
+fn a_terminal_too_small_to_show_the_question_takes_no_answer() {
+    let (mut t, server) = production("mongo-flow-ask-small");
+    run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+    after_grace(&t);
+    t.send(AppEvent::Input(Event::Resize(79, 24)));
+    t.plain(KeyCode::Char('y'));
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(left(&server), "abc");
+    assert!(first_tab_asks(&t.app));
+    t.send(AppEvent::Input(Event::Resize(80, 24)));
+    assert_eq!(asked(&t.app), Some("test.c.drop()"));
+    assert!(t.app.modal().is_some_and(Modal::in_grace));
+}
+
+#[test]
+fn a_common_connection_never_asks() {
+    let server = abc("mongo-flow-ask-common");
+    let mut t = bound(&TOML.replace("mongo-flow", "mongo-flow-ask-common"));
+    t.type_str("db.c.drop()");
+    t.plain(KeyCode::F(5));
+    while t.app.tabs().active().running.is_some() {
+        t.pump_for(Duration::from_millis(5));
+        assert!(!first_tab_asks(&t.app) && t.app.modal().is_none());
+    }
+    assert_eq!(left(&server), "ab");
+    assert_eq!(outcome(&mut t), (RunStatus::Ok, None));
+}
+
+/// `screen` with the seconds the statement has been running as 0.
+fn without_running_time(screen: &str) -> String {
+    let running = format!("{} ", tr(Msg::ResultRunning));
+    let Some(at) = screen.rfind(&running).map(|i| i + running.len()) else {
+        panic!("nothing runs:\n{screen}");
+    };
+    let rest = screen[at..].trim_start_matches(|c: char| c.is_ascii_digit());
+    format!("{}0{rest}", &screen[..at])
+}
+
+#[test]
+fn confirm_op_snapshot() {
+    let english = english_run(ENGLISH_RUN);
+    let (mut t, _server) = production("mongo-flow-ask-snapshot");
+    run_until_asked(&mut t, "db.c.deleteMany({})", "test.c.deleteMany({})");
+    let screen = without_running_time(&t.screen_sized(80, 24));
+    if english {
+        insta::assert_snapshot!("confirm_op_en_80x24", screen);
+        return;
+    }
+    insta::assert_snapshot!("confirm_op_80x24", screen);
+    rerun_in_english(ENGLISH_RUN, "confirm_op_snapshot");
 }
 
 #[test]

@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
@@ -21,6 +22,7 @@ use crate::app::keys::{
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::{AfterTx, TxTarget};
 use crate::config::connections::{display_order, sections, ConnectionConfig};
+use crate::db::mongo::barrier::OpClass;
 use crate::db::worker::RunKind;
 use crate::export::job::{ExportRequest, ExportScope};
 use crate::export::{ExportOptions, Format};
@@ -33,6 +35,7 @@ use crate::ui::button_bar::{Button, ButtonBar, ButtonId, Tone};
 use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::theme::{engine_color, Theme};
 
+mod confirm_op;
 mod connection_form;
 mod form_docker;
 mod form_ssh;
@@ -40,6 +43,8 @@ mod params;
 mod run_part;
 mod ssh;
 
+pub use confirm_op::CONFIRM_OP_GRACE;
+use confirm_op::{confirm_op_rect, confirm_op_view};
 use connection_form::{
     form_cursor, form_field_rows, form_height, form_key, form_view, list_rows, FORM_WIDTH,
 };
@@ -240,6 +245,26 @@ pub enum Modal {
         /// [`statement_start`]) and why it is destructive. All of them;
         /// the dialog shows the first [`CONFIRM_SHOWN`].
         items: Vec<(String, DestructiveReason)>,
+    },
+    /// The script of tab `tab`, on a production connection, waits to be
+    /// told whether an operation may run. `y` runs it; `n` or `Esc` stops
+    /// the script there; `Enter` does nothing. It opens by itself, so the
+    /// letters count only [`CONFIRM_OP_GRACE`] after `opened`. Made by
+    /// [`Modal::confirm_op`].
+    ConfirmOp {
+        /// Id of the tab.
+        tab: u64,
+        /// The question this dialog answers.
+        question: u64,
+        /// The call as it will be sent. All of it is shown, wrapped, and
+        /// scrolled when the screen is too short.
+        detail: String,
+        /// What the operation does.
+        class: OpClass,
+        /// When the dialog opened.
+        opened: Instant,
+        /// First row of `detail` shown.
+        scroll: usize,
     },
     /// The EXPLAIN ANALYZE of tab `tab` holds statements that write
     /// (design §6.4): they really run and are undone afterwards. `Enter`
@@ -1080,6 +1105,9 @@ pub enum ModalOutcome {
     AiKeyDelete,
     /// Accept the [`Modal::AiNotice`] (the app takes it from the dialog).
     AiNoticeAccept,
+    /// Whether the operation of the [`Modal::ConfirmOp`] may run (the app
+    /// answers its question and closes it).
+    OpAnswer(bool),
     /// Trust the host key of the [`Modal::SshHostKey`] (the app answers
     /// its question and closes it).
     SshTrust,
@@ -1216,6 +1244,9 @@ impl Modal {
             return outcome;
         }
         if let Some(outcome) = self.params_key(&key) {
+            return outcome;
+        }
+        if let Some(outcome) = self.confirm_op_key(&key) {
             return outcome;
         }
         if key.code == KeyCode::Esc {
@@ -1379,6 +1410,8 @@ impl Modal {
             Modal::SshHostKey { .. } | Modal::SshPrompt { .. } => ModalOutcome::Stay,
             // Handled by `params_key`.
             Modal::Params(_) => ModalOutcome::Stay,
+            // Handled by `confirm_op_key`.
+            Modal::ConfirmOp { .. } => ModalOutcome::Stay,
             Modal::RunPart(st) => st.handle_key(&key),
         }
     }
@@ -1511,6 +1544,10 @@ impl ModalView<'_> {
             Modal::ConfirmDestructive { .. } => {
                 vec![B::enter(Msg::BtnRunAnyway).danger(), cancel()]
             }
+            Modal::ConfirmOp { .. } => vec![
+                B::ch(Msg::BtnRunAnyway, 'y', "y").danger(),
+                B::ch(Msg::BtnRefuse, 'n', "n"),
+            ],
             Modal::AiConfirm { .. } => vec![B::enter(Msg::BtnAllow), B::esc(Msg::BtnDeny)],
             Modal::Prompt { .. } => vec![B::enter(Msg::BtnOk), cancel()],
             Modal::ConnectionForm(f) if f.docker_picker.is_some() => {
@@ -1575,6 +1612,24 @@ impl ModalView<'_> {
                 priority: 1,
             })
             .collect()
+    }
+
+    /// Marks on the borders of `rect`, near the right corners, that the
+    /// contents go on above (`up`) and below (`down`).
+    fn scroll_marks(&self, rect: Rect, buf: &mut Buffer, up: bool, down: bool) {
+        // The close mark takes the cell two from the corner.
+        let x = rect
+            .right()
+            .saturating_sub(if self.buttons { 5 } else { 3 });
+        let mark = Style::default().fg(self.theme.accent);
+        if up {
+            buf[(x, rect.y)].set_symbol("▲").set_style(mark);
+        }
+        if down {
+            buf[(x, rect.bottom().saturating_sub(1))]
+                .set_symbol("▼")
+                .set_style(mark);
+        }
     }
 
     /// Where the bar starts (column, row) and how many columns it may take.
@@ -1723,6 +1778,7 @@ impl ModalView<'_> {
                 let rows = wrapped_rows(&destructive_lines(items, self.theme), inner);
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
+            Modal::ConfirmOp { detail, .. } => return confirm_op_rect(area, detail),
             Modal::ConfirmAnalyze {
                 items,
                 production,
@@ -2089,7 +2145,9 @@ impl Widget for ModalView<'_> {
             Modal::AiConfirm { .. } => tr(Msg::AiConfirmTitle).into(),
             Modal::AiKey { .. } => tr(Msg::AiKeyTitle).into(),
             Modal::AiNotice { .. } => tr(Msg::AiNoticeTitle).into(),
-            Modal::ConfirmDestructive { .. } => tr(Msg::ProductionTitle).into(),
+            Modal::ConfirmDestructive { .. } | Modal::ConfirmOp { .. } => {
+                tr(Msg::ProductionTitle).into()
+            }
             Modal::ConfirmAnalyze { .. } => tr(Msg::AnalyzeTitle).into(),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyTitle).into(),
             Modal::SshPrompt { title, .. } => title.clone(),
@@ -2120,6 +2178,10 @@ impl Widget for ModalView<'_> {
             | Modal::ConfirmAnalyze { .. }
             | Modal::AiNotice { .. }
             | Modal::AiConfirm { .. } => tr(Msg::ConfirmHint),
+            Modal::ConfirmOp { detail, .. } if confirm_op::max_scroll(area, detail) > 0 => {
+                tr(Msg::MongoConfirmOpScrollHint)
+            }
+            Modal::ConfirmOp { .. } => tr(Msg::MongoConfirmOpHint),
             Modal::AiKey { .. } => tr(Msg::AiKeyHint),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyHint),
             Modal::SshPrompt { fields, .. } if fields.len() > 1 => tr(Msg::SshPromptFieldsHint),
@@ -2191,6 +2253,16 @@ impl Widget for ModalView<'_> {
             ),
             Modal::AiNotice { provider_label, .. } => ai_notice_lines(provider_label, t),
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
+            Modal::ConfirmOp {
+                detail,
+                class,
+                scroll,
+                ..
+            } => {
+                let view = confirm_op_view(area, detail, *class, *scroll, t);
+                self.scroll_marks(rect, buf, view.up, view.down);
+                view.lines
+            }
             Modal::ConfirmAnalyze {
                 items,
                 production,
@@ -2206,20 +2278,7 @@ impl Widget for ModalView<'_> {
                     usize::from(inner.width),
                     usize::from(inner.height),
                 );
-                // The marks sit on the borders, near the right corners.
-                // The close mark takes the cell two from the corner.
-                let x = rect
-                    .right()
-                    .saturating_sub(if self.buttons { 5 } else { 3 });
-                let mark = Style::default().fg(t.accent);
-                if view.up {
-                    buf[(x, rect.y)].set_symbol("▲").set_style(mark);
-                }
-                if view.down {
-                    buf[(x, rect.bottom().saturating_sub(1))]
-                        .set_symbol("▼")
-                        .set_style(mark);
-                }
+                self.scroll_marks(rect, buf, view.up, view.down);
                 view.lines
             }
             Modal::ConnectionPicker { selected } => {
@@ -2380,7 +2439,7 @@ impl Widget for ModalView<'_> {
             }
             _ => 0,
         };
-        if let Modal::TextView(_) = self.modal {
+        if let Modal::TextView(_) | Modal::ConfirmOp { .. } = self.modal {
             // Already the visible window, cut to the width.
             Paragraph::new(lines).render(inner, buf);
             return;
@@ -4431,6 +4490,130 @@ mod tests {
         assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
     }
 
+    /// A [`Modal::ConfirmOp`] about `detail` that already takes answers.
+    fn confirm_op_modal(detail: &str) -> Modal {
+        let mut m = Modal::confirm_op(7, 1, detail.into(), OpClass::Destructive);
+        if let Modal::ConfirmOp { opened, .. } = &mut m {
+            *opened -= CONFIRM_OP_GRACE;
+        }
+        m
+    }
+
+    #[test]
+    fn confirm_op_takes_only_a_late_y() {
+        init(Locale::PtBr);
+        let mut m = Modal::confirm_op(7, 1, "loja.c.drop()".into(), OpClass::Destructive);
+        assert!(m.in_grace());
+        for c in ['y', 'Y', 'n', 'N'] {
+            assert_eq!(m.handle_key(key(KeyCode::Char(c)), 0), ModalOutcome::Stay);
+        }
+        assert_eq!(
+            m.handle_key(key(KeyCode::Esc), 0),
+            ModalOutcome::OpAnswer(false)
+        );
+        let mut m = confirm_op_modal("loja.c.drop()");
+        assert!(!m.in_grace());
+        for k in [
+            key(KeyCode::Enter),
+            key(KeyCode::Char(' ')),
+            key(KeyCode::Char('x')),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        ] {
+            assert_eq!(m.handle_key(k, 0), ModalOutcome::Stay, "{k:?}");
+        }
+        for (c, allow) in [('y', true), ('Y', true), ('n', false), ('N', false)] {
+            assert_eq!(
+                m.handle_key(key(KeyCode::Char(c)), 0),
+                ModalOutcome::OpAnswer(allow)
+            );
+        }
+    }
+
+    /// The rows inside the dialog of `m` on a `w` by `h` screen, and whether
+    /// its borders say that it goes on above and below.
+    fn confirm_op_rows(m: &Modal, w: u16, h: u16, buttons: bool) -> (Vec<String>, bool, bool) {
+        let area = Rect::new(0, 0, w, h);
+        let v = view_of(m, buttons);
+        let r = v.rect(area);
+        let mut buf = Buffer::empty(area);
+        v.render(area, &mut buf);
+        let row = |y: u16, from: u16, to: u16| -> String {
+            (from..to).map(|x| buf[(x, y)].symbol()).collect()
+        };
+        (
+            (r.y + 1..r.bottom() - 1)
+                .map(|y| row(y, r.x + 2, r.right() - 2))
+                .collect(),
+            row(r.y, r.x, r.right()).contains('▲'),
+            row(r.bottom() - 1, r.x, r.right()).contains('▼'),
+        )
+    }
+
+    #[test]
+    fn confirm_op_wraps_a_long_operation_whole() {
+        init(Locale::PtBr);
+        // One word of 280 characters, then runs of spaces: nothing is
+        // dropped where a row ends.
+        let detail = format!(
+            "loja.{}.deleteMany({{\"a\": \"{}x\"}}) {}",
+            "c".repeat(280),
+            " ".repeat(90),
+            "palavra ".repeat(12)
+        );
+        assert!(detail.chars().count() > 450);
+        let m = confirm_op_modal(&detail);
+        let (rows, up, down) = confirm_op_rows(&m, 80, 24, false);
+        assert!(!up && !down);
+        let (shown, foot) = rows.split_at(rows.len() - 3);
+        assert_eq!(shown.concat().trim_end(), detail.trim_end());
+        assert_eq!(foot[0].trim_end(), tr(Msg::MongoClassDestructive));
+        assert_eq!(foot[1].trim_end(), "");
+        assert_eq!(foot[2].trim_end(), tr(Msg::MongoConfirmOp));
+        insta::assert_snapshot!("confirm_op_long_80x24", render_term(&m, 80, 24).backend());
+    }
+
+    #[test]
+    fn confirm_op_scrolls_what_does_not_fit() {
+        init(Locale::PtBr);
+        // Wide characters: 38 to a row.
+        let detail: String = (0..38 * 30)
+            .map(|i| char::from_u32(0x4e00 + i).unwrap())
+            .collect();
+        let area = Rect::new(0, 0, 80, 24);
+        for buttons in [false, true] {
+            let mut m = confirm_op_modal(&detail);
+            let mut seen = String::new();
+            for step in 0.. {
+                let (rows, up, down) = confirm_op_rows(&m, 80, 24, buttons);
+                // The question never scrolls away.
+                assert_eq!(rows[rows.len() - 1].trim_end(), tr(Msg::MongoConfirmOp));
+                assert_eq!(up, step > 0);
+                // A wide character leaves a blank cell after it.
+                let text = |r: &String| r.replace(' ', "");
+                if !down {
+                    seen.extend(rows[..rows.len() - 3].iter().map(text));
+                    break;
+                }
+                seen.push_str(&text(&rows[0]));
+                assert_eq!(m.handle_key(key(KeyCode::Down), 0), ModalOutcome::Stay);
+                m.clamp_confirm_op(area);
+            }
+            assert_eq!(seen, detail);
+            // Past the end is the end: one step back moves.
+            m.handle_key(key(KeyCode::End), 0);
+            m.clamp_confirm_op(area);
+            let last = confirm_op_rows(&m, 80, 24, buttons).0;
+            m.handle_key(key(KeyCode::Up), 0);
+            assert_ne!(confirm_op_rows(&m, 80, 24, buttons).0, last);
+            m.handle_key(key(KeyCode::Home), 0);
+            assert!(!confirm_op_rows(&m, 80, 24, buttons).1);
+        }
+        let text = screen_text(&render_term(&confirm_op_modal(&detail), 80, 24));
+        assert!(text.contains(tr(Msg::MongoConfirmOpScrollHint)), "{text}");
+    }
+
     #[test]
     fn confirm_analyze_says_what_happens() {
         init(Locale::PtBr);
@@ -5211,6 +5394,10 @@ mod tests {
                 items: Vec::new()
             }),
             [(BtnRunAnyway, "Enter", true), (BtnCancel, "Esc", false)]
+        );
+        assert_eq!(
+            summary(&confirm_op_modal("x")),
+            [(BtnRunAnyway, "y", true), (BtnRefuse, "n", false)]
         );
     }
 

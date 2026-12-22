@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use super::history::HistoryCommand;
 use super::layout::{compute, BottomTab, Focus};
 use super::nav::NavInput;
-use super::tabs::{EditorTab, Outcome, PendingRun};
+use super::tabs::{EditorTab, Outcome, PendingRun, TabQuestion};
 use super::{App, Control, PendingConnect};
 use crate::config::connections::ConnectionConfig;
 use crate::config::settings::InsideStatement;
@@ -585,6 +585,7 @@ impl App {
             return;
         };
         s.send(SessionCommand::Cancel);
+        tab.question = None;
         if let Some(run) = tab.pending.as_mut() {
             run.cancel_requested = true;
         }
@@ -599,6 +600,59 @@ impl App {
                 self.record(e);
             }
             self.set_status(tr(Msg::RunCancelled), MessageLevel::Warning);
+        }
+    }
+
+    /// Shows the question of the active tab's script
+    /// ([`Modal::ConfirmOp`](crate::ui::modal::Modal::ConfirmOp)) once no
+    /// other dialog is open, and closes the dialog of a question that is
+    /// gone or is not the active tab's. Runs after every event.
+    ///
+    /// A dialog that was out of sight, put aside by an SSH question or on a
+    /// terminal too small to draw it, is opened anew: its grace period
+    /// starts when the user can see it.
+    pub(super) fn sync_op_question(&mut self) {
+        use super::Modal::ConfirmOp;
+        self.stashed_modal
+            .take_if(|m| matches!(m, ConfirmOp { .. }));
+        let seen = !compute(self.area, &self.vis, &self.sizes).too_small;
+        let tab = self.tabs.active();
+        let asks = tab.question.as_ref().filter(|_| seen);
+        if let Some(ConfirmOp {
+            tab: of, question, ..
+        }) = &self.modal
+        {
+            if *of == tab.id && asks.is_some_and(|q| q.question == *question) {
+                return;
+            }
+            self.modal = None;
+        }
+        if let (Some(q), None) = (asks, &self.modal) {
+            self.modal = Some(super::Modal::confirm_op(
+                tab.id,
+                q.question,
+                q.detail.clone(),
+                q.class,
+            ));
+        }
+    }
+
+    /// The [`Modal::ConfirmOp`](crate::ui::modal::Modal::ConfirmOp) open was
+    /// answered: tells the script, unless that question is gone.
+    pub(super) fn answer_op_question(&mut self, allow: bool) {
+        let Some(super::Modal::ConfirmOp { tab, question, .. }) = self.modal.take() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(tab) else {
+            return;
+        };
+        let asked = tab.question.take_if(|q| q.question == question);
+        if let (Some(q), Some(s)) = (asked, &tab.session) {
+            s.send(SessionCommand::ConfirmOpAnswer {
+                run_id: q.run_id,
+                question: q.question,
+                allow,
+            });
         }
     }
 
@@ -1002,15 +1056,22 @@ impl App {
             _ => None,
         };
         let connected = matches!(&ev, SessionEvent::Connected { .. });
+        let asks = matches!(&ev, SessionEvent::ConfirmOp { .. });
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return Control::Continue;
         };
         let (cmds, status) = on_tab_event(tab, ev, &mut self.next_entry_key);
+        let asks = asks && tab.question.is_some();
         for c in cmds {
             self.send_history(c);
         }
         if let Some((msg, level)) = status {
             self.set_status(msg, level);
+        }
+        if asks && self.tabs.active().id != tab_id {
+            // The status bar says that it waits (`App::status_main`), which
+            // an older message would hide.
+            self.status = None;
         }
         if connected {
             self.completion_tab_connected(tab_id);
@@ -1287,12 +1348,28 @@ fn session_event(
             })
         }
         SessionEvent::CancelFailed { error } => Some((error.localized(), MessageLevel::Warning)),
-        // Nothing asks the user yet: the answer is no, at once, so that the
-        // script does not wait for one.
+        // Nobody is asked for a run that was replaced: the worker has been
+        // told and withdraws the question by itself.
+        SessionEvent::ConfirmOp { run_id, .. } if tab.running != Some(run_id) => None,
         SessionEvent::ConfirmOp {
-            run_id, question, ..
+            run_id,
+            question,
+            op,
+            class,
+            detail,
         } => {
-            if let Some(s) = &tab.session {
+            let stopping = tab.pending.as_ref().is_some_and(|r| r.cancel_requested);
+            if !stopping {
+                tab.question = Some(TabQuestion {
+                    run_id,
+                    question,
+                    op,
+                    class,
+                    detail,
+                });
+            } else if let Some(s) = &tab.session {
+                // `F9` came first: never a question, and a script the cancel
+                // missed must not wait for an answer.
                 s.send(SessionCommand::ConfirmOpAnswer {
                     run_id,
                     question,
@@ -1378,6 +1455,7 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
     tab.use_pending = None;
     tab.running = None;
     tab.fetching = false;
+    tab.question = None;
     tab.results.clear();
     if aborted {
         return (entries, Some((msg, MessageLevel::Warning)));
@@ -1429,6 +1507,10 @@ fn statement_event(
     next_key: &mut u64,
 ) -> (Vec<HistoryCommand>, Status) {
     let current = |tab: &EditorTab, run_id: u64| tab.running == Some(run_id);
+    if let SessionEvent::Done { run_id, .. } | SessionEvent::Failed { run_id, .. } = &ev {
+        // A statement takes its question with it.
+        tab.question.take_if(|q| q.run_id == *run_id);
+    }
     match ev {
         // Handled by `on_tab_event` and `session_event` (and
         // `DatabaseChanged` by the app, which also updates the file's
@@ -2274,6 +2356,80 @@ mod tests {
             "{status:?}"
         );
         assert_eq!(tab.draining, None);
+    }
+
+    #[test]
+    fn a_question_lives_as_long_as_its_run() {
+        use crate::db::mongo::barrier::OpClass;
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut key = 0;
+        let asks = |run_id, question| SessionEvent::ConfirmOp {
+            run_id,
+            question,
+            op: "db.c.drop".into(),
+            class: OpClass::Destructive,
+            detail: "test.c.drop()".into(),
+        };
+        let shown = |tab: &EditorTab| tab.question.as_ref().map(|q| (q.run_id, q.question));
+        let start = |tab: &mut EditorTab, id: u64| {
+            tab.pending = Some(run(id, "db.c.drop()"));
+            tab.running = Some(id);
+            tab.question = None;
+        };
+        let mut on = |tab: &mut EditorTab, ev| {
+            let _ = on_tab_event(tab, ev, &mut key);
+        };
+
+        start(tab, 2);
+        // One of a run that was replaced is not shown.
+        on(tab, asks(1, 7));
+        assert_eq!(shown(tab), None);
+        on(tab, asks(2, 8));
+        assert_eq!(shown(tab), Some((2, 8)));
+        // The end of an older run leaves it; its own takes it away.
+        on(tab, failed(1));
+        assert_eq!(shown(tab), Some((2, 8)));
+        on(tab, failed(2));
+        assert_eq!(shown(tab), None);
+
+        start(tab, 3);
+        on(tab, asks(3, 9));
+        let _ = tab.supersede();
+        assert_eq!(shown(tab), None);
+
+        // `F9` was pressed before it came.
+        start(tab, 4);
+        tab.pending.as_mut().unwrap().cancel_requested = true;
+        on(tab, asks(4, 10));
+        assert_eq!(shown(tab), None);
+
+        for ended in [
+            SessionEvent::WorkerDied {
+                message: "x".into(),
+            },
+            SessionEvent::Disconnected {
+                error: DbError::Cancelled,
+                tx_lost: false,
+            },
+            SessionEvent::ConnectFailed(DbError::Cancelled),
+        ] {
+            start(tab, 5);
+            on(tab, asks(5, 11));
+            assert_eq!(shown(tab), Some((5, 11)));
+            on(tab, ended);
+            assert_eq!(shown(tab), None);
+        }
+    }
+
+    fn failed(run_id: u64) -> SessionEvent {
+        SessionEvent::Failed {
+            run_id,
+            index: 0,
+            error: DbError::Cancelled,
+            elapsed: Duration::ZERO,
+        }
     }
 
     #[test]

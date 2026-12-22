@@ -625,6 +625,7 @@ impl App {
             self.nav_keys.reset();
         }
         self.sync_ssh_prompts();
+        self.sync_op_question();
         // The picker's database step may have closed (`Esc`).
         self.release_picker_worker(false);
         if self.tabs.active().id != before.0 {
@@ -1051,8 +1052,10 @@ impl App {
         // `F9` while an SSH question of the active tab's connection is
         // shown gives that connection up (the question then closes, unless
         // another connection still waits for it). Any other question
-        // ignores it (`Esc` declines).
-        if self.ssh_question_of_active_tab() {
+        // ignores it (`Esc` declines). While the active tab's script waits
+        // for a yes, `F9` cancels it, as when it runs.
+        if self.ssh_question_of_active_tab() || matches!(self.modal, Some(Modal::ConfirmOp { .. }))
+        {
             let cx = self.key_context();
             if self.bindings.action_for(&k, cx) == Some(Action::Cancel) {
                 self.nav_keys.reset();
@@ -1076,6 +1079,7 @@ impl App {
                     &self.bindings,
                 ));
             }
+            m.clamp_confirm_op(self.area);
             return self.on_modal_outcome(outcome);
         }
         // The input line of the focused panel takes its keys before the
@@ -1587,6 +1591,7 @@ impl App {
                 self.run_after_pick = None;
             }
             ModalOutcome::SubmitPassword => self.submit_password(),
+            ModalOutcome::OpAnswer(allow) => self.answer_op_question(allow),
             ModalOutcome::SshTrust => self.answer_ssh_prompt(ssh::SshChoice::Trust),
             ModalOutcome::SshSubmit => self.answer_ssh_prompt(ssh::SshChoice::Submit),
             ModalOutcome::SshDecline => self.answer_ssh_prompt(ssh::SshChoice::Decline),

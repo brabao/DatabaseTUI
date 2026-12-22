@@ -1,0 +1,152 @@
+//! The dialog of a script that waits for a yes: a destructive or
+//! administrative MongoDB operation on a production connection.
+//!
+//! It opens by itself, maybe while the user types in the editor, so a
+//! reflex must not confirm it: `Enter` does nothing, and `y` and `n` count
+//! only once it has been open for [`CONFIRM_OP_GRACE`]. What it asks about
+//! is shown whole: wrapped at the dialog's width wherever a row ends, and
+//! scrolled when the screen is too short for it.
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+
+use super::{centered, Modal, ModalOutcome, ViewLines, CONFIRM_WIDTH, HELP_PAGE};
+use crate::db::mongo::barrier::OpClass;
+use crate::i18n::{tr, Msg};
+use crate::ui::theme::Theme;
+
+/// How long a [`Modal::ConfirmOp`] that just opened ignores `y` and `n`:
+/// they may be keys the user was already typing somewhere else.
+pub const CONFIRM_OP_GRACE: Duration = Duration::from_millis(400);
+
+/// The rows below the operation, always in view: its class, a blank line
+/// and the question.
+const FOOT_ROWS: u16 = 3;
+
+impl Modal {
+    /// The dialog about question `question` of tab `tab`, opened now.
+    pub fn confirm_op(tab: u64, question: u64, detail: String, class: OpClass) -> Modal {
+        Modal::ConfirmOp {
+            tab,
+            question,
+            detail,
+            class,
+            opened: Instant::now(),
+            scroll: 0,
+        }
+    }
+
+    /// Whether the dialog opened too recently to take a yes or a no from
+    /// its buttons and letters (see [`CONFIRM_OP_GRACE`]).
+    pub fn in_grace(&self) -> bool {
+        matches!(self, Modal::ConfirmOp { opened, .. } if opened.elapsed() < CONFIRM_OP_GRACE)
+    }
+
+    /// The keys of the [`Modal::ConfirmOp`]; `None` for other dialogs.
+    pub(super) fn confirm_op_key(&mut self, key: &KeyEvent) -> Option<ModalOutcome> {
+        // A key still held down from before is not an answer either.
+        let answers = key.kind == KeyEventKind::Press
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && !self.in_grace();
+        let Modal::ConfirmOp { scroll, .. } = self else {
+            return None;
+        };
+        *scroll = match key.code {
+            KeyCode::Esc => return Some(ModalOutcome::OpAnswer(false)),
+            KeyCode::Char('y' | 'Y') if answers => return Some(ModalOutcome::OpAnswer(true)),
+            KeyCode::Char('n' | 'N') if answers => return Some(ModalOutcome::OpAnswer(false)),
+            KeyCode::Up => scroll.saturating_sub(1),
+            KeyCode::Down => scroll.saturating_add(1),
+            KeyCode::PageUp => scroll.saturating_sub(HELP_PAGE),
+            KeyCode::PageDown => scroll.saturating_add(HELP_PAGE),
+            KeyCode::Home => 0,
+            KeyCode::End => usize::MAX,
+            _ => *scroll,
+        };
+        Some(ModalOutcome::Stay)
+    }
+
+    /// Keeps the scroll of a [`Modal::ConfirmOp`] within what a frame of
+    /// `area` can show.
+    pub fn clamp_confirm_op(&mut self, area: Rect) {
+        if let Modal::ConfirmOp { detail, scroll, .. } = self {
+            *scroll = (*scroll).min(max_scroll(area, detail));
+        }
+    }
+}
+
+/// The rows of `detail` in a dialog on `area`. Cut where the row ends, not
+/// at words: nothing is dropped, not even a space.
+fn detail_rows(area: Rect, detail: &str) -> ViewLines {
+    let width = CONFIRM_WIDTH.min(area.width).saturating_sub(4).max(1);
+    ViewLines::build(detail, Some(usize::from(width)))
+}
+
+/// The rectangle of the dialog in `area`.
+pub(super) fn confirm_op_rect(area: Rect, detail: &str) -> Rect {
+    let rows = u16::try_from(detail_rows(area, detail).len()).unwrap_or(u16::MAX);
+    // The borders.
+    let height = rows.saturating_add(FOOT_ROWS + 2);
+    centered(area, CONFIRM_WIDTH, height)
+}
+
+/// How many rows of the operation a dialog on `area` shows at a time.
+fn shown_rows(area: Rect, detail: &str) -> usize {
+    let height = confirm_op_rect(area, detail).height;
+    usize::from(height.saturating_sub(FOOT_ROWS + 2).max(1))
+}
+
+/// Largest useful scroll of the dialog on `area`: 0 when the whole
+/// operation is in view.
+pub(super) fn max_scroll(area: Rect, detail: &str) -> usize {
+    detail_rows(area, detail)
+        .len()
+        .saturating_sub(shown_rows(area, detail))
+}
+
+/// What the dialog shows, and whether the operation goes on above and
+/// below.
+pub(super) struct ConfirmOpView {
+    pub(super) lines: Vec<Line<'static>>,
+    pub(super) up: bool,
+    pub(super) down: bool,
+}
+
+/// The contents of the dialog on `area`, from row `scroll` of the
+/// operation.
+pub(super) fn confirm_op_view(
+    area: Rect,
+    detail: &str,
+    class: OpClass,
+    scroll: usize,
+    t: &Theme,
+) -> ConfirmOpView {
+    let max = max_scroll(area, detail);
+    let first = scroll.min(max);
+    let rows = detail_rows(area, detail);
+    let text = Style::default().fg(t.text);
+    let mut lines: Vec<Line> = (first..rows.len())
+        .take(shown_rows(area, detail))
+        .map(|i| Line::styled(rows.line(i).to_string(), text))
+        .collect();
+    lines.push(Line::styled(
+        class.localized(),
+        Style::default().fg(t.warning),
+    ));
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        tr(Msg::MongoConfirmOp),
+        text.add_modifier(Modifier::BOLD),
+    ));
+    ConfirmOpView {
+        lines,
+        up: first > 0,
+        down: first < max,
+    }
+}

@@ -1042,6 +1042,15 @@ pub enum Msg {
     MongoRefusedProduction,
     /// MongoDB barrier: the operation was not confirmed (`{op}`).
     MongoOpDeclined,
+    /// Production confirmation of a MongoDB operation: the question.
+    MongoConfirmOp,
+    /// Key hint of the MongoDB operation's confirmation.
+    MongoConfirmOpHint,
+    /// Key hint of the MongoDB operation's confirmation when it scrolls.
+    MongoConfirmOpScrollHint,
+    /// Status: the script of a tab in the background waits for a
+    /// confirmation (`{title}`: the tab).
+    MongoQuestionWaiting,
     /// The question about a long `bulkWrite`: its operations (`{n}`), the destructive ones
     /// (`{k}`) and the position of the first of these (`{i}`), which follows.
     MongoBulkDestructive,
@@ -3174,6 +3183,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::MongoOpDeclined) => "{op} was not confirmed; the script stopped there.",
         (Locale::PtBr, Msg::MongoOpDeclined) => "{op} não foi confirmada; o script parou ali.",
+        (Locale::En, Msg::MongoConfirmOp) => "The script is waiting. Run this operation?",
+        (Locale::PtBr, Msg::MongoConfirmOp) => "O script está esperando. Rodar esta operação?",
+        (Locale::En, Msg::MongoConfirmOpHint) => "y run · n/Esc stop the script",
+        (Locale::PtBr, Msg::MongoConfirmOpHint) => "y roda · n/Esc para o script",
+        (Locale::En, Msg::MongoConfirmOpScrollHint) => "y run · n/Esc stop the script · ↑↓ scroll",
+        (Locale::PtBr, Msg::MongoConfirmOpScrollHint) => "y roda · n/Esc para o script · ↑↓ rola",
+        (Locale::En, Msg::MongoQuestionWaiting) => {
+            "{title}: an operation is waiting for your confirmation"
+        }
+        (Locale::PtBr, Msg::MongoQuestionWaiting) => {
+            "{title}: uma operação espera a sua confirmação"
+        }
         (Locale::En, Msg::MongoBulkDestructive) => {
             "{n} operations, {k} destructive; first is [{i}]: "
         }

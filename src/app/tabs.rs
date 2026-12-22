@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use jiff::Timestamp;
 
 use crate::config::settings::EditorDefaults;
+use crate::db::mongo::barrier::OpClass;
 use crate::db::types::{StatementKind, TxMode, TxState};
 use crate::db::worker::{RunKind, SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
 use crate::editor::completion::CompletionState;
@@ -245,6 +246,23 @@ pub struct ActiveSnippet {
     pub replaced: (usize, usize),
 }
 
+/// An operation a tab's running script waits to be told about: whether it
+/// may run ([`SessionEvent::ConfirmOp`](crate::db::worker::SessionEvent::ConfirmOp)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabQuestion {
+    /// The run that asks.
+    pub run_id: u64,
+    /// Which question it is: the answer names it, so that a late one never
+    /// counts for the question after it.
+    pub question: u64,
+    /// The operation, e.g. `db.c.drop`.
+    pub op: String,
+    /// What the operation does.
+    pub class: OpClass,
+    /// The call as it will be sent.
+    pub detail: String,
+}
+
 /// An editor tab.
 #[derive(Debug)]
 pub struct EditorTab {
@@ -365,6 +383,9 @@ pub struct EditorTab {
     pub stale: Vec<PendingRun>,
     /// Whether a `FetchMore` was sent and its rows have not arrived yet.
     pub fetching: bool,
+    /// What the current run waits for a yes or a no about. Gone once it is
+    /// answered, the run ends, is stopped or replaced, or the session ends.
+    pub question: Option<TabQuestion>,
     /// The statements of the last run sent from the editor, marked in the
     /// gutter with how each went ([`EditorTab::gutter_marks`]).
     pub run_marks: Option<RunMarks>,
@@ -451,6 +472,7 @@ impl EditorTab {
             pending: None,
             stale: Vec::new(),
             fetching: false,
+            question: None,
             run_marks: None,
         }
     }
@@ -584,6 +606,7 @@ impl EditorTab {
         }
         self.running = None;
         self.fetching = false;
+        self.question = None;
         entries
     }
 
@@ -681,6 +704,7 @@ impl EditorTab {
         self.pending = None;
         self.stale.clear();
         self.fetching = false;
+        self.question = None;
         self.draining = None;
         self.tx = TxState::Idle;
         self.session_database = None;

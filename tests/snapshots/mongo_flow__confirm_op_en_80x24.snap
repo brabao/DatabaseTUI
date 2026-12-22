@@ -1,0 +1,28 @@
+---
+source: tests/mongo_flow.rs
+expression: screen
+---
+╭ Files ───────────────╮ ● 📄  ⠋ console-1●                                      
+│  📄  a.sql            │╭ ● 🍃  mongo ──────────────────────────────────────────╮
+│                      ││1⠋ db.c.deleteMany({})                                │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╰──────────────────────╯│                                                      │
+╭ Production connection ───────────────────────────────────────────────────────╮
+│ test.c.deleteMany({})                                                        │
+│ destructive                                                                  │
+│                                                                              │
+│ The script is waiting. Run this operation?                                   │
+╰ y run · n/Esc stop the script ───────────────────────────────────────────────╯
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╰──────────────────────╯╰──────────────────────────────────────────────────────╯
+ ⠋ Running… 0 s
