@@ -130,7 +130,7 @@ o caso em `atomic`:
 {"error": {"code": "database", "message": "…E11000 duplicate key…", "log": ["…", "Write operations completed before the error: 1. What they wrote stays."], "atomic": false}}
 ```
 
-`atomic` não aparece quando o script não escreveu nada, quando um commit ficou sem resposta
+`atomic` não aparece quando o script não enviou nenhuma escrita, quando um commit ficou sem resposta
 (a mensagem então diz que as escritas podem ter sido aplicadas) e no SQL. Nos outros
 formatos, `false` vira uma nota: abaixo do resultado no `table` e no stderr nos demais, para
 que um pipe receba só os dados.

@@ -107,7 +107,7 @@ const NOT_ATOMIC: &str = "Note: not atomic: this server has no transactions, or 
                           cannot run in one. If a script fails, what it wrote stays.";
 
 /// Said of one that also failed, after its error.
-const NOT_ATOMIC_ERROR: &str = "What the script wrote before the error stays.";
+const NOT_ATOMIC_ERROR: &str = "Some of what the script wrote before the error may have stayed.";
 
 /// The lines that describe a statement without a result set.
 fn write_lines(o: &QueryOutcome) -> Vec<String> {
@@ -822,7 +822,7 @@ mod tests {
 
     const NOTE: &str = "Note: not atomic: this server has no transactions, or an operation cannot \
                         run in one. If a script fails, what it wrote stays.";
-    const ERROR_NOTE: &str = "What the script wrote before the error stays.";
+    const ERROR_NOTE: &str = "Some of what the script wrote before the error may have stayed.";
     const ALL_FORMATS: [OutFormat; 8] = [
         OutFormat::Table,
         OutFormat::Json,

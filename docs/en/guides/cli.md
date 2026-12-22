@@ -129,7 +129,7 @@ and `false` that something may have:
 {"error": {"code": "database", "message": "…E11000 duplicate key…", "log": ["…", "Write operations completed before the error: 1. What they wrote stays."], "atomic": false}}
 ```
 
-`atomic` is absent when the script wrote nothing, when a commit got no answer (the message
+`atomic` is absent when the script sent no write, when a commit got no answer (the message
 then says the writes may have been applied) and on SQL. In the other formats, `false` is a
 note: below the result in `table`, on stderr in the rest, so a pipe gets only the data.
 

@@ -698,7 +698,6 @@ mod tests {
         let target = mongo_target(host, false);
         let script = r#"db.orders.updateOne({_id: 1}, {$set: {status: "paid"}})"#;
         let (code, v) = mongo_query(&target, WRITE, script).await;
-        println!("{v:#}");
         assert_eq!((code, &v["atomic"]), (0, &serde_json::json!(false)), "{v}");
         assert_eq!(
             srv.docs("loja", "orders"),
@@ -710,7 +709,6 @@ mod tests {
             "db.orders.insertOne({_id: 2}); db.orders.insertOne({_id: 2})",
         )
         .await;
-        println!("{v:#}");
         assert_eq!(
             (code, &v["error"]["atomic"]),
             (1, &serde_json::json!(false)),
@@ -719,7 +717,6 @@ mod tests {
         // The table of a script that ends in a read.
         let script = "db.orders.insertOne({_id: 3})\ndb.orders.find({}, {_id: 1})";
         let (code, out, err) = query_in(OutFormat::Table, &target, WRITE, script).await;
-        println!("{out}");
         assert_eq!((code, err.as_str()), (0, ""), "{out}");
         assert!(
             out.lines().last().unwrap().starts_with("Note: not atomic:"),

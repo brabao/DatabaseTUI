@@ -25,7 +25,8 @@ Access rules (query):
                                  (runCommand other than reads, writes to admin, config,
                                  local or system.*) are still refused; on production
                                  also destructive ones (drop, dropDatabase, dropIndex,
-                                 renameCollection, deleteMany({}), updateMany({}, ...))
+                                 renameCollection, deleteMany({}), updateMany({}, ...),
+                                 or a bulkWrite holding one of the last two)
 
 MongoDB: query takes a mongosh-style script (several statements; the result is the
 last one's, and what print wrote comes back as the log). With --write it runs in one
