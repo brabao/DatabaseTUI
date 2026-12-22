@@ -224,7 +224,7 @@ fn say_what_stayed(mut e: CliError, counts: &WriteCounts, log: &mut Vec<String>)
 
 /// Whether `line` is the one a session ends a failed statement's log with,
 /// whatever the count in it.
-pub(super) fn is_kept_line(line: &str) -> bool {
+pub(crate) fn is_kept_line(line: &str) -> bool {
     [Msg::MongoWritesKept, Msg::MongoWritesKeptInFlight]
         .into_iter()
         .filter_map(|msg| tr(msg).split_once("{n}"))

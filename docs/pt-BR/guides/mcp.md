@@ -71,14 +71,28 @@ databasetui` mostra). As opções abaixo vão depois de `mcp`, como mais argumen
 As leituras sempre rodam numa sessão somente leitura, então o próprio banco recusa uma
 escrita mandada para o `query`. Instruções destrutivas (`DROP`, `TRUNCATE`, e
 `DELETE`/`UPDATE` sem `WHERE`) nunca rodam em produção pelo MCP: rode-as pela TUI, que pede
-confirmação. Cada chamada é uma instrução na sua própria transação: confirmada quando dá
-certo, desfeita num erro, num tempo esgotado ou num cancelamento.
+confirmação. Cada chamada SQL é uma instrução na sua própria transação: confirmada quando
+dá certo, desfeita num erro, num tempo esgotado ou num cancelamento.
 
-Conexões MongoDB só leem, seja qual for a forma como o servidor foi iniciado: o `execute`
-roda ali como o `query`, e o `list_connections` diz `"access": "read"` para elas. Um
-script que escreve (`insertOne`, `updateMany`, `drop` e afins, mesmo dentro de
-`try`/`catch`) é recusado antes de qualquer coisa chegar ao servidor, com o código
-`read_only`. A escrita no MongoDB pelo MCP chega numa versão futura.
+Em conexões MongoDB o `query` também só lê: um script que escreve (`insertOne`,
+`updateMany`, `drop` e afins, mesmo dentro de `try`/`catch`) é recusado antes de a escrita
+chegar ao servidor, com o código `read_only`. O `execute` escreve, como diz a tabela acima.
+Em produção, as operações destrutivas (`drop`, `dropDatabase`, `dropIndex`,
+`renameCollection`, `deleteMany({})`, `updateMany({}, …)`, um `bulkWrite` com uma das duas
+últimas) são recusadas com `destructive`; as administrativas (um `runCommand` que não seja
+leitura, escritas em `admin`, `config`, `local` ou numa coleção `system.*`) são recusadas
+com `rejected` em qualquer conexão. Nenhuma pergunta é feita. Uma recusa para o script ali.
+
+Num replica set ou num cluster shardado um script do `execute` roda numa transação,
+confirmada no fim: um erro, um tempo esgotado ou um cancelamento desfaz o que ele escreveu.
+Um servidor standalone não tem transações, e algumas operações não rodam numa (veja
+[Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb)): o que foi escrito fora da transação,
+ou confirmado antes de uma operação dessas, fica. A resposta de um script que enviou uma
+escrita diz o caso em `atomic`, e o erro dele também: `true` quer dizer que toda escrita foi
+na transação (num erro, nada ficou), `false` que nem todas foram (num erro, algo pode ter
+ficado, então confira os dados antes de rodar o script de novo). Quando o servidor não
+confirma um commit, o erro diz isso e vem sem `atomic`: as escritas podem ter sido
+aplicadas.
 
 Outras opções:
 
@@ -127,7 +141,7 @@ o `group` de cada conexão e, com `group`, lista só aquele grupo.
 | `list_tables` | as tabelas e views de um schema (padrão: o schema padrão da conexão) |
 | `describe_table` | as colunas de uma tabela, as chaves estrangeiras nos dois sentidos e os índices; no MongoDB, os campos e índices de uma coleção |
 | `query` | uma instrução só de leitura, ou um script MongoDB, em `sql` ou `script`; devolve as colunas e as linhas |
-| `execute` | uma instrução que pode escrever (só com `--write`), em `sql` ou `script`; devolve `rows_affected`; no MongoDB só lê, como o `query` |
+| `execute` | uma instrução, ou um script MongoDB, que pode escrever (só com `--write`), em `sql` ou `script`; devolve `rows_affected` |
 
 Cada ferramenta recebe `connection` (o nome de uma conexão salva, em qualquer caixa, ou o
 id), um `group` opcional (quando dois grupos têm uma conexão com esse nome) e um `database`
@@ -160,20 +174,21 @@ passphrase, e um host que já esteja no `known_hosts`. O servidor não faz pergu
 ## Histórico
 
 As execuções de `query` e `execute` vão para o [Output](output-history.md) da TUI,
-marcadas `[MCP]`. Instruções recusadas pelas regras nunca chegam ao banco e não são
-gravadas.
+marcadas `[MCP]`. Instruções SQL recusadas pelas regras nunca chegam ao banco e não são
+gravadas. Um script MongoDB só é recusado quando chega à operação, então é gravado, como
+falha.
 
 ## Tenha em mente
 
-No MongoDB, o `query` recebe um script no estilo do mongosh, em `script` ou `sql`: os
-statements rodam em ordem, e o resultado é o do último, com o que o `print` escreveu num
-array `log`. Cada chamada começa com um contexto JavaScript novo no database da conexão,
-então uma variável ou um `use` não passa para a chamada seguinte. O `log` de uma resposta
-guarda as primeiras linhas até 16 KiB, e depois uma linha dizendo que foi cortado. Os
-documentos voltam em Extended JSON relaxado (`{"$oid": ...}`, `{"$date": ...}`), com os
-campos na ordem do documento. O `describe_table` recebe o nome inteiro da coleção (`a.b` é
-a coleção `a.b`, nunca a `b` de um database `a`); o database vai em `schema` ou
-`database`.
+No MongoDB, o `query` e o `execute` recebem um script no estilo do mongosh, em `script` ou
+`sql`: os statements rodam em ordem, e o resultado é o do último, com o que o `print`
+escreveu num array `log`. Cada chamada começa com um contexto JavaScript novo no database
+da conexão, então uma variável ou um `use` não passa para a chamada seguinte. O `log` de
+uma resposta guarda as primeiras linhas até 16 KiB, e depois uma linha dizendo que foi
+cortado. Os documentos voltam em Extended JSON relaxado (`{"$oid": ...}`, `{"$date":
+...}`), com os campos na ordem do documento. O `describe_table` recebe o nome inteiro da
+coleção (`a.b` é a coleção `a.b`, nunca a `b` de um database `a`); o database vai em
+`schema` ou `database`.
 
 As permissões impedem o agente de escrever onde você não deixou, e a senha guardada no
 keyring ou na configuração do cliente fica fora da conversa do agente. Mas um agente que

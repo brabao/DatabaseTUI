@@ -1,7 +1,7 @@
 //! The MCP server (`databasetui mcp`) against the servers of
 //! `compose.yaml`: a query, the session kept open between calls, a write
-//! through `execute`, and MongoDB scripts (a fresh context per call, read
-//! only). Skipped unless `DBTUI_IT=1` (run `scripts/it.sh pg18 mysql84
+//! through `execute`, and MongoDB scripts (a fresh context per call, written
+//! through `execute` alone). Skipped unless `DBTUI_IT=1` (run `scripts/it.sh pg18 mysql84
 //! mongo60 mongo80`, or any subset).
 
 mod common;
@@ -211,7 +211,7 @@ fn mysql_execute_commits() {
 }
 
 #[test]
-fn mongo_mcp_fresh_context_and_read_only() {
+fn mongo_mcp_fresh_context_and_execute_writes() {
     for t in targets(&MONGO) {
         let scratch = Scratch::new(&t, "mcp_fresh_context_and_read_only");
         let docs = (0..3).map(|i| doc! {"_id": i}).collect();
@@ -225,19 +225,26 @@ fn mongo_mcp_fresh_context_and_read_only() {
         assert_eq!(rows.len(), 1, "{}: {v}", t.name);
         let cells: Vec<&Value> = rows[0].as_object().unwrap().values().collect();
         assert_eq!(cells, [&json!("undefined")], "{}: {v}", t.name);
-        // `execute` reads only on MongoDB: the write is refused before the server.
+        // `query` never writes, on a server started with `--write` too.
         let script = format!("db.{}.deleteMany({{}})", scratch.name());
-        let e = m.call_err("execute", json!({"connection": "db", "script": script}));
+        let e = m.call_err("query", json!({"connection": "db", "script": script}));
         assert_eq!(e["code"], "read_only", "{}: {e}", t.name);
-        let count = rt.block_on(async {
-            client(&t)
-                .database(DB)
-                .collection::<bson::Document>(scratch.name())
-                .count_documents(doc! {})
-                .await
-                .unwrap()
-        });
-        assert_eq!(count, 3, "{}", t.name);
+        let count = || {
+            rt.block_on(async {
+                client(&t)
+                    .database(DB)
+                    .collection::<bson::Document>(scratch.name())
+                    .count_documents(doc! {})
+                    .await
+                    .unwrap()
+            })
+        };
+        assert_eq!(count(), 3, "{}", t.name);
+        // `execute` does, outside production; `atomic` as the server has transactions.
+        let v = m.call("execute", json!({"connection": "db", "script": script}));
+        assert_eq!(v["rows_affected"], 3, "{}: {v}", t.name);
+        assert!(v["atomic"].is_boolean(), "{}: {v}", t.name);
+        assert_eq!(count(), 0, "{}", t.name);
         drop(scratch);
     }
 }

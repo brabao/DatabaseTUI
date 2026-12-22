@@ -12,7 +12,7 @@ use super::tools::Policy;
 use crate::cli::{render, OutFormat};
 use crate::config::connections::{display_order, ConnectionConfig};
 use crate::db::types::{SchemaInfo, TableInfo};
-use crate::headless::run::{Describe, QueryOutcome};
+use crate::headless::run::{is_kept_line, Describe, QueryOutcome};
 use crate::headless::CliError;
 use crate::lang::Language;
 
@@ -35,7 +35,14 @@ pub fn ok(v: Json) -> CallToolResult {
 /// [`MAX_LOG_BYTES`].
 pub fn err(e: &CliError) -> CallToolResult {
     let mut e = e.clone();
-    cap_log(&mut e.log);
+    // The line that says what a failed script left on the server ends its log: the cut
+    // keeps it.
+    let kept = e.log.pop_if(|line| is_kept_line(line));
+    cap_log_to(
+        &mut e.log,
+        MAX_LOG_BYTES.saturating_sub(kept.as_ref().map_or(0, String::len)),
+    );
+    e.log.extend(kept);
     CallToolResult::structured_error(render::error_json(&e))
 }
 
@@ -68,8 +75,13 @@ pub fn query(mut o: QueryOutcome, lang: Language) -> Json {
 /// [`MAX_LOG_BYTES`] with the [`LOG_CUT`] line, which ends a cut log. The
 /// first line that does not fit ends it.
 fn cap_log(log: &mut Vec<String>) {
+    cap_log_to(log, MAX_LOG_BYTES);
+}
+
+/// [`cap_log`] within `max` bytes.
+fn cap_log_to(log: &mut Vec<String>, max: usize) {
     // UTF-8 bytes, not JSON (escapes add some): `fit` still holds the reply to 64 KiB on rows.
-    if log.iter().map(String::len).sum::<usize>() <= MAX_LOG_BYTES {
+    if log.iter().map(String::len).sum::<usize>() <= max {
         return;
     }
     let mut used = LOG_CUT.len();
@@ -77,7 +89,7 @@ fn cap_log(log: &mut Vec<String>) {
         .iter()
         .take_while(|line| {
             used += line.len();
-            used <= MAX_LOG_BYTES
+            used <= max
         })
         .count();
     log.truncate(keep);
@@ -133,7 +145,7 @@ pub fn connections(cs: &[ConnectionConfig], p: &Policy) -> Json {
         // The list is in display order (groups first), not file order.
         for (item, i) in items.iter_mut().zip(display_order(cs)) {
             let c = &cs[i];
-            item["access"] = json!(access(c.kind, c.production, p));
+            item["access"] = json!(access(c.production, p));
             item["language"] = json!(language_name(Language::for_kind(c.kind)));
         }
     }
@@ -164,6 +176,7 @@ mod tests {
     use crate::db::types::{Column, DriverKind, ExecSummary, StatementKind, Value};
     use crate::headless::run::QueryOutcome;
     use crate::headless::{CliError, ErrorCode};
+    use crate::i18n::{trf, Msg};
     use crate::sql::Dialect;
     use std::time::Duration;
 
@@ -367,7 +380,7 @@ mod tests {
             },
         );
         assert_eq!(l["connections"][0]["language"], "mongodb-shell");
-        assert_eq!(l["connections"][0]["access"], "read");
+        assert_eq!(l["connections"][0]["access"], "write");
     }
 
     #[test]
@@ -414,5 +427,23 @@ mod tests {
         assert_eq!(list[0]["access"], "write", "{v}");
         assert_eq!(list[1]["name"], "prod");
         assert_eq!(list[1]["access"], "read", "{v}");
+    }
+
+    /// The line that says what a failed script left on the server is not what a long log
+    /// loses.
+    #[test]
+    fn a_cut_error_log_keeps_what_stayed() {
+        let kept = trf(Msg::MongoWritesKept, &[("n", &1)]);
+        let mut log = vec!["x".repeat(1024); 40];
+        log.push(kept.clone());
+        let e = CliError::new(ErrorCode::Database, "dup")
+            .with_log(log)
+            .with_atomic(Some(false));
+        let v = err(&e).structured_content.unwrap();
+        let log = v["error"]["log"].as_array().unwrap();
+        assert_eq!(log[log.len() - 1], json!(kept), "{v}");
+        assert_eq!(log[log.len() - 2], json!(LOG_CUT), "{v}");
+        let bytes: usize = log.iter().map(|l| l.as_str().unwrap().len()).sum();
+        assert!(bytes <= MAX_LOG_BYTES, "{bytes}");
     }
 }

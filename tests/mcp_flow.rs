@@ -741,7 +741,7 @@ fn mcp_lists_mongodb_with_its_language_and_rejects_an_empty_script() {
     let list = ok(&r)["connections"].as_array().unwrap().clone();
     let mongo = list.iter().find(|c| c["name"] == "mongo").unwrap();
     assert_eq!(mongo["language"], "mongodb-shell");
-    assert_eq!(mongo["access"], "read");
+    assert_eq!(mongo["access"], "write");
     let r = m.call("query", json!({"connection": "mongo", "script": "// nada"}));
     assert_eq!(
         tool_err(&r)["message"],

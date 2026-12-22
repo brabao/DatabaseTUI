@@ -69,7 +69,7 @@ pub enum Call {
         /// Rows to return.
         limit: usize,
     },
-    /// `execute`: may write (MongoDB only reads).
+    /// `execute`: may write.
     Execute {
         /// The connection.
         conn: Conn,
@@ -215,7 +215,9 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
     if p.write {
         let production = if p.allow_production {
             "Production connections are writable too, but destructive statements (DROP, \
-             TRUNCATE, DELETE or UPDATE without WHERE) are refused there."
+             TRUNCATE, DELETE or UPDATE without WHERE; on MongoDB drop, dropDatabase, \
+             dropIndex, renameCollection, deleteMany({}), updateMany({}, ...) and a bulkWrite \
+             with one of the last two) are refused there."
         } else {
             "Production connections are read-only here."
         };
@@ -223,10 +225,25 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
             Tool::new(
                 "execute",
                 format!(
-                    "Run exactly one SQL statement that may write (INSERT, UPDATE, DELETE, DDL), in \
-                     its own transaction: committed when it succeeds, rolled back on an error or a \
-                     timeout. Returns rows_affected, and the rows of a RETURNING clause. {production} \
-                     Use query for reads. On MongoDB connections it only reads, like query."
+                    "Run a statement that may write. SQL: exactly one statement (INSERT, UPDATE, \
+                     DELETE, DDL), in its own transaction: committed when it succeeds, rolled back \
+                     on an error or a timeout; returns rows_affected, and the rows of a RETURNING \
+                     clause. MongoDB: a mongosh-style script; returns rows_affected, the last \
+                     statement's result and, in log, what print() wrote. On a replica set or \
+                     sharded cluster the whole script is one transaction: committed at its end, \
+                     rolled back on an error or a timeout, even if the script catches the error of \
+                     an operation in it. Some operations cannot be in a transaction: \
+                     createCollection, createView, createIndex, drop, dropIndex, dropDatabase, \
+                     renameCollection, $out, $merge and writes to capped or time-series \
+                     collections; a standalone server has no transactions at all. What the script \
+                     wrote before one of these is committed first, and stays even if the script \
+                     fails later. An answer or error of a script that sent a write has \"atomic\": \
+                     true when every write was in the transaction (in an error: nothing stayed) or \
+                     false when not (in an error: part of what it wrote may have stayed, so check \
+                     the data before running the script again). An error saying the server did not \
+                     confirm the commit has no atomic: the writes may have been applied, so check \
+                     too. Administrative commands (runCommand other than reads, writes to admin, \
+                     config, local or system.*) never run. {production} Use query for reads."
                 ),
                 schema(
                     &[
@@ -265,9 +282,16 @@ pub fn instructions(p: &Policy, groups: &[String]) -> String {
                           connections are read-only here."
             .to_owned(),
         (true, true) => "The execute tool writes on every connection; on production ones, \
-                         destructive statements (DROP, TRUNCATE, DELETE or UPDATE without WHERE) \
-                         are refused."
+                         destructive statements (DROP, TRUNCATE, DELETE or UPDATE without WHERE, \
+                         and on MongoDB drop, deleteMany({}) and the like) are refused."
             .to_owned(),
+    };
+    let mongo_writes = if p.write {
+        "MongoDB scripts write only through execute. A failed one can leave writes behind: when \
+         its error says \"atomic\": false, or that the commit was not confirmed, check the data \
+         before running it again."
+    } else {
+        "query never writes."
     };
     let scope = match groups {
         [] => String::new(),
@@ -284,8 +308,8 @@ pub fn instructions(p: &Policy, groups: &[String]) -> String {
          \"sql\" or \"mongodb-shell\". Explore with list_schemas, list_tables and \
          describe_table before writing a statement. SQL: one statement per call, each in its \
          own transaction. MongoDB: pass a mongosh-style script (in script or sql); it may have \
-         several statements, runs in a fresh context on every call, returns the last \
-         statement's result plus what print() wrote in log, and only reads. {access} Select \
+         several statements, runs in a fresh context on every call, and returns the last \
+         statement's result plus what print() wrote in log. {mongo_writes} {access} Select \
          only the columns you need and keep limit small (default {DEFAULT_LIMIT}). Errors come \
          back as {{\"error\": {{\"code\", \"message\", \"hint\"}}}}: follow the hint."
     )
@@ -628,5 +652,29 @@ mod tests {
         assert!(w.contains("production connections are read-only"), "{w}");
         let wp = instructions(&policy(true, true), &[]);
         assert!(wp.contains("destructive"), "{wp}");
+        assert!(ro.contains("query never writes."), "{ro}");
+        assert!(w.contains("write only through execute"), "{w}");
+        for text in [&ro, &w, &wp] {
+            assert!(!text.contains("only reads."), "{text}");
+        }
+    }
+
+    /// What an agent must know before it writes to MongoDB.
+    #[test]
+    fn execute_says_what_a_failed_script_leaves() {
+        let t = tools(&policy(true, false));
+        let execute = t.iter().find(|t| t.name == "execute").unwrap();
+        let d = execute.description.as_deref().unwrap();
+        for part in [
+            "one transaction",
+            "standalone server has no transactions",
+            "nothing stayed",
+            "may have stayed",
+            "did not confirm the commit",
+            "Administrative commands",
+        ] {
+            assert!(d.contains(part), "{part}: {d}");
+        }
+        assert!(!d.contains("only reads"), "{d}");
     }
 }

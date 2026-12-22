@@ -9,7 +9,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::access::Plan;
-use super::script::{is_kept_line, run_script};
+pub(crate) use super::script::is_kept_line;
+use super::script::run_script;
 use super::target::Target;
 use super::{CliError, ErrorCode};
 use crate::db::mongo::engine::{is_cut_line, Log};

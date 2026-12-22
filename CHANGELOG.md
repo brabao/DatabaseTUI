@@ -42,10 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   set or sharded cluster the script runs in one transaction; the output says
   `atomic: false` when something ran outside it (a standalone server, DDL, `drop`, `$out`,
   `$merge`, capped or time-series collections), so what a failed script wrote may stay.
-- The MCP server opens MongoDB connections, read-only: `query` (and `execute`, which only
-  reads there) takes a mongosh-style script as `script` or `sql`, each call in a fresh
-  context, with what `print` wrote in `log`; `list_connections` says each connection's
-  `language`.
+- The MCP server opens MongoDB connections: `query` and `execute` take a mongosh-style
+  script as `script` or `sql`, each call in a fresh context, with what `print` wrote in
+  `log`; `list_connections` says each connection's `language`. `query` only reads. With
+  `--write` (and `--allow-production` on production), `execute` writes, under the rules of
+  `query --write` on the command line, and answers with `atomic` as it does.
 
 ### Changed
 

@@ -15,7 +15,7 @@ use serde_json::Value as Json;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::access::{plan, Plan};
+use super::access::{plan, refused, Plan};
 use super::reply;
 use super::sessions::Sessions;
 use super::tools::{self, Call, Conn, Policy};
@@ -231,8 +231,8 @@ impl Server {
         r.map_err(|e| explain(e, target, &v.connections))
     }
 
-    /// `query` (`execute = false`) or `execute`, which only reads on
-    /// MongoDB.
+    /// `query` (`execute = false`) or `execute`. Only a write plan writes, on a
+    /// session of its own; the cached ones are opened read-only.
     #[allow(clippy::too_many_arguments)]
     async fn statement(
         &self,
@@ -247,7 +247,6 @@ impl Server {
         let target = self.target(v, conn)?;
         let kind = target.cfg.kind;
         let lang = Language::for_kind(kind);
-        // MongoDB always plans read-only: it runs on the cached session.
         let plan = plan(&sql, lang, target.cfg.production, execute, &self.policy)?;
         let at = Timestamp::now();
         let started = Instant::now();
@@ -294,7 +293,10 @@ impl Server {
                 .await
             }
         }
-        .map_err(|e| explain(e, &target, &v.connections));
+        .map_err(|e| {
+            let e = refused(e, lang, target.cfg.production, execute, &self.policy);
+            explain(e, &target, &v.connections)
+        });
         let entry = history_entry(
             &target,
             conn.database.clone(),
@@ -343,7 +345,7 @@ impl ServerHandler for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::testing::{register_fake_docs, FakeDocs};
+    use crate::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
     use crate::db::ConnectContext;
     use crate::i18n::{trf, with_locale, Locale, Msg};
     use crate::secrets::{MemorySecretStore, Secrets};
@@ -355,6 +357,16 @@ mod tests {
     /// A server over a `connections.toml` with one MongoDB connection,
     /// `mongo`, to the fake document server at `host`.
     fn server(host: &str, write: bool) -> (tempfile::TempDir, Server) {
+        server_on(host, write, false, false)
+    }
+
+    /// [`server`] with `--allow-production` and a connection marked `production`.
+    fn server_on(
+        host: &str,
+        write: bool,
+        allow_production: bool,
+        production: bool,
+    ) -> (tempfile::TempDir, Server) {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::under(dir.path()).unwrap();
         std::fs::write(
@@ -362,7 +374,7 @@ mod tests {
             format!(
                 "[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind = \"mongodb\"\n\
                  host = \"{host}\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n\
-                 database = \"loja\"\n"
+                 database = \"loja\"\nproduction = {production}\n"
             ),
         )
         .unwrap();
@@ -374,7 +386,7 @@ mod tests {
         let s = Server {
             policy: Policy {
                 write,
-                allow_production: false,
+                allow_production,
                 max_rows: 1000,
             },
             paths,
@@ -442,28 +454,166 @@ mod tests {
         assert_eq!(s.sessions.opened(), 1, "one cached session");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn mcp_mongo_execute_only_reads() {
-        let srv =
-            register_fake_docs(FakeDocs::new("fake://mcp-exec").collection("loja", "c", vec![]));
-        let (_d, s) = server("fake://mcp-exec", true);
-        let e = s
-            .dispatch(
-                Call::Execute {
-                    conn: conn("mongo"),
-                    sql: "db.c.insertOne({a: 1})".into(),
-                    limit: 10,
-                },
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(e.code, ErrorCode::ReadOnly);
+    fn execute(script: &str) -> Call {
+        Call::Execute {
+            conn: conn("mongo"),
+            sql: script.into(),
+            limit: 10,
+        }
+    }
+
+    async fn call(s: &Server, call: Call) -> Result<Json, CliError> {
+        s.dispatch(call, CancellationToken::new()).await
+    }
+
+    /// Nothing on collection `loja.c`, or an administrative command, reached the server.
+    #[track_caller]
+    fn assert_untouched(srv: &FakeDocsServer) {
         assert!(
-            srv.ops().iter().all(|op| !op.contains("loja.c")),
+            srv.ops()
+                .iter()
+                .all(|op| !op.contains("loja.c") && !op.contains("shutdown")),
             "{:?}",
             srv.ops()
         );
+    }
+
+    /// The kind, status and source of each history entry, oldest first.
+    async fn history(s: &Server) -> Vec<(String, String, String)> {
+        use sqlx::{ConnectOptions, Connection};
+        let mut c = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(s.paths.data_dir.join("history.sqlite"))
+            .connect()
+            .await
+            .unwrap();
+        let rows = sqlx::query_as("select kind, status, source from history order by id")
+            .fetch_all(&mut c)
+            .await
+            .unwrap();
+        c.close().await.unwrap();
+        rows
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_execute_writes() {
+        let srv = register_fake_docs(FakeDocs::new("fake://mcp-write").replica_set().collection(
+            "loja",
+            "c",
+            vec![],
+        ));
+        let (_d, s) = server("fake://mcp-write", true);
+        let v = call(&s, execute("db.c.insertOne({_id: 1})")).await.unwrap();
+        assert_eq!(v["atomic"], json!(true), "{v}");
+        assert_eq!(v["rows_affected"], json!(1), "{v}");
+        assert!(v["log"][0].as_str().unwrap().contains("insertedId"), "{v}");
+        assert_eq!(srv.docs("loja", "c"), [doc! {"_id": 1}]);
+        assert_eq!(s.sessions.opened(), 0, "a write has a session of its own");
+        let v = call(&s, query("db.c.find()")).await.unwrap();
+        assert_eq!(v["rows"], json!([{"_id": 1}]));
+        assert_eq!(v.get("atomic"), None, "{v}");
+        // The kept read session does not serve a write.
+        call(&s, execute("db.c.insertOne({_id: 2})")).await.unwrap();
+        assert_eq!(s.sessions.opened(), 1);
+        assert_eq!(srv.docs("loja", "c").len(), 2);
+        let h = history(&s).await;
+        let want = |kind: &str| (kind.to_owned(), "ok".to_owned(), "mcp".to_owned());
+        assert_eq!(h, [want("insert"), want("select"), want("insert")]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_query_never_writes() {
+        let srv =
+            register_fake_docs(FakeDocs::new("fake://mcp-query").collection("loja", "c", vec![]));
+        for (write, hint) in [(true, "execute tool"), (false, "without --write")] {
+            let (_d, s) = server_on("fake://mcp-query", write, write, false);
+            for script in [
+                "db.c.insertOne({a: 1})",
+                "try { db.c.insertOne({a: 1}) } catch (e) { print('caught') }",
+            ] {
+                let e = call(&s, query(script)).await.unwrap_err();
+                assert_eq!(e.code, ErrorCode::ReadOnly, "{e:?}");
+                assert!(e.hint.as_deref().unwrap().contains(hint), "{e:?}");
+                assert!(!e.hint.as_deref().unwrap().contains("again with"), "{e:?}");
+                assert!(e.log.is_empty(), "{e:?}");
+                assert_eq!(e.atomic, None);
+            }
+        }
+        assert_untouched(&srv);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_execute_on_production() {
+        let srv = register_fake_docs(FakeDocs::new("fake://mcp-prod").replica_set().collection(
+            "loja",
+            "c",
+            vec![],
+        ));
+        let (_d, s) = server_on("fake://mcp-prod", true, false, true);
+        for script in ["db.c.insertOne({})", "db.c.drop()"] {
+            let e = call(&s, execute(script)).await.unwrap_err();
+            assert_eq!(e.code, ErrorCode::Production, "{e:?}");
+            let hint = e.hint.as_deref().unwrap();
+            assert!(hint.contains("start it with --allow-production"), "{hint}");
+        }
+        assert_untouched(&srv);
+
+        let (_d, s) = server_on("fake://mcp-prod", true, true, true);
+        for (script, code, hint) in [
+            (
+                "db.c.drop()",
+                ErrorCode::Destructive,
+                "never run on production through MCP",
+            ),
+            (
+                "try { db.c.deleteMany({}) } catch (e) {}",
+                ErrorCode::Destructive,
+                "never run on production through MCP",
+            ),
+            (
+                "db.adminCommand({shutdown: 1})",
+                ErrorCode::Rejected,
+                "never run through MCP",
+            ),
+        ] {
+            let e = call(&s, execute(script)).await.unwrap_err();
+            assert_eq!(e.code, code, "{e:?}");
+            assert!(e.hint.as_deref().unwrap().contains(hint), "{e:?}");
+        }
+        assert_untouched(&srv);
+        let v = call(&s, execute("db.c.insertOne({_id: 1})")).await.unwrap();
+        assert_eq!(v["atomic"], json!(true), "{v}");
+        assert_eq!(srv.docs("loja", "c").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_administrative_is_refused_outside_production() {
+        let srv = register_fake_docs(FakeDocs::new("fake://mcp-admin"));
+        let (_d, s) = server("fake://mcp-admin", true);
+        let e = call(&s, execute("db.adminCommand({shutdown: 1})"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Rejected, "{e:?}");
+        assert!(e.hint.as_deref().unwrap().contains("through MCP"), "{e:?}");
+        assert_untouched(&srv);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_error_says_atomic() {
+        let script = "db.c.insertOne({_id: 1}); db.c.insertOne({_id: 1})";
+        for (host, replica_set) in [("fake://mcp-atomic-tx", true), ("fake://mcp-alone", false)] {
+            let mut docs = FakeDocs::new(host).collection("loja", "c", vec![]);
+            if replica_set {
+                docs = docs.replica_set();
+            }
+            let srv = register_fake_docs(docs);
+            let (_d, s) = server(host, true);
+            let r = s.run(execute(script), CancellationToken::new()).await;
+            let v = r.structured_content.unwrap();
+            assert_eq!(v["error"]["atomic"], json!(replica_set), "{v}");
+            assert_eq!(srv.docs("loja", "c").len(), usize::from(!replica_set));
+            let h = history(&s).await;
+            assert_eq!((h[0].1.as_str(), h[0].2.as_str()), ("error", "mcp"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
