@@ -1491,3 +1491,77 @@ async fn a_check_that_fails_undoes_the_transaction() {
     run(&mut s, "1").await.1.unwrap();
     assert_eq!(s.commit().await, Ok(()));
 }
+
+/// A tab with an insert in its transaction and a check that was given up, which the server
+/// still runs.
+async fn unanswered(host: &str) -> (FakeDocsServer, Box<dyn Session>) {
+    let old = vec![doc! {"_id": 0}];
+    let fake = FakeDocs::new(host).collection("test", "old", old);
+    let (server, mut s) = tab(host, fake.hold_tx_checks()).await;
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    assert_eq!(s.check_tx().await, Ok(()));
+    (server, s)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_waits_for_an_unanswered_check() {
+    let (server, mut s) = unanswered("fake://tx-tab-check-statement").await;
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(sent(&server).last().unwrap(), "check test.c");
+        server.answer_tx_checks();
+    };
+    let ((_, ended), ()) = tokio::join!(run(&mut s, "db.c.insertOne({_id: 2})"), release);
+    ended.unwrap();
+    s.commit().await.unwrap();
+    assert_eq!(server.docs("test", "c").len(), 2);
+    // A rollback does not wait.
+    let (server, mut s) = unanswered("fake://tx-tab-check-rollback").await;
+    let from = Instant::now();
+    s.rollback().await.unwrap();
+    assert!(from.elapsed() < Duration::from_secs(1));
+    assert_eq!(sent(&server).last().unwrap(), "abort");
+}
+
+/// The commit a statement makes by itself has the same limit: nothing of the statement runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_whose_commit_was_not_sent_leaves_the_transaction_open() {
+    let (server, mut s) = unanswered("fake://tx-tab-not-sent").await;
+    let from = Instant::now();
+    let (lines, ended) = run(&mut s, "db.old.drop()").await;
+    assert!(from.elapsed() < Duration::from_secs(4));
+    assert!(message(ended).contains(tr(Msg::MongoTxCommitNotSent)));
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(s.tx_state(), TxState::Open);
+    let counts = s.write_counts();
+    assert_eq!((counts.outside, counts.kept), (0, 0));
+    assert!(!counts.commit_unknown);
+    assert_eq!(sent(&server).last().unwrap(), "check test.c");
+    server.answer_tx_checks();
+    run(&mut s, "db.old.drop()").await.1.unwrap();
+    assert_eq!(s.tx_state(), TxState::Idle);
+    assert_eq!(server.docs("test", "c").len(), 1);
+    assert!(server.docs("test", "old").is_empty());
+}
+
+/// Nobody waits for the end of a commit that was still waiting: it was not sent either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_dropped_before_it_was_sent_is_not_unknown() {
+    let (server, mut s) = unanswered("fake://tx-tab-not-sent-dropped").await;
+    let late = tokio::time::timeout(Duration::from_millis(50), s.commit()).await;
+    assert!(late.is_err());
+    assert_eq!(s.tx_state(), TxState::Open);
+    assert!(!s.write_counts().commit_unknown);
+    server.answer_tx_checks();
+    s.commit().await.unwrap();
+    assert_eq!(server.docs("test", "c").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_say_the_lifetime_does_not_hold_the_question() {
+    let host = "fake://tx-tab-lifetime-held";
+    let (_server, mut s) = tab(host, FakeDocs::new(host).hold_tx_lifetime()).await;
+    let asked = tokio::time::timeout(Duration::from_secs(5), s.manual_tx()).await;
+    assert_eq!(asked, Ok(Ok(true)));
+    assert_eq!(s.tx_limit(), Some(Duration::from_secs(60)));
+}

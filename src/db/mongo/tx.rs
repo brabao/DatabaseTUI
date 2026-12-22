@@ -31,8 +31,12 @@
 //! The server ends a transaction by itself some time after it opens, and says so only to
 //! whoever asks. With [`OpensOn::Write`], where one waits for a person, [`TxControl::check_at`]
 //! says when to ask and [`TxControl::check`] does it: a read that is no operation of the
-//! transaction, so one that gets no answer ends nothing. Whatever finds that the server ended
-//! it says [`Msg::MongoTxExpired`]; with [`OpensOn::AnyOperation`], what the server said.
+//! transaction, so one that gets no answer ends nothing. The server may still run it then, and
+//! what comes next in the transaction waits for it: a statement, until somebody cancels it; a
+//! commit, which nobody can cancel, for two seconds ([`Msg::MongoTxCommitNotSent`]).
+//!
+//! Whatever finds that the server ended the transaction says [`Msg::MongoTxExpired`]; with
+//! [`OpensOn::AnyOperation`], what the server said.
 //!
 //! It counts the writes as it sends them, in the session's [`WriteLog`].
 
@@ -65,6 +69,9 @@ const CHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// How long a check waits for its answer.
 const CHECK_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long a commit waits for a check that got no answer, before it is sent.
+const COMMIT_WAIT: Duration = Duration::from_secs(2);
 
 /// Which operation opens the transaction in manual mode, of those a transaction takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,6 +461,9 @@ impl TxControl {
     /// it is still open, for [`TxControl::rollback`] to close what may be left of it on the
     /// server. Closed or not, every later commit says the same until a statement begins: none
     /// of them would know.
+    ///
+    /// With [`Msg::MongoTxCommitNotSent`] nothing was sent, and the transaction is as it was:
+    /// this can be called again.
     pub async fn commit(&self) -> Result<(), DbError> {
         self.leftover_undone().await;
         if !self.is_open() {
@@ -470,11 +480,14 @@ impl TxControl {
         let ended = self.lock().ended();
         let end = match ended {
             Some(end) => end,
-            None => match self.send_commit().await {
-                Ok(()) => return Ok(()),
-                Err(End::CommitUnknown) => return Err(commit_unknown()),
-                Err(end) => end,
-            },
+            None => {
+                self.ready_to_commit().await?;
+                match self.send_commit().await {
+                    Ok(()) => return Ok(()),
+                    Err(End::CommitUnknown) => return Err(commit_unknown()),
+                    Err(end) => end,
+                }
+            }
         };
         let undone = self.rollback().await;
         Err(match end {
@@ -631,6 +644,7 @@ impl TxControl {
             }
         }
         if self.lock().open {
+            self.ready_to_commit().await?;
             self.send_commit().await.map_err(|end| end.error())?;
         }
         if op.documents_of().is_none() {
@@ -656,6 +670,17 @@ impl TxControl {
     fn check_not_over(&self) -> Result<(), DbError> {
         let ended = self.lock().ended();
         ended.map_or(Ok(()), |end| Err(end.error()))
+    }
+
+    /// Waits for what runs in the open transaction, for [`COMMIT_WAIT`] at most, before
+    /// [`TxControl::send_commit`]. Nothing was sent yet: failing, or dropped before its end, it
+    /// changes nothing.
+    async fn ready_to_commit(&self) -> Result<(), DbError> {
+        let free = tokio::time::timeout(COMMIT_WAIT, self.backend.tx_free()).await;
+        free.map_err(|_| DbError::Query {
+            message: tr(Msg::MongoTxCommitNotSent).to_owned(),
+            position: None,
+        })
     }
 
     /// Commits the open transaction and counts what it kept. When it fails the transaction

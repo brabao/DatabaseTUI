@@ -23,7 +23,10 @@
 //! cancel before the first statement counts. Known limit: a cursor opened by one statement
 //! and read by a later one (`c = db.c.find(); c.next()`, then `c.next()`) keeps the comment
 //! of the statement that opened it, so cancelling the later one stops its read in the
-//! process but does not kill that `getMore` on the server, which ends by itself.
+//! process but does not kill that `getMore` on the server, which ends by itself. The check of
+//! the transaction ([`Session::check_tx`]) has a comment that no cancel looks for
+//! ([`check_comment`]): the server may still run it while a later statement is cancelled, and
+//! killing it would end the transaction.
 //!
 //! **Writes.** What a statement may write is the session's [`Policy`], chosen when it opens
 //! ([`Policy::for_target`]). The engine counts the write operations in a log the session
@@ -85,12 +88,14 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinSet;
 
-use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend, TxSupport};
+use super::backend::{
+    CursorRequest, DatabaseEntry, DocStream, MongoBackend, TxSupport, DEFAULT_TX_LIFETIME,
+};
 use super::barrier::{class_of, Op, OpClass, Policy, Verdict};
 use super::convert::{scalar_rows, Shape};
 use super::engine::{
-    op_comment, CursorSource, Engine, EngineConfig, EngineLimits, Evaluated, Final, Interrupter,
-    PendingCursor,
+    check_comment, op_comment, CursorSource, Engine, EngineConfig, EngineLimits, Evaluated, Final,
+    Interrupter, PendingCursor,
 };
 use super::structure::{self, sample_pipeline, Inference};
 use super::tx::{OpensOn, TxControl};
@@ -107,6 +112,10 @@ use crate::db::{CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, Se
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{parse, ShellCommand};
 use crate::plan::RawPlan;
+
+/// How long the session waits for the server to say how long a transaction lasts: whether there
+/// is a manual mode is already known, and does not wait for more.
+const LIFETIME_LIMIT: Duration = Duration::from_secs(2);
 
 /// The most documents (or values) in one batch sent to the worker.
 const BATCH: usize = 100;
@@ -609,7 +618,8 @@ impl Session for MongoSession {
     async fn manual_tx(&mut self) -> Result<bool, DbError> {
         let has = self.no_manual_tx().await?.is_none();
         if has && self.tx.lifetime().is_none() {
-            self.tx.set_lifetime(self.backend.tx_lifetime().await);
+            let asked = tokio::time::timeout(LIFETIME_LIMIT, self.backend.tx_lifetime()).await;
+            self.tx.set_lifetime(asked.unwrap_or(DEFAULT_TX_LIFETIME));
         }
         Ok(has)
     }
@@ -623,7 +633,7 @@ impl Session for MongoSession {
     }
 
     async fn check_tx(&mut self) -> Result<(), DbError> {
-        self.tx.check(&self.comment()).await
+        self.tx.check(&check_comment(&self.tag)).await
     }
 
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
@@ -1225,6 +1235,10 @@ mod tests {
 
         async fn check_tx(&self, ns: &Ns, comment: &str) -> Result<(), DbError> {
             self.inner.check_tx(ns, comment).await
+        }
+
+        async fn tx_free(&self) {
+            self.inner.tx_free().await
         }
 
         async fn begin_tx(&self) -> Result<(), DbError> {

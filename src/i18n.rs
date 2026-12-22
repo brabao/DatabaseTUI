@@ -1105,6 +1105,8 @@ pub enum Msg {
     MongoCursorTxEnded,
     /// MongoDB: a commit got no definite answer.
     MongoCommitUnknown,
+    /// MongoDB: a commit gave up before it was sent, and the transaction is still open.
+    MongoTxCommitNotSent,
     /// MongoDB: nothing else runs in the transaction, because of `{error}`.
     MongoTxFailed,
     /// MongoDB: the transaction was undone, because of `{error}`.
@@ -3315,6 +3317,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::MongoCommitUnknown) => {
             "O servidor não confirmou o commit: o script pode ter sido aplicado. Confira os dados antes de rodar de novo."
+        }
+        (Locale::En, Msg::MongoTxCommitNotSent) => {
+            "The commit was not sent: the server is not answering about this transaction. Try again, or roll back."
+        }
+        (Locale::PtBr, Msg::MongoTxCommitNotSent) => {
+            "A confirmação não foi enviada: o servidor não responde sobre esta transação. Tente de novo ou desfaça."
         }
         (Locale::En, Msg::MongoTxFailed) => "The transaction failed: {error}",
         (Locale::PtBr, Msg::MongoTxFailed) => "A transação falhou: {error}",

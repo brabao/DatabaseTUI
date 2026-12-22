@@ -1384,6 +1384,10 @@ impl MongoBackend for DriverBackend {
         read.await.unwrap_or(Ok(()))
     }
 
+    async fn tx_free(&self) {
+        drop(self.tx.lock().await);
+    }
+
     async fn begin_tx(&self) -> Result<(), DbError> {
         let mut slot = self.tx.lock().await;
         self.undo(&mut slot).await?;

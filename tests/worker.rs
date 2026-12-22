@@ -3270,6 +3270,9 @@ const LIFETIME: Duration = Duration::from_millis(50);
 /// Longer than a check takes to come and to be given up.
 const CHECKED: Duration = Duration::from_secs(6);
 
+/// After this, a check that began before is given up.
+const GIVEN_UP: Duration = Duration::from_millis(2300);
+
 /// The server of `docs`, a replica set with [`LIFETIME`], and a tab on it with an insert in an
 /// open transaction.
 fn mongo_open_tx(rt: &Runtime, docs: FakeDocs) -> (FakeDocsServer, SessionHandle, Events) {
@@ -3288,8 +3291,13 @@ fn mongo_open_tx(rt: &Runtime, docs: FakeDocs) -> (FakeDocsServer, SessionHandle
 
 /// Waits until the server got a check.
 fn wait_check(server: &FakeDocsServer) {
+    wait_op(server, "check test.c");
+}
+
+/// Waits until the server got `op`.
+fn wait_op(server: &FakeDocsServer, op: &str) {
     let deadline = Instant::now() + CHECKED;
-    while !server.ops().contains(&"check test.c".into()) {
+    while !server.ops().iter().any(|o| o == op) {
         assert!(Instant::now() < deadline, "{:?}", server.ops());
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -3439,11 +3447,12 @@ fn a_commit_during_the_check_says_nothing_was_saved() {
     ] {
         let (server, h, rx) = mongo_open_tx(&rt, FakeDocs::new(host).hold_tx_checks());
         wait_check(&server);
-        h.send(SessionCommand::Commit);
-        server.expire_tx();
-        if answers {
-            server.answer_tx_checks();
+        if !answers {
+            std::thread::sleep(GIVEN_UP);
         }
+        h.send(SessionCommand::Commit);
+        // It ends the check too, in the first case before the commit is looked at.
+        server.expire_tx();
         let evs = collect_until(&rx, is_commit, CHECKED);
         let expired = committed(Err(mongo_error(Msg::MongoTxExpired)));
         assert_eq!(evs.last(), Some(&expired), "{evs:?}");
@@ -3461,7 +3470,7 @@ fn a_check_given_up_costs_nothing() {
     let host = "fake://worker-mongo-check-late";
     let (server, h, rx) = mongo_open_tx(&rt, FakeDocs::new(host).hold_tx_checks());
     wait_check(&server);
-    std::thread::sleep(Duration::from_millis(2300));
+    std::thread::sleep(GIVEN_UP);
     server.answer_tx_checks();
     assert_quiet(&rx);
     h.send(SessionCommand::Commit);
@@ -3514,4 +3523,100 @@ fn a_waiting_page_puts_the_check_off() {
     assert!(!server.ops().contains(&"check test.c".into()));
     h.send(SessionCommand::Cancel);
     wait_check(&server);
+}
+
+/// The server still runs a check that was given up. Cancelling the next statement ends that
+/// statement alone: the check has a comment of its own, which starts as all of the session.
+#[test]
+fn a_cancel_after_a_check_given_up_costs_nothing() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-check-cancel";
+    let (server, h, rx) = mongo_open_tx(&rt, FakeDocs::new(host).hold_tx_checks());
+    wait_check(&server);
+    std::thread::sleep(GIVEN_UP);
+    // The count is outside the transaction, and shows that the script runs.
+    exec(&h, 2, &["db.c.estimatedDocumentCount(); while (true) {}"]);
+    wait_op(&server, "count test.c");
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    let cancelled = |e: &SessionEvent| {
+        matches!(
+            e,
+            SessionEvent::Failed {
+                error: DbError::Cancelled,
+                ..
+            }
+        )
+    };
+    assert!(evs.iter().any(cancelled), "{evs:?}");
+    assert_eq!(server.killed().len(), 1);
+    let comments = server.comments();
+    let tag = |c: &String| c.rsplit_once(':').unwrap().0.to_owned();
+    assert!(
+        comments.iter().all(|c| tag(c) == tag(&comments[0])),
+        "{comments:?}"
+    );
+    server.answer_tx_checks();
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, is_commit, TIMEOUT);
+    assert_eq!(evs, [committed(Ok(()))]);
+    assert_eq!(server.docs("test", "c"), [bson::doc! {"_id": 1}]);
+}
+
+/// A tab whose check was given up while the server still runs it, with the commit that was not
+/// sent because of it.
+fn commit_not_sent(rt: &Runtime, host: &str) -> (FakeDocsServer, SessionHandle, Events) {
+    let (server, h, rx) = mongo_open_tx(rt, FakeDocs::new(host).hold_tx_checks());
+    wait_check(&server);
+    std::thread::sleep(GIVEN_UP);
+    let at = Instant::now();
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, is_commit, CHECKED);
+    assert_eq!(
+        evs,
+        [committed(Err(mongo_error(Msg::MongoTxCommitNotSent)))]
+    );
+    assert!(at.elapsed() < Duration::from_secs(4), "{:?}", at.elapsed());
+    // Still open, as nothing says otherwise.
+    assert_quiet(&rx);
+    assert!(!server.ops().contains(&"commit".into()));
+    (server, h, rx)
+}
+
+#[test]
+fn a_commit_behind_an_unanswered_check_can_be_tried_again() {
+    let rt = Runtime::new().unwrap();
+    let (server, h, rx) = commit_not_sent(&rt, "fake://worker-mongo-not-sent");
+    server.answer_tx_checks();
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, |e| *e == IDLE_MANUAL, TIMEOUT);
+    assert_eq!(evs, [committed(Ok(())), IDLE_MANUAL]);
+    assert_eq!(server.docs("test", "c"), [bson::doc! {"_id": 1}]);
+}
+
+#[test]
+fn what_follows_a_commit_behind_an_unanswered_check_is_served_soon() {
+    let rt = Runtime::new().unwrap();
+    let (server, h, rx) = commit_not_sent(&rt, "fake://worker-mongo-not-sent-next");
+    let at = Instant::now();
+    h.send(SessionCommand::Commit);
+    h.send(SessionCommand::Rollback);
+    let evs = collect_until(&rx, |e| *e == IDLE_MANUAL, CHECKED);
+    let undone = SessionEvent::TxDone {
+        op: TxOp::Rollback,
+        result: Ok(()),
+    };
+    let not_sent = committed(Err(mongo_error(Msg::MongoTxCommitNotSent)));
+    assert_eq!(evs, [not_sent, undone, IDLE_MANUAL]);
+    assert!(at.elapsed() < Duration::from_secs(4), "{:?}", at.elapsed());
+    assert!(server.docs("test", "c").is_empty());
+
+    let (_server, h, rx) = commit_not_sent(&rt, "fake://worker-mongo-not-sent-close");
+    let at = Instant::now();
+    h.send(SessionCommand::Commit);
+    h.send(SessionCommand::Close);
+    while rx.recv_timeout(CHECKED) != Err(RecvTimeoutError::Disconnected) {
+        assert!(at.elapsed() < CHECKED);
+    }
+    assert!(at.elapsed() < Duration::from_secs(4), "{:?}", at.elapsed());
 }

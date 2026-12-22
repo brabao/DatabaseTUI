@@ -207,6 +207,12 @@ pub fn op_comment(tag: &str, generation: u64) -> String {
     format!("dbtui:{tag}:{generation}")
 }
 
+/// The comment of the reads that ask whether the transaction is still there: the session's, as
+/// [`op_comment`], but of no generation, so that no cancel kills one.
+pub fn check_comment(tag: &str) -> String {
+    format!("dbtui:{tag}:check")
+}
+
 /// The highest interrupted generation, in a `tokio::sync::watch` (plan decision 15): the
 /// QuickJS interrupt handler reads it, and the `select!` around backend calls waits on it.
 ///

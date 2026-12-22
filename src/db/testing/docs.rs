@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bson::oid::ObjectId;
 use bson::{doc, Bson, Document};
+use tokio::task::AbortHandle;
 
 use super::lock;
 use crate::config::connections::{
@@ -147,6 +148,10 @@ enum CommitFault {
 ///
 /// No transaction ends for its age, whatever [`FakeDocs::tx_lifetime`] says, but when
 /// [`FakeDocsServer::expire_tx`] does it.
+///
+/// A check goes on when nobody waits for it, as the driver backend's does: what comes next in
+/// the transaction waits for its end, and only an abort stops it. While one runs another is not
+/// sent. Killing its operation, or [`FakeDocsServer::expire_tx`], ends it with the transaction.
 #[derive(Clone)]
 pub struct FakeDocs {
     host: String,
@@ -172,6 +177,7 @@ pub struct FakeDocs {
     tx_support_failure: Option<DbError>,
     hold_abort: bool,
     tx_lifetime: Duration,
+    hold_tx_lifetime: bool,
     hold_tx_checks: bool,
     tx_check_failure: Option<DbError>,
     /// The error every `aggregate` cursor of a `(database, collection)` opens with.
@@ -207,6 +213,7 @@ impl FakeDocs {
             tx_support_failure: None,
             hold_abort: false,
             tx_lifetime: DEFAULT_TX_LIFETIME,
+            hold_tx_lifetime: false,
             hold_tx_checks: false,
             tx_check_failure: None,
             aggregate_failures: Vec::new(),
@@ -383,6 +390,12 @@ impl FakeDocs {
         self
     }
 
+    /// Makes the question about that time wait forever.
+    pub fn hold_tx_lifetime(mut self) -> Self {
+        self.hold_tx_lifetime = true;
+        self
+    }
+
     /// Makes every `check_tx` of an open transaction wait for
     /// [`FakeDocsServer::answer_tx_checks`].
     pub fn hold_tx_checks(mut self) -> Self {
@@ -546,7 +559,7 @@ impl FakeDocsServer {
     /// `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete`, `drop`), `out db.coll`
     /// (the target of a `$out`) and `command db name`. A transaction leaves `begin`, `commit`
     /// and `abort`; an operation refused because it already ended leaves nothing, but a
-    /// `check_tx` always leaves `check db.coll`.
+    /// `check_tx` that is sent leaves `check db.coll`.
     pub fn ops(&self) -> Vec<String> {
         lock(&self.0.log).ops.clone()
     }
@@ -895,13 +908,15 @@ struct FakeTx {
     interrupted: bool,
     /// [`DocsState::expiries`], and how many there were when it opened.
     expiries: (Arc<AtomicU64>, u64),
+    /// Its check was killed on the server, which ends it.
+    killed: bool,
 }
 
 impl FakeTx {
     /// Whether the server ended it by itself.
     fn expired(&self) -> bool {
         let (expiries, before) = &self.expiries;
-        expiries.load(Ordering::SeqCst) != *before
+        self.killed || expiries.load(Ordering::SeqCst) != *before
     }
 }
 
@@ -909,6 +924,16 @@ impl FakeTx {
 struct TxSlot {
     begun: u64,
     open: Option<FakeTx>,
+    /// Held by the check that runs.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// The last check: its comment, and its task.
+    check: Option<(String, AbortHandle)>,
+}
+
+/// Waits for the check that runs in the transaction, if there is one.
+async fn wait_turn(slot: &Mutex<TxSlot>) {
+    let turn = lock(slot).turn.clone();
+    drop(turn.lock().await);
 }
 
 impl TxSlot {
@@ -949,6 +974,7 @@ async fn in_tx<T, E: From<DbError>>(
     if !tx {
         return op.await;
     }
+    wait_turn(slot).await;
     lock(slot).usable()?.interrupted = true;
     let answer = op.await;
     if let Some(tx) = &mut lock(slot).open {
@@ -1339,6 +1365,9 @@ impl MongoBackend for FakeDocsBackend {
 
     async fn tx_lifetime(&self) -> Duration {
         lock(&self.state.log).tx_lookups.push("getParameter".into());
+        if self.state.spec.hold_tx_lifetime {
+            std::future::pending::<()>().await;
+        }
         self.state.spec.tx_lifetime
     }
 
@@ -1346,25 +1375,42 @@ impl MongoBackend for FakeDocsBackend {
         if lock(&self.tx).open.is_none() {
             return Ok(());
         }
+        let turn = lock(&self.tx).turn.clone();
+        let Ok(turn) = turn.try_lock_owned() else {
+            return Ok(());
+        };
         let check = format!("check {}.{}", ns.db, ns.coll);
         self.state.record(check, comment);
-        let answered = &self.state.checks_answered;
-        while self.state.spec.hold_tx_checks && !answered.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let mut slot = lock(&self.tx);
-        let tx = slot.usable()?;
-        if let Some(error) = &self.state.spec.tx_check_failure {
-            tx.aborted = true;
-            return Err(error.clone());
-        }
-        Ok(())
+        let (state, slot) = (self.state.clone(), self.tx.clone());
+        let read = tokio::spawn(async move {
+            let _turn = turn;
+            let ended = || lock(&slot).open.as_ref().is_none_or(FakeTx::expired);
+            let answered = || state.checks_answered.load(Ordering::SeqCst);
+            while state.spec.hold_tx_checks && !answered() && !ended() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut slot = lock(&slot);
+            let tx = slot.usable()?;
+            if let Some(error) = &state.spec.tx_check_failure {
+                tx.aborted = true;
+                return Err(error.clone());
+            }
+            Ok(())
+        });
+        lock(&self.tx).check = Some((comment.to_owned(), read.abort_handle()));
+        // One that was stopped says nothing.
+        read.await.unwrap_or(Ok(()))
+    }
+
+    async fn tx_free(&self) {
+        wait_turn(&self.tx).await;
     }
 
     async fn begin_tx(&self) -> Result<(), DbError> {
         if self.state.spec.tx_support == TxSupport::None {
             return Err(fake_query("fake: a standalone server has no transactions"));
         }
+        wait_turn(&self.tx).await;
         self.abort();
         let nth = {
             let mut log = lock(&self.state.log);
@@ -1389,11 +1435,13 @@ impl MongoBackend for FakeDocsBackend {
                 self.state.expiries.clone(),
                 self.state.expiries.load(Ordering::SeqCst),
             ),
+            killed: false,
         });
         Ok(())
     }
 
     async fn commit_tx(&self) -> Result<(), CommitError> {
+        wait_turn(&self.tx).await;
         let nth = {
             let mut slot = lock(&self.tx);
             if slot.open.is_none() {
@@ -1438,6 +1486,9 @@ impl MongoBackend for FakeDocsBackend {
     }
 
     async fn abort_tx(&self) -> Result<(), DbError> {
+        if let Some((_, check)) = lock(&self.tx).check.take() {
+            check.abort();
+        }
         if lock(&self.tx).open.is_none() {
             return Ok(());
         }
@@ -1458,6 +1509,14 @@ impl MongoBackend for FakeDocsBackend {
 
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
         lock(&self.state.log).killed.push(comment.to_owned());
+        {
+            let mut slot = lock(&self.tx);
+            let running = slot.turn.try_lock().is_err();
+            let its = slot.check.as_ref().is_some_and(|(c, _)| c == comment);
+            if let Some(tx) = slot.open.as_mut().filter(|_| running && its) {
+                tx.killed = true;
+            }
+        }
         if let Some(op) = &self.state.spec.kill_ops_after {
             while !lock(&self.state.log).ops.contains(op) {
                 tokio::time::sleep(Duration::from_millis(5)).await;

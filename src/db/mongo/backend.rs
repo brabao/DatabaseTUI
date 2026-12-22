@@ -195,8 +195,13 @@ pub trait MongoBackend: Send + Sync {
     ///
     /// Unlike the others, one whose future is dropped before its end changes nothing: the
     /// transaction goes on, and what comes next in it waits for the read to end, a commit
-    /// included. [`abort_tx`](MongoBackend::abort_tx) does not wait.
+    /// included ([`tx_free`](MongoBackend::tx_free)). [`abort_tx`](MongoBackend::abort_tx)
+    /// does not wait. Killing the read on the server ends the transaction, so `comment` is not
+    /// one of the operations somebody may cancel.
     async fn check_tx(&self, ns: &Ns, comment: &str) -> Result<(), DbError>;
+    /// Waits until nothing runs in the open transaction, which only a check that nobody waits
+    /// for does between two calls. Then a commit is sent at once.
+    async fn tx_free(&self);
     /// Opens a transaction, which reads from the primary whatever the connection prefers.
     async fn begin_tx(&self) -> Result<(), DbError>;
     /// Commits the open transaction; `Ok` without one. After an error,
