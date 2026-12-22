@@ -1,27 +1,28 @@
-//! Running the CLI's work on a database: one statement per call, in its
-//! own transaction, bounded by a row limit, a deadline and Ctrl+C; and the
-//! structure lookups (design §9).
+//! Running the CLI's work on a database: one statement per call (on
+//! MongoDB, one script), in its own transaction, bounded by a row limit, a
+//! deadline and Ctrl+C; and the structure lookups (design §9).
 
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::access::{no_statement, Plan};
-use super::error::MONGO_WRITES_LATER;
 use super::target::Target;
 use super::{CliError, ErrorCode};
 use crate::db::mongo::engine::{is_cut_line, Log};
 use crate::db::types::{
     Column, DriverKind, ExecSummary, ForeignKey, Product, SchemaInfo, SinkMsg, TableDetail,
-    TableInfo, TxMode, Value,
+    TableInfo, TxMode, Value, WriteCounts,
 };
 use crate::db::{open_session, ConnectContext, DbError, Release, Session};
+use crate::i18n::{tr, trf, Msg};
 use crate::lang::Language;
 use crate::mongo::split_statements;
 
-/// How long a cancelled statement may take to stop before the CLI gives up
-/// waiting for it.
+/// How long a cancelled statement, or the rollback of a script, may take
+/// before the CLI gives up waiting for it.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Why a run stopped early.
@@ -59,6 +60,9 @@ pub struct QueryOutcome {
     /// [`LOG_LIMIT`](crate::db::mongo::engine::LOG_LIMIT) bytes (empty for
     /// SQL).
     pub log: Vec<String>,
+    /// Whether what a MongoDB script wrote was all or nothing: `false` when some of it ran
+    /// outside a transaction. `None` when it wrote nothing, and for SQL.
+    pub atomic: Option<bool>,
 }
 
 /// What `describe` returned.
@@ -89,13 +93,6 @@ pub async fn connect(
         })
 }
 
-/// Whether [`run_query`] opens its session read-only for `plan` on a `kind`
-/// connection: for a read-only plan, and always on MongoDB, which is never
-/// written to here.
-fn opens_read_only(kind: DriverKind, plan: Plan) -> bool {
-    plan == Plan::ReadOnly || Language::for_kind(kind) == Language::MongoShell
-}
-
 /// Runs what [`super::access::decide_in`] accepted in a session of its
 /// own (see [`execute_on`]).
 #[allow(clippy::too_many_arguments)]
@@ -110,7 +107,7 @@ pub async fn run_query(
     interrupt: impl Future<Output = ()>,
 ) -> Result<QueryOutcome, CliError> {
     tokio::pin!(interrupt);
-    let read_only = opens_read_only(target.cfg.kind, plan);
+    let read_only = plan == Plan::ReadOnly;
     let remaining = deadline.saturating_duration_since(Instant::now());
     let mut session = tokio::select! {
         biased;
@@ -132,9 +129,11 @@ pub async fn run_query(
 /// Runs what [`super::access::decide_in`] accepted in `session`, which is
 /// read-only for [`Plan::ReadOnly`] (it may have run statements before).
 /// SQL is one statement; a write runs in its own transaction: committed
-/// when it succeeds, rolled back otherwise. MongoDB is a script, always
-/// read-only (a write plan never reaches the session): every statement
-/// runs on `session` in a fresh context, and the result is the last one's.
+/// when it succeeds, rolled back otherwise. MongoDB is a script,
+/// each statement run on `session` in a fresh context, and the result is
+/// the last one's; a write plan runs it in one transaction where the
+/// server has them, and the session's barrier refuses what the connection
+/// does not take.
 pub async fn execute_on(
     session: &mut dyn Session,
     kind: DriverKind,
@@ -145,14 +144,8 @@ pub async fn execute_on(
     interrupt: impl Future<Output = ()>,
 ) -> Result<QueryOutcome, CliError> {
     if Language::for_kind(kind) == Language::MongoShell {
-        return match plan {
-            Plan::ReadOnly => run_script(session, sql, limit, deadline, interrupt).await,
-            Plan::Write { .. } => Err(CliError::new(
-                ErrorCode::ReadOnly,
-                "MongoDB runs read-only here.",
-            )
-            .with_hint(MONGO_WRITES_LATER)),
-        };
+        let write = plan != Plan::ReadOnly;
+        return run_script(session, sql, write, limit, deadline, interrupt).await;
     }
     tokio::pin!(interrupt);
     let read_only = plan == Plan::ReadOnly;
@@ -196,6 +189,7 @@ pub async fn execute_on(
                     elapsed,
                     implicit_commit,
                     log: Vec::new(),
+                    atomic: None,
                 })
             }
             Err(e) => {
@@ -212,11 +206,12 @@ pub async fn execute_on(
         elapsed,
         implicit_commit: false,
         log: Vec::new(),
+        atomic: None,
     })
 }
 
-/// Runs MongoDB script `script` read-only on `session`, the result being
-/// the last statement's: each statement [`split_statements`] finds, in order, in a
+/// Runs MongoDB script `script` on `session`, the result being the last
+/// statement's: each statement [`split_statements`] finds, in order, in a
 /// context fresh at the start and reset again at the end (whatever
 /// happened). A statement before the last has its log kept and its result
 /// dropped at the first column or row (the session then stops reading and
@@ -226,10 +221,18 @@ pub async fn execute_on(
 /// failing statement stops the script: its error says where in the script
 /// it failed when the database said where in the statement, and carries
 /// the log so far. The deadline and the interrupt hold for the whole
-/// script.
+/// script, its commit included.
+///
+/// With `write` the script runs in one transaction where the server has
+/// them, committed at its end; whatever else happens, a rollback is waited
+/// for (up to [`STOP_GRACE`]): dropping the session would leave the
+/// transaction, and its locks, to the server's own limit of 60 s. What ran
+/// outside the transaction stays, and [`QueryOutcome::atomic`] or
+/// [`CliError::atomic`] and [`say_what_stayed`] tell.
 async fn run_script(
     session: &mut dyn Session,
     script: &str,
+    write: bool,
     limit: Option<usize>,
     deadline: Instant,
     interrupt: impl Future<Output = ()>,
@@ -241,40 +244,172 @@ async fn run_script(
     tokio::pin!(interrupt);
     session.reset_context();
     let mut log = Log::default();
-    let started = Instant::now();
     let mut result = Err(no_statement());
-    for (i, r) in ranges.iter().enumerate() {
-        let mut collect = Collector::new(limit, i == last, &mut log);
-        let summary = run_one(
-            session,
-            DriverKind::Mongodb,
-            &script[r.clone()],
-            true,
-            &mut collect,
-            deadline,
-            interrupt.as_mut(),
-            |e| script_error(e, script, r.start),
-        )
-        .await;
-        result = summary.map(|summary| (collect.columns, collect.rows, collect.truncated, summary));
-        if result.is_err() {
-            break;
+    let begun = if write {
+        begin_script(session, deadline, interrupt.as_mut()).await
+    } else {
+        Ok(())
+    };
+    let started = Instant::now();
+    match begun {
+        Err(e) => result = Err(e),
+        Ok(()) => {
+            for (i, r) in ranges.iter().enumerate() {
+                let mut collect = Collector::new(limit, i == last, &mut log);
+                let summary = run_one(
+                    session,
+                    DriverKind::Mongodb,
+                    &script[r.clone()],
+                    !write,
+                    &mut collect,
+                    deadline,
+                    interrupt.as_mut(),
+                    |e| script_error(e, script, r.start),
+                )
+                .await;
+                result = summary
+                    .map(|summary| (collect.columns, collect.rows, collect.truncated, summary));
+                if result.is_err() {
+                    break;
+                }
+            }
         }
     }
+    let elapsed = started.elapsed();
+    if write {
+        // The interrupt is polled again only if it has not fired: then the result is an error.
+        if result.is_ok() {
+            if let Err(e) = commit_script(session, deadline, interrupt.as_mut()).await {
+                result = Err(e);
+            }
+        }
+        if result.is_err() {
+            let _ = tokio::time::timeout(STOP_GRACE, session.rollback()).await;
+        }
+    }
+    // After the rollback, and before the reset clears them.
+    let counts = session.write_counts();
     session.reset_context();
-    let log = log.into_lines();
+    let atomic = atomic(&counts, result.is_ok());
+    let mut log = log.into_lines();
     match result {
-        Ok((columns, rows, truncated, summary)) => Ok(QueryOutcome {
+        Ok((columns, rows, truncated, last)) => Ok(QueryOutcome {
             columns,
             rows,
             truncated,
-            summary,
-            elapsed: started.elapsed(),
+            summary: if counts.done > 0 {
+                ExecSummary {
+                    kind: counts.kind.unwrap_or(last.kind),
+                    rows_affected: counts.affected,
+                    ..last
+                }
+            } else {
+                last
+            },
+            elapsed,
             implicit_commit: false,
             log,
+            atomic,
         }),
-        Err(e) => Err(e.with_log(log)),
+        Err(e) => {
+            let e = say_what_stayed(e, &counts, &mut log);
+            Err(e.with_log(log).with_atomic(atomic))
+        }
     }
+}
+
+/// Puts the script about to run on `session` in a transaction, if the
+/// server has them.
+async fn begin_script<I: Future<Output = ()>>(
+    session: &mut dyn Session,
+    deadline: Instant,
+    interrupt: Pin<&mut I>,
+) -> Result<(), CliError> {
+    match until(session.set_tx_mode(TxMode::Manual), deadline, interrupt).await? {
+        Ok(()) | Err(DbError::Unsupported(_)) => Ok(()),
+        Err(e) => Err(CliError::from_db(e)),
+    }
+}
+
+/// Commits what the script wrote. After an error the transaction may still
+/// be open on the server: the caller rolls it back.
+async fn commit_script<I: Future<Output = ()>>(
+    session: &mut dyn Session,
+    deadline: Instant,
+    interrupt: Pin<&mut I>,
+) -> Result<(), CliError> {
+    until(session.commit(), deadline, interrupt)
+        .await?
+        .map_err(CliError::from_db)
+}
+
+/// Waits for `work` until `deadline` passes or `interrupt` fires.
+async fn until<T, I: Future<Output = ()>>(
+    work: impl Future<Output = T>,
+    deadline: Instant,
+    interrupt: Pin<&mut I>,
+) -> Result<T, CliError> {
+    tokio::select! {
+        biased;
+        _ = interrupt => Err(Stop::Interrupted.error()),
+        _ = tokio::time::sleep_until(deadline) => Err(Stop::Timeout.error()),
+        done = work => Ok(done),
+    }
+}
+
+/// Whether a script that wrote `counts` was all or nothing: every write of
+/// one that succeeded was in the transaction, and nothing of one that
+/// failed stayed. `None` when it wrote nothing, or nobody knows what
+/// became of a commit.
+fn atomic(counts: &WriteCounts, succeeded: bool) -> Option<bool> {
+    if counts.started == 0 || counts.commit_unknown {
+        return None;
+    }
+    Some(counts.outside == 0 && (succeeded || counts.kept == 0))
+}
+
+/// Says what a failed script left on the server: in the error of one that
+/// was stopped or whose commit has no known outcome, else in the last line
+/// of its log, even past the log's limit. The count is the script's: the
+/// line the session adds, if it got here, counts one statement, and gives
+/// way to it.
+fn say_what_stayed(mut e: CliError, counts: &WriteCounts, log: &mut Vec<String>) -> CliError {
+    let in_flight = counts.in_flight();
+    if counts.kept > 0 || in_flight {
+        let n = &[("n", &counts.kept as &dyn std::fmt::Display)];
+        if matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted) {
+            let msg = if in_flight {
+                Msg::MongoCancelledInFlight
+            } else {
+                Msg::MongoCancelledAfterWrites
+            };
+            e.message = format!("{} {}", e.message, trf(msg, n));
+        } else {
+            if log.last().is_some_and(|line| is_kept_line(line)) {
+                log.pop();
+            }
+            let msg = if in_flight {
+                Msg::MongoWritesKeptInFlight
+            } else {
+                Msg::MongoWritesKept
+            };
+            log.push(trf(msg, n));
+        }
+    }
+    let unknown = tr(Msg::MongoCommitUnknown);
+    if counts.commit_unknown && counts.started > 0 && !e.message.contains(unknown) {
+        e.message = format!("{} {unknown}", e.message);
+    }
+    e
+}
+
+/// Whether `line` is the one a session ends a failed statement's log with,
+/// whatever the count in it.
+fn is_kept_line(line: &str) -> bool {
+    [Msg::MongoWritesKept, Msg::MongoWritesKeptInFlight]
+        .into_iter()
+        .filter_map(|msg| tr(msg).split_once("{n}"))
+        .any(|(before, after)| line.starts_with(before) && line.ends_with(after))
 }
 
 /// The error of a script's statement that starts at byte `start` of
@@ -308,7 +443,7 @@ async fn run_one<I: Future<Output = ()>>(
     read_only: bool,
     collect: &mut Collector<'_>,
     deadline: Instant,
-    mut interrupt: std::pin::Pin<&mut I>,
+    mut interrupt: Pin<&mut I>,
     db_error: impl Fn(DbError) -> CliError,
 ) -> Result<ExecSummary, CliError> {
     let cancel = session.cancel_handle();
@@ -333,10 +468,11 @@ async fn run_one<I: Future<Output = ()>>(
             } => match msg {
                 Some(msg) => {
                     if collect.take(msg) {
-                        // A write is never cancelled (that would undo it),
-                        // nor a statement before the last of a script: the
-                        // session reads and drops the rest, or stops reading
-                        // once it sees the receiver gone.
+                        // A write is never cancelled (that would undo it, or
+                        // leave it half done), nor a statement before the
+                        // last of a script: the session reads and drops the
+                        // rest, or stops reading once it sees the receiver
+                        // gone.
                         rx = None;
                         if cancel_on_limit {
                             tokio::spawn(cancel.start());
@@ -361,15 +497,6 @@ async fn run_one<I: Future<Output = ()>>(
                         rows_affected: None,
                         extra_results: 0,
                     }),
-                    Err(DbError::CancelledAfterWrites { kind, affected, .. })
-                        if collect.truncated =>
-                    {
-                        Ok(ExecSummary {
-                            kind,
-                            rows_affected: affected,
-                            extra_results: 0,
-                        })
-                    }
                     Err(e) => Err(db_error(e)),
                 };
             },
@@ -452,11 +579,7 @@ impl<'a> Collector<'a> {
 
 /// Cancels the running statement and waits (a bounded time) for it to
 /// stop, so that a write can then be rolled back.
-async fn stop<F>(
-    cancel: &crate::db::CancelHandle,
-    exec: std::pin::Pin<&mut F>,
-    why: Stop,
-) -> CliError
+async fn stop<F>(cancel: &crate::db::CancelHandle, exec: Pin<&mut F>, why: Stop) -> CliError
 where
     F: Future,
 {
@@ -538,10 +661,11 @@ mod tests {
         ConnectionConfig, ConnectionParams, MongoParams, TlsMode, TxDefault,
     };
     use crate::db::mongo::engine::LOG_LIMIT;
-    use crate::db::testing::{fake_mongo_config, register_fake_docs, FakeDocs};
-    use crate::db::types::DriverKind;
-    use crate::headless::error::MONGO_WRITES_LATER;
-    use crate::i18n::{tr, with_locale, Locale, Msg};
+    use crate::db::testing::{fake_mongo_config, register_fake_docs, FakeDocs, FakeDocsServer};
+    use crate::db::types::{DriverKind, StatementKind, TxState, WriteCounts};
+    use crate::headless::access::{decide_in, refused, WriteFlags};
+    use crate::headless::error::{MONGO_USE_THE_APP, USE_ALLOW_PRODUCTION, USE_WRITE};
+    use crate::i18n::{tr, trf, with_locale, Locale, Msg};
     use crate::secrets::{MemorySecretStore, Secrets};
     use crate::sql::Dialect;
     use crate::ssh::{SshEnv, Tunnels};
@@ -728,6 +852,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(o.summary.rows_affected, Some(1));
+        assert_eq!(o.atomic, None, "only MongoDB says it");
         assert_eq!(count(&p, "select count(*) from t where a = 9").await, 1);
     }
 
@@ -746,7 +871,8 @@ mod tests {
             never(),
         )
         .await;
-        assert_eq!(r.unwrap_err().code, ErrorCode::Database);
+        let e = r.unwrap_err();
+        assert_eq!((e.code, e.atomic), (ErrorCode::Database, None));
         assert_eq!(count(&p, "select count(*) from t").await, 5);
     }
 
@@ -1052,6 +1178,7 @@ mod tests {
         assert!(e.message.contains("y is not defined"), "{e:?}");
     }
 
+    /// Every route without permission; `mongo_refusals_have_the_sql_codes` has the ones with it.
     #[tokio::test(flavor = "multi_thread")]
     async fn mongo_writes_are_refused_by_every_route() {
         let srv =
@@ -1064,8 +1191,9 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::ReadOnly);
-        assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
+        assert_eq!(e.hint.as_deref(), Some(USE_WRITE));
         assert_eq!(e.log, ["before"]);
+        assert_eq!(e.atomic, None);
         // The barrier's refusal cannot be caught (spec decision 31): `catch` never runs.
         let e = mongo_run(
             "fake://run-writes",
@@ -1075,9 +1203,9 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::ReadOnly);
-        assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
+        assert_eq!(e.hint.as_deref(), Some(USE_WRITE));
         assert!(e.log.is_empty(), "{:?}", e.log);
-        // A write plan never reaches the session.
+        // Nor does a write plan write on a session opened read-only.
         let mut s = connect(
             &mongo_target("fake://run-writes"),
             None,
@@ -1090,7 +1218,7 @@ mod tests {
         let e = execute_on(
             s.as_mut(),
             DriverKind::Mongodb,
-            "db.c.find()",
+            "db.c.insertOne({})",
             WRITE,
             None,
             later(),
@@ -1099,13 +1227,626 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::ReadOnly);
-        assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
         // Nothing on the collection reached the server.
         assert!(
             srv.ops().iter().all(|op| !op.contains("loja.c")),
             "{:?}",
             srv.ops()
         );
+    }
+
+    /// `--write`.
+    const FLAG: WriteFlags = WriteFlags {
+        write: true,
+        allow_production: false,
+    };
+    /// `--write --allow-production`.
+    const BOTH: WriteFlags = WriteFlags {
+        write: true,
+        allow_production: true,
+    };
+
+    /// Runs `script` as the front ends do, with `flags`.
+    async fn mongo_with(
+        host: &str,
+        production: bool,
+        flags: WriteFlags,
+        script: &str,
+    ) -> Result<QueryOutcome, CliError> {
+        let mut target = mongo_target(host);
+        target.cfg.production = production;
+        let plan = decide_in(Language::MongoShell, script, production, flags)?;
+        run_query(&target, None, &ctx(), script, plan, None, later(), never())
+            .await
+            .map_err(|e| refused(e, production, flags))
+    }
+
+    /// Runs `script` with a write plan, within `limit`, `seconds` and `interrupt`.
+    async fn mongo_write_until(
+        host: &str,
+        script: &str,
+        limit: Option<usize>,
+        seconds: u64,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<QueryOutcome, CliError> {
+        run_query(
+            &mongo_target(host),
+            None,
+            &ctx(),
+            script,
+            WRITE,
+            limit,
+            Instant::now() + Duration::from_secs(seconds),
+            interrupt,
+        )
+        .await
+    }
+
+    /// Runs `script` with a write plan and all the time it needs.
+    async fn mongo_write(host: &str, script: &str) -> Result<QueryOutcome, CliError> {
+        mongo_write_until(host, script, None, 30, never()).await
+    }
+
+    /// Ends once `server` has `op` in its operations.
+    async fn once(server: &FakeDocsServer, op: &str) {
+        while !server.ops().iter().any(|o| o == op) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn server_error(message: &str) -> DbError {
+        DbError::Query {
+            message: message.into(),
+            position: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_writes_commit_and_say_atomic() {
+        let host = "fake://run-tx";
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set());
+        let mut s = connect(
+            &mongo_target(host),
+            None,
+            &ctx(),
+            Duration::from_secs(5),
+            false,
+        )
+        .await
+        .unwrap();
+        let o = execute_on(
+            s.as_mut(),
+            DriverKind::Mongodb,
+            "db.c.insertMany([{_id: 1}, {_id: 2}])\ndb.c.deleteOne({_id: 1})",
+            WRITE,
+            None,
+            later(),
+            never(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(o.atomic, Some(true));
+        assert_eq!(o.summary.rows_affected, Some(3));
+        assert_eq!(o.summary.kind, StatementKind::Delete, "the strongest");
+        assert!(!o.implicit_commit);
+        assert_eq!(o.log.len(), 2, "{:?}", o.log);
+        assert!(o.log[0].contains("insertedIds"), "{:?}", o.log);
+        assert!(o.log[1].contains("deletedCount"), "{:?}", o.log);
+        assert_eq!(srv.docs("loja", "c"), [doc! {"_id": 2}]);
+        let ops = ["begin", "insertMany loja.c", "deleteOne loja.c", "commit"];
+        assert_eq!(srv.ops(), ops);
+        // The session is left as new.
+        assert_eq!(s.tx_state(), TxState::Idle);
+        assert_eq!(s.write_counts(), WriteCounts::default());
+    }
+
+    /// The write is not the last statement: the summary is still of the whole script.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_the_summary_is_of_the_whole_script() {
+        let host = "fake://run-tx-summary";
+        register_fake_docs(FakeDocs::new(host).replica_set());
+        let o = mongo_write(host, "db.c.insertOne({_id: 1})\ndb.c.find()")
+            .await
+            .unwrap();
+        assert_eq!(o.rows, [vec![Value::Int(1)]], "it reads what it wrote");
+        assert_eq!(o.summary.kind, StatementKind::Insert);
+        assert_eq!(o.summary.rows_affected, Some(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_failure_undoes_the_script() {
+        for (i, second) in ["db.c.insertOne({_id: 0})", "nope()"].iter().enumerate() {
+            let host = format!("fake://run-tx-failure-{i}");
+            let before = vec![doc! {"_id": 0}];
+            let srv = register_fake_docs(FakeDocs::new(&host).replica_set().collection(
+                "loja",
+                "c",
+                before.clone(),
+            ));
+            let e = mongo_write(&host, &format!("db.c.insertOne({{_id: 1}})\n{second}"))
+                .await
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::Database, "{second}: {e:?}");
+            assert_eq!(e.atomic, Some(true), "{second}");
+            assert_eq!(e.log.len(), 1, "nothing stayed, and nothing says so: {e:?}");
+            assert_eq!(srv.docs("loja", "c"), before, "{second}");
+            assert_eq!(srv.ops().last().unwrap(), "abort", "{second}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_caught_write_error_still_undoes_everything() {
+        let host = "fake://run-tx-caught";
+        let before = vec![doc! {"_id": 0}];
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set().collection(
+            "loja",
+            "c",
+            before.clone(),
+        ));
+        for script in [
+            "try { db.c.insertOne({_id: 0}) } catch (e) {}; db.c.insertOne({_id: 1})",
+            // The failure is the last thing the script does: only the commit can say it.
+            "db.c.insertOne({_id: 1})\ntry { db.c.insertOne({_id: 0}) } catch (e) {}",
+        ] {
+            let e = mongo_write(host, script).await.unwrap_err();
+            assert_eq!(e.code, ErrorCode::Database, "{script}: {e:?}");
+            assert!(e.message.contains("E11000"), "{script}: {e:?}");
+            assert_eq!(e.atomic, Some(true), "{script}");
+            assert_eq!(srv.docs("loja", "c"), before, "{script}");
+        }
+        assert!(!srv.ops().contains(&"commit".into()), "{:?}", srv.ops());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_standalone_says_not_atomic() {
+        let host = "fake://run-alone";
+        let srv = register_fake_docs(FakeDocs::new(host));
+        let o = mongo_write(host, "db.c.insertOne({_id: 1})").await.unwrap();
+        assert_eq!(o.atomic, Some(false));
+        assert_eq!(o.summary.rows_affected, Some(1));
+        let e = mongo_write(host, "db.c.insertOne({_id: 2})\nnope()")
+            .await
+            .unwrap_err();
+        assert_eq!(e.atomic, Some(false));
+        assert_eq!(srv.docs("loja", "c"), [doc! {"_id": 1}, doc! {"_id": 2}]);
+        // One that fails halfway does not say what it changed: something may have stayed.
+        let e = mongo_write(host, "db.c.insertOne({_id: 1})")
+            .await
+            .unwrap_err();
+        assert_eq!(e.atomic, Some(false));
+    }
+
+    /// What stays counts the whole script, and is the last line of the log even when the
+    /// log is full.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_an_error_says_what_stayed() {
+        let host = "fake://run-kept";
+        let lost = DbError::ConnectionLost("gone".into());
+        register_fake_docs(
+            FakeDocs::new(host)
+                .fail_write("loja", "gone", 2, lost.clone())
+                .fail_write("loja", "gone", 4, lost),
+        );
+        let kept = |msg, n: u64| trf(msg, &[("n", &n)]);
+        // The engine's log is full; it is a few bytes short of it; the script's log is full
+        // and the statement's is not.
+        let full = format!("print('x'.repeat({}))", 2 * LOG_LIMIT);
+        let nearly = format!("print('x'.repeat({}))", LOG_LIMIT - 10);
+        for (script, msg, n) in [
+            ("db.a.insertOne({}); nope()".into(), Msg::MongoWritesKept, 1),
+            ("db.a.insertOne({})\nnope()".into(), Msg::MongoWritesKept, 1),
+            (
+                "db.a.insertOne({})\n{ db.a.insertOne({}); nope() }".into(),
+                Msg::MongoWritesKept,
+                2,
+            ),
+            (
+                format!("{{ {full}; db.a.insertOne({{}}); nope() }}"),
+                Msg::MongoWritesKept,
+                1,
+            ),
+            (
+                format!("{{ {nearly}; db.a.insertOne({{}}); nope() }}"),
+                Msg::MongoWritesKept,
+                1,
+            ),
+            (
+                format!("{nearly}\n{nearly}\n{{ db.a.insertOne({{}}); nope() }}"),
+                Msg::MongoWritesKept,
+                1,
+            ),
+            (
+                "{ db.gone.insertOne({}); db.gone.insertOne({}) }".into(),
+                Msg::MongoWritesKeptInFlight,
+                1,
+            ),
+            (
+                format!("{{ {full}; db.gone.insertOne({{}}); db.gone.insertOne({{}}) }}"),
+                Msg::MongoWritesKeptInFlight,
+                1,
+            ),
+        ] {
+            let short: String = script.chars().take(80).collect();
+            let e = mongo_write(host, &script).await.unwrap_err();
+            assert_eq!(e.log.last(), Some(&kept(msg, n)), "{short}");
+            // Said once.
+            let said = |line: &&String| (0..3).any(|n| **line == kept(msg, n));
+            assert_eq!(e.log.iter().filter(said).count(), 1, "{short}");
+            assert_eq!(e.atomic, Some(false), "{short}");
+        }
+        // Nothing written, nothing said.
+        let e = mongo_write(host, "print('a'); nope()").await.unwrap_err();
+        assert_eq!((e.log, e.atomic), (vec!["a".into()], None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_drop_in_a_script_is_not_atomic() {
+        let host = "fake://run-drop-write";
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set().collection(
+            "loja",
+            "old",
+            vec![doc! {"_id": 1}],
+        ));
+        let o = mongo_write(
+            host,
+            "db.c.insertOne({_id: 1})\ndb.old.drop()\ndb.c.insertOne({_id: 2})",
+        )
+        .await
+        .unwrap();
+        assert_eq!(o.atomic, Some(false));
+        assert_eq!(o.summary.kind, StatementKind::Ddl);
+        assert_eq!(o.summary.rows_affected, Some(2));
+        // What the drop committed stays when the script fails later; the rest does not.
+        let e = mongo_write(
+            host,
+            "db.c.insertOne({_id: 3}); db.old.drop(); db.c.insertOne({_id: 4}); nope()",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.atomic, Some(false));
+        assert_eq!(
+            e.log.last(),
+            Some(&trf(Msg::MongoWritesKept, &[("n", &2)])),
+            "the insert and the drop"
+        );
+        let ids: Vec<_> = srv.docs("loja", "c");
+        assert_eq!(ids, [doc! {"_id": 1}, doc! {"_id": 2}, doc! {"_id": 3}]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_reading_script_has_no_atomic() {
+        for replica in [true, false] {
+            let host = format!("fake://run-reads-{replica}");
+            let mut docs = FakeDocs::new(&host).collection("loja", "c", vec![doc! {"_id": 1}]);
+            if replica {
+                docs = docs.replica_set();
+            }
+            let srv = register_fake_docs(docs);
+            let o = mongo_write(&host, "db.c.find()").await.unwrap();
+            assert_eq!(o.atomic, None);
+            assert_eq!(o.summary.kind, StatementKind::Select);
+            assert_eq!(o.summary.rows_affected, None);
+            assert_eq!(o.rows, [vec![Value::Int(1)]]);
+            let e = mongo_write(&host, "db.c.findOne(); nope()")
+                .await
+                .unwrap_err();
+            assert_eq!(e.atomic, None);
+            // No transaction is left open.
+            let count = |op: &str| srv.ops().iter().filter(|o| *o == op).count();
+            assert_eq!(count("begin"), count("commit") + count("abort"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_timeout_rolls_back() {
+        for (i, script) in [
+            // The deadline passes in a write, in JavaScript, in the first operation.
+            "db.c.insertOne({_id: 1})\ndb.held.insertOne({})",
+            "db.c.insertOne({_id: 1})\nwhile (true) {}",
+            "db.held.insertOne({})",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let host = format!("fake://run-tx-timeout-{i}");
+            // The first rollback fails: reaching `abort` takes the one awaited and the one
+            // the reset leaves behind.
+            let srv = register_fake_docs(
+                FakeDocs::new(&host)
+                    .replica_set()
+                    .hold_write("loja", "held", 1)
+                    .fail_abort(server_error("no abort")),
+            );
+            let e = mongo_write_until(&host, script, None, 2, never())
+                .await
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::Timeout, "{script}: {e:?}");
+            assert_eq!(e.message, "Timed out.", "{script}: nothing stayed");
+            assert_eq!(e.atomic, Some(true), "{script}");
+            assert!(srv.docs("loja", "c").is_empty(), "{script}");
+            tokio::time::timeout(Duration::from_secs(5), once(&srv, "abort"))
+                .await
+                .unwrap_or_else(|_| panic!("{script}: {:?}", srv.ops()));
+            assert!(!srv.ops().contains(&"commit".into()), "{script}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_an_interrupt_rolls_back() {
+        let host = "fake://run-tx-interrupt";
+        let srv = register_fake_docs(
+            FakeDocs::new(host)
+                .replica_set()
+                .hold_write("loja", "held", 1),
+        );
+        let script = "db.c.insertOne({_id: 1})\ndb.held.insertOne({})";
+        let held = once(&srv, "insertOne loja.held");
+        let e = mongo_write_until(host, script, None, 30, held)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Interrupted);
+        assert_eq!(e.message, "Interrupted.");
+        assert_eq!(e.atomic, Some(true));
+        assert!(srv.docs("loja", "c").is_empty());
+        assert_eq!(srv.ops().last().unwrap(), "abort");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_commit_failures_are_errors() {
+        // A refusal: nothing stayed.
+        let host = "fake://run-commit-refused";
+        let why = server_error("WriteConflict");
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set().fail_commit(1, why));
+        let e = mongo_write(host, "print('a'); db.c.insertOne({_id: 1})")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Database);
+        assert_eq!(
+            e.message,
+            trf(Msg::MongoTxUndone, &[("error", &"WriteConflict")])
+        );
+        assert_eq!(e.atomic, Some(true));
+        assert_eq!(e.log.len(), 2, "{:?}", e.log);
+        assert!(srv.docs("loja", "c").is_empty());
+        // No definite answer: nobody knows, and what is left of it is closed.
+        let host = "fake://run-commit-lost";
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set().lose_commit(1));
+        let e = mongo_write(host, "db.c.insertOne({_id: 1})")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Database);
+        assert_eq!(e.message, tr(Msg::MongoCommitUnknown));
+        assert_eq!(e.atomic, None);
+        assert_eq!(srv.ops().last().unwrap(), "abort");
+        // A refused commit after one that worked.
+        let host = "fake://run-commit-refused-second";
+        let why = server_error("WriteConflict");
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set().fail_commit(2, why));
+        let e = mongo_write(
+            host,
+            "db.c.insertOne({_id: 1}); db.x.drop(); db.c.insertOne({_id: 2})",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.atomic, Some(false));
+        assert_eq!(srv.docs("loja", "c"), [doc! {"_id": 1}]);
+    }
+
+    /// The deadline or Ctrl+C in the middle of a commit, the script's own or the one a
+    /// `drop` makes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_held_commit_is_unknown() {
+        for (i, script) in [
+            "db.c.insertOne({_id: 1})",
+            "db.c.insertOne({_id: 1})\ndb.x.drop()",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (code, seconds) in [(ErrorCode::Timeout, 2), (ErrorCode::Interrupted, 30)] {
+                let host = format!("fake://run-commit-held-{i}-{seconds}");
+                let srv = register_fake_docs(FakeDocs::new(&host).replica_set().hold_commit(1));
+                let interrupt = async {
+                    if code == ErrorCode::Timeout {
+                        never().await;
+                    }
+                    once(&srv, "commit").await;
+                };
+                let e = mongo_write_until(&host, script, None, seconds, interrupt)
+                    .await
+                    .unwrap_err();
+                assert_eq!(e.code, code, "{script}: {e:?}");
+                assert!(
+                    e.message.ends_with(tr(Msg::MongoCommitUnknown)),
+                    "{script}: {e:?}"
+                );
+                assert_eq!(e.atomic, None, "{script}");
+                assert_eq!(srv.ops().last().unwrap(), "abort", "{script}");
+            }
+        }
+    }
+
+    /// Nothing was written: the commit that got no answer is nobody's worry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_held_commit_of_a_reading_script_was_not_applied() {
+        let host = "fake://run-commit-held-reads";
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set().hold_commit(1));
+        let e = mongo_write_until(host, "db.c.findOne()", None, 30, once(&srv, "commit"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.message, "Interrupted.");
+        assert_eq!(e.atomic, None);
+        assert_eq!(srv.ops().last().unwrap(), "abort");
+    }
+
+    /// An unknown commit is said, once, whatever the script does with its error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_an_unknown_commit_is_always_said() {
+        for (i, script) in [
+            "db.c.insertOne({}); db.x.drop()",
+            "db.c.insertOne({}); try { db.x.drop() } catch (e) {}",
+            "db.c.insertOne({}); try { db.x.drop() } catch (e) {}; nope()",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let host = format!("fake://run-commit-unknown-{i}");
+            register_fake_docs(FakeDocs::new(&host).replica_set().lose_commit(1));
+            let e = mongo_write(&host, script).await.unwrap_err();
+            let said = e.message.matches(tr(Msg::MongoCommitUnknown)).count();
+            assert_eq!(said, 1, "{script}: {e:?}");
+            assert_eq!(e.atomic, None, "{script}");
+        }
+    }
+
+    #[test]
+    fn atomic_follows_the_counts() {
+        let counts = |started, outside, kept, commit_unknown| WriteCounts {
+            started,
+            outside,
+            kept,
+            commit_unknown,
+            ..WriteCounts::default()
+        };
+        for (counts, succeeded, failed) in [
+            (counts(0, 0, 0, false), None, None),
+            (counts(2, 0, 2, false), Some(true), Some(false)),
+            (counts(2, 0, 0, false), Some(true), Some(true)),
+            (counts(2, 1, 2, false), Some(false), Some(false)),
+            // Sent outside, and nobody knows what it changed.
+            (counts(1, 1, 0, false), Some(false), Some(false)),
+            (counts(2, 1, 1, true), None, None),
+        ] {
+            assert_eq!(atomic(&counts, true), succeeded, "{counts:?}");
+            assert_eq!(atomic(&counts, false), failed, "{counts:?}");
+        }
+    }
+
+    /// Past the row limit the session stops reading by itself: a cancel would end the
+    /// transaction, or leave a standalone script half done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_truncated_result_still_commits() {
+        let big: Vec<Document> = (0..5000).map(|i| doc! {"_id": i}).collect();
+        for replica in [true, false] {
+            for (i, script) in [
+                "db.c.insertOne({_id: 1})\ndb.big.find()",
+                "db.c.insertOne({_id: 1}); db.big.find()",
+                "(db.c.insertOne({_id: 1}), db.big.find())",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let host = format!("fake://run-truncated-{replica}-{i}");
+                let mut docs = FakeDocs::new(&host).collection("loja", "big", big.clone());
+                if replica {
+                    docs = docs.replica_set();
+                }
+                let srv = register_fake_docs(docs);
+                let o = mongo_write_until(&host, script, Some(1), 30, never())
+                    .await
+                    .unwrap();
+                assert!(o.truncated, "{host}");
+                assert_eq!(o.rows, [vec![Value::Int(0)]], "{host}");
+                assert_eq!(o.atomic, Some(replica), "{host}");
+                assert_eq!(o.summary.rows_affected, Some(1), "{host}");
+                assert_eq!(srv.docs("loja", "c"), [doc! {"_id": 1}], "{host}");
+                assert!(srv.killed().is_empty(), "{host}: {:?}", srv.killed());
+                // And it does stop: reading it all is 50 batches.
+                assert!(srv.batches("loja.big") < 20, "{}", srv.batches("loja.big"));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_standalone_timeout_counts_what_stayed() {
+        for (i, script, msg) in [
+            (
+                0,
+                "db.c.insertOne({_id: 1})\ndb.c.insertOne({_id: 2}); while (true) {}",
+                Msg::MongoCancelledAfterWrites,
+            ),
+            // The statement that was running wrote nothing, and the log is full.
+            (
+                1,
+                "db.c.insertMany([{_id: 1}]); db.c.insertOne({_id: 2})\n\
+                 print('x'.repeat(2000000)); while (true) {}",
+                Msg::MongoCancelledAfterWrites,
+            ),
+            (
+                2,
+                "db.c.insertOne({_id: 1})\n\
+                 { db.c.insertOne({_id: 2}); db.held.insertOne({}) }",
+                Msg::MongoCancelledInFlight,
+            ),
+        ] {
+            let host = format!("fake://run-alone-timeout-{i}");
+            let srv = register_fake_docs(FakeDocs::new(&host).hold_write("loja", "held", 1));
+            let e = mongo_write_until(&host, script, None, 2, never())
+                .await
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::Timeout, "{script}");
+            let stayed = trf(msg, &[("n", &2)]);
+            assert_eq!(e.message, format!("Timed out. {stayed}"), "{script}");
+            assert_eq!(e.atomic, Some(false), "{script}");
+            assert_eq!(srv.docs("loja", "c").len(), 2, "{script}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_refusals_have_the_sql_codes() {
+        let host = "fake://run-codes";
+        let srv =
+            register_fake_docs(FakeDocs::new(host).collection("loja", "c", vec![doc! {"_id": 1}]));
+        let none = WriteFlags::default();
+        let (insert, drop) = ("db.c.insertOne({})", "db.c.drop()");
+        let admin = "db.runCommand({fakeAdmin: 1})";
+        for (production, flags, script, code, hint) in [
+            (false, none, insert, ErrorCode::ReadOnly, USE_WRITE),
+            (true, none, insert, ErrorCode::ReadOnly, USE_WRITE),
+            (false, none, admin, ErrorCode::ReadOnly, USE_WRITE),
+            (
+                true,
+                FLAG,
+                insert,
+                ErrorCode::Production,
+                USE_ALLOW_PRODUCTION,
+            ),
+            (
+                true,
+                FLAG,
+                drop,
+                ErrorCode::Production,
+                USE_ALLOW_PRODUCTION,
+            ),
+            (true, BOTH, drop, ErrorCode::Destructive, MONGO_USE_THE_APP),
+            (true, BOTH, admin, ErrorCode::Rejected, MONGO_USE_THE_APP),
+            (false, FLAG, admin, ErrorCode::Rejected, MONGO_USE_THE_APP),
+        ] {
+            let at = format!("{script} production={production} {flags:?}");
+            let e = mongo_with(host, production, flags, script)
+                .await
+                .unwrap_err();
+            assert_eq!((e.code, e.hint.as_deref()), (code, Some(hint)), "{at}");
+            assert_eq!(e.atomic, None, "{at}");
+        }
+        assert!(USE_WRITE.contains("--write"));
+        assert!(srv.ops().is_empty(), "{:?}", srv.ops());
+        for production in [false, true] {
+            for flags in [none, FLAG, BOTH] {
+                let o = mongo_with(host, production, flags, "db.c.find()")
+                    .await
+                    .unwrap();
+                assert_eq!(o.rows, [vec![Value::Int(1)]]);
+            }
+        }
+        // What the flags allow runs.
+        for (production, flags, script) in [
+            (false, FLAG, insert),
+            (true, BOTH, insert),
+            (false, FLAG, drop),
+        ] {
+            mongo_with(host, production, flags, script).await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1117,17 +1858,6 @@ mod tests {
         assert_eq!(e.code, ErrorCode::Database);
         assert!(e.message.ends_with("(line 2, column 3)"), "{}", e.message);
         assert_eq!(e.log, ["ok"]);
-    }
-
-    #[test]
-    fn a_mongo_session_always_opens_read_only() {
-        let write = Plan::Write {
-            implicit_commit: false,
-        };
-        assert!(opens_read_only(DriverKind::Mongodb, write));
-        assert!(opens_read_only(DriverKind::Mongodb, Plan::ReadOnly));
-        assert!(opens_read_only(DriverKind::Postgres, Plan::ReadOnly));
-        assert!(!opens_read_only(DriverKind::Postgres, write));
     }
 
     #[tokio::test(flavor = "multi_thread")]

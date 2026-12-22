@@ -189,6 +189,7 @@ mod tests {
             elapsed: Duration::from_millis(7),
             implicit_commit: false,
             log: Vec::new(),
+            atomic: None,
         }
     }
 
@@ -321,6 +322,7 @@ mod tests {
     fn mongo_replies_carry_log_and_language_and_cut_the_log_first() {
         let o = QueryOutcome {
             log: vec!["x".repeat(1000); 40],
+            atomic: None,
             ..outcome(vec![
                 vec![Value::Int(1)],
                 vec![Value::Int(2)],
@@ -372,6 +374,7 @@ mod tests {
     fn a_log_within_the_budget_is_kept_whole_and_sql_has_none() {
         let o = QueryOutcome {
             log: vec!["x".repeat(MAX_LOG_BYTES / 2); 2],
+            atomic: None,
             ..outcome(vec![])
         };
         let v = query(o, Language::MongoShell);

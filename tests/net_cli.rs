@@ -12,7 +12,6 @@ use std::process::{Command, Output};
 use bson::oid::ObjectId;
 use bson::{doc, DateTime, Decimal128};
 use databasetui::db::types::DriverKind;
-use databasetui::headless::error::MONGO_WRITES_LATER;
 
 use common::mongo::{client, mongo_toml, seed, Scratch, DB};
 use common::net::{enabled, running, service_running, Target, MONGO, MY, PASSWORD, PG};
@@ -351,15 +350,13 @@ fn mongo_cli_script_json_and_log() {
 }
 
 #[test]
-fn mongo_cli_write_is_refused() {
+fn mongo_cli_write_without_the_flag_is_refused() {
     for t in mongo_targets() {
         let scratch = Scratch::new(&t, "cli_write_is_refused");
         let home = Home::new(&saved("prod-m", &t, true));
         let o = home.run(
             &[
                 "query",
-                "--write",
-                "--allow-production",
                 "-c",
                 "prod-m",
                 &format!("db.{}.insertOne({{x: 1}})", scratch.name()),
@@ -369,7 +366,8 @@ fn mongo_cli_write_is_refused() {
         let v = json(&o);
         assert_eq!(o.status.code(), Some(3), "{}: {v}", t.name);
         assert_eq!(v["error"]["code"], "read_only", "{}: {v}", t.name);
-        assert_eq!(v["error"]["hint"], MONGO_WRITES_LATER, "{}: {v}", t.name);
+        let hint = v["error"]["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains("--write"), "{}: {v}", t.name);
         let count = block_on(async {
             client(&t)
                 .database(DB)

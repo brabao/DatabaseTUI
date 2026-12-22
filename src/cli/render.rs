@@ -558,6 +558,7 @@ mod tests {
             elapsed: Duration::from_millis(12),
             implicit_commit: false,
             log: Vec::new(),
+            atomic: None,
         }
     }
 
@@ -609,6 +610,7 @@ mod tests {
     fn query_json_of_documents_is_extended_json_in_document_order() {
         let o = QueryOutcome {
             log: vec!["hi".into()],
+            atomic: None,
             ..outcome_named(
                 &["_id", "z", "b", "a"],
                 vec![vec![
@@ -663,6 +665,7 @@ mod tests {
     fn mongo_log_goes_above_the_table_and_to_stderr_otherwise() {
         let o = QueryOutcome {
             log: vec!["hi".into()],
+            atomic: None,
             ..outcome_named(&["n"], vec![vec![Value::Int(1)]])
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -764,6 +767,7 @@ mod tests {
             elapsed: Duration::from_millis(3),
             implicit_commit,
             log: Vec::new(),
+            atomic: None,
         }
     }
 

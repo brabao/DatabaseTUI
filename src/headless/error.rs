@@ -4,10 +4,12 @@
 use crate::db::mongo::barrier::{OpClass, Policy};
 use crate::db::DbError;
 
-/// The hint of a MongoDB write the session's barrier refused: the CLI and the MCP server only
-/// read MongoDB, whatever the flags say.
-pub const MONGO_WRITES_LATER: &str = "Writing to MongoDB from the command line and the MCP \
-     server arrives in a later version; nothing was sent.";
+/// The hint of a write without `--write`.
+pub(crate) const USE_WRITE: &str = "Run it again with --write to allow writes.";
+
+/// The hint of a write on a production connection without `--allow-production`.
+pub(crate) const USE_ALLOW_PRODUCTION: &str =
+    "Add --allow-production (with --write) to allow writes on production.";
 
 /// The hint of an operation a session that writes from outside the app
 /// refuses (administrative, or destructive on production).
@@ -94,6 +96,10 @@ pub struct CliError {
     pub hint: Option<String>,
     /// What a MongoDB script printed before it failed (empty otherwise).
     pub log: Vec<String>,
+    /// What became of what a MongoDB script wrote before it failed: `true`, nothing stayed;
+    /// `false`, some of it may have. `None` when it wrote nothing, when nobody knows, and for
+    /// every other error.
+    pub atomic: Option<bool>,
 }
 
 impl CliError {
@@ -104,6 +110,7 @@ impl CliError {
             message: message.into(),
             hint: None,
             log: Vec::new(),
+            atomic: None,
         }
     }
 
@@ -116,6 +123,12 @@ impl CliError {
     /// The same error with what the script printed before it failed.
     pub fn with_log(mut self, log: Vec<String>) -> Self {
         self.log = log;
+        self
+    }
+
+    /// The same error with what became of what the script wrote.
+    pub fn with_atomic(mut self, atomic: Option<bool>) -> Self {
+        self.atomic = atomic;
         self
     }
 
@@ -148,7 +161,7 @@ impl CliError {
         match e {
             DbError::OpRefused { .. } => match code {
                 ErrorCode::Rejected | ErrorCode::Destructive => error.with_hint(MONGO_USE_THE_APP),
-                _ => error.with_hint(MONGO_WRITES_LATER),
+                _ => error.with_hint(USE_WRITE),
             },
             _ => error,
         }
@@ -227,14 +240,9 @@ mod tests {
                 Rejected,
                 MONGO_USE_THE_APP,
             ),
-            (Policy::ReadOnly, Write, ReadOnly, MONGO_WRITES_LATER),
-            (Policy::ReadOnly, Admin, ReadOnly, MONGO_WRITES_LATER),
-            (
-                Policy::ReadOnly,
-                OpClass::Destructive,
-                ReadOnly,
-                MONGO_WRITES_LATER,
-            ),
+            (Policy::ReadOnly, Write, ReadOnly, USE_WRITE),
+            (Policy::ReadOnly, Admin, ReadOnly, USE_WRITE),
+            (Policy::ReadOnly, OpClass::Destructive, ReadOnly, USE_WRITE),
         ] {
             let e = refused(policy, class);
             assert_eq!(e.code, code, "{policy:?} {class:?}");
@@ -247,14 +255,14 @@ mod tests {
     }
 
     #[test]
-    fn op_refused_gets_the_writes_later_hint() {
+    fn op_refused_says_how_to_write() {
         let e = CliError::from_db(DbError::OpRefused {
             op: "db.c.insertOne".into(),
             class: crate::db::mongo::barrier::OpClass::Write,
             policy: Policy::ReadOnly,
         });
         assert_eq!(e.code, ErrorCode::ReadOnly);
-        assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
+        assert_eq!(e.hint.as_deref(), Some(USE_WRITE));
         assert!(e.log.is_empty());
         // Other errors keep no hint.
         assert_eq!(CliError::from_db(DbError::Timeout).hint, None);

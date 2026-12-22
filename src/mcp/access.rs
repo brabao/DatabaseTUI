@@ -22,7 +22,7 @@ pub fn plan(
     p: &Policy,
 ) -> Result<Plan, CliError> {
     let flags = WriteFlags {
-        write: execute,
+        write: execute && lang != Language::MongoShell,
         allow_production: execute && p.allow_production,
     };
     decide_in(lang, sql, production, flags).map_err(|e| match e.code {
