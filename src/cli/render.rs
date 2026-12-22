@@ -219,6 +219,7 @@ fn kind_name(k: DriverKind) -> &'static str {
         DriverKind::Postgres => "postgres",
         DriverKind::Mysql => "mysql",
         DriverKind::Mariadb => "mariadb",
+        DriverKind::Clickhouse => "clickhouse",
     }
 }
 

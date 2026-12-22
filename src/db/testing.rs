@@ -634,6 +634,7 @@ impl Driver for FakeDriver {
                 DriverKind::Postgres => "16.4",
                 DriverKind::Mysql => "8.0.40",
                 DriverKind::Mariadb => "11.4.2-MariaDB",
+                DriverKind::Clickhouse => "23.8.9.54",
             };
             ServerVersion::new(self.kind.product(), v.to_owned())
         });
@@ -1002,6 +1003,7 @@ impl Session for FakeSession {
             None => match self.version.product {
                 Product::Postgres => vec!["public".into()],
                 Product::Sqlite => vec!["main".into()],
+                Product::Clickhouse => vec!["default".into()],
                 _ => Vec::new(),
             },
         })

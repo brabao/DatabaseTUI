@@ -1,5 +1,6 @@
 //! Database abstraction: neutral types, the [`Driver`]/[`Session`] traits and drivers.
 
+pub mod clickhouse;
 pub mod mysql;
 pub mod net;
 pub mod postgres;
@@ -454,6 +455,7 @@ pub fn driver_for(kind: DriverKind) -> Result<Box<dyn Driver>, DbError> {
         DriverKind::Sqlite => Ok(Box::new(sqlite::SqliteDriver)),
         DriverKind::Postgres => Ok(Box::new(postgres::PostgresDriver)),
         DriverKind::Mysql | DriverKind::Mariadb => Ok(Box::new(mysql::MySqlDriver::new(kind))),
+        DriverKind::Clickhouse => Ok(Box::new(clickhouse::ClickHouseDriver)),
     }
 }
 
@@ -700,6 +702,9 @@ mod tests {
         assert!(!version(Product::Mysql, "8.0.40").below_minimum());
         assert!(version(Product::Mariadb, "10.5").below_minimum());
         assert!(!version(Product::Mariadb, "10.6.1").below_minimum());
+        assert!(version(Product::Clickhouse, "22.8.15.25").below_minimum());
+        assert!(!version(Product::Clickhouse, "23.8.9.54").below_minimum());
+        assert!(!version(Product::Clickhouse, "25.3.3.42").below_minimum());
         assert!(!version(Product::Sqlite, "3.0.0").below_minimum());
         // An unreadable version never warns.
         assert!(!version(Product::Postgres, "devel").below_minimum());

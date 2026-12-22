@@ -1,9 +1,9 @@
 ---
 title: Connections
-description: Connect to SQLite, PostgreSQL, MySQL and MariaDB.
+description: Connect to SQLite, PostgreSQL, MySQL, MariaDB and ClickHouse.
 ---
 
-Add, edit and test connections in the Databases panel, choose how passwords are kept, pick a database per tab, and see how values, versions and cancelling work on PostgreSQL, MySQL and MariaDB.
+Add, edit and test connections in the Databases panel, choose how passwords are kept, pick a database per tab, and see how values, versions and cancelling work on PostgreSQL, MySQL, MariaDB and ClickHouse.
 
 ![Managing connections](../../media/connections.gif)
 
@@ -18,19 +18,19 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | Container | With origin `docker`: the container the connection follows; `Enter` picks another |
 | Name | The name shown in the tree and on the tabs |
 | Group | Optional: the folder the connection goes in, such as the company or client it is for; see below |
-| Type | `sqlite`, `postgres`, `mysql` or `mariadb`; changing it suggests the default port (5432 or 3306) unless you typed one |
+| Type | `sqlite`, `postgres`, `mysql`, `mariadb` or `clickhouse`; changing it suggests the default port (5432, 3306 or 8123) unless you typed one |
 | Path | SQLite only: the database file |
 | Host, Port, User | Where and as whom to connect |
 | Password | Typed masked (`•`). When editing, leave it empty to keep the saved password |
 | Password mode | `keyring` (default), `ask` or `none`; see below |
-| Database | The database to open (PostgreSQL) or the default schema (MySQL, MariaDB); empty means the server's default |
-| TLS | `disable`; `prefer` (default: TLS when the server offers it, plain otherwise); `require` (TLS, the certificate is not checked); `verify-ca` (the certificate must be signed by a trusted CA); `verify-full` (also the host name) |
+| Database | The database to open (PostgreSQL, ClickHouse) or the default schema (MySQL, MariaDB); empty means the server's default |
+| TLS | `disable`; `prefer` (default: TLS when the server offers it, plain otherwise; on ClickHouse, HTTPS is tried first, then plain HTTP); `require` (TLS, the certificate is not checked); `verify-ca` (the certificate must be signed by a trusted CA); `verify-full` (also the host name) |
 | CA | Only with `verify-ca` / `verify-full`: a PEM file trusted in addition to the system's roots |
 | SSH tunnel | Network engines: `off` (default) or `on`; see [SSH tunnels](ssh-tunnels.md) |
 | SSH host, SSH user, SSH port, SSH key | With the tunnel on: an `ssh_config` alias or a host name, and optional overrides of what `~/.ssh/config` says |
 | SSH secrets | `keyring` (default), `ask` or `none`: where SSH passwords and key passphrases are kept |
 | Production | Marks the connection as production (see [Production connections](production-safety.md#production-connections)) |
-| Transactions | `default` (manual on production connections, autocommit otherwise), `auto` or `manual` |
+| Transactions | `default` (manual on production connections, autocommit otherwise), `auto` or `manual`; ClickHouse has no manual transactions and offers only the first two |
 
 ## Groups
 
@@ -54,7 +54,7 @@ In `connections.toml` the group is a `group` key of the connection (see
 
 ## Docker containers
 
-When Docker runs a PostgreSQL, MySQL or MariaDB container on this machine, the form starts
+When Docker runs a PostgreSQL, MySQL, MariaDB or ClickHouse container on this machine, the form starts
 with an Origin row: `✎ manual` or `🐳 docker`. Choosing `docker` lists the containers, the
 running ones (`●`) first, then the stopped ones (`○`): the engine, the Compose project and
 service (`shop · db`) or the container's name, the image, and the address it publishes.
@@ -62,8 +62,9 @@ service (`shop · db`) or the container's name, the image, and the address it pu
 
 Picking a container fills in Type, Host, Port, User, Password, Database and, when it is
 empty, Name. User, password and database come from the container's environment
-(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`…; without a user of its own, a MySQL
-or MariaDB container gets `root` with its root password), and each such field says where
+(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`, `CLICKHOUSE_USER`…; without a user of its
+own, a MySQL or MariaDB container gets `root` with its root password, and a ClickHouse
+container `default`), and each such field says where
 its value came from in grey (`from POSTGRES_USER`). Variables ending in `_FILE` are not
 read: type that password yourself. The password is then kept as the Password mode says,
 like any other.
@@ -124,11 +125,12 @@ keeps passwords in memory only: they are asked for again the next time you start
 A PostgreSQL connection lists every database of the server that
 accepts connections (templates are left out) under its node, the default one marked with
 `*`; each expanded database opens its own connection for the metadata. MySQL and MariaDB
-list their schemas directly, like SQLite. `F6` chooses the tab's connection and then its
+list their schemas directly, like SQLite, and ClickHouse its databases. `F6` chooses the tab's connection and then its
 database (the list loads in the background, with the default database selected). The tab
 label reads `[connection/database] title`. Choosing another database opens a new session
 on PostgreSQL and runs `USE` on MySQL and MariaDB; a `USE` you run yourself updates the
-label too. Files and the session remember each tab's database.
+label too, on ClickHouse as well (there it changes the database of the requests that follow:
+the server keeps nothing of a session between them). Files and the session remember each tab's database.
 
 To start a console on a connection without going through `F6`, select it in the Databases
 panel and press `n`: a new console opens on that connection and takes the focus. On a
@@ -139,7 +141,7 @@ the panel's top border does the same.
 
 ## Server versions
 
-Older servers than PostgreSQL 13, MySQL 8.0 and MariaDB 10.6 get a
+Older servers than PostgreSQL 13, MySQL 8.0, MariaDB 10.6 and ClickHouse 23.8 get a
 warning in the status bar once per connection and run, and databasetui still connects. A
 MariaDB server saved as `mysql` (or the other way round) is used as what it really is,
 with a warning.
@@ -152,12 +154,14 @@ bits, such as a big `BIGINT UNSIGNED`, becomes a decimal), booleans (PostgreSQL 
 MySQL's `TINYINT(1)` stays a number, as the server says), bytes, JSON, UUIDs, dates and
 times as the server writes them. Types databasetui does not know (enums, arrays, geometry,
 extensions) show as text and never make a query fail. MySQL and MariaDB sessions keep the
-server's `sql_mode` and time zone, as the official client does.
+server's `sql_mode` and time zone, as the official client does. ClickHouse answers in JSON and
+every column is shown by its type; a statement with a `FORMAT` clause of its own keeps it, and
+its output streams as one text column.
 
 ## Cancelling
 
 `F9` sends the database's own cancel on a short extra connection
-(`pg_cancel_backend` on PostgreSQL, `KILL QUERY` on MySQL and MariaDB), once per press;
+(`pg_cancel_backend` on PostgreSQL, `KILL QUERY` on MySQL, MariaDB and ClickHouse), once per press;
 if the statement has not stopped after 5 seconds, press it again. databasetui waits for a cancel
 to finish before it starts anything else on that connection, so a late cancel never hits
 the next statement; if the extra connection does not answer in 5 seconds, it closes the

@@ -1,0 +1,64 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Union",
+      "Node Id": "Union_10",
+      "Header": [
+        {
+          "Name": "1",
+          "Type": "UInt8"
+        }
+      ],
+      "Plans": [
+        {
+          "Node Type": "Expression",
+          "Node Id": "Expression_13",
+          "Description": "(Conversion before UNION + (Project names + (Projection + Change column names to column identifiers)))",
+          "Header": [
+            {
+              "Name": "1",
+              "Type": "UInt8"
+            }
+          ],
+          "Plans": [
+            {
+              "Node Type": "ReadFromStorage",
+              "Node Id": "ReadFromStorage_0",
+              "Description": "SystemOne",
+              "Header": [
+                {
+                  "Name": "dummy",
+                  "Type": "UInt8"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "Node Type": "Expression",
+          "Node Id": "Expression_16",
+          "Description": "(Conversion before UNION + (Project names + (Projection + Change column names to column identifiers)))",
+          "Header": [
+            {
+              "Name": "1",
+              "Type": "UInt8"
+            }
+          ],
+          "Plans": [
+            {
+              "Node Type": "ReadFromStorage",
+              "Node Id": "ReadFromStorage_4",
+              "Description": "SystemOne",
+              "Header": [
+                {
+                  "Name": "dummy",
+                  "Type": "UInt8"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

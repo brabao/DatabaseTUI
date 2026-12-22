@@ -40,8 +40,11 @@ colunas de outras tabelas. Essas colunas só aparecem a partir de 2 caracteres d
 ignora maiúsculas e acentos e trata as corcovas do camelCase como início de palavra. Uma
 coluna que existe em várias tabelas da consulta é inserida como `alias.coluna`. Um nome
 que precisa de aspas (maiúsculas e minúsculas misturadas, espaço, palavra reservada) é
-citado conforme o dialeto (`"…"` no PostgreSQL e no SQLite, crases no MySQL e no
-MariaDB), e digitar `"Ped` completa `"Pedido"`. `keyword_case` (abaixo) define a caixa
+citado conforme o dialeto (`"…"` no PostgreSQL e no SQLite, crases no MySQL, no
+MariaDB e no ClickHouse), e digitar `"Ped` completa `"Pedido"`. O ClickHouse cita pouco: o
+parser dele lê `order`, `group` e até `select` como nomes onde cabe um nome, então só `all`,
+`distinct`, `top`, `not`, `cube` e `rollup`, e as palavras que ele toma depois de uma tabela
+(`sample`, por exemplo), ganham crases. `keyword_case` (abaixo) define a caixa
 das palavras-chave.
 
 ## Abrir e fechar

@@ -13,6 +13,8 @@ and autocommit otherwise), and "Toggle autocommit/manual" in the command palette
 (`Ctrl+P`; it has no shortcut) switches the current tab. Going back to autocommit with a
 transaction open asks to commit or roll it back first.
 
+- ClickHouse has no transactions: its connections always start in autocommit, commit and
+  rollback do nothing, and the form offers no `manual` default.
 - In manual mode a transaction opens by itself: PostgreSQL and SQLite get a `BEGIN`
   before the first statement of a run when none is open, and MySQL and MariaDB run with
   `SET autocommit = 0`. Your own `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work in both

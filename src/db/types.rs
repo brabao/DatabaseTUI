@@ -17,6 +17,8 @@ pub enum DriverKind {
     Mysql,
     /// MariaDB.
     Mariadb,
+    /// ClickHouse, over its HTTP interface.
+    Clickhouse,
 }
 
 impl DriverKind {
@@ -27,7 +29,15 @@ impl DriverKind {
             DriverKind::Postgres => Product::Postgres,
             DriverKind::Mysql => Product::Mysql,
             DriverKind::Mariadb => Product::Mariadb,
+            DriverKind::Clickhouse => Product::Clickhouse,
         }
+    }
+
+    /// Whether a connection of this kind holds manual transactions
+    /// ([`TxMode::Manual`]): ClickHouse has none, every statement stands on
+    /// its own.
+    pub fn manual_transactions(self) -> bool {
+        self != DriverKind::Clickhouse
     }
 }
 
@@ -316,6 +326,8 @@ pub enum Product {
     Mysql,
     /// MariaDB.
     Mariadb,
+    /// ClickHouse.
+    Clickhouse,
 }
 
 impl Product {
@@ -326,6 +338,7 @@ impl Product {
             Product::Postgres => "PostgreSQL",
             Product::Mysql => "MySQL",
             Product::Mariadb => "MariaDB",
+            Product::Clickhouse => "ClickHouse",
         }
     }
 
@@ -337,6 +350,8 @@ impl Product {
             Product::Postgres => Some((13, 0, 0)),
             Product::Mysql => Some((8, 0, 0)),
             Product::Mariadb => Some((10, 6, 0)),
+            // The oldest release the driver was written against (an LTS).
+            Product::Clickhouse => Some((23, 8, 0)),
         }
     }
 }
@@ -375,8 +390,8 @@ impl ServerVersion {
     }
 
     /// Whether the server is older than the oldest supported version
-    /// (PostgreSQL 13, MySQL 8.0, MariaDB 10.6; SQLite never is). An
-    /// unreadable version is not reported as too old.
+    /// (PostgreSQL 13, MySQL 8.0, MariaDB 10.6, ClickHouse 23.8; SQLite
+    /// never is). An unreadable version is not reported as too old.
     pub fn below_minimum(&self) -> bool {
         match (self.product.minimum(), self.numeric) {
             (Some(min), Some(v)) => v < min,

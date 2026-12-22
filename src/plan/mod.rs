@@ -7,6 +7,7 @@
 //! it into a [`Plan`]. Parsing never fails: an unreadable plan keeps its raw
 //! text and carries [`PlanNote::Unreadable`].
 
+mod clickhouse;
 mod mariadb;
 mod mysql;
 mod postgres;
@@ -27,6 +28,8 @@ pub enum PlanFormat {
     MariadbJson,
     /// SQLite `EXPLAIN QUERY PLAN` rows, one `id|parent|detail` per line.
     SqliteRows,
+    /// ClickHouse `EXPLAIN json = 1`: an array of `Plan` objects.
+    ClickhouseJson,
 }
 
 /// A remark about a plan. The UI translates it; this module knows no text.
@@ -135,6 +138,7 @@ pub fn parse(raw: RawPlan) -> Plan {
         PlanFormat::MysqlJson => return text_only(raw, PlanNote::NoTree),
         PlanFormat::MariadbJson => mariadb::convert(&raw.text),
         PlanFormat::SqliteRows => sqlite::convert(&raw.text),
+        PlanFormat::ClickhouseJson => clickhouse::convert(&raw.text),
     };
     match converted {
         Some(c) => Plan {

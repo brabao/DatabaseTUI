@@ -64,7 +64,7 @@ Como o formatador de SQL organiza o texto (`Ctrl+Alt+L` / `Alt+Shift+F`; veja [F
 Quais formatos de marcador pedem um valor quando um statement executa (veja
 [Parâmetros na query](../guides/editor.md#parâmetros-na-query)). Os formatos são `"${}"`,
 `"#{}"`, `":name"`, `"$1"` e `"?"`. `#{}` nunca vale para MySQL e MariaDB, nem `?` para
-PostgreSQL.
+PostgreSQL e ClickHouse.
 
 | Chave | Tipo | Padrão | Valores | Significado |
 |---|---|---|---|---|
@@ -73,6 +73,7 @@ PostgreSQL.
 | `mysql` | lista de strings | `formats` | formatos | Os formatos do MySQL, no lugar de `formats` |
 | `mariadb` | lista de strings | `formats` | formatos | Os formatos do MariaDB, no lugar de `formats` |
 | `sqlite` | lista de strings | `formats` | formatos | Os formatos do SQLite, no lugar de `formats` |
+| `clickhouse` | lista de strings | `formats` | formatos | Os formatos do ClickHouse, no lugar de `formats`; `?` nunca vale para ele, seu operador condicional (`a ? b : c`) |
 
 ## `[execution]`
 
@@ -202,6 +203,7 @@ postgres = ["${}", ":name", "$1"]
 mysql = ["${}", ":name", "?"]
 mariadb = ["${}", ":name", "?"]
 sqlite = ["${}", ":name", "?"]
+clickhouse = ["${}", ":name", "$1"]
 
 [execution]
 inside_statement = "ask"
@@ -252,7 +254,7 @@ body = """
 SELECT ${2:*}
 FROM ${1:table}
 WHERE $0;"""
-dialects = ["postgres", "mysql"] # opcional: postgres, mysql, sqlite (o mariadb usa mysql)
+dialects = ["postgres", "mysql"] # opcional: postgres, mysql, sqlite, clickhouse (o mariadb usa mysql)
 ```
 
 Num corpo, `$N`, `${N}` e `${N:padrão}` são campos (o padrão pode conter outros campos), `$0` é
@@ -306,7 +308,7 @@ database = "app"
 project = "loja"            # o projeto do Compose (label com.docker.compose.project)
 service = "db"              # o serviço do Compose (label com.docker.compose.service)
 # container = "legado-mysql"  # fora do Compose: o nome do container, no lugar de project e service
-# container_port = 5432     # a porta do banco dentro do container; padrão 5432 ou 3306
+# container_port = 5432     # a porta do banco dentro do container; padrão 5432, 3306 ou 8123
 ```
 
 Uma conexão com `[connection.ssh]` e `[connection.docker]` ao mesmo tempo usa o túnel e

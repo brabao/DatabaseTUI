@@ -192,6 +192,9 @@ pub struct ParameterSettings {
     pub mariadb: Option<Vec<ParamFormat>>,
     /// SQLite's formats, when set.
     pub sqlite: Option<Vec<ParamFormat>>,
+    /// ClickHouse's formats, when set (`?` never applies to it, whatever
+    /// the list: the lexer reads it as its conditional operator).
+    pub clickhouse: Option<Vec<ParamFormat>>,
 }
 
 impl Default for ParameterSettings {
@@ -202,6 +205,7 @@ impl Default for ParameterSettings {
             mysql: None,
             mariadb: None,
             sqlite: None,
+            clickhouse: None,
         }
     }
 }
@@ -214,6 +218,7 @@ impl ParameterSettings {
             DriverKind::Mysql => self.mysql.as_ref(),
             DriverKind::Mariadb => self.mariadb.as_ref(),
             DriverKind::Sqlite => self.sqlite.as_ref(),
+            DriverKind::Clickhouse => self.clickhouse.as_ref(),
         }
         .unwrap_or(&self.formats)
     }

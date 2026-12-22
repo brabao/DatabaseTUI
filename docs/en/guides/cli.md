@@ -14,7 +14,7 @@ unless you allow writes.
 
 ```sh
 databasetui connections                      # the saved connections
-databasetui schemas  -c sales                # schemas (databases on MySQL/MariaDB)
+databasetui schemas  -c sales                # schemas (databases on MySQL, MariaDB and ClickHouse)
 databasetui tables   -c sales [schema]       # tables and views
 databasetui describe -c sales public.orders  # columns, keys, indexes
 databasetui query    -c sales "select * from orders where id = 42"
@@ -56,6 +56,7 @@ connection that is not saved, use `--url`:
 ```sh
 databasetui query --url postgres://app@db.internal:5432/sales "select 1"
 databasetui query --url "mysql://app@10.0.0.5/shop?ssl-mode=require" "select 1"
+databasetui query --url "clickhouse://app@10.0.0.7:8123/shop?ssl-mode=disable" "select 1"
 databasetui tables --url sqlite:./demo.db
 ```
 

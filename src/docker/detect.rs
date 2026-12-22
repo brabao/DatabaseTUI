@@ -12,6 +12,8 @@ pub fn default_port(kind: DriverKind) -> u16 {
     match kind {
         DriverKind::Postgres => 5432,
         DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Sqlite => 3306,
+        // ClickHouse's HTTP interface; the native port is 9000.
+        DriverKind::Clickhouse => 8123,
     }
 }
 
@@ -36,6 +38,9 @@ pub fn engine(c: &Container) -> Option<DriverKind> {
     if base.contains("mysql") || base.contains("percona") {
         return Some(DriverKind::Mysql);
     }
+    if base.contains("clickhouse") {
+        return Some(DriverKind::Clickhouse);
+    }
     if c.exposes(5432) {
         return Some(DriverKind::Postgres);
     }
@@ -45,6 +50,9 @@ pub fn engine(c: &Container) -> Option<DriverKind> {
         } else {
             DriverKind::Mysql
         });
+    }
+    if c.exposes(8123) {
+        return Some(DriverKind::Clickhouse);
     }
     None
 }
@@ -121,6 +129,15 @@ fn creds(c: &Container, kind: DriverKind) -> Creds {
                 database: first(c, dbs).map(|(v, k)| (v.to_string(), Some(k))),
             }
         }
+        // The official image's variables; a user and a database it does
+        // not set are the server's defaults, and it may run without a password.
+        DriverKind::Clickhouse => Creds {
+            user: first(c, &["CLICKHOUSE_USER"]).map_or(("default".to_string(), None), |(v, k)| {
+                (v.to_string(), Some(k))
+            }),
+            password: first(c, &["CLICKHOUSE_PASSWORD"]).map(own),
+            database: first(c, &["CLICKHOUSE_DB"]).map(|(v, k)| (v.to_string(), Some(k))),
+        },
     }
 }
 

@@ -40,7 +40,10 @@ other tables. Those columns only show from 2 typed characters (1 after
 accents and counts camelCase humps as word starts. A column that exists in several
 tables of the query is inserted as `alias.column`. A name that needs quoting (mixed
 case, a space, a reserved word) is quoted for the dialect (`"…"` on PostgreSQL and
-SQLite, backticks on MySQL and MariaDB), and typing `"Ped` completes `"Pedido"`.
+SQLite, backticks on MySQL, MariaDB and ClickHouse), and typing `"Ped` completes `"Pedido"`.
+ClickHouse quotes little: its parser reads `order`, `group` and even `select` as names where a
+name can stand, so only `all`, `distinct`, `top`, `not`, `cube` and `rollup`, and the words it
+takes after a table, where a bare alias stands (`sample`, `settings`), get backticks.
 `keyword_case` (below) decides the case of keywords.
 
 ## Opening and closing

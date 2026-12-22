@@ -13,6 +13,8 @@ outras), e "Alternar autocommit/manual" na paleta de comandos (`Ctrl+P`; não te
 troca o da aba atual. Voltar para autocommit com uma transação aberta pede commit ou
 rollback antes.
 
+- O ClickHouse não tem transações: as conexões dele sempre começam em autocommit, commit e
+  rollback não fazem nada, e o formulário não oferece o padrão `manual`.
 - No modo manual a transação abre sozinha: PostgreSQL e SQLite recebem um `BEGIN` antes
   do primeiro statement de uma execução quando não há transação aberta, e MySQL e MariaDB
   rodam com `SET autocommit = 0`. Os seus próprios `BEGIN`, `COMMIT`, `ROLLBACK` e

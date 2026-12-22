@@ -1,0 +1,94 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Expression",
+      "Description": "(Projection + Before ORDER BY)",
+      "Header": [
+        {
+          "Name": "item_id",
+          "Type": "String"
+        },
+        {
+          "Name": "sum(price)",
+          "Type": "UInt64"
+        }
+      ],
+      "Plans": [
+        {
+          "Node Type": "Aggregating",
+          "Header": [
+            {
+              "Name": "item_id",
+              "Type": "String"
+            },
+            {
+              "Name": "sum(price)",
+              "Type": "UInt64"
+            }
+          ],
+          "Plans": [
+            {
+              "Node Type": "Expression",
+              "Description": "Before GROUP BY",
+              "Header": [
+                {
+                  "Name": "item_id",
+                  "Type": "String"
+                },
+                {
+                  "Name": "price",
+                  "Type": "UInt32"
+                }
+              ],
+              "Plans": [
+                {
+                  "Node Type": "ReadFromMergeTree",
+                  "Description": "default.yeti_202606_adhoc_monthly_shop_price",
+                  "Header": [
+                    {
+                      "Name": "item_id",
+                      "Type": "String"
+                    },
+                    {
+                      "Name": "price",
+                      "Type": "UInt32"
+                    }
+                  ],
+                  "Indexes": [
+                    {
+                      "Type": "MinMax",
+                      "Keys": ["date"],
+                      "Condition": "(date in [20454, +Inf))",
+                      "Initial Parts": 1,
+                      "Selected Parts": 1,
+                      "Initial Granules": 1,
+                      "Selected Granules": 1
+                    },
+                    {
+                      "Type": "Partition",
+                      "Keys": ["toYYYYMM(date)"],
+                      "Condition": "(toYYYYMM(date) in [202601, +Inf))",
+                      "Initial Parts": 1,
+                      "Selected Parts": 1,
+                      "Initial Granules": 1,
+                      "Selected Granules": 1
+                    },
+                    {
+                      "Type": "PrimaryKey",
+                      "Keys": ["item_id", "date"],
+                      "Condition": "and((item_id in ['x', 'x']), (date in [20454, +Inf)))",
+                      "Initial Parts": 1,
+                      "Selected Parts": 0,
+                      "Initial Granules": 1,
+                      "Selected Granules": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

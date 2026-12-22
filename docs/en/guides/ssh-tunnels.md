@@ -7,7 +7,7 @@ Turn on an SSH tunnel in the connection form to reach a database that only a bas
 
 ![Opening an SSH tunnel through a bastion](../../media/ssh-tunnel.gif)
 
-Turn on **SSH tunnel** in the connection form (PostgreSQL, MySQL and MariaDB; SQLite is a
+Turn on **SSH tunnel** in the connection form (PostgreSQL, MySQL, MariaDB and ClickHouse; SQLite is a
 local file) to reach a database that only a bastion host can see. databasetui opens the SSH
 connection itself, in the background (no `ssh` binary is needed, except for a
 `ProxyCommand`), and the database driver talks to a private Unix socket that the tunnel

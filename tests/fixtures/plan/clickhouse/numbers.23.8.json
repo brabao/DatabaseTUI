@@ -1,0 +1,57 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Expression",
+      "Description": "(Projection + Before ORDER BY)",
+      "Header": [
+        {
+          "Name": "k",
+          "Type": "UInt8"
+        },
+        {
+          "Name": "c",
+          "Type": "UInt64"
+        }
+      ],
+      "Plans": [
+        {
+          "Node Type": "Aggregating",
+          "Header": [
+            {
+              "Name": "modulo(number, 3)",
+              "Type": "UInt8"
+            },
+            {
+              "Name": "count()",
+              "Type": "UInt64"
+            }
+          ],
+          "Plans": [
+            {
+              "Node Type": "Expression",
+              "Description": "Before GROUP BY",
+              "Header": [
+                {
+                  "Name": "modulo(number, 3)",
+                  "Type": "UInt8"
+                }
+              ],
+              "Plans": [
+                {
+                  "Node Type": "ReadFromStorage",
+                  "Description": "SystemNumbers",
+                  "Header": [
+                    {
+                      "Name": "number",
+                      "Type": "UInt64"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

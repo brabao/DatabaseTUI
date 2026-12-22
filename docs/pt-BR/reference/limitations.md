@@ -63,6 +63,27 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   databasetui faz depois de `CALL`, `SET … autocommit` e `USE` para acompanhar o estado da
   transação, zeram o `SHOW WARNINGS`, que então não descreve mais o seu statement.
 
+## ClickHouse
+
+- O ClickHouse não guarda nada de uma sessão entre pedidos HTTP: a database atual vai em todo
+  pedido, e o modo somente leitura do agente de IA é a própria configuração `readonly` do
+  servidor (ela recusa toda escrita e toda mudança de configuração, um `USE` incluso: aí o
+  nome é conferido no lugar).
+- Cancelar é `KILL QUERY WHERE query_id = …`, que exige o direito de ler `system.processes`:
+  sem ele (o `F9` então diz *Falha ao pedir o cancelamento: … Not enough privileges*), a aba fica livre, mas
+  a consulta roda até o fim no servidor; fechar a conexão não a para.
+- Não há transações: uma aba está sempre em autocommit, commit e rollback não fazem nada, e
+  `Alt+E` num statement que escreve é recusado (nada o desfaria).
+- O `EXPLAIN ANALYZE` em JSON é pedido uma vez por sessão; um servidor que não o tem (do 23.8
+  ao 25.3, entre outros) passa a responder o plano estimado, com uma nota.
+- Os parâmetros de query são os formatos comuns; `?` nunca é um deles, por ser o operador
+  condicional do ClickHouse. Os marcadores próprios `{name: Type}` não são preenchidos: o
+  servidor os recusa sem valor.
+- O autocomplete cita pouco, porque o parser do servidor lê `order`, `group` e até `select`
+  como nomes onde cabe um nome (medido no 23.8, 24.9 e 25.3): só `all`, `distinct`, `top`,
+  `not`, `cube`, `rollup` e as palavras que ele toma depois de uma tabela (onde caberia um
+  alias sem `AS`, como em `FROM t sample`) ganham crases.
+
 ## Autocomplete
 
 - `SET search_path` e `ATTACH` digitados numa aba não mudam as sugestões

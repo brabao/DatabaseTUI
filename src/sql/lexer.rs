@@ -322,10 +322,19 @@ impl LexState {
 /// an ordinary byte; the AI agent's sessions take both modes out at connect
 /// and refuse to set them, so the agent's statements split as the server
 /// splits them.
+///
+/// ClickHouse quotes identifiers with `` ` `` or `"` (both also read with
+/// `\` escapes, like its `'` strings), and its `'` strings take them too.
 fn quote_backslash(quote: u8, dialect: Dialect) -> Option<bool> {
     match quote {
-        b'\'' | b'"' => Some(dialect == Dialect::Mysql),
-        b'`' if matches!(dialect, Dialect::Mysql | Dialect::Sqlite) => Some(false),
+        b'\'' | b'"' => Some(matches!(dialect, Dialect::Mysql | Dialect::Clickhouse)),
+        b'`' if matches!(
+            dialect,
+            Dialect::Mysql | Dialect::Sqlite | Dialect::Clickhouse
+        ) =>
+        {
+            Some(dialect == Dialect::Clickhouse)
+        }
         _ => None,
     }
 }
@@ -417,9 +426,13 @@ fn scan_body(b: &[u8], i: usize, state: LexState, dialect: Dialect) -> (usize, L
             Some(p) => (i + p, LexState::Normal),
             None => (b.len(), LexState::LineComment),
         },
-        LexState::BlockComment { depth, pending } => {
-            scan_block_comment(b, i, depth, pending, dialect == Dialect::Postgres)
-        }
+        LexState::BlockComment { depth, pending } => scan_block_comment(
+            b,
+            i,
+            depth,
+            pending,
+            matches!(dialect, Dialect::Postgres | Dialect::Clickhouse),
+        ),
         LexState::Quoted {
             quote,
             backslash,
@@ -551,6 +564,7 @@ pub fn tokenize(src: &str, dialect: Dialect) -> Vec<Token> {
 pub fn tokenize_from(src: &str, dialect: Dialect, state: LexState) -> (Vec<Token>, LexState) {
     let b = src.as_bytes();
     let mysql = dialect == Dialect::Mysql;
+    let clickhouse = dialect == Dialect::Clickhouse;
     let mut out = Vec::new();
     let mut state = state;
     let mut i = 0;
@@ -579,6 +593,14 @@ pub fn tokenize_from(src: &str, dialect: Dialect, state: LexState) -> (Vec<Token
                 || b.get(i + 2)
                     .is_none_or(|d| d.is_ascii_whitespace() || *d < 0x20)))
             || (mysql && c == b'#')
+            // ClickHouse's `#` before `!` or a space (not before the end
+            // of the text or a line break: `#` alone is no comment), and
+            // its `//`.
+            || (clickhouse
+                && ((c == b'#'
+                    && b.get(i + 1)
+                        .is_some_and(|d| matches!(d, b'!' | b' ' | b'\t' | 0x0b | 0x0c)))
+                    || (c == b'/' && next == Some(b'/'))))
         {
             Some((TokenKind::Comment, i, LexState::LineComment))
         } else if c == b'/' && next == Some(b'*') {
@@ -661,8 +683,9 @@ pub fn tokenize_from(src: &str, dialect: Dialect, state: LexState) -> (Vec<Token
             (TokenKind::Parameter, end)
         } else if let Some(end) = (c == b':').then(|| named_parameter_end(b, i)).flatten() {
             (TokenKind::Parameter, end)
-        } else if c == b'?' && dialect != Dialect::Postgres {
-            // `?`, or SQLite's numbered `?1`.
+        } else if c == b'?' && !matches!(dialect, Dialect::Postgres | Dialect::Clickhouse) {
+            // `?`, or SQLite's numbered `?1`. Not PostgreSQL's JSON
+            // operator, nor ClickHouse's conditional one (`a ? b : c`).
             let mut j = i + 1;
             while j < b.len() && b[j].is_ascii_digit() {
                 j += 1;
@@ -784,6 +807,59 @@ pub(crate) mod tests {
         assert_eq!(pg.last(), Some(&(TokenKind::Comment, "--2")));
     }
 
+    /// ClickHouse's comments: `--` with or without a space, `//`, `#`
+    /// before `!` or a space, and block comments that nest.
+    #[test]
+    fn clickhouse_comments() {
+        let d = Dialect::Clickhouse;
+        assert_eq!(
+            kinds("select 1--2", d).last(),
+            Some(&(TokenKind::Comment, "--2"))
+        );
+        assert_eq!(
+            kinds("select 1 // x", d).last(),
+            Some(&(TokenKind::Comment, "// x"))
+        );
+        assert_eq!(
+            kinds("select 1 # 2", d).last(),
+            Some(&(TokenKind::Comment, "# 2"))
+        );
+        assert_eq!(
+            kinds("select 1 #!2", d).last(),
+            Some(&(TokenKind::Comment, "#!2"))
+        );
+        // A `#` glued to a word opens nothing.
+        assert!(kinds("select 1 #x", d)
+            .iter()
+            .all(|(k, _)| *k != TokenKind::Comment));
+        let nested = "/* a /* b */ c */ 1";
+        assert_eq!(kinds(nested, d), kinds(nested, Dialect::Postgres));
+        assert_eq!(
+            kinds(nested, d)[0],
+            (TokenKind::Comment, "/* a /* b */ c */")
+        );
+    }
+
+    /// ClickHouse's quotes: `` ` `` and `"` name identifiers, both with `\`
+    /// escapes; `'` is a string with them too (and doubled quotes).
+    #[test]
+    fn clickhouse_quotes() {
+        let d = Dialect::Clickhouse;
+        assert_eq!(
+            kinds("select `a\\`b`, \"c\\\"d\", 'it''s', 'x\\'y'", d),
+            vec![
+                (TokenKind::Keyword, "select"),
+                (TokenKind::QuotedIdentifier, "`a\\`b`"),
+                (TokenKind::Punct, ","),
+                (TokenKind::QuotedIdentifier, "\"c\\\"d\""),
+                (TokenKind::Punct, ","),
+                (TokenKind::String, "'it''s'"),
+                (TokenKind::Punct, ","),
+                (TokenKind::String, "'x\\'y'"),
+            ]
+        );
+    }
+
     /// In MySQL's default mode (no `ANSI_QUOTES`, no
     /// `NO_BACKSLASH_ESCAPES`, which the AI agent's sessions pin) `"` opens
     /// a string where `\` escapes, as `'` does.
@@ -862,6 +938,15 @@ pub(crate) mod tests {
             ["${a}", ":b", "$1", "?"]
         );
         assert_eq!(params("values (?1, ?)", Dialect::Sqlite), ["?1", "?"]);
+        // `?` is a conditional operator in ClickHouse; `{n: UInt8}`, its
+        // own placeholder, is no `:name`.
+        assert_eq!(
+            params(
+                "select ${a}, #{b}, :c, $1, ? from t where n = {n: UInt8}",
+                Dialect::Clickhouse
+            ),
+            ["${a}", "#{b}", ":c", "$1"]
+        );
     }
 
     #[test]
@@ -901,11 +986,12 @@ pub(crate) mod tests {
         }
     }
 
-    const ALL: [Dialect; 4] = [
+    const ALL: [Dialect; 5] = [
         Dialect::Generic,
         Dialect::Postgres,
         Dialect::Mysql,
         Dialect::Sqlite,
+        Dialect::Clickhouse,
     ];
 
     /// Texts lexed by the resume property: the sources of the tests above,
@@ -920,6 +1006,8 @@ pub(crate) mod tests {
             "select 1--2",
             "select 1 -- x",
             "select 1 --",
+            "select 1 // 2 # 3 #! 4",
+            "select `a\\`b`, \"c\\\"d\", 'it''s'",
             // The M6 completion corpus.
             "",
             "SELECT",
@@ -998,7 +1086,11 @@ pub(crate) mod tests {
     fn opener_len(text: &str, d: Dialect) -> usize {
         let escape_string =
             d == Dialect::Postgres && (text.starts_with("E'") || text.starts_with("e'"));
-        if text.starts_with("--") || text.starts_with("/*") || escape_string {
+        // ClickHouse's `#` too: the byte after it decides whether it opens
+        // a comment.
+        let clickhouse_comment =
+            d == Dialect::Clickhouse && (text.starts_with("//") || text.starts_with('#'));
+        if text.starts_with("--") || text.starts_with("/*") || escape_string || clickhouse_comment {
             2
         } else if let Some(rest) = text.strip_prefix('$') {
             rest.find('$').map_or(text.len(), |p| p + 2)
@@ -1105,7 +1197,8 @@ pub(crate) mod tests {
             pending: None,
         };
         for d in ALL {
-            let mysql = d == Dialect::Mysql;
+            // MySQL and ClickHouse take `\` escapes in `'` and `"`.
+            let mysql = matches!(d, Dialect::Mysql | Dialect::Clickhouse);
             assert_eq!(
                 tokenize_from("select 'abc", d, LexState::Normal).1,
                 quoted(b'\'', mysql)

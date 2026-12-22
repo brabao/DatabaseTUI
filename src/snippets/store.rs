@@ -5,7 +5,7 @@
 //! prefix = "sel"
 //! body = "SELECT ${2:*}\nFROM ${1:table}$0;"
 //! description = "optional"
-//! dialects = ["postgres"]   # optional: postgres, mysql, sqlite
+//! dialects = ["postgres"]   # optional: postgres, mysql, sqlite, clickhouse
 //! ```
 //!
 //! A user snippet replaces the built-in with the same prefix only for the
@@ -61,6 +61,7 @@ fn dialect(name: &str) -> Option<Dialect> {
         "postgres" => Some(Dialect::Postgres),
         "mysql" => Some(Dialect::Mysql),
         "sqlite" => Some(Dialect::Sqlite),
+        "clickhouse" => Some(Dialect::Clickhouse),
         _ => None,
     }
 }

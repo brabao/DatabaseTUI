@@ -180,11 +180,12 @@ fn classify_with(sql: &str, rest: Vec<super::Token>) -> StatementKind {
 mod tests {
     use super::*;
 
-    const ALL: [Dialect; 4] = [
+    const ALL: [Dialect; 5] = [
         Dialect::Generic,
         Dialect::Postgres,
         Dialect::Mysql,
         Dialect::Sqlite,
+        Dialect::Clickhouse,
     ];
 
     fn at<'a>(src: &'a str, marker: &str, d: Dialect) -> Option<&'a str> {

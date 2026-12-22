@@ -104,6 +104,7 @@ impl Tracker {
             Product::Mysql | Product::Mariadb => Dialect::Mysql,
             Product::Postgres => Dialect::Postgres,
             Product::Sqlite => Dialect::Sqlite,
+            Product::Clickhouse => Dialect::Clickhouse,
         }
     }
 

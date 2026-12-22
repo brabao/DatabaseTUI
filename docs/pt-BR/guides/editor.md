@@ -36,7 +36,7 @@ campo e `Esc` não executa nada.
 | `#{nome}` | todos os bancos, menos MySQL e MariaDB | MySQL e MariaDB, onde `#` começa um comentário |
 | `:nome`, `:...nome` | todos os bancos | logo depois de um nome, um dígito, `)`, `]`, aspas ou `:` (`x::int`, `a[1:2]`), ou antes de `=` (`:=`) |
 | `$1`, `$2` | todos os bancos | dentro de strings e de corpos de função |
-| `?`, `?1` | todos os bancos, menos PostgreSQL | PostgreSQL, onde `?` é um operador de JSON |
+| `?`, `?1` | todos os bancos, menos PostgreSQL e ClickHouse | PostgreSQL, onde `?` é um operador de JSON; ClickHouse, onde é o operador condicional (`a ? b : c`) |
 
 `[parameters]` no `config.toml` escolhe os formatos, para todos os bancos ou por banco (veja
 [Configuração](../reference/config.md#parameters)). O histórico registra o statement que

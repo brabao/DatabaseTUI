@@ -62,6 +62,28 @@ Things databasetui does not do, or does differently from what you might expect, 
   runs after `CALL`, `SET … autocommit` and `USE` to follow the transaction state, reset
   `SHOW WARNINGS`, which then no longer describes your statement.
 
+## ClickHouse
+
+- ClickHouse keeps nothing of a session between HTTP requests: the current database is sent
+  with every request, and the read-only mode of the AI agent is the server's own `readonly`
+  setting (it refuses every write and every change of a setting, a `USE` included: there the
+  name is checked instead).
+- Cancelling is `KILL QUERY WHERE query_id = …`, which needs the right to read
+  `system.processes`: without it (`F9` then says *Cancel request failed: … Not enough privileges*), the
+  tab is freed but the query runs to its end on the server; closing the connection does not
+  stop it.
+- There are no transactions: a tab is always in autocommit, commit and rollback do nothing,
+  and `Alt+E` on a statement that writes is refused (nothing would undo it).
+- `EXPLAIN ANALYZE` in JSON is asked for once per session; a server without it (23.8 to 25.3,
+  among others) answers the estimated plan, with a note, from then on.
+- Query parameters are the common formats; `?` is never one, being ClickHouse's conditional
+  operator. ClickHouse's own `{name: Type}` placeholders are not filled in: the server
+  refuses them unset.
+- The completion quotes little, as the server's parser reads `order`, `group` and even
+  `select` as names where a name can stand (measured on 23.8, 24.9 and 25.3): only `all`,
+  `distinct`, `top`, `not`, `cube`, `rollup` and the words it takes after a table (where a
+  bare alias stands, as in `FROM t sample`) get backticks.
+
 ## Autocomplete
 
 - `SET search_path` and `ATTACH` typed in a tab do not change the

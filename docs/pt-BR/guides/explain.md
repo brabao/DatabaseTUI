@@ -26,6 +26,7 @@ seu statement, não para o texto `EXPLAIN …` que o databasetui enviou.
 | MySQL antes do 8.0.16 | `EXPLAIN FORMAT=JSON`: só o texto bruto | o mesmo, com uma nota |
 | MariaDB 10.6+ | `EXPLAIN FORMAT=JSON` | `ANALYZE FORMAT=JSON` |
 | SQLite | `EXPLAIN QUERY PLAN` | o plano estimado, com uma nota (o SQLite não mede) |
+| ClickHouse 23.8+ | `EXPLAIN json = 1, header = 1, indexes = 1` | `EXPLAIN ANALYZE …` em JSON onde o servidor tem; nos outros, o plano estimado, com uma nota |
 
 ## O `EXPLAIN ANALYZE` sempre é desfeito
 
@@ -37,7 +38,10 @@ que não seja um `SELECT` somente de leitura, um diálogo avisa que o statement 
 verdade e será desfeito; numa conexão de produção é o diálogo de produção. O `Ctrl+E` simples
 nunca pergunta, porque não executa nada. A exceção são as **tabelas não transacionais do
 MySQL e do MariaDB (MyISAM, MEMORY)**: as escritas nelas não podem ser desfeitas, e o diálogo
-avisa. Uma transação aberta continua como estava; só o savepoint `dbtui_explain` vem e vai.
+avisa. No ClickHouse, que não tem transações, `Alt+E` em qualquer coisa que não seja um `SELECT`
+somente de leitura é recusado, e um servidor sem `EXPLAIN ANALYZE` em JSON responde o plano
+estimado com uma nota. Uma transação aberta continua como estava; só o savepoint `dbtui_explain`
+vem e vai.
 
 **A aba Plan** mostra as operações como uma árvore, com o objeto, o custo, as linhas
 (estimadas, e reais com o `Alt+E`), os loops, o tempo e a parcela de cada nó. O título diz

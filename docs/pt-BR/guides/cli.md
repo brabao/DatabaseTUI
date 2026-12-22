@@ -14,7 +14,7 @@ leitura, a menos que você permita escrita.
 
 ```sh
 databasetui connections                      # as conexões salvas
-databasetui schemas  -c vendas               # schemas (bancos no MySQL/MariaDB)
+databasetui schemas  -c vendas               # schemas (bancos no MySQL, no MariaDB e no ClickHouse)
 databasetui tables   -c vendas [schema]      # tabelas e views
 databasetui describe -c vendas public.pedidos  # colunas, chaves, índices
 databasetui query    -c vendas "select * from pedidos where id = 42"
@@ -56,6 +56,7 @@ pasta dele. Para uma conexão que não está salva, use `--url`:
 ```sh
 databasetui query --url postgres://app@db.interno:5432/vendas "select 1"
 databasetui query --url "mysql://app@10.0.0.5/loja?ssl-mode=require" "select 1"
+databasetui query --url "clickhouse://app@10.0.0.7:8123/loja?ssl-mode=disable" "select 1"
 databasetui tables --url sqlite:./demo.db
 ```
 

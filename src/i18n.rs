@@ -440,6 +440,9 @@ pub enum Msg {
     TxRolledBack,
     /// Status after switching the transaction mode; arg `name`.
     TxModeNow,
+    /// The status of a toggle to manual transactions on an engine that
+    /// has none.
+    TxNoManual,
     /// Name of the autocommit mode.
     TxModeAutoName,
     /// Name of the manual transaction mode.
@@ -2135,6 +2138,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TxRolledBack) => "Rollback feito",
         (Locale::En, Msg::TxModeNow) => "Transactions: {name}",
         (Locale::PtBr, Msg::TxModeNow) => "Transações: {name}",
+        (Locale::En, Msg::TxNoManual) => "ClickHouse has no manual transactions.",
+        (Locale::PtBr, Msg::TxNoManual) => "ClickHouse não tem transações manuais.",
         (Locale::En, Msg::TxModeAutoName) => "autocommit",
         (Locale::PtBr, Msg::TxModeAutoName) => "autocommit",
         (Locale::En, Msg::TxModeManualName) => "manual",
@@ -3384,8 +3389,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SnippetUnclosed) => "`${` sem o `}` de fechamento",
         (Locale::En, Msg::SnippetBadPlaceholder) => "malformed placeholder",
         (Locale::PtBr, Msg::SnippetBadPlaceholder) => "placeholder malformado",
-        (Locale::En, Msg::SnippetUnknownDialect) => "unknown dialect \"{value}\" (use postgres, mysql or sqlite)",
-        (Locale::PtBr, Msg::SnippetUnknownDialect) => "dialeto desconhecido \"{value}\" (use postgres, mysql ou sqlite)",
+        (Locale::En, Msg::SnippetUnknownDialect) => "unknown dialect \"{value}\" (use postgres, mysql, sqlite or clickhouse)",
+        (Locale::PtBr, Msg::SnippetUnknownDialect) => "dialeto desconhecido \"{value}\" (use postgres, mysql, sqlite ou clickhouse)",
         (Locale::En, Msg::SnippetDescSel) => "select all rows of a table",
         (Locale::PtBr, Msg::SnippetDescSel) => "selecionar todas as linhas de uma tabela",
         (Locale::En, Msg::SnippetDescSelw) => "select with a WHERE filter",
