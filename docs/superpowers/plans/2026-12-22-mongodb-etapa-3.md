@@ -142,6 +142,17 @@ Cada uma com o motivo e o custo se estiver errada. As que mudam o spec entram ne
     (medido na revisão do plano). Custo: um comando a mais no cancelamento.
 21. **`aggregate(pipeline, opções)` passa a ler as opções**, por lista fechada; hoje as ignora em
     silêncio. Custo: um script com opção desconhecida, que rodava, passa a dar erro.
+22. **Escrever em `admin`, `config`, `local` ou numa coleção `system.*` é da classe administrativa**,
+    qualquer que seja o método. Apagar um documento de `admin.system.users` apaga um usuário, o que
+    a tabela de §7.8 trata como administrativo quando é um comando. Custo: quem guarda dados comuns em
+    `admin` não os escreve pelo CLI nem pelo MCP.
+23. **`undefined` dentro de um filtro de escrita é erro de argumento; em qualquer outro lugar dos
+    argumentos vira `null`, como no mongosh.** Até a 2c a chave sumia, e `deleteMany({_id: doc.typo})`
+    viraria `deleteMany({})`. `null` num filtro também seria perigoso: casa com todo documento sem o
+    campo. Custo: um filtro que dependia da chave sumir precisa ser montado sem ela.
+24. **A chamada é validada por inteiro antes da pergunta e do envio**, inclusive o que o driver só
+    confere na hora (tipos das opções, update sem `$`, substituição com `$`, `insertMany([])`, `w: 0`),
+    por `client::validate(&WriteOp)`. Custo: as opções são lidas duas vezes.
 
 ## Pontos que o compilador não acusa
 
@@ -563,7 +574,7 @@ Serviço `mongo80-rs`: `mongo:8.0`, `command: ["--replSet", "rs0", "--bind_ip_al
 
 - [ ] **Step 1:** `grep -rniE "read-only|only read|somente leitura|só lê|só leitura" README.md docs site src/i18n.rs` e corrigir o que ficou falso; o que continua verdade (padrão do CLI, agente, usuário com papel `read`) fica. `guides/connections.md` e `guides/production-safety.md` (nos dois idiomas) dizem que toda conexão de produção começa em modo manual: no MongoDB, não.
 - [ ] **Step 2:** o guia ganha "Writing"/"Escrita": o que roda, a tabela de §7.8, a confirmação, onde aparece a resposta, transação no CLI/MCP, `atomic`, 60 s, 16 MB por chamada, o que cancelar deixa, o cursor que não atravessa um `drop`, as leituras que ficam fora da transação, `writeConcern` numa operação (o servidor o recusa dentro da transação do CLI). Limitações: o terceiro argumento de `find` é ignorado; sem F7/F8 ainda, `insertOne` não põe o `_id` gerado no objeto do script.
-- [ ] **Step 3:** spec: emendas da etapa 3 com as decisões 3, 6, 8, 9, 10, 13, 14, 15, 16, 19, 20 e 21.
+- [ ] **Step 3:** spec: emendas da etapa 3 com as decisões 3, 6, 8, 9, 10, 13, 14, 15, 16 e 19 a 24.
 - [ ] **Step 4:** todos os comandos dos Global Constraints e a integração da Task 14.
 - [ ] **Step 5: Commit** `docs(mongo): writing to MongoDB`
 
