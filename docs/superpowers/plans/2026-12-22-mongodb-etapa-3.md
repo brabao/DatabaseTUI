@@ -440,11 +440,11 @@ Mensagens: `MongoWritesKept` "Write operations completed before the error: {n}. 
 impl OpQuestion { pub fn new(op, class, detail) -> (OpQuestion, oneshot::Receiver<bool>); pub fn answer(&self, allow: bool); }
 impl PartialEq for OpQuestion   // a mesma pergunta (Arc::ptr_eq)
 SinkMsg::Confirm(OpQuestion)
-SessionEvent::ConfirmOp { run_id: u64, op: String, class: OpClass, detail: String }
-SessionCommand::ConfirmOpAnswer { run_id: u64, allow: bool }
+SessionEvent::ConfirmOp { run_id: u64, question: u64, op: String, class: OpClass, detail: String }
+SessionCommand::ConfirmOpAnswer { run_id: u64, question: u64, allow: bool }
 EngineConfig::questions: tokio::sync::mpsc::UnboundedSender<OpQuestion>
 ```
-  `detail` é a chamada como foi convertida: `loja.pedidos.deleteMany({})`, argumentos em Extended JSON relaxado separados por `, `, cortada em 200 caracteres com `…`.
+  `detail` é a chamada como foi convertida: `loja.pedidos.deleteMany({})`, argumentos em Extended JSON relaxado separados por `, `, cortada com `…` em 200 caracteres contados depois do nome: `banco.coleção` aparece sempre inteiro (até os 255 bytes que o servidor aceita), porque duas coleções parecidas não podem gerar a mesma pergunta. Um `bulkWrite` que não cabe mostra primeiro as contagens e o primeiro item destrutivo (`loja.pedidos.bulkWrite(41 operações, 2 destrutivas; a primeira é [37]: {…})`): o corte esconderia justo o item perigoso.
 
 Regras: o motor espera a resposta em `block_on`, com `select!` `biased` (interrupção primeiro). "Não" guarda `OpDeclined` e aborta de forma não capturável. `MongoSession::eval` recebe as perguntas no seu `select!` e as repassa pelo sink; sink fechado é "não". O worker guarda a pergunta em `Progress`, emite `ConfirmOp` e para o relógio até a resposta. `Statement::stop` solta a pergunta **e o `rx`** depois de `cancels.send()` (hoje `p.rx = None` vem primeiro, e uma pergunta ainda no canal morreria com ele): soltos antes, o motor veria um "não" e o statement terminaria em `OpDeclined` em vez de `Cancelled`. Uma resposta com outro `run_id`, sem pergunta pendente, entre runs ou durante a conexão é ignorada. O coletor do CLI/MCP e a exportação soltam a pergunta (não).
 
@@ -460,7 +460,7 @@ Regras: o motor espera a resposta em `block_on`, com `select!` `biased` (interru
 
 **Interfaces:**
 - Consumes: `ConfirmOp`, `ConfirmOpAnswer`.
-- Produces: `Modal::ConfirmOp { tab: u64, detail: String, class: OpClass, opened: Instant }`; `modal::CONFIRM_OP_GRACE: Duration` (400 ms); `EditorTab::question: Option<TabQuestion>` com `TabQuestion { run_id, op, class, detail }`; `App::sync_op_question()`, chamada depois de cada evento.
+- Produces: `Modal::ConfirmOp { tab: u64, detail: String, class: OpClass, opened: Instant }`; `modal::CONFIRM_OP_GRACE: Duration` (400 ms); `EditorTab::question: Option<TabQuestion>` com `TabQuestion { run_id, question, op, class, detail }` (o id volta na resposta: uma segunda resposta atrasada não pode valer para a pergunta seguinte); `App::sync_op_question()`, chamada depois de cada evento.
 
 Regras: `sync_op_question` abre o modal quando não há modal aberto e a aba ativa tem pergunta; fecha o `Modal::ConfirmOp` cuja aba não tem mais pergunta. Uma pergunta numa aba em segundo plano mostra no status `trf(MongoQuestionWaiting, title)`. `y` responde sim e `n` não, ambos ignorados até `CONFIRM_OP_GRACE` depois de `opened`; `Esc` responde não na hora; `Enter` e o resto não fazem nada; o rodapé e os botões seguem o `Modal::SshHostKey`. Os testes esperam o prazo com um helper. A pergunta sai da aba quando é respondida, em `Done`/`Failed` do run, e quando a sessão acaba. O modal usa o título e as cores de `ConfirmDestructive` (título de produção, `detail`, `class.localized()` em cor de aviso) e a linha `tr(MongoConfirmOp)`.
 
