@@ -1107,6 +1107,18 @@ pub enum Msg {
     MongoKindCursor,
     /// MongoDB shell: a cursor method that changes the query, called after a read.
     MongoCursorUsed,
+    /// MongoDB shell: `explain()` of a cursor that was read, or whose pipeline writes.
+    MongoExplainUsed,
+    /// MongoDB shell: `explain()` got something other than one of the verbosities in `{list}`.
+    MongoExplainVerbosity,
+    /// MongoDB: a statement to explain does not end with a cursor that nothing read.
+    MongoExplainNeedsCursor,
+    /// MongoDB: the operation `{op}` of a statement to explain is not a read.
+    MongoExplainRefused,
+    /// MongoDB: a statement to explain reads a cursor of the open transaction.
+    MongoExplainTxCursor,
+    /// MongoDB shell: a read in a transaction got a `readConcern`.
+    MongoReadConcernInTx,
     /// MongoDB shell: a read of a cursor whose transaction ended.
     MongoCursorTxEnded,
     /// MongoDB: a commit got no definite answer.
@@ -3319,6 +3331,40 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::MongoCursorUsed) => {
             "Este cursor já foi lido; rode a consulta de novo para mudá-lo."
+        }
+        (Locale::En, Msg::MongoExplainUsed) => {
+            "cursor.explain: the cursor was already read, or its pipeline writes ($out, $merge)."
+        }
+        (Locale::PtBr, Msg::MongoExplainUsed) => {
+            "cursor.explain: o cursor já foi lido, ou o pipeline dele escreve ($out, $merge)."
+        }
+        (Locale::En, Msg::MongoExplainVerbosity) => {
+            "cursor.explain: unknown verbosity (it takes: {list})"
+        }
+        (Locale::PtBr, Msg::MongoExplainVerbosity) => {
+            "cursor.explain: verbosidade desconhecida (aceita: {list})"
+        }
+        (Locale::En, Msg::MongoExplainNeedsCursor) => {
+            "Explain needs a statement that ends with a find or an aggregate, not yet read."
+        }
+        (Locale::PtBr, Msg::MongoExplainNeedsCursor) => {
+            "O explain precisa de um statement que termine com um find ou um aggregate, ainda não lido."
+        }
+        (Locale::En, Msg::MongoExplainRefused) => "Explain runs only reads: {op} was not run.",
+        (Locale::PtBr, Msg::MongoExplainRefused) => {
+            "O explain só roda leituras: {op} não foi executado."
+        }
+        (Locale::En, Msg::MongoExplainTxCursor) => {
+            "Explain runs outside the open transaction, and this cursor was read in it."
+        }
+        (Locale::PtBr, Msg::MongoExplainTxCursor) => {
+            "O explain roda fora da transação aberta, e este cursor era lido nela."
+        }
+        (Locale::En, Msg::MongoReadConcernInTx) => {
+            "A read in a transaction takes no readConcern."
+        }
+        (Locale::PtBr, Msg::MongoReadConcernInTx) => {
+            "Uma leitura numa transação não aceita readConcern."
         }
         (Locale::En, Msg::MongoCursorTxEnded) => {
             "This cursor was read in a transaction that ended; read it whole first, with toArray()."

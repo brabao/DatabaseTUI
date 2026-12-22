@@ -139,7 +139,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 pub struct EngineConfig {
     /// Where the shell API's operations go.
     pub backend: Arc<dyn MongoBackend>,
-    /// What the barrier lets through.
+    /// What the barrier lets through, in the statements of [`Engine::eval`].
     pub policy: Policy,
     /// The database `db` starts on.
     pub database: String,
@@ -261,6 +261,8 @@ enum Request {
     Eval {
         stmt: String,
         generation: u64,
+        /// `None` for the engine's own.
+        policy: Option<Policy>,
         reply: oneshot::Sender<Evaluated>,
     },
     SetDatabase {
@@ -313,10 +315,24 @@ impl Engine {
     /// `generation` identifies the statement for [`Interrupter::interrupt`]. A lost reply
     /// (the engine thread panicked) is [`DbError::ConnectionLost`].
     pub async fn eval(&self, stmt: &str, generation: u64) -> Evaluated {
+        self.request(stmt, generation, None).await
+    }
+
+    /// [`Engine::eval`] with `policy` in place of the engine's, for this statement only.
+    ///
+    /// Under [`Policy::Explain`] the statement's reads go outside the transaction, and the
+    /// cursor it ends with stays as it was: the [`PendingCursor`] is a copy of its request,
+    /// [`CursorSource::Exhausted`] once something read from it.
+    pub async fn eval_with(&self, stmt: &str, generation: u64, policy: Policy) -> Evaluated {
+        self.request(stmt, generation, Some(policy)).await
+    }
+
+    async fn request(&self, stmt: &str, generation: u64, policy: Option<Policy>) -> Evaluated {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.send(Request::Eval {
             stmt: stmt.to_string(),
             generation,
+            policy,
             reply,
         });
         let lost = || Evaluated {
@@ -434,9 +450,9 @@ struct Shared {
     kept: RefCell<Option<DbError>>,
     /// Where the shell API's operations go.
     backend: Arc<dyn MongoBackend>,
-    /// What the barrier lets through.
-    policy: Policy,
-    /// Where the writes go, and the reads a transaction takes.
+    /// What the barrier lets through in the running statement.
+    policy: Cell<Policy>,
+    /// Where the writes go, and the reads a transaction takes ([`Shared::reads`]).
     tx: TxControl,
     /// Where the questions to a person go.
     questions: UnboundedSender<OpQuestion>,
@@ -471,7 +487,7 @@ impl Shared {
             log: RefCell::default(),
             kept: RefCell::default(),
             backend: cfg.backend.clone(),
-            policy: cfg.policy,
+            policy: Cell::new(cfg.policy),
             tx: cfg.tx.clone(),
             questions: cfg.questions.clone(),
             tag: cfg.tag.clone(),
@@ -732,6 +748,8 @@ impl Shared {
 /// The engine thread's state.
 struct Worker {
     shared: Rc<Shared>,
+    /// What the barrier lets through when a statement does not say.
+    policy: Policy,
     // Declared before `_runtime`: the context goes first.
     context: Context,
     _runtime: Runtime,
@@ -747,6 +765,7 @@ impl Drop for Worker {
 impl Worker {
     fn new(cfg: EngineConfig) -> Result<Worker, DbError> {
         let shared = Rc::new(Shared::new(&cfg));
+        let policy = cfg.policy;
         let failed = |e: rquickjs::Error| engine_lost(&format!("cannot start the engine: {e}"));
         let runtime = Runtime::new().map_err(failed)?;
         runtime.set_memory_limit(cfg.limits.memory);
@@ -765,6 +784,7 @@ impl Worker {
             .map_err(failed)?;
         Ok(Worker {
             shared,
+            policy,
             context,
             _runtime: runtime,
         })
@@ -776,8 +796,10 @@ impl Worker {
                 Request::Eval {
                     stmt,
                     generation,
+                    policy,
                     reply,
                 } => {
+                    self.shared.policy.set(policy.unwrap_or(self.policy));
                     let out = self.eval(&stmt, generation);
                     let _ = reply.send(out);
                 }
@@ -1057,7 +1079,7 @@ fn out_of_memory(ctx: &Ctx<'_>, memory: usize) -> DbError {
 }
 
 /// `b` as indented relaxed Extended JSON.
-fn pretty(b: &Bson) -> String {
+pub(super) fn pretty(b: &Bson) -> String {
     crate::export::pretty_json(&relaxed_json(b))
 }
 

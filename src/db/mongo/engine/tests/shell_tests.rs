@@ -4,8 +4,13 @@ use bson::doc;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::test_support::{asking_engine, engine_on, engine_with_limits, failure, scalar};
+use super::test_support::{
+    asking_engine, engine_on, engine_with_limits, failure, scalar, unknown_option,
+};
 use super::*;
+use crate::db::mongo::backend::{
+    FindSpec, COUNT_OPTIONS, DISTINCT_OPTIONS, FIND_ONE_OPTIONS, FIND_OPTIONS,
+};
 use crate::db::mongo::barrier::OpClass;
 use crate::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
 
@@ -1052,4 +1057,201 @@ async fn deep_values_convert_at_the_smallest_stack() {
         .err()
         .unwrap();
     assert!(matches!(err, DbError::Query { .. }), "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cursor_explain_returns_the_document() {
+    let host = "fake://shell-explain";
+    let reply = doc! {"queryPlanner": {"plan": 1}, "ok": 1};
+    let docs = FakeDocs::new(host).collection("loja", "c", vec![doc! {"_id": 1}]);
+    let server = register_fake_docs(docs.explained(reply.clone()));
+    let e = engine_on(host, Policy::Free);
+    let explained = |js: &'static str| {
+        let e = &e;
+        async move {
+            match e.eval(js, 1).await.result {
+                Ok(Final::Docs(docs)) => docs,
+                other => panic!("{js}: {:?}", other.err()),
+            }
+        }
+    };
+    for (js, verbosity) in [
+        ("db.c.find({a: 1}).explain()", "queryPlanner"),
+        ("db.c.find({a: 1}).explain(null)", "queryPlanner"),
+        ("db.c.find({a: 1}).explain('queryPlanner')", "queryPlanner"),
+        (
+            "db.c.find({a: 1}).explain('executionStats')",
+            "executionStats",
+        ),
+        (
+            "db.c.find({a: 1}).explain('allPlansExecution')",
+            "allPlansExecution",
+        ),
+    ] {
+        assert_eq!(explained(js).await, std::slice::from_ref(&reply), "{js}");
+        let (db, cmd) = server.commands().pop().unwrap();
+        let find = doc! {"find": "c", "filter": {"a": 1}};
+        assert_eq!(db, "loja");
+        assert_eq!(cmd, doc! {"explain": find, "verbosity": verbosity}, "{js}");
+    }
+    explained("db.c.aggregate([{$match: {}}]).explain()").await;
+    // It does not read the cursor.
+    assert_eq!(server.cursor_requests(), []);
+    let js = "const c = db.c.find(); c.explain(); c.toArray().length";
+    assert_eq!(scalar(&e, js, 2).await, Bson::Int32(1));
+
+    let before = server.commands().len();
+    let list = "queryPlanner, executionStats, allPlansExecution";
+    let unknown = trf(Msg::MongoExplainVerbosity, &[("list", &list)]);
+    for js in [
+        "db.c.find().explain('bad')",
+        "db.c.find().explain(true)",
+        "db.c.find().explain({verbosity: 'queryPlanner'})",
+    ] {
+        let message = failure(&e, js).await;
+        assert!(message.contains(&unknown), "{js}: {message}");
+    }
+    // A pipeline that writes ran already, and so did a cursor that was read.
+    for js in [
+        "db.c.aggregate([{$out: 'x'}]).explain()",
+        "const r = db.c.find(); r.next(); r.explain()",
+    ] {
+        let message = failure(&e, js).await;
+        assert!(
+            message.contains(tr(Msg::MongoExplainUsed)),
+            "{js}: {message}"
+        );
+    }
+    // Where nothing may be written it does not run.
+    let read_only = engine_on(host, Policy::ReadOnly);
+    let js = "db.c.aggregate([{$merge: 'x'}]).explain()";
+    assert!(matches!(
+        read_only.eval(js, 1).await.result,
+        Err(DbError::OpRefused { .. })
+    ));
+    assert_eq!(server.commands().len(), before);
+    // The collection has none.
+    let message = failure(&e, "db.c.explain()").await;
+    assert!(message.contains("explain"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_refuse_unknown_options() {
+    let server = pedidos("fake://shell-unknown-options");
+    let e = engine_on("fake://shell-unknown-options", Policy::ReadOnly);
+    for (method, args, list) in [
+        ("find", "{}, {}", FIND_OPTIONS),
+        ("findOne", "{}, {}", FIND_ONE_OPTIONS),
+        ("countDocuments", "{}", COUNT_OPTIONS),
+        ("count", "{}", COUNT_OPTIONS),
+        ("distinct", "'a', {}", DISTINCT_OPTIONS),
+    ] {
+        assert!(list.is_sorted(), "{method}");
+        // One mongosh takes and this does not is no different.
+        for name in ["foo", "readPreference"] {
+            let js = format!("db.pedidos.{method}({args}, {{{name}: 1}})");
+            let message = failure(&e, &js).await;
+            let wanted = unknown_option(method, name, &list.join(", "));
+            assert!(message.contains(&wanted), "{js}: {message}");
+        }
+        for bad in [
+            "{collation: {local: 'pt'}}",
+            "{readConcern: {levle: 'majority'}}",
+            "{readConcern: 1}",
+            "{maxTimeMS: 'x'}",
+            "{hint: 1}",
+            "7",
+        ] {
+            failure(&e, &format!("db.pedidos.{method}({args}, {bad})")).await;
+        }
+    }
+    // The ones that make no sense for one document.
+    for name in ["limit", "batchSize", "noCursorTimeout"] {
+        let message = failure(
+            &e,
+            &format!("db.pedidos.findOne({{}}, {{}}, {{{name}: 1}})"),
+        )
+        .await;
+        let wanted = unknown_option("findOne", name, &FIND_ONE_OPTIONS.join(", "));
+        assert!(message.contains(&wanted), "{message}");
+    }
+    assert!(server.ops().is_empty(), "{:?}", server.ops());
+}
+
+/// Every accepted option goes to the server, but the user's comment.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_options_reach_the_request() {
+    let host = "fake://shell-read-options";
+    let server = pedidos(host);
+    let e = engine_on(host, Policy::ReadOnly);
+    let all = "{allowDiskUse: true, allowPartialResults: true, batchSize: 3, \
+               collation: {locale: 'pt'}, comment: 'mine', hint: {a: 1}, let: {v: 1}, limit: 4, \
+               max: {a: 9}, maxTimeMS: 5, min: {a: 1}, noCursorTimeout: true, \
+               projection: {n: 1}, readConcern: {level: 'majority'}, returnKey: false, \
+               showRecordId: true, skip: 2, sort: {n: -1}}";
+    let options = doc! {
+        "allowDiskUse": true, "allowPartialResults": true, "collation": {"locale": "pt"},
+        "let": {"v": 1}, "max": {"a": 9}, "min": {"a": 1}, "noCursorTimeout": true,
+        "readConcern": {"level": "majority"}, "returnKey": false, "showRecordId": true,
+    };
+    let want = FindSpec {
+        filter: doc! {"n": 1},
+        projection: Some(doc! {"n": 1}),
+        sort: Some(doc! {"n": -1}),
+        skip: Some(2),
+        limit: Some(4),
+        hint: Some(Bson::Document(doc! {"a": 1})),
+        max_time_ms: Some(5),
+        batch_size: Some(3),
+        options,
+    };
+    let given = |js: String| {
+        let e = &e;
+        async move {
+            match e.eval(&js, 1).await.result {
+                Ok(Final::Cursor(PendingCursor {
+                    source: CursorSource::Unopened(CursorRequest::Find { spec, .. }),
+                    ..
+                })) => spec,
+                other => panic!("{js}: {:?}", other.err()),
+            }
+        }
+    };
+    let spec = given(format!("db.pedidos.find({{n: 1}}, null, {all})")).await;
+    assert_eq!(spec, want);
+    // The argument wins, and so do the methods of the cursor; `null` is not given.
+    let js = "db.pedidos.find({}, {_id: 0}, {projection: {n: 1}, limit: 4, skip: null, max: null})";
+    let spec = given(format!("{js}.limit(1)")).await;
+    let want = FindSpec {
+        projection: Some(doc! {"_id": 0}),
+        limit: Some(1),
+        ..FindSpec::default()
+    };
+    assert_eq!(spec, want);
+
+    let one =
+        "db.pedidos.findOne({}, {}, {sort: {n: -1}, skip: 1, readConcern: {level: 'local'}}).n";
+    assert_eq!(scalar(&e, one, 2).await, Bson::Int32(20));
+    let some = "{hint: 'n_1', maxTimeMS: 5, readConcern: {level: 'local'}, comment: 'mine'";
+    let js = format!("db.pedidos.countDocuments({{}}, {some}, skip: 1, limit: 1}})");
+    assert_eq!(scalar(&e, &js, 3).await, Bson::Int32(1));
+    let js = format!("db.pedidos.distinct('status', {{}}, {some}}}).length");
+    assert_eq!(scalar(&e, &js, 4).await, Bson::Int32(2));
+    let sent = doc! {"hint": "n_1", "maxTimeMS": 5, "readConcern": {"level": "local"}};
+    assert_eq!(server.read_options(), [sent.clone(), sent]);
+    assert!(server.comments().iter().all(|c| c.starts_with("dbtui:")));
+
+    // What counting a cursor keeps of it, and what it cannot.
+    let js = "db.pedidos.find({}, {}, {readConcern: {level: 'local'}}).sort({n: 1}).hint('n_1').maxTimeMS(5).count()";
+    assert_eq!(scalar(&e, js, 5).await, Bson::Int32(3));
+    let sent = server.read_options().pop().unwrap();
+    let want = doc! {"readConcern": {"level": "local"}, "hint": "n_1", "maxTimeMS": 5_i64};
+    assert_eq!(sent, want);
+    let message = failure(
+        &e,
+        "db.pedidos.find({}, {}, {min: {n: 1}, hint: {n: 1}}).count()",
+    )
+    .await;
+    let wanted = unknown_option("countDocuments", "min", &COUNT_OPTIONS.join(", "));
+    assert!(message.contains(&wanted), "{message}");
 }

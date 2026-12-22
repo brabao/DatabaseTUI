@@ -305,6 +305,10 @@
       batchSize: modifier("batchSize"),
       maxTimeMS: modifier("maxTimeMS"),
       hint: modifier("hint"),
+      explain(verbosity) {
+        const { id } = receiver(this, "cursor", "explain");
+        return cursorOp(id, "explain", [verbosity]);
+      },
       pretty() {
         receiver(this, "cursor", "pretty");
         return this;

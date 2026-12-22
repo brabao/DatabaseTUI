@@ -762,6 +762,31 @@ mod tests {
         }
     }
 
+    /// An explain is in no transaction, and is no write that another one would have to undo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_an_explain_opens_no_transaction() {
+        for replica in [true, false] {
+            let host = format!("fake://run-explain-{replica}");
+            let docs = FakeDocs::new(&host);
+            let docs = if replica { docs.replica_set() } else { docs };
+            let srv = register_fake_docs(docs);
+            let o = mongo_write(&host, "db.c.find().explain()").await.unwrap();
+            assert_eq!((o.atomic, o.rows.len()), (None, 1));
+            assert_eq!(srv.ops(), ["command loja explain"]);
+            let e = mongo_write(&host, "db.c.find().explain(); nope()")
+                .await
+                .unwrap_err();
+            assert_eq!((e.atomic, e.may_have_stayed()), (None, false));
+        }
+        // With what else the script does in one, it is still outside.
+        let host = "fake://run-explain-write";
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set());
+        let js = "db.c.insertOne({_id: 1}); db.c.find().explain(); db.c.insertOne({_id: 2})";
+        let o = mongo_write(host, js).await.unwrap();
+        assert_eq!(o.atomic, Some(true));
+        assert_eq!(srv.docs("loja", "c").len(), 2);
+    }
+
     /// The time reported is the one of the query, not of the cancel of what it left unread.
     #[tokio::test(flavor = "multi_thread")]
     async fn mongo_the_wait_for_a_cancel_is_not_in_the_time() {

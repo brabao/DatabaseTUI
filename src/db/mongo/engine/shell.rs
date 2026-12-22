@@ -45,10 +45,17 @@ use rquickjs::{qjs, Array, Ctx, Object, Value};
 
 use super::convert::{argument_to_bson, has_own, to_js, undefined_to_null, ConvertError};
 use super::question::shown_name;
-use super::writes::{pipeline_and_options, undefined_at};
+use super::writes::{message_of, options, pipeline_and_options, undefined_at};
 use super::{op_comment, CursorSource, PendingCursor, Shared};
-use crate::db::mongo::backend::{CursorRequest, DocStream, FindSpec};
-use crate::db::mongo::barrier::{class_at, class_of, Op, OpClass, Verdict};
+use crate::db::mongo::backend::{
+    CursorRequest, DocStream, FindSpec, Verbosity, COUNT_OPTIONS, DISTINCT_OPTIONS,
+    FIND_ONE_OPTIONS, FIND_OPTIONS,
+};
+use crate::db::mongo::barrier::{class_at, class_of, Op, OpClass, Policy, Verdict};
+use crate::db::mongo::client::{
+    check_option_names, validate_count, validate_distinct, validate_read,
+};
+use crate::db::mongo::tx::TxControl;
 use crate::db::mongo::writes::Ns;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -80,11 +87,12 @@ const CURSOR_BYTES: usize = 64 << 20;
 const MAX_ARGS: usize = 8;
 
 /// The cursor operations `__dbtui.cursor` knows, listed when it gets another name.
-const CURSOR_OPS: [&str; 14] = [
+const CURSOR_OPS: [&str; 15] = [
     "batch",
     "batchSize",
     "close",
     "count",
+    "explain",
     "hasNext",
     "hint",
     "limit",
@@ -115,6 +123,12 @@ impl Cursors {
         let entry = self.entries.remove(&id)?;
         self.bytes -= entry.bytes();
         Some(entry)
+    }
+
+    /// The request of cursor `id`, while nothing read from it.
+    fn unread(&self, id: u64) -> Option<CursorRequest> {
+        let entry = self.entries.get(&id)?;
+        matches!(entry.stream, Stream::Unopened).then(|| entry.request.clone())
     }
 
     /// Takes up to `max` buffered documents of cursor `id`.
@@ -177,6 +191,7 @@ fn request_size(request: &CursorRequest) -> usize {
             doc_size(&spec.filter)
                 + docs.into_iter().flatten().map(doc_size).sum::<usize>()
                 + spec.hint.as_ref().map_or(0, bson_size)
+                + doc_size(&spec.options)
         }
         CursorRequest::Aggregate {
             pipeline,
@@ -524,6 +539,66 @@ fn equality_only(filter: &Document) -> bool {
         .all(|(k, v)| !k.starts_with('$') && !k.contains('.') && plain(v))
 }
 
+/// Argument `i` of `call` as the options of a read, each one of `accepted`: without the user's
+/// `comment`, whose place the session's takes, and the ones that are `null`.
+fn read_options(call: &Call<'_>, i: usize, accepted: &[&str]) -> Result<Document, String> {
+    let options = options(call, i)?;
+    check_option_names(call.method(), accepted, &options).map_err(message_of)?;
+    let given = options
+        .into_iter()
+        .filter(|(_, v)| !matches!(v, Bson::Null));
+    Ok(given.collect())
+}
+
+/// What a `find` or a `findOne` sends, from its arguments; `accepted` are the options it takes.
+fn find_spec(call: &Call<'_>, accepted: &[&str]) -> Result<FindSpec, String> {
+    let mut spec = FindSpec {
+        filter: call.doc(0)?.unwrap_or_default(),
+        ..FindSpec::default()
+    };
+    let mut options = read_options(call, 2, accepted)?;
+    for name in FIND_CURSOR_OPTIONS {
+        if let Some(value) = options.remove(name) {
+            set_find(&mut spec, name, Some(&value), &format!("options.{name}"))?;
+        }
+    }
+    spec.options = options;
+    if let Some(projection) = call.doc(1)? {
+        spec.projection = Some(projection);
+    }
+    Ok(spec)
+}
+
+/// The options of `find` that its cursor has a method for.
+const FIND_CURSOR_OPTIONS: [&str; 7] = [
+    "batchSize",
+    "hint",
+    "limit",
+    "maxTimeMS",
+    "projection",
+    "skip",
+    "sort",
+];
+
+/// The options counting the documents of `spec` takes from it: the ones that change which they
+/// are, or how they are read. One of the former that `countDocuments` does not take is an error.
+fn count_options(spec: &FindSpec) -> Result<Document, DbError> {
+    let mut options = Document::new();
+    for name in ["collation", "let", "max", "min", "readConcern"] {
+        if let Some(value) = spec.options.get(name) {
+            options.insert(name, value);
+        }
+    }
+    if let Some(index) = &spec.hint {
+        options.insert("hint", index);
+    }
+    if let Some(ms) = spec.max_time_ms {
+        options.insert("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
+    }
+    check_option_names("countDocuments", COUNT_OPTIONS, &options)?;
+    Ok(options)
+}
+
 /// Sets cursor option `name` of a `find` cursor.
 fn set_find(spec: &mut FindSpec, name: &str, value: Option<&Bson>, op: &str) -> Result<(), String> {
     let common = set_common(
@@ -652,6 +727,7 @@ impl Shared {
     /// refusal, kept. The operation runs only past [`Shared::confirm`].
     fn check(&self, ctx: &Ctx<'_>, op: &str, class: OpClass) -> rquickjs::Result<Verdict> {
         self.policy
+            .get()
             .check(op, class)
             .map_err(|refusal| self.abort(ctx, refusal))
     }
@@ -765,25 +841,18 @@ impl Shared {
         let (db, coll) = (args.db.as_str(), args.coll.as_deref());
         // `Method::parse` gives the collection methods only with a collection.
         let coll_name = coll.unwrap_or_default();
-        let find_spec = || -> Result<FindSpec, String> {
-            Ok(FindSpec {
-                filter: args.doc(0)?.unwrap_or_default(),
-                projection: args.doc(1)?,
-                ..FindSpec::default()
-            })
+        let find = |spec| CursorRequest::Find {
+            db: db.to_string(),
+            coll: coll_name.to_string(),
+            spec,
         };
+        let refused = |e: DbError| bad(message_of(e));
         let backend = &self.backend;
         match method {
             Find => {
-                let spec = find_spec().map_err(bad)?;
-                self.new_cursor(
-                    ctx,
-                    CursorRequest::Find {
-                        db: db.to_string(),
-                        coll: coll_name.to_string(),
-                        spec,
-                    },
-                )
+                let req = find(find_spec(&args, FIND_OPTIONS).map_err(bad)?);
+                validate_read(&req).map_err(refused)?;
+                self.new_cursor(ctx, req)
             }
             Aggregate | DbAggregate => {
                 let (pipeline, mut options) = pipeline_and_options(shape, &args).map_err(bad)?;
@@ -806,16 +875,12 @@ impl Shared {
                 )
             }
             FindOne => {
-                let spec = FindSpec {
+                let req = find(FindSpec {
                     limit: Some(1),
-                    ..find_spec().map_err(bad)?
-                };
-                let req = CursorRequest::Find {
-                    db: db.to_string(),
-                    coll: coll_name.to_string(),
-                    spec,
-                };
-                let mut stream = self.io(ctx, self.tx.open_cursor(&req, &comment))?;
+                    ..find_spec(&args, FIND_ONE_OPTIONS).map_err(bad)?
+                });
+                validate_read(&req).map_err(refused)?;
+                let mut stream = self.io(ctx, self.reads().open_cursor(&req, &comment))?;
                 let first = self.io(ctx, stream.next_batch(1))?.into_iter().next();
                 drop(stream);
                 match first {
@@ -825,21 +890,16 @@ impl Shared {
             }
             CountDocuments | Count => {
                 let filter = args.doc(0).map_err(bad)?.unwrap_or_default();
-                let (skip, limit) = match (method, args.doc(1).map_err(bad)?) {
-                    (CountDocuments, Some(opts)) => {
-                        let given = |name| opts.get(name).filter(|b| !matches!(b, Bson::Null));
-                        (
-                            optional_number(given("skip"), &args.op, 2).map_err(bad)?,
-                            optional_number(given("limit"), &args.op, 2).map_err(bad)?,
-                        )
-                    }
-                    _ => (None, None),
-                };
+                let mut options = read_options(&args, 1, COUNT_OPTIONS).map_err(bad)?;
+                let skip = optional_number(options.remove("skip").as_ref(), &args.op, 2);
+                let limit = optional_number(options.remove("limit").as_ref(), &args.op, 2);
+                let (skip, limit) = (skip.map_err(bad)?, limit.map_err(bad)?);
+                validate_count(&options).map_err(refused)?;
                 let ns = Ns {
                     db: db.to_string(),
                     coll: coll_name.to_string(),
                 };
-                self.count_documents(ctx, ns, filter, skip, limit)
+                self.count_documents(ctx, ns, filter, (skip, limit), &options)
             }
             EstimatedCount => {
                 let n = self.io(ctx, backend.estimated_count(db, coll_name, &comment))?;
@@ -848,11 +908,15 @@ impl Shared {
             Distinct => {
                 let key = args.string(0).map_err(bad)?;
                 let filter = args.doc(1).map_err(bad)?.unwrap_or_default();
+                let options = read_options(&args, 2, DISTINCT_OPTIONS).map_err(bad)?;
+                validate_distinct(&options).map_err(refused)?;
                 let ns = Ns {
                     db: db.to_string(),
                     coll: coll_name.to_string(),
                 };
-                let values = self.io(ctx, self.tx.distinct(&ns, &key, filter, &comment))?;
+                let tx = self.reads();
+                let values = tx.distinct(&ns, &key, filter, &options, &comment);
+                let values = self.io(ctx, values)?;
                 self.js(ctx, &Bson::Array(values))
             }
             GetIndexes => {
@@ -1032,6 +1096,10 @@ impl Shared {
             }
             "toArray" => self.to_array(ctx, id),
             "count" => self.count(ctx, id),
+            "explain" => {
+                let verbosity = self.convert_args(ctx, None, args.get(2))?.values;
+                self.explain(ctx, id, verbosity.into_iter().flatten().next())
+            }
             _ => Err(self.no_method(ctx, "cursor", &method, &CURSOR_OPS)),
         }
     }
@@ -1121,8 +1189,11 @@ impl Shared {
         if let Stream::Unopened = entry.stream {
             // The barrier classified the request when `find`/`aggregate` made it.
             let comment = self.comment();
-            let opened = self.io(ctx, self.tx.open_cursor(&entry.request, &comment))?;
+            let opened = self.io(ctx, self.reads().open_cursor(&entry.request, &comment))?;
             entry.stream = Stream::Open(opened);
+        }
+        if self.explaining() && matches!(&entry.stream, Stream::Open(stream) if stream.in_tx()) {
+            return Err(throw_error(ctx, false, tr(Msg::MongoExplainTxCursor)));
         }
         let want = entry.batch_size();
         let (mut got, mut bytes) = (0, 0);
@@ -1184,37 +1255,92 @@ impl Shared {
                     db.clone(),
                     coll.clone(),
                     spec.filter.clone(),
-                    spec.skip,
-                    spec.limit.map(i64::unsigned_abs),
+                    (spec.skip, spec.limit.map(i64::unsigned_abs)),
+                    count_options(spec),
                 ))),
                 Some(CursorRequest::Aggregate { .. }) => Some(None),
                 None => None,
             }
         };
-        let (db, coll, filter, skip, limit) = match found {
+        let (db, coll, filter, page, options) = match found {
             Some(Some(query)) => query,
             Some(None) => return Err(self.no_method(ctx, "cursor", "count", &CURSOR_OPS)),
             None => return Ok(number(ctx, 0)),
         };
+        let options = options.map_err(|e| throw_error(ctx, true, &message_of(e)))?;
         let op = format!("db.{}.countDocuments", shown_name(&coll));
         // A read, which no policy asks about: a question counts as a no.
         if self.check(ctx, &op, class_of(Op::Count))? != Verdict::Run {
             return Err(self.abort(ctx, DbError::OpDeclined { op }));
         }
-        self.count_documents(ctx, Ns { db, coll }, filter, skip, limit)
+        self.count_documents(ctx, Ns { db, coll }, filter, page, &options)
     }
 
-    /// `countDocuments`, which the barrier let through.
+    /// `explain` of a cursor that nothing read, which stays as it is: the server's reply.
+    /// Always outside the transaction, where the server refuses it.
+    fn explain<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        id: Option<u64>,
+        verbosity: Option<Bson>,
+    ) -> rquickjs::Result<Value<'js>> {
+        let mut known = Verbosity::ALL.into_iter();
+        let verbosity = match verbosity {
+            None | Some(Bson::Null) => Some(Verbosity::QueryPlanner),
+            Some(Bson::String(name)) => known.find(|v| v.name() == name),
+            Some(_) => None,
+        };
+        let Some(verbosity) = verbosity else {
+            let list = Verbosity::ALL.map(Verbosity::name).join(", ");
+            let message = trf(Msg::MongoExplainVerbosity, &[("list", &list)]);
+            return Err(throw_error(ctx, true, &message));
+        };
+        let request = id.and_then(|id| self.cursors.borrow().unread(id));
+        let Some(request) = request else {
+            return Err(throw_error(ctx, false, tr(Msg::MongoExplainUsed)));
+        };
+        let class = match &request {
+            CursorRequest::Find { .. } => class_of(Op::Find),
+            CursorRequest::Aggregate { pipeline, .. } => class_of(Op::Aggregate(pipeline)),
+        };
+        // A read, which no policy asks about: a question counts as a no.
+        if self.check(ctx, "cursor.explain", class)? != Verdict::Run {
+            let op = "cursor.explain".to_string();
+            return Err(self.abort(ctx, DbError::OpDeclined { op }));
+        }
+        let comment = self.comment();
+        let explained = self.backend.explain(&request, verbosity, &comment);
+        let reply = self.io(ctx, explained)?;
+        self.js(ctx, &Bson::Document(reply))
+    }
+
+    /// Whether the running statement is being explained.
+    fn explaining(&self) -> bool {
+        self.policy.get() == Policy::Explain
+    }
+
+    /// Where the reads of the running statement go: outside the transaction when it is being
+    /// explained, since one that fails or is cancelled would end it.
+    fn reads(&self) -> TxControl {
+        if self.explaining() {
+            self.tx.outside()
+        } else {
+            self.tx.clone()
+        }
+    }
+
+    /// `countDocuments`, which the barrier let through; `page` is its `skip` and `limit`.
     fn count_documents<'js>(
         &self,
         ctx: &Ctx<'js>,
         ns: Ns,
         filter: Document,
-        skip: Option<u64>,
-        limit: Option<u64>,
+        (skip, limit): (Option<u64>, Option<u64>),
+        options: &Document,
     ) -> rquickjs::Result<Value<'js>> {
         let comment = self.comment();
-        let counted = self.tx.count_documents(&ns, filter, skip, limit, &comment);
+        let tx = self.reads();
+        let counted = tx.count_documents(&ns, filter, skip, limit, options, &comment);
         let n = self.io(ctx, counted)?;
         Ok(number(ctx, n))
     }
@@ -1251,6 +1377,10 @@ impl Shared {
     /// and did not consume, then the rest. The entry stays, exhausted, so the variable that
     /// may still hold it reads nothing more. `None` for any other value (an id that is not
     /// a cursor of this session included).
+    ///
+    /// In a statement that is being explained nothing is taken: see [`Engine::eval_with`].
+    ///
+    /// [`Engine::eval_with`]: super::Engine::eval_with
     pub(super) fn final_cursor(
         &self,
         v: &Value<'_>,
@@ -1265,6 +1395,13 @@ impl Shared {
             return Ok(None);
         };
         let mut cursors = self.cursors.borrow_mut();
+        if self.explaining() {
+            let unread = cursors.unread(id);
+            return Ok(Some(PendingCursor {
+                buffered: Vec::new(),
+                source: unread.map_or(CursorSource::Exhausted, CursorSource::Unopened),
+            }));
+        }
         let buffered = cursors.take(id, usize::MAX);
         let Some(entry) = cursors.entries.get_mut(&id) else {
             return Ok(None);

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bson::{Bson, Document};
+use bson::{doc, Bson, Document};
 
 use super::writes::{Ns, WriteError, WriteOp, WriteReply};
 use crate::db::DbError;
@@ -32,6 +32,92 @@ pub struct FindSpec {
     pub max_time_ms: Option<u64>,
     /// The documents per server batch.
     pub batch_size: Option<u32>,
+    /// The user's other options, among the ones [`FIND_OPTIONS`] lists.
+    pub options: Document,
+}
+
+/// The options `find` takes, sorted. `comment` is one of them, but the session's replaces it.
+pub const FIND_OPTIONS: &[&str] = &[
+    "allowDiskUse",
+    "allowPartialResults",
+    "batchSize",
+    "collation",
+    "comment",
+    "hint",
+    "let",
+    "limit",
+    "max",
+    "maxTimeMS",
+    "min",
+    "noCursorTimeout",
+    "projection",
+    "readConcern",
+    "returnKey",
+    "showRecordId",
+    "skip",
+    "sort",
+];
+
+/// The options `findOne` takes, sorted: the ones of `find` that make sense for one document.
+pub const FIND_ONE_OPTIONS: &[&str] = &[
+    "allowDiskUse",
+    "allowPartialResults",
+    "collation",
+    "comment",
+    "hint",
+    "let",
+    "max",
+    "maxTimeMS",
+    "min",
+    "projection",
+    "readConcern",
+    "returnKey",
+    "showRecordId",
+    "skip",
+    "sort",
+];
+
+/// The options `countDocuments` takes, sorted.
+pub const COUNT_OPTIONS: &[&str] = &[
+    "collation",
+    "comment",
+    "hint",
+    "limit",
+    "maxTimeMS",
+    "readConcern",
+    "skip",
+];
+
+/// The options `distinct` takes, sorted.
+pub const DISTINCT_OPTIONS: &[&str] = &["collation", "comment", "hint", "maxTimeMS", "readConcern"];
+
+/// How much an `explain` measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verbosity {
+    /// The plan the server chose; nothing runs.
+    QueryPlanner,
+    /// The query runs, and the reply has what the chosen plan did.
+    ExecutionStats,
+    /// Like [`Verbosity::ExecutionStats`], with the trial of the plans that were not chosen.
+    AllPlansExecution,
+}
+
+impl Verbosity {
+    /// Every verbosity, from the least it measures to the most.
+    pub const ALL: [Verbosity; 3] = [
+        Verbosity::QueryPlanner,
+        Verbosity::ExecutionStats,
+        Verbosity::AllPlansExecution,
+    ];
+
+    /// The name the server gives it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Verbosity::QueryPlanner => "queryPlanner",
+            Verbosity::ExecutionStats => "executionStats",
+            Verbosity::AllPlansExecution => "allPlansExecution",
+        }
+    }
 }
 
 /// A cursor to open on the server.
@@ -65,6 +151,85 @@ pub enum CursorRequest {
         /// [`options_of`](super::writes::options_of) lists for a [`WriteOp::Aggregate`].
         options: Document,
     },
+}
+
+impl CursorRequest {
+    /// The database it reads.
+    pub fn db(&self) -> &str {
+        match self {
+            CursorRequest::Find { db, .. } | CursorRequest::Aggregate { db, .. } => db,
+        }
+    }
+
+    /// The `explain` command of the query that opening this cursor sends. What is about the
+    /// command itself goes beside `explain`: the server ignores in silence a `maxTimeMS` inside
+    /// it, and only the `comment` outside finds it in `$currentOp`. The server takes no negative
+    /// `limit` there, which the driver turns into a positive one of a single batch, nor a
+    /// `writeConcern`.
+    pub fn explain_command(&self, verbosity: Verbosity, comment: &str) -> Document {
+        let (query, max_time_ms) = match self {
+            CursorRequest::Find { coll, spec, .. } => (find_command(coll, spec), spec.max_time_ms),
+            CursorRequest::Aggregate {
+                coll,
+                pipeline,
+                batch_size,
+                max_time_ms,
+                hint,
+                options,
+                ..
+            } => {
+                let target = coll.clone().map_or(Bson::Int32(1), Bson::String);
+                let mut cursor = Document::new();
+                if let Some(n) = batch_size {
+                    cursor.insert("batchSize", i64::from(*n));
+                }
+                let mut query = doc! {"aggregate": target, "pipeline": pipeline, "cursor": cursor};
+                if let Some(index) = hint {
+                    query.insert("hint", index);
+                }
+                query.extend(options.clone());
+                query.remove("writeConcern");
+                (query, *max_time_ms)
+            }
+        };
+        let mut cmd = doc! {"explain": query, "verbosity": verbosity.name(), "comment": comment};
+        if let Some(ms) = max_time_ms {
+            cmd.insert("maxTimeMS", whole(ms));
+        }
+        cmd
+    }
+}
+
+/// The `find` command of `spec`, without its `maxTimeMS`.
+fn find_command(coll: &str, spec: &FindSpec) -> Document {
+    let mut query = doc! {"find": coll, "filter": &spec.filter};
+    for (name, value) in [("projection", &spec.projection), ("sort", &spec.sort)] {
+        if let Some(value) = value {
+            query.insert(name, value);
+        }
+    }
+    if let Some(n) = spec.skip {
+        query.insert("skip", whole(n));
+    }
+    if let Some(n) = spec.limit {
+        query.insert("limit", whole(n.unsigned_abs()));
+        if n < 0 {
+            query.insert("singleBatch", true);
+        }
+    }
+    if let Some(index) = &spec.hint {
+        query.insert("hint", index);
+    }
+    if let Some(n) = spec.batch_size {
+        query.insert("batchSize", i64::from(n));
+    }
+    query.extend(spec.options.clone());
+    query
+}
+
+/// A count as the server takes it.
+fn whole(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// One entry of `listDatabases`.
@@ -142,7 +307,19 @@ pub trait MongoBackend: Send + Sync {
         tx: bool,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError>;
-    /// `countDocuments`.
+    /// The server's plan for the cursor of `req`, which is not opened: the reply of `explain`,
+    /// as it came. With a [`Verbosity`] that measures, a query that fails halfway is still an
+    /// `Ok`, whose `executionStats` says so. A pipeline that writes is a [`DbError::Query`].
+    ///
+    /// The server refuses it in a transaction, so this never is in one.
+    async fn explain(
+        &self,
+        req: &CursorRequest,
+        verbosity: Verbosity,
+        comment: &str,
+    ) -> Result<Document, DbError>;
+    /// `countDocuments`, with `options` among the ones [`COUNT_OPTIONS`] lists, but `skip` and
+    /// `limit`.
     #[allow(clippy::too_many_arguments)]
     async fn count_documents(
         &self,
@@ -151,18 +328,21 @@ pub trait MongoBackend: Send + Sync {
         filter: Document,
         skip: Option<u64>,
         limit: Option<u64>,
+        options: &Document,
         tx: bool,
         comment: &str,
     ) -> Result<u64, DbError>;
     /// `estimatedDocumentCount`.
     async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError>;
-    /// `distinct`.
+    /// `distinct`, with `options` among the ones [`DISTINCT_OPTIONS`] lists.
+    #[allow(clippy::too_many_arguments)]
     async fn distinct(
         &self,
         db: &str,
         coll: &str,
         key: &str,
         filter: Document,
+        options: &Document,
         tx: bool,
         comment: &str,
     ) -> Result<Vec<Bson>, DbError>;
@@ -222,4 +402,9 @@ pub trait MongoBackend: Send + Sync {
 pub trait DocStream: Send {
     /// Up to `max` documents; empty once the cursor is exhausted.
     async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError>;
+
+    /// Whether it reads in a transaction, which a read that fails or is dropped would end.
+    fn in_tx(&self) -> bool {
+        false
+    }
 }

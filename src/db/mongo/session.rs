@@ -57,6 +57,12 @@
 //! the session passes each question on as [`SinkMsg::Confirm`]; a sink that is gone drops it,
 //! which is a no. However long the answer takes, only a cancel starts the watchdog.
 //!
+//! **Explain.** [`Session::explain`] runs the statement in the engine under
+//! [`Policy::Explain`], which only lets reads through, takes the request of the cursor it ends
+//! with, which nothing may have read, and sends the server that request inside `explain`. All of
+//! it goes outside the transaction, the reads before the cursor included: the server takes no
+//! `explain` in one, and a read that failed there would end it.
+//!
 //! **Structure.** `describe_table` and `schema_columns` infer a collection's fields from a
 //! sample of its documents (`aggregate` with a single `$sample` stage, under `maxTimeMS`),
 //! read 16 documents at a time; `schema_columns` samples at most four collections at once,
@@ -85,17 +91,18 @@ use async_trait::async_trait;
 use bson::{doc, Bson, Document};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{channel, unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinSet;
 
 use super::backend::{
-    CursorRequest, DatabaseEntry, DocStream, MongoBackend, TxSupport, DEFAULT_TX_LIFETIME,
+    CursorRequest, DatabaseEntry, DocStream, MongoBackend, TxSupport, Verbosity,
+    DEFAULT_TX_LIFETIME,
 };
 use super::barrier::{class_of, Op, OpClass, Policy, Verdict};
 use super::convert::{scalar_rows, Shape};
 use super::engine::{
-    check_comment, op_comment, CursorSource, Engine, EngineConfig, EngineLimits, Evaluated, Final,
-    Interrupter, PendingCursor,
+    check_comment, op_comment, pretty, CursorSource, Engine, EngineConfig, EngineLimits, Evaluated,
+    Final, Interrupter, PendingCursor,
 };
 use super::structure::{self, sample_pipeline, Inference};
 use super::tx::{OpensOn, TxControl};
@@ -111,7 +118,7 @@ use crate::db::types::{
 use crate::db::{CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, Session};
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{parse, ShellCommand};
-use crate::plan::RawPlan;
+use crate::plan::{PlanFormat, RawPlan};
 
 /// How long the session waits for the server to say how long a transaction lasts: whether there
 /// is a manual mode is already known, and does not wait for more.
@@ -320,7 +327,8 @@ impl MongoSession {
         stop: &Interrupter,
         generation: u64,
     ) -> Result<ExecSummary, DbError> {
-        let Evaluated { log, result } = self.eval(sql, out, stop, generation).await?;
+        let evaluated = self.eval(sql, None, out, stop, generation).await?;
+        let Evaluated { log, result } = evaluated;
         for line in log {
             out.send(SinkMsg::Log(line)).await;
         }
@@ -341,11 +349,65 @@ impl MongoSession {
         Ok(summary(StatementKind::Select))
     }
 
-    /// Evaluates `sql` in the engine (started if there is none), passing its questions on to
-    /// `out`, and gives the engine up when it has not answered [`WATCHDOG`] after a cancel.
+    /// The server's plan for the cursor statement `sql` ends with, of generation `generation`,
+    /// measured when `analyze`. The rest of the statement runs, under [`Policy::Explain`]; what
+    /// it prints goes nowhere.
+    async fn plan(
+        &mut self,
+        sql: &str,
+        analyze: bool,
+        generation: u64,
+    ) -> Result<RawPlan, DbError> {
+        let stop = self.interrupter();
+        if stop.is_interrupted(generation) {
+            return Err(DbError::Cancelled);
+        }
+        if parse(sql).is_some() {
+            return Err(needs_cursor());
+        }
+        // Nobody is asked anything: what is not a read is refused.
+        let mut out = Out {
+            sink: channel(1).0,
+            open: false,
+        };
+        let policy = Some(Policy::Explain);
+        let evaluated = self.eval(sql, policy, &mut out, &stop, generation).await?;
+        let Final::Cursor(PendingCursor {
+            source: CursorSource::Unopened(req),
+            ..
+        }) = evaluated.result?
+        else {
+            return Err(needs_cursor());
+        };
+        let verbosity = if analyze {
+            Verbosity::ExecutionStats
+        } else {
+            Verbosity::QueryPlanner
+        };
+        let comment = self.comment();
+        let explained = self.backend.explain(&req, verbosity, &comment);
+        let mut reply = race(&stop, generation, explained).await?;
+        if let Some(error) = failed_execution(&reply) {
+            return Err(error);
+        }
+        // About the server's clock, not the plan.
+        reply.remove("$clusterTime");
+        reply.remove("operationTime");
+        Ok(RawPlan {
+            format: PlanFormat::MongoJson,
+            text: pretty(&Bson::Document(reply)),
+            analyzed: analyze,
+            notes: Vec::new(),
+        })
+    }
+
+    /// Evaluates `sql` in the engine (started if there is none), under `policy` or the
+    /// session's own, passing its questions on to `out`, and gives the engine up when it has
+    /// not answered [`WATCHDOG`] after a cancel.
     async fn eval(
         &mut self,
         sql: &str,
+        policy: Option<Policy>,
         out: &mut Out,
         stop: &Interrupter,
         generation: u64,
@@ -354,7 +416,12 @@ impl MongoSession {
         // One that a cancelled statement left unread: nobody waits for its answer.
         while questions.try_recv().is_ok() {}
         let reply = {
-            let evaluated = engine.eval(sql, generation);
+            let evaluated = async {
+                match policy {
+                    Some(policy) => engine.eval_with(sql, generation, policy).await,
+                    None => engine.eval(sql, generation).await,
+                }
+            };
             let given_up = watchdog(stop, generation);
             tokio::pin!(evaluated, given_up);
             loop {
@@ -553,8 +620,12 @@ impl Session for MongoSession {
         }
     }
 
-    async fn explain(&mut self, _sql: &str, _analyze: bool) -> Result<RawPlan, DbError> {
-        Err(DbError::Unsupported("explain on MongoDB"))
+    /// The transaction does not see it: neither a statement of its own nor an error of its.
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
+        let generation = self.generation;
+        let plan = self.plan(sql, analyze, generation).await;
+        self.generation = generation + 1;
+        plan
     }
 
     fn cancel_handle(&self) -> CancelHandle {
@@ -867,6 +938,53 @@ async fn sample(
     Ok(inference.columns())
 }
 
+/// The error of a statement to explain that does not end with a cursor nothing read.
+fn needs_cursor() -> DbError {
+    DbError::Query {
+        message: tr(Msg::MongoExplainNeedsCursor).to_owned(),
+        position: None,
+    }
+}
+
+/// Why the query of an explained `reply` failed while the server measured it, which the server
+/// answers as a success: the plan of a `find`, the ones inside the stages of an `aggregate`, and
+/// the ones of each shard of a cluster.
+fn failed_execution(reply: &Document) -> Option<DbError> {
+    fn failed(stats: &Document) -> Option<DbError> {
+        if stats.get_bool("executionSuccess").unwrap_or(true) {
+            return None;
+        }
+        let message = stats
+            .get_str("errorMessage")
+            .unwrap_or("executionSuccess: false");
+        Some(DbError::Query {
+            message: message.to_owned(),
+            position: None,
+        })
+    }
+    fn list<'a>(doc: &'a Document, name: &str) -> impl Iterator<Item = &'a Document> {
+        let items = doc.get_array(name).into_iter().flatten();
+        items.filter_map(Bson::as_document)
+    }
+    let own = reply.get_document("executionStats").ok().and_then(|stats| {
+        let stages = stats.get_document("executionStages").ok();
+        let mut shards = stages.into_iter().flat_map(|s| list(s, "shards"));
+        failed(stats).or_else(|| shards.find_map(failed))
+    });
+    own.or_else(|| {
+        let cursors = |stage: &Document| {
+            let cursor = stage.get_document("$cursor").ok()?;
+            failed_execution(cursor)
+        };
+        list(reply, "stages").find_map(cursors)
+    })
+    .or_else(|| {
+        let shards = reply.get_document("shards").ok()?;
+        let mut plans = shards.values().filter_map(Bson::as_document);
+        plans.find_map(failed_execution)
+    })
+}
+
 /// The summary of a statement that changed nothing (`execute` adds what one wrote).
 fn summary(kind: StatementKind) -> ExecSummary {
     ExecSummary {
@@ -1020,6 +1138,9 @@ async fn send_values(out: &mut Out, values: &[Bson]) {
 }
 
 #[cfg(test)]
+mod explain_tests;
+
+#[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1161,6 +1282,15 @@ mod tests {
             }))
         }
 
+        async fn explain(
+            &self,
+            req: &CursorRequest,
+            verbosity: Verbosity,
+            comment: &str,
+        ) -> Result<Document, DbError> {
+            self.inner.explain(req, verbosity, comment).await
+        }
+
         async fn count_documents(
             &self,
             db: &str,
@@ -1168,11 +1298,12 @@ mod tests {
             filter: Document,
             skip: Option<u64>,
             limit: Option<u64>,
+            options: &Document,
             tx: bool,
             comment: &str,
         ) -> Result<u64, DbError> {
             self.inner
-                .count_documents(db, coll, filter, skip, limit, tx, comment)
+                .count_documents(db, coll, filter, skip, limit, options, tx, comment)
                 .await
         }
 
@@ -1191,11 +1322,12 @@ mod tests {
             coll: &str,
             key: &str,
             filter: Document,
+            options: &Document,
             tx: bool,
             comment: &str,
         ) -> Result<Vec<Bson>, DbError> {
             self.inner
-                .distinct(db, coll, key, filter, tx, comment)
+                .distinct(db, coll, key, filter, options, tx, comment)
                 .await
         }
 
@@ -2317,10 +2449,6 @@ mod tests {
             ))
         );
         assert!(s.commit().await.is_ok() && s.rollback().await.is_ok());
-        assert!(matches!(
-            s.explain("db.c.find()", false).await,
-            Err(DbError::Unsupported("explain on MongoDB"))
-        ));
         assert_eq!(
             crate::db::driver_for(DriverKind::Mongodb).unwrap().kind(),
             DriverKind::Mongodb

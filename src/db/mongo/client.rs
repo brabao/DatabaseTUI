@@ -60,8 +60,9 @@ use tokio::task::AbortHandle;
 
 use super::backend::{
     CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
-    DEFAULT_TX_LIFETIME,
+    Verbosity, DEFAULT_TX_LIFETIME,
 };
+use super::barrier::pipeline_writes;
 use super::tx::interrupted;
 use super::writes::{
     keys_of, options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply, BULK_OPTIONS,
@@ -810,7 +811,7 @@ fn hint(value: Option<&Bson>) -> Result<Option<Hint>, DbError> {
 
 /// The options of the `find` of `spec`.
 fn find_options(spec: &FindSpec, comment: &str) -> Result<FindOptions, DbError> {
-    let mut options = FindOptions::default();
+    let mut options: FindOptions = read_options(&spec.options)?;
     options.projection = spec.projection.clone();
     options.sort = spec.sort.clone();
     options.skip = spec.skip;
@@ -818,6 +819,28 @@ fn find_options(spec: &FindSpec, comment: &str) -> Result<FindOptions, DbError> 
     options.hint = hint(spec.hint.as_ref())?;
     options.max_time = max_time(spec.max_time_ms);
     options.batch_size = spec.batch_size;
+    options.comment = Some(Bson::String(comment.to_owned()));
+    Ok(options)
+}
+
+/// The options of a `countDocuments`.
+fn count_options(
+    skip: Option<u64>,
+    limit: Option<u64>,
+    options: &Document,
+    comment: &str,
+) -> Result<CountOptions, DbError> {
+    let mut out: CountOptions = read_options(options)?;
+    out.skip = skip;
+    out.limit = limit;
+    out.max_time = max_time(read_options::<SkippedOptions>(options)?.max_time_ms);
+    out.comment = Some(Bson::String(comment.to_owned()));
+    Ok(out)
+}
+
+/// The options of a `distinct`.
+fn distinct_options(options: &Document, comment: &str) -> Result<DistinctOptions, DbError> {
+    let mut options: DistinctOptions = read_options(options)?;
     options.comment = Some(Bson::String(comment.to_owned()));
     Ok(options)
 }
@@ -842,7 +865,7 @@ fn cursor_aggregate_options(
 /// [`MongoBackend::open_cursor`] does.
 pub(crate) fn validate_read(req: &CursorRequest) -> Result<(), DbError> {
     match req {
-        CursorRequest::Find { spec, .. } => hint(spec.hint.as_ref()).map(drop),
+        CursorRequest::Find { spec, .. } => find_options(spec, "").map(drop),
         CursorRequest::Aggregate {
             hint: index,
             options,
@@ -852,6 +875,16 @@ pub(crate) fn validate_read(req: &CursorRequest) -> Result<(), DbError> {
             hint(index.as_ref()).map(drop)
         }
     }
+}
+
+/// Refuses options of a `countDocuments` of a type the driver does not take, before it is sent.
+pub(crate) fn validate_count(options: &Document) -> Result<(), DbError> {
+    count_options(None, None, options, "").map(drop)
+}
+
+/// Refuses options of a `distinct` of a type the driver does not take, before it is sent.
+pub(crate) fn validate_distinct(options: &Document) -> Result<(), DbError> {
+    distinct_options(options, "").map(drop)
 }
 
 /// A `maxTimeMS` as the driver takes it.
@@ -867,9 +900,17 @@ fn bad_option(message: String) -> DbError {
     }
 }
 
-/// Refuses an option of `op` outside `accepted`, and a key its `writeConcern` or `collation`
-/// does not take: the driver would ignore both in silence.
-fn check_option_names(op: &str, accepted: &[&str], options: &Document) -> Result<(), DbError> {
+/// Refuses an option of `op` outside `accepted`, and a key its `writeConcern`, `collation` or
+/// `readConcern` does not take: the driver would ignore both in silence.
+pub(crate) fn check_option_names(
+    op: &str,
+    accepted: &[&str],
+    options: &Document,
+) -> Result<(), DbError> {
+    let keys_of = |name: &str| match name {
+        "readConcern" => Some(&["level"][..]),
+        name => keys_of(name),
+    };
     let unknown = |name: &str, accepted: &[&str]| {
         bad_option(trf(
             Msg::MongoUnknownOption,
@@ -1226,6 +1267,25 @@ impl MongoBackend for DriverBackend {
         }))
     }
 
+    async fn explain(
+        &self,
+        req: &CursorRequest,
+        verbosity: Verbosity,
+        comment: &str,
+    ) -> Result<Document, DbError> {
+        validate_read(req)?;
+        if matches!(req, CursorRequest::Aggregate { pipeline, .. } if pipeline_writes(pipeline)) {
+            return Err(bad_option(tr(Msg::MongoExplainUsed).to_owned()));
+        }
+        let database = self.client.database(req.db());
+        let mut explain = database.run_command(req.explain_command(verbosity, comment));
+        // Where the query itself would run; a command goes to the primary otherwise.
+        if let Some(criteria) = self.client.selection_criteria() {
+            explain = explain.selection_criteria(criteria.clone());
+        }
+        explain.await.map_err(|e| self.err(e))
+    }
+
     async fn count_documents(
         &self,
         db: &str,
@@ -1233,13 +1293,11 @@ impl MongoBackend for DriverBackend {
         filter: Document,
         skip: Option<u64>,
         limit: Option<u64>,
+        options: &Document,
         tx: bool,
         comment: &str,
     ) -> Result<u64, DbError> {
-        let mut options = CountOptions::default();
-        options.skip = skip;
-        options.limit = limit;
-        options.comment = Some(Bson::String(comment.to_owned()));
+        let options = count_options(skip, limit, options, comment)?;
         let ns = ns_of(db, coll);
         let coll = self.collection(&ns);
         let count = coll.count_documents(filter).with_options(options);
@@ -1272,11 +1330,11 @@ impl MongoBackend for DriverBackend {
         coll: &str,
         key: &str,
         filter: Document,
+        options: &Document,
         tx: bool,
         comment: &str,
     ) -> Result<Vec<Bson>, DbError> {
-        let mut options = DistinctOptions::default();
-        options.comment = Some(Bson::String(comment.to_owned()));
+        let options = distinct_options(options, comment)?;
         let ns = ns_of(db, coll);
         let coll = self.collection(&ns);
         let distinct = coll.distinct(key, filter).with_options(options);
@@ -1551,9 +1609,12 @@ mod tests {
 
     use bson::oid::ObjectId;
     use bson::{bson, DateTime};
-    use mongodb::options::CollationStrength;
+    use mongodb::options::{CollationStrength, ReadConcern};
 
     use super::*;
+    use crate::db::mongo::backend::{
+        COUNT_OPTIONS, DISTINCT_OPTIONS, FIND_ONE_OPTIONS, FIND_OPTIONS,
+    };
 
     fn ns() -> Ns {
         Ns {
@@ -1692,6 +1753,11 @@ mod tests {
         (projection) => {
             ("projection", bson!({"a": 1}), |o| {
                 o.projection == Some(doc! {"a": 1})
+            })
+        };
+        (readConcern) => {
+            ("readConcern", bson!({"level": "majority"}), |o| {
+                o.read_concern == Some(ReadConcern::majority())
             })
         };
         (returnDocument) => {
@@ -1868,6 +1934,97 @@ mod tests {
                 accepted!(writeConcern),
             ],
         );
+    }
+
+    /// Like [`check`], for the options of a read, whose list is `accepted_names`; the ones in
+    /// `apart` go another way ([`FindSpec`], or an argument).
+    fn check_read<T: Debug>(
+        accepted_names: &[&str],
+        apart: &[&str],
+        build: fn(&Document) -> Result<T, DbError>,
+        accepted: &[Accepted<T>],
+    ) {
+        let names: Vec<&str> = accepted.iter().map(|(name, ..)| *name).collect();
+        let listed: Vec<&str> = accepted_names
+            .iter()
+            .copied()
+            .filter(|name| *name != "comment" && !apart.contains(name))
+            .collect();
+        assert_eq!(names, listed);
+        let none = build(&doc! {}).unwrap();
+        for (name, value, arrived) in accepted {
+            assert!(!arrived(&none), "{name} is set by default: {none:?}");
+            let alone = build(&doc! {*name: value.clone()}).unwrap();
+            assert!(arrived(&alone), "{name} alone: {alone:?}");
+        }
+        let all = accepted.iter().map(|(n, v, _)| (n.to_string(), v.clone()));
+        let all = build(&all.collect()).unwrap();
+        assert!(accepted.iter().all(|(_, _, arrived)| arrived(&all)));
+    }
+
+    #[test]
+    fn every_accepted_option_of_a_read_reaches_the_driver() {
+        check_read::<FindOptions>(
+            FIND_OPTIONS,
+            &[
+                "batchSize",
+                "hint",
+                "limit",
+                "maxTimeMS",
+                "projection",
+                "skip",
+                "sort",
+            ],
+            |options| {
+                let spec = FindSpec {
+                    options: options.clone(),
+                    ..FindSpec::default()
+                };
+                find_options(&spec, "c")
+            },
+            &[
+                accepted!(allowDiskUse),
+                ("allowPartialResults", bson!(true), |o| {
+                    o.allow_partial_results == Some(true)
+                }),
+                accepted!(collation),
+                accepted!(let),
+                ("max", bson!({"a": 1}), |o| o.max == Some(doc! {"a": 1})),
+                ("min", bson!({"a": 1}), |o| o.min == Some(doc! {"a": 1})),
+                ("noCursorTimeout", bson!(true), |o| {
+                    o.no_cursor_timeout == Some(true)
+                }),
+                accepted!(readConcern),
+                ("returnKey", bson!(true), |o| o.return_key == Some(true)),
+                ("showRecordId", bson!(true), |o| {
+                    o.show_record_id == Some(true)
+                }),
+            ],
+        );
+        check_read::<CountOptions>(
+            COUNT_OPTIONS,
+            &["limit", "skip"],
+            |options| count_options(None, None, options, "c"),
+            &[
+                accepted!(collation),
+                accepted!(hint),
+                accepted!(maxTimeMS),
+                accepted!(readConcern),
+            ],
+        );
+        check_read::<DistinctOptions>(
+            DISTINCT_OPTIONS,
+            &[],
+            |options| distinct_options(options, "c"),
+            &[
+                accepted!(collation),
+                accepted!(hint),
+                accepted!(maxTimeMS),
+                accepted!(readConcern),
+            ],
+        );
+        let mut of_one = FIND_ONE_OPTIONS.iter();
+        assert!(of_one.all(|name| FIND_OPTIONS.contains(name)));
     }
 
     #[test]

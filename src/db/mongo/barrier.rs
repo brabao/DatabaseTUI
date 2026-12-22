@@ -236,6 +236,8 @@ pub enum Policy {
     Unattended,
     /// CLI and MCP with writes on production: neither destructive nor administrative.
     UnattendedProduction,
+    /// A statement that is being explained, in any session: reads only.
+    Explain,
 }
 
 /// What a [`Policy`] does with an operation of some class.
@@ -256,7 +258,7 @@ impl Policy {
         use OpClass::{Admin, Destructive, Read, Write};
         match (self, class) {
             (_, Read) | (Policy::Free, _) => Verdict::Run,
-            (Policy::ReadOnly, _) => Verdict::Refuse,
+            (Policy::ReadOnly | Policy::Explain, _) => Verdict::Refuse,
             (Policy::Ask, Write) => Verdict::Run,
             (Policy::Ask, Destructive | Admin) => Verdict::Ask,
             (Policy::Unattended, Write | Destructive) => Verdict::Run,
@@ -314,6 +316,7 @@ pub(crate) fn refusal_text(op: &str, class: OpClass, policy: Policy) -> String {
     let msg = match (policy, class) {
         (Policy::Unattended, OpClass::Admin) => Msg::MongoRefusedAdmin,
         (Policy::UnattendedProduction, _) => Msg::MongoRefusedProduction,
+        (Policy::Explain, _) => Msg::MongoExplainRefused,
         // `Free` and `Ask` refuse nothing, and `Unattended` only administrative commands;
         // the read-only text keeps this total.
         (Policy::ReadOnly | Policy::Free | Policy::Ask | Policy::Unattended, _) => {
@@ -617,6 +620,7 @@ mod tests {
             (Policy::Ask, [Run, Run, Q, Q]),
             (Policy::Unattended, [Run, Run, Run, No]),
             (Policy::UnattendedProduction, [Run, Run, No, No]),
+            (Policy::Explain, [Run, No, No, No]),
         ] {
             for (class, want) in classes.into_iter().zip(want) {
                 assert_eq!(policy.verdict(class), want, "{policy:?} {class:?}");

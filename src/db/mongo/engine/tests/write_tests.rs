@@ -708,7 +708,7 @@ async fn a_write_refuses_more_arguments_than_it_takes() {
         e.eval("db.c.drop(1)", 1).await.result,
         Err(DbError::OpRefused { .. })
     ));
-    let js = "db.c.find({}, {}, 1).toArray(); db.c.aggregate([], {}, 1).toArray(); \
+    let js = "db.c.find({}, {}, {}, 1).toArray(); db.c.aggregate([], {}, 1).toArray(); \
               db.runCommand({ping: 1}, 1); 1";
     assert_eq!(scalar(&e, js, 1).await, Bson::Int32(1));
 }

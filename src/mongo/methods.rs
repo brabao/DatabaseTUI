@@ -56,6 +56,7 @@ pub const COLLECTION: &[&str] = &[
 pub const FIND_CURSOR: &[&str] = &[
     "batchSize",
     "count",
+    "explain",
     "forEach",
     "hasNext",
     "hint",
@@ -74,6 +75,7 @@ pub const FIND_CURSOR: &[&str] = &[
 /// The methods of the cursor of `aggregate`: no query to change, no count.
 pub const AGGREGATE_CURSOR: &[&str] = &[
     "batchSize",
+    "explain",
     "forEach",
     "hasNext",
     "hint",

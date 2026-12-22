@@ -27,6 +27,8 @@ pub enum PlanFormat {
     MariadbJson,
     /// SQLite `EXPLAIN QUERY PLAN` rows, one `id|parent|detail` per line.
     SqliteRows,
+    /// The reply of MongoDB's `explain` command, in relaxed Extended JSON.
+    MongoJson,
 }
 
 /// A remark about a plan. The UI translates it; this module knows no text.
@@ -122,8 +124,8 @@ const MISESTIMATE_FACTOR: f64 = 10.0;
 
 /// Converts a raw plan into a tree. Never fails: an unreadable plan gives no
 /// roots, keeps the raw text and adds [`PlanNote::Unreadable`]. MySQL's JSON
-/// form ([`PlanFormat::MysqlJson`]) is never converted: it gives no roots and
-/// [`PlanNote::NoTree`].
+/// form ([`PlanFormat::MysqlJson`]) and MongoDB's ([`PlanFormat::MongoJson`])
+/// are not converted: they give no roots and [`PlanNote::NoTree`].
 ///
 /// `analyzed` is true when the tree carries measured numbers; for a plan
 /// without a tree it falls back to [`RawPlan::analyzed`], since the raw text
@@ -132,7 +134,7 @@ pub fn parse(raw: RawPlan) -> Plan {
     let converted = match raw.format {
         PlanFormat::PostgresJson => postgres::convert(&raw.text),
         PlanFormat::MysqlTree => mysql::convert(&raw.text),
-        PlanFormat::MysqlJson => return text_only(raw, PlanNote::NoTree),
+        PlanFormat::MysqlJson | PlanFormat::MongoJson => return text_only(raw, PlanNote::NoTree),
         PlanFormat::MariadbJson => mariadb::convert(&raw.text),
         PlanFormat::SqliteRows => sqlite::convert(&raw.text),
     };

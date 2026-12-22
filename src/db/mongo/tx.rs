@@ -92,6 +92,8 @@ pub struct TxControl {
     backend: Arc<dyn MongoBackend>,
     writes: WriteLog,
     opens_on: OpensOn,
+    /// Whether the reads never go in the transaction ([`TxControl::outside`]).
+    outside: bool,
     state: Arc<Mutex<State>>,
 }
 
@@ -198,6 +200,7 @@ impl TxControl {
             backend,
             writes,
             opens_on,
+            outside: false,
             state: Arc::default(),
         }
     }
@@ -206,6 +209,14 @@ impl TxControl {
     pub fn counting_in(&self, writes: WriteLog) -> TxControl {
         TxControl {
             writes,
+            ..self.clone()
+        }
+    }
+
+    /// The same, for reads that never go in the transaction, nor open or end one.
+    pub fn outside(&self) -> TxControl {
+        TxControl {
+            outside: true,
             ..self.clone()
         }
     }
@@ -363,10 +374,14 @@ impl TxControl {
         req: &CursorRequest,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError> {
+        let in_tx = reads_in_tx(req);
         if self.takes_reads() {
             validate_read(req)?;
         }
-        let tx = self.read(reads_in_tx(req)).await?;
+        if let CursorRequest::Find { spec, .. } = req {
+            self.check_concern(in_tx, &spec.options)?;
+        }
+        let tx = self.read(in_tx).await?;
         let opened = self.backend.open_cursor(req, tx, comment);
         if !tx {
             return opened.await;
@@ -378,19 +393,23 @@ impl TxControl {
     }
 
     /// `countDocuments`, in the transaction when it goes there.
+    #[allow(clippy::too_many_arguments)]
     pub async fn count_documents(
         &self,
         ns: &Ns,
         filter: Document,
         skip: Option<u64>,
         limit: Option<u64>,
+        options: &Document,
         comment: &str,
     ) -> Result<u64, DbError> {
         let Ns { db, coll } = ns;
-        let tx = self.read(names_in_tx(db, coll)).await?;
+        let in_tx = names_in_tx(db, coll);
+        self.check_concern(in_tx, options)?;
+        let tx = self.read(in_tx).await?;
         let counted = self
             .backend
-            .count_documents(db, coll, filter, skip, limit, tx, comment);
+            .count_documents(db, coll, filter, skip, limit, options, tx, comment);
         if tx {
             self.inside(counted).await
         } else {
@@ -404,6 +423,7 @@ impl TxControl {
         ns: &Ns,
         key: &str,
         filter: Document,
+        options: &Document,
         comment: &str,
     ) -> Result<Vec<Bson>, DbError> {
         let Ns { db, coll } = ns;
@@ -411,8 +431,11 @@ impl TxControl {
         if in_tx && self.takes_reads() {
             in_tx = self.inside(self.backend.tx_support()).await? != TxSupport::Sharded;
         }
+        self.check_concern(in_tx, options)?;
         let tx = self.read(in_tx).await?;
-        let values = self.backend.distinct(db, coll, key, filter, tx, comment);
+        let values = self
+            .backend
+            .distinct(db, coll, key, filter, options, tx, comment);
         if tx {
             self.inside(values).await
         } else {
@@ -576,6 +599,9 @@ impl TxControl {
     /// Whether a read goes in the transaction, when the server takes it there: opening it, or
     /// only when it is open.
     fn takes_reads(&self) -> bool {
+        if self.outside {
+            return false;
+        }
         match self.opens_on {
             OpensOn::AnyOperation => self.is_active(),
             OpensOn::Write => self.is_open(),
@@ -617,9 +643,24 @@ impl TxControl {
         }
     }
 
+    /// Refuses a read with a `readConcern` that would go in the transaction: the driver does
+    /// too, but as a failure that ends it. `in_tx` is as in [`TxControl::read`].
+    fn check_concern(&self, in_tx: bool, options: &Document) -> Result<(), DbError> {
+        if in_tx && self.takes_reads() && options.contains_key("readConcern") {
+            return Err(DbError::Query {
+                message: tr(Msg::MongoReadConcernInTx).to_owned(),
+                position: None,
+            });
+        }
+        Ok(())
+    }
+
     /// Whether a read goes in the transaction, which is then open. `in_tx` is whether the
     /// server takes it there.
     async fn read(&self, in_tx: bool) -> Result<bool, DbError> {
+        if self.outside {
+            return Ok(false);
+        }
         self.leftover_undone().await;
         if !in_tx || !self.takes_reads() {
             return Ok(false);
@@ -738,6 +779,10 @@ struct TxStream {
 
 #[async_trait]
 impl DocStream for TxStream {
+    fn in_tx(&self) -> bool {
+        true
+    }
+
     async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
         // The server would only say that there is no transaction, not what ended it.
         self.tx.check_not_over()?;

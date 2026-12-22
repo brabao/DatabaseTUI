@@ -181,6 +181,8 @@ impl CliError {
                     ErrorCode::Rejected
                 }
                 (Policy::UnattendedProduction, OpClass::Destructive) => ErrorCode::Destructive,
+                // No flag lets one run.
+                (Policy::Explain, _) => ErrorCode::Rejected,
                 _ => ErrorCode::ReadOnly,
             },
             DbError::OpDeclined { .. } => ErrorCode::Rejected,
@@ -197,6 +199,10 @@ impl CliError {
         };
         let error = CliError::new(code, e.localized());
         match e {
+            DbError::OpRefused {
+                policy: Policy::Explain,
+                ..
+            } => error,
             DbError::OpRefused { .. } => match code {
                 ErrorCode::Rejected | ErrorCode::Destructive => error.with_hint(MONGO_USE_THE_APP),
                 _ => error.with_hint(USE_WRITE),
@@ -286,6 +292,8 @@ mod tests {
             assert_eq!(e.code, code, "{policy:?} {class:?}");
             assert_eq!(e.hint.as_deref(), Some(hint), "{policy:?} {class:?}");
         }
+        let e = refused(Policy::Explain, Write);
+        assert_eq!((e.code, e.hint), (Rejected, None));
         let e = CliError::from_db(DbError::OpDeclined {
             op: "db.c.x".into(),
         });

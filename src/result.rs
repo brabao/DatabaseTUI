@@ -409,9 +409,10 @@ fn raw_text_of(plan: &Plan) -> String {
     use crate::plan::PlanFormat;
     let raw = &plan.raw;
     match raw.format {
-        PlanFormat::PostgresJson | PlanFormat::MysqlJson | PlanFormat::MariadbJson => {
-            pretty_json(&raw.text).unwrap_or_else(|| raw.text.clone())
-        }
+        PlanFormat::PostgresJson
+        | PlanFormat::MysqlJson
+        | PlanFormat::MariadbJson
+        | PlanFormat::MongoJson => pretty_json(&raw.text).unwrap_or_else(|| raw.text.clone()),
         PlanFormat::MysqlTree => raw.text.clone(),
         PlanFormat::SqliteRows => crate::plan::sqlite_tree_text(&raw.text),
     }
@@ -2089,6 +2090,7 @@ mod tests {
             with(MariadbJson, r#"{"query_block":{"select_id":1}}"#).contains("\n  \"query_block\"")
         );
         assert!(with(MysqlJson, r#"{"a":1}"#).contains("\n  \"a\": 1"));
+        assert!(with(MongoJson, r#"{"ok":1.0}"#).contains("\n  \"ok\": 1.0"));
         // Text that is not JSON comes back as it is.
         assert_eq!(with(PostgresJson, "not json"), "not json");
         // MySQL TREE: as it is.

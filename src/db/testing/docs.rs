@@ -17,7 +17,7 @@ use crate::config::connections::{
 };
 use crate::db::mongo::backend::{
     CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
-    DEFAULT_TX_LIFETIME,
+    Verbosity, DEFAULT_TX_LIFETIME,
 };
 use crate::db::mongo::tx::{interrupted, names_in_tx, reads_in_tx};
 use crate::db::mongo::writes::{
@@ -128,9 +128,11 @@ enum CommitFault {
 ///   `fakeAdmin...`, which does nothing; each answers `{ok: 1.0}`, with a `writeConcernError`
 ///   when its write concern fails ([`FakeDocs::fail_write_concern`]).
 ///
-/// Filters are the ones reads take. The options `hint`, `maxTimeMS`, `writeConcern`,
-/// `bypassDocumentValidation`, `allowDiskUse`, `batchSize` and `comment` change nothing here;
-/// `arrayFilters`, `collation` and `let` are unsupported. A unique index other than `_id_` is
+/// Filters are the ones reads take. An `explain` runs nothing, and leaves the command the driver
+/// backend would send ([`FakeDocs::explained`]). The options `hint`, `maxTimeMS`, `writeConcern`,
+/// `bypassDocumentValidation`, `allowDiskUse`, `batchSize`, `comment`, `readConcern`,
+/// `noCursorTimeout` and `allowPartialResults` change nothing here; `arrayFilters`, `collation`
+/// and `let` are unsupported. A unique index other than `_id_` is
 /// not enforced: documents cannot be written to its collection, nor can it be created over
 /// documents.
 ///
@@ -186,6 +188,8 @@ pub struct FakeDocs {
     list_indexes_failures: Vec<(String, String, DbError)>,
     /// Whether `$sample` answers every document, whatever its `size`.
     oversample: bool,
+    /// What `explain` answers.
+    explained: Document,
 }
 
 impl FakeDocs {
@@ -219,6 +223,7 @@ impl FakeDocs {
             aggregate_failures: Vec::new(),
             list_indexes_failures: Vec::new(),
             oversample: false,
+            explained: doc! {"queryPlanner": {}, "ok": 1.0},
         }
     }
 
@@ -332,8 +337,14 @@ impl FakeDocs {
         self
     }
 
-    /// Makes every `next_batch`, `count_documents` and `distinct` stay pending forever (a
-    /// server operation that runs until it is killed).
+    /// What every `explain` answers (by default an empty `queryPlanner`), whatever it is about.
+    pub fn explained(mut self, reply: Document) -> Self {
+        self.explained = reply;
+        self
+    }
+
+    /// Makes every `next_batch`, `count_documents`, `distinct` and `explain` stay pending
+    /// forever (a server operation that runs until it is killed).
     pub fn hold_reads(mut self) -> Self {
         self.hold_reads = true;
         self
@@ -496,6 +507,8 @@ struct DocsLog {
     begins: usize,
     /// Calls to `abort_tx` with a transaction open.
     aborts: usize,
+    /// The options of each `count_documents` and `distinct`.
+    read_options: Vec<Document>,
     /// Batches asked of the cursors, per `db.coll`.
     batches_asked: HashMap<String, usize>,
     /// What was asked to decide about transactions.
@@ -553,7 +566,8 @@ impl FakeDocsServer {
 
     /// Every operation the server ran, in order: `find db.coll`, `aggregate db.coll`
     /// (`aggregate db` for a database-level one), `count db.coll`, `distinct db.coll`,
-    /// `listIndexes db.coll`, `listCollections db`, `listDatabases`, `command db name`,
+    /// `listIndexes db.coll`, `listCollections db`, `listDatabases`, `command db name`
+    /// (`command db explain` for an `explain`),
     /// `close db.coll` when a cursor is dropped, and for writes `insertOne db.coll` (likewise
     /// `insertMany`, `updateOne`, `updateMany`, `replaceOne`, `deleteOne`, `deleteMany`,
     /// `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete`, `drop`), `out db.coll`
@@ -589,7 +603,8 @@ impl FakeDocsServer {
     }
 
     /// Every command the server received, in order, with its database: the ones of
-    /// `run_command` and the [`WriteOp::Command`]s, as they came but for the `comment`.
+    /// `run_command`, the [`WriteOp::Command`]s and each `explain`, as they came but for the
+    /// `comment`.
     pub fn commands(&self) -> Vec<(String, Document)> {
         lock(&self.0.log).commands.clone()
     }
@@ -597,6 +612,12 @@ impl FakeDocsServer {
     /// Every [`CursorRequest`] `open_cursor` received, in order (refused ones included).
     pub fn cursor_requests(&self) -> Vec<CursorRequest> {
         lock(&self.0.log).cursors.clone()
+    }
+
+    /// The options every `count_documents` and `distinct` received, in order (refused ones
+    /// included).
+    pub fn read_options(&self) -> Vec<Document> {
+        lock(&self.0.log).read_options.clone()
     }
 
     /// How many times `next_batch` of a cursor over `ns` (`db.coll`) returned at least one
@@ -1035,7 +1056,8 @@ impl FakeDocsBackend {
         let (ns, docs) = match req {
             CursorRequest::Find { db, coll, spec } => {
                 self.state.record(format!("find {db}.{coll}"), comment);
-                self.check_in_tx(tx, reads_in_tx(req))?;
+                check_option_values(&spec.options)?;
+                self.check_in_tx(tx, reads_in_tx(req) && !has_concern(&spec.options))?;
                 (
                     format!("{db}.{coll}"),
                     run_find(self.read(tx, db, coll)?, spec)?,
@@ -1086,7 +1108,8 @@ impl FakeDocsBackend {
     ) -> Result<u64, DbError> {
         let (db, coll) = ns;
         self.state.record(format!("count {db}.{coll}"), comment);
-        self.check_in_tx(tx, names_in_tx(db, coll))?;
+        check_option_values(&spec.options)?;
+        self.check_in_tx(tx, names_in_tx(db, coll) && !has_concern(&spec.options))?;
         self.state.maybe_hold().await;
         Ok(run_find(self.read(tx, db, coll)?, &spec)?.len() as u64)
     }
@@ -1096,13 +1119,18 @@ impl FakeDocsBackend {
         ns: (&str, &str),
         key: &str,
         filter: Document,
+        options: &Document,
         tx: bool,
         comment: &str,
     ) -> Result<Vec<Bson>, DbError> {
         let (db, coll) = ns;
         self.state.record(format!("distinct {db}.{coll}"), comment);
         let cluster = self.state.spec.tx_support == TxSupport::Sharded;
-        self.check_in_tx(tx, names_in_tx(db, coll) && !cluster)?;
+        check_option_values(options)?;
+        self.check_in_tx(
+            tx,
+            names_in_tx(db, coll) && !cluster && !has_concern(options),
+        )?;
         self.state.maybe_hold().await;
         let docs = self.read(tx, db, coll)?;
         check_filter_over(&filter, &docs)?;
@@ -1251,6 +1279,22 @@ impl MongoBackend for FakeDocsBackend {
         in_tx(&self.tx, tx, self.cursor(req, tx, comment)).await
     }
 
+    async fn explain(
+        &self,
+        req: &CursorRequest,
+        verbosity: Verbosity,
+        comment: &str,
+    ) -> Result<Document, DbError> {
+        let cmd = req.explain_command(verbosity, comment);
+        // As `kill_ops` sees it: the one beside `explain`.
+        let comment = cmd.get_str("comment").unwrap_or_default();
+        let db = req.db();
+        self.state.record(format!("command {db} explain"), comment);
+        self.state.record_command(db, &cmd);
+        self.state.maybe_hold().await;
+        Ok(self.state.spec.explained.clone())
+    }
+
     async fn count_documents(
         &self,
         db: &str,
@@ -1258,13 +1302,16 @@ impl MongoBackend for FakeDocsBackend {
         filter: Document,
         skip: Option<u64>,
         limit: Option<u64>,
+        options: &Document,
         tx: bool,
         comment: &str,
     ) -> Result<u64, DbError> {
+        lock(&self.state.log).read_options.push(options.clone());
         let spec = FindSpec {
             filter,
             skip,
             limit: limit.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+            options: options.clone(),
             ..Default::default()
         };
         in_tx(&self.tx, tx, self.count((db, coll), spec, tx, comment)).await
@@ -1281,10 +1328,12 @@ impl MongoBackend for FakeDocsBackend {
         coll: &str,
         key: &str,
         filter: Document,
+        options: &Document,
         tx: bool,
         comment: &str,
     ) -> Result<Vec<Bson>, DbError> {
-        let values = self.distinct_values((db, coll), key, filter, tx, comment);
+        lock(&self.state.log).read_options.push(options.clone());
+        let values = self.distinct_values((db, coll), key, filter, options, tx, comment);
         in_tx(&self.tx, tx, values).await
     }
 
@@ -1634,6 +1683,11 @@ fn check_options(op: &WriteOp) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Whether `options` have a `readConcern`, which no operation of a transaction takes.
+fn has_concern(options: &Document) -> bool {
+    options.contains_key("readConcern")
+}
+
 /// Refuses an option the fake cannot honor, or of a type the driver does not take.
 fn check_option_values(options: &Document) -> Result<(), DbError> {
     for (name, value) in options {
@@ -1643,10 +1697,14 @@ fn check_option_values(options: &Document) -> Result<(), DbError> {
             | "ordered"
             | "returnNewDocument"
             | "bypassDocumentValidation"
-            | "allowDiskUse" => matches!(value, Bson::Boolean(_)),
+            | "allowDiskUse"
+            | "allowPartialResults"
+            | "noCursorTimeout" => matches!(value, Bson::Boolean(_)),
             "maxTimeMS" | "batchSize" => as_f64(value).is_some_and(|n| n >= 0.0),
             "hint" => matches!(value, Bson::String(_) | Bson::Document(_)),
-            "writeConcern" | "sort" | "projection" => matches!(value, Bson::Document(_)),
+            "writeConcern" | "readConcern" | "sort" | "projection" => {
+                matches!(value, Bson::Document(_))
+            }
             "returnDocument" => matches!(value.as_str(), Some("before" | "after")),
             _ => false,
         };
@@ -2465,13 +2523,13 @@ mod tests {
         );
         let b = fake_docs_backend("fake://docs-misc").unwrap();
         assert_eq!(
-            b.count_documents("loja", "a", doc! {"k": 1}, None, None, false, "c")
+            b.count_documents("loja", "a", doc! {"k": 1}, None, None, &doc! {}, false, "c")
                 .await
                 .unwrap(),
             2
         );
         assert_eq!(
-            b.distinct("loja", "a", "k", doc! {}, false, "c")
+            b.distinct("loja", "a", "k", doc! {}, &doc! {}, false, "c")
                 .await
                 .unwrap(),
             vec![Bson::Int32(1), Bson::Int32(2)]
@@ -2559,7 +2617,16 @@ mod tests {
         ));
         let b = fake_docs_backend("fake://docs-array").unwrap();
         let err = b
-            .count_documents("loja", "p", doc! {"tags": "x"}, None, None, false, "c")
+            .count_documents(
+                "loja",
+                "p",
+                doc! {"tags": "x"},
+                None,
+                None,
+                &doc! {},
+                false,
+                "c",
+            )
             .await
             .unwrap_err();
         assert!(
@@ -2568,13 +2635,22 @@ mod tests {
         );
         // A field that is never an array still filters.
         assert_eq!(
-            b.count_documents("loja", "p", doc! {"_id": 2}, None, None, false, "c")
-                .await
-                .unwrap(),
+            b.count_documents(
+                "loja",
+                "p",
+                doc! {"_id": 2},
+                None,
+                None,
+                &doc! {},
+                false,
+                "c"
+            )
+            .await
+            .unwrap(),
             1
         );
         let err = b
-            .distinct("loja", "p", "_id", doc! {"tags": "x"}, false, "c")
+            .distinct("loja", "p", "_id", doc! {"tags": "x"}, &doc! {}, false, "c")
             .await
             .unwrap_err();
         assert!(
@@ -2641,7 +2717,16 @@ mod tests {
                 "{filter}: {err}"
             );
             let err = b
-                .count_documents("loja", "p", filter.clone(), None, None, false, "c")
+                .count_documents(
+                    "loja",
+                    "p",
+                    filter.clone(),
+                    None,
+                    None,
+                    &doc! {},
+                    false,
+                    "c",
+                )
                 .await
                 .unwrap_err();
             assert!(
@@ -3322,7 +3407,8 @@ mod tests {
         assert_eq!(order(), ["a", "b"]);
         // Equality of subdocuments minds the order too.
         let filter = doc! {"s": {"b": 2, "a": 1}};
-        let count = b.count_documents("loja", "p", filter, None, None, false, "c");
+        let none = doc! {};
+        let count = b.count_documents("loja", "p", filter, None, None, &none, false, "c");
         assert_eq!(count.await.unwrap(), 0);
 
         let create = doc! {"createIndexes": "p", "indexes": [
@@ -3403,11 +3489,11 @@ mod tests {
         let errors = [
             b.open_cursor(&find("v"), false, "c").await.err().unwrap(),
             b.open_cursor(&aggregate, false, "c").await.err().unwrap(),
-            b.count_documents("loja", "v", doc! {}, None, None, false, "c")
+            b.count_documents("loja", "v", doc! {}, None, None, &doc! {}, false, "c")
                 .await
                 .unwrap_err(),
             b.estimated_count("loja", "v", "c").await.unwrap_err(),
-            b.distinct("loja", "v", "_id", doc! {}, false, "c")
+            b.distinct("loja", "v", "_id", doc! {}, &doc! {}, false, "c")
                 .await
                 .unwrap_err(),
             b.list_indexes("loja", "v", "c").await.unwrap_err(),
