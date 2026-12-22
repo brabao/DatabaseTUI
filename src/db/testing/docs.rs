@@ -13,9 +13,9 @@ use crate::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
 };
 use crate::db::mongo::backend::{
-    CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
+    CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
 };
-use crate::db::mongo::tx::{commit_is_unknown, interrupted, names_in_tx, reads_in_tx};
+use crate::db::mongo::tx::{interrupted, names_in_tx, reads_in_tx};
 use crate::db::mongo::writes::{
     options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply,
 };
@@ -92,6 +92,8 @@ enum Fault {
 enum CommitFault {
     /// It fails with this error, keeping nothing.
     Fail(DbError),
+    /// It gets no definite answer, keeping nothing.
+    Lose,
     /// It stays pending forever, keeping nothing.
     Hold,
 }
@@ -134,8 +136,10 @@ enum CommitFault {
 /// [`FakeDocs::sharded`]. Each backend has its own: it works on a copy of the data, which the
 /// commit puts in place. What a real server refuses in one fails here too: `$out`, `drop` and
 /// the commands, the reads of `reads_in_tx`, `distinct` on a cluster, writes to a capped
-/// collection and the option `writeConcern`. Any operation that fails in it aborts it: the next
-/// one and the commit fail with `Transaction was aborted`. One dropped halfway leaves it as
+/// collection and the option `writeConcern`. An operation that fails in it aborts it, and the next
+/// one and the commit fail with `Transaction was aborted`; but not one refused before the server
+/// looks at the transaction ([`FakeDocs::reject_aggregate`]) nor a failed batch
+/// ([`FakeDocs::fail_batch`]): the others still run, and the commit keeps them. One dropped halfway leaves it as
 /// [`MongoBackend`] says. A commit after somebody else wrote is unsupported.
 #[derive(Clone)]
 pub struct FakeDocs {
@@ -146,6 +150,11 @@ pub struct FakeDocs {
     write_faults: Vec<WriteFault>,
     tx_support: TxSupport,
     commit_faults: Vec<(usize, CommitFault)>,
+    begin_failure: Option<DbError>,
+    abort_failure: Option<DbError>,
+    lookup_failures: Vec<(String, String, DbError)>,
+    rejections: Vec<(String, String, DbError)>,
+    batch_faults: Vec<(String, usize, DbError)>,
     hold_reads: bool,
     deny_list_databases: bool,
     /// What `kill_ops` fails with, if anything.
@@ -169,6 +178,11 @@ impl FakeDocs {
             write_faults: Vec::new(),
             tx_support: TxSupport::None,
             commit_faults: Vec::new(),
+            begin_failure: None,
+            abort_failure: None,
+            lookup_failures: Vec::new(),
+            rejections: Vec::new(),
+            batch_faults: Vec::new(),
             hold_reads: false,
             deny_list_databases: false,
             kill_ops_error: None,
@@ -222,11 +236,51 @@ impl FakeDocs {
         self
     }
 
-    /// Makes the `nth` commit (from 1) fail with `error`, keeping nothing. After an error that
-    /// leaves the outcome unknown ([`Msg::MongoCommitUnknown`], or anything but a
-    /// [`DbError::Query`]) the transaction is still there for `abort_tx`.
+    /// Makes the `nth` commit (from 1) fail with `error`, keeping nothing.
     pub fn fail_commit(mut self, nth: usize, error: DbError) -> Self {
         self.commit_faults.push((nth, CommitFault::Fail(error)));
+        self
+    }
+
+    /// Makes the `nth` commit (from 1) end without a definite answer, keeping nothing. The
+    /// transaction is still there for `abort_tx`.
+    pub fn lose_commit(mut self, nth: usize) -> Self {
+        self.commit_faults.push((nth, CommitFault::Lose));
+        self
+    }
+
+    /// Makes the first `begin_tx` fail with `error`.
+    pub fn fail_begin(mut self, error: DbError) -> Self {
+        self.begin_failure = Some(error);
+        self
+    }
+
+    /// Makes the first `abort_tx` of an open transaction fail with `error`, leaving it open.
+    pub fn fail_abort(mut self, error: DbError) -> Self {
+        self.abort_failure = Some(error);
+        self
+    }
+
+    /// Makes `takes_tx_writes` on `db.coll` fail with `error`.
+    pub fn fail_tx_lookup(mut self, db: &str, coll: &str, error: DbError) -> Self {
+        self.lookup_failures
+            .push((db.to_owned(), coll.to_owned(), error));
+        self
+    }
+
+    /// Makes every `aggregate` cursor on `db.coll` fail with `error` as a server that refuses
+    /// the command before it looks at its transaction (an unknown stage): an open one goes on,
+    /// and is not started when this was its first operation.
+    pub fn reject_aggregate(mut self, db: &str, coll: &str, error: DbError) -> Self {
+        self.rejections
+            .push((db.to_owned(), coll.to_owned(), error));
+        self
+    }
+
+    /// Makes the `nth` batch (from 1) read of `db.coll` fail with `error`; the transaction it
+    /// is read in, if any, goes on.
+    pub fn fail_batch(mut self, db: &str, coll: &str, nth: usize, error: DbError) -> Self {
+        self.batch_faults.push((format!("{db}.{coll}"), nth, error));
         self
     }
 
@@ -346,6 +400,12 @@ struct DocsLog {
     commands: Vec<(String, Document)>,
     /// Commits started.
     commits: usize,
+    /// Calls to `begin_tx`.
+    begins: usize,
+    /// Calls to `abort_tx` with a transaction open.
+    aborts: usize,
+    /// Batches asked of the cursors, per `db.coll`.
+    batches_asked: HashMap<String, usize>,
     /// What was asked to decide about transactions.
     tx_lookups: Vec<String>,
 }
@@ -729,6 +789,10 @@ struct FakeTx {
     data: DocsData,
     /// An operation failed in it.
     aborted: bool,
+    /// The server knows of it: an operation reached it.
+    started: bool,
+    /// The failure of the operation that is ending leaves it alone.
+    spared: bool,
     /// An operation was sent and nobody waited for its end.
     interrupted: bool,
 }
@@ -740,6 +804,13 @@ struct TxSlot {
 }
 
 impl TxSlot {
+    /// Keeps the failure of the running operation from aborting the transaction.
+    fn spare(&mut self) {
+        if let Some(tx) = &mut self.open {
+            tx.spared = true;
+        }
+    }
+
     /// The open transaction, for one more operation or the commit.
     fn usable(&mut self) -> Result<&mut FakeTx, DbError> {
         match &mut self.open {
@@ -756,7 +827,7 @@ fn tx_aborted() -> DbError {
 }
 
 /// Runs `op`, with the rules of the open transaction when `tx`: dropped halfway, it leaves the
-/// transaction interrupted; failing, aborted.
+/// transaction interrupted; failing, aborted, unless it was spared.
 async fn in_tx<T, E: From<DbError>>(
     slot: &Mutex<TxSlot>,
     tx: bool,
@@ -769,7 +840,13 @@ async fn in_tx<T, E: From<DbError>>(
     let answer = op.await;
     if let Some(tx) = &mut lock(slot).open {
         tx.interrupted = false;
-        tx.aborted = answer.is_err();
+        if std::mem::take(&mut tx.spared) {
+            // As the first operation it leaves the server with no transaction to go on with.
+            tx.aborted = !tx.started;
+        } else {
+            tx.started = true;
+            tx.aborted = answer.is_err();
+        }
     }
     answer
 }
@@ -838,6 +915,11 @@ impl FakeDocsBackend {
                     None => (db.clone(), Ok(Vec::new())),
                 };
                 self.state.record(format!("aggregate {ns}"), comment);
+                let rejections = &self.state.spec.rejections;
+                if let Some(error) = coll.as_ref().and_then(|c| failure(rejections, db, c)) {
+                    lock(&self.tx).spare();
+                    return Err(error.clone());
+                }
                 self.check_in_tx(tx, reads_in_tx(req))?;
                 let docs = docs?;
                 if let Some(error) = coll
@@ -1115,6 +1197,9 @@ impl MongoBackend for FakeDocsBackend {
     async fn takes_tx_writes(&self, ns: &Ns, _comment: &str) -> Result<bool, DbError> {
         let lookup = format!("listCollections {}.{}", ns.db, ns.coll);
         lock(&self.state.log).tx_lookups.push(lookup);
+        if let Some(error) = failure(&self.state.spec.lookup_failures, &ns.db, &ns.coll) {
+            return Err(error.clone());
+        }
         let data = lock(&self.state.data);
         Ok(data
             .coll(&ns.db, &ns.coll)
@@ -1126,6 +1211,14 @@ impl MongoBackend for FakeDocsBackend {
             return Err(fake_query("fake: a standalone server has no transactions"));
         }
         self.abort();
+        let nth = {
+            let mut log = lock(&self.state.log);
+            log.begins += 1;
+            log.begins
+        };
+        if let Some(error) = self.state.spec.begin_failure.as_ref().filter(|_| nth == 1) {
+            return Err(error.clone());
+        }
         self.state.record("begin".into(), "");
         let data = lock(&self.state.data).clone();
         let mut slot = lock(&self.tx);
@@ -1134,12 +1227,14 @@ impl MongoBackend for FakeDocsBackend {
             number: slot.begun,
             data,
             aborted: false,
+            started: false,
+            spared: false,
             interrupted: false,
         });
         Ok(())
     }
 
-    async fn commit_tx(&self) -> Result<(), DbError> {
+    async fn commit_tx(&self) -> Result<(), CommitError> {
         let nth = {
             let mut slot = lock(&self.tx);
             if slot.open.is_none() {
@@ -1148,7 +1243,7 @@ impl MongoBackend for FakeDocsBackend {
             if let Err(e) = slot.usable() {
                 drop(slot);
                 self.abort();
-                return Err(e);
+                return Err(CommitError::Refused(e));
             }
             // What stands if nobody waits for the end.
             if let Some(tx) = &mut slot.open {
@@ -1163,21 +1258,20 @@ impl MongoBackend for FakeDocsBackend {
         match faults.find(|(n, _)| *n == nth).map(|(_, fault)| fault) {
             Some(CommitFault::Hold) => std::future::pending::<()>().await,
             Some(CommitFault::Fail(error)) => {
-                if !commit_is_unknown(error) {
-                    lock(&self.tx).open = None;
-                }
-                return Err(error.clone());
+                lock(&self.tx).open = None;
+                return Err(CommitError::Refused(error.clone()));
             }
+            Some(CommitFault::Lose) => return Err(CommitError::Unknown),
             None => {}
         }
         let Some(tx) = lock(&self.tx).open.take() else {
-            return Err(tx_aborted());
+            return Err(CommitError::Refused(tx_aborted()));
         };
         let mut data = lock(&self.state.data);
         if data.revision != tx.data.revision {
-            return Err(fake_query(
+            return Err(CommitError::Refused(fake_query(
                 "fake: unsupported commit after a write from outside",
-            ));
+            )));
         }
         *data = tx.data;
         data.revision += 1;
@@ -1185,6 +1279,17 @@ impl MongoBackend for FakeDocsBackend {
     }
 
     async fn abort_tx(&self) -> Result<(), DbError> {
+        if lock(&self.tx).open.is_none() {
+            return Ok(());
+        }
+        let nth = {
+            let mut log = lock(&self.state.log);
+            log.aborts += 1;
+            log.aborts
+        };
+        if let Some(error) = self.state.spec.abort_failure.as_ref().filter(|_| nth == 1) {
+            return Err(error.clone());
+        }
         self.abort();
         Ok(())
     }
@@ -1222,8 +1327,21 @@ impl FakeDocStream {
         }
     }
 
-    async fn batch(&mut self, max: usize) -> Vec<Document> {
+    async fn batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
         self.state.maybe_hold().await;
+        let nth = {
+            let mut log = lock(&self.state.log);
+            let asked = log.batches_asked.entry(self.ns.clone()).or_default();
+            *asked += 1;
+            *asked
+        };
+        let mut faults = self.state.spec.batch_faults.iter();
+        if let Some((_, _, error)) = faults.find(|(ns, n, _)| *ns == self.ns && *n == nth) {
+            if let Some((slot, _)) = &self.tx {
+                lock(slot).spare();
+            }
+            return Err(error.clone());
+        }
         let batch: Vec<Document> = self.docs.by_ref().take(max).collect();
         if !batch.is_empty() {
             *lock(&self.state.log)
@@ -1231,7 +1349,7 @@ impl FakeDocStream {
                 .entry(self.ns.clone())
                 .or_default() += 1;
         }
-        batch
+        Ok(batch)
     }
 }
 
@@ -1239,7 +1357,7 @@ impl FakeDocStream {
 impl DocStream for FakeDocStream {
     async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
         let Some((slot, number)) = self.tx.clone() else {
-            return Ok(self.batch(max).await);
+            return self.batch(max).await;
         };
         if lock(&slot)
             .open
@@ -1248,7 +1366,7 @@ impl DocStream for FakeDocStream {
         {
             return Err(fake_query(tr(Msg::MongoCursorTxEnded)));
         }
-        in_tx(&slot, true, async { Ok(self.batch(max).await) }).await
+        in_tx(&slot, true, self.batch(max)).await
     }
 }
 

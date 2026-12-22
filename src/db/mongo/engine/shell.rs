@@ -49,7 +49,7 @@ use super::writes::{pipeline_and_options, undefined_at};
 use super::{op_comment, CursorSource, PendingCursor, Shared};
 use crate::db::mongo::backend::{CursorRequest, DocStream, FindSpec};
 use crate::db::mongo::barrier::{class_at, class_of, Op, OpClass, Verdict};
-use crate::db::mongo::tx::names_in_tx;
+use crate::db::mongo::writes::Ns;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::methods;
@@ -835,7 +835,11 @@ impl Shared {
                     }
                     _ => (None, None),
                 };
-                self.count_documents(ctx, db, coll_name, filter, skip, limit)
+                let ns = Ns {
+                    db: db.to_string(),
+                    coll: coll_name.to_string(),
+                };
+                self.count_documents(ctx, ns, filter, skip, limit)
             }
             EstimatedCount => {
                 let n = self.io(ctx, backend.estimated_count(db, coll_name, &comment))?;
@@ -844,12 +848,11 @@ impl Shared {
             Distinct => {
                 let key = args.string(0).map_err(bad)?;
                 let filter = args.doc(1).map_err(bad)?.unwrap_or_default();
-                let values = self.io(ctx, async {
-                    let tx = self.tx.read_distinct(db, coll_name).await?;
-                    backend
-                        .distinct(db, coll_name, &key, filter, tx, &comment)
-                        .await
-                })?;
+                let ns = Ns {
+                    db: db.to_string(),
+                    coll: coll_name.to_string(),
+                };
+                let values = self.io(ctx, self.tx.distinct(&ns, &key, filter, &comment))?;
                 self.js(ctx, &Bson::Array(values))
             }
             GetIndexes => {
@@ -1198,26 +1201,21 @@ impl Shared {
         if self.check(ctx, &op, class_of(Op::Count))? != Verdict::Run {
             return Err(self.abort(ctx, DbError::OpDeclined { op }));
         }
-        self.count_documents(ctx, &db, &coll, filter, skip, limit)
+        self.count_documents(ctx, Ns { db, coll }, filter, skip, limit)
     }
 
     /// `countDocuments`, which the barrier let through.
     fn count_documents<'js>(
         &self,
         ctx: &Ctx<'js>,
-        db: &str,
-        coll: &str,
+        ns: Ns,
         filter: Document,
         skip: Option<u64>,
         limit: Option<u64>,
     ) -> rquickjs::Result<Value<'js>> {
         let comment = self.comment();
-        let n = self.io(ctx, async {
-            let tx = self.tx.read(names_in_tx(db, coll)).await?;
-            self.backend
-                .count_documents(db, coll, filter, skip, limit, tx, &comment)
-                .await
-        })?;
+        let counted = self.tx.count_documents(&ns, filter, skip, limit, &comment);
+        let n = self.io(ctx, counted)?;
         Ok(number(ctx, n))
     }
 

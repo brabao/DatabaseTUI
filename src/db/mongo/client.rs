@@ -22,8 +22,9 @@
 //! Nothing else waits for it. The driver only takes a transaction for started once its first
 //! operation ended: until then `abort_transaction`, and dropping the session, send nothing, and
 //! an operation dropped halfway may have started it on the server, which would keep it and its
-//! locks for a minute. So each operation marks the transaction while it runs, and one found
-//! marked is closed with `killSessions` too.
+//! locks for a minute. So each operation marks the transaction while it runs, and leaves it
+//! marked when the server did not answer; one found marked is closed with `killSessions` too,
+//! and stays there, marked, until that succeeds.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -47,8 +48,10 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OnceCell};
 
-use super::backend::{CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport};
-use super::tx::{commit_unknown, interrupted};
+use super::backend::{
+    CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
+};
+use super::tx::interrupted;
 use super::writes::{
     keys_of, options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply, BULK_OPTIONS,
 };
@@ -82,13 +85,20 @@ struct OpenTx {
     session: ClientSession,
     /// Tells it from the backend's other transactions, for its cursors.
     number: u64,
-    /// An operation (or the commit) is running, or was dropped halfway: when nobody holds the
-    /// lock, it is the latter.
+    /// An operation (or the commit) is running, or ended without the server's answer: when
+    /// nobody holds the lock, it is the latter.
     interrupted: bool,
 }
 
-/// The open transaction in `slot`, for one more operation: marked as interrupted until the
-/// caller, once it ended, says otherwise.
+impl OpenTx {
+    /// The operation [`enter_tx`] let in ended, with `error` if it failed.
+    fn leave(&mut self, error: Option<&DbError>) {
+        self.interrupted = error.is_some_and(|e| !matches!(e, DbError::Query { .. }));
+    }
+}
+
+/// The open transaction in `slot`, for one more operation: marked as interrupted until
+/// [`OpenTx::leave`].
 async fn enter_tx(slot: &Mutex<Option<OpenTx>>) -> Result<MappedMutexGuard<'_, OpenTx>, DbError> {
     let Ok(mut tx) = MutexGuard::try_map(slot.lock().await, Option::as_mut) else {
         return Err(bad_option("no transaction is open".to_owned()));
@@ -414,24 +424,24 @@ impl DriverBackend {
         .map_err(|e| write_error(&e, &self.secret))
     }
 
-    /// Undoes the transaction in `slot`, which is empty afterwards. Dropped halfway, it leaves
-    /// it there, marked. The errors of the abort itself are nobody's: the server undoes what
-    /// it is not asked to commit.
+    /// Undoes the transaction in `slot`, which is empty afterwards; failing, or dropped
+    /// halfway, it leaves it there, marked. The errors of the abort itself are nobody's: the
+    /// server has already undone a transaction that failed, and undoes in time what it is not
+    /// asked to commit.
     async fn undo(&self, slot: &mut Option<OpenTx>) -> Result<(), DbError> {
         let Some(tx) = slot.as_mut() else {
             return Ok(());
         };
-        let killed = if std::mem::replace(&mut tx.interrupted, true) {
-            // First: the operation that was dropped may still be running, and the abort would
-            // wait for it.
+        if std::mem::replace(&mut tx.interrupted, true) {
+            // First: the operation that got no answer may still be running, and the abort
+            // would wait for it.
             let kill = doc! {"killSessions": [tx.session.id().clone()]};
-            self.client.database("admin").run_command(kill).await
-        } else {
-            Ok(Document::new())
-        };
+            let admin = self.client.database("admin");
+            admin.run_command(kill).await.map_err(|e| self.err(e))?;
+        }
         let _ = tx.session.abort_transaction().await;
         *slot = None;
-        killed.map(drop).map_err(|e| self.err(e))
+        Ok(())
     }
 
     /// The documents of a command that answers with a cursor (`listCollections`,
@@ -638,6 +648,22 @@ fn cursor_aggregate_options(
     options.hint = hint(index)?;
     options.comment = Some(Bson::String(comment.to_owned()));
     Ok(options)
+}
+
+/// Refuses the arguments of a read that the driver would never send, as
+/// [`MongoBackend::open_cursor`] does.
+pub(crate) fn validate_read(req: &CursorRequest) -> Result<(), DbError> {
+    match req {
+        CursorRequest::Find { spec, .. } => hint(spec.hint.as_ref()).map(drop),
+        CursorRequest::Aggregate {
+            hint: index,
+            options,
+            ..
+        } => {
+            aggregate_options(options)?;
+            hint(index.as_ref()).map(drop)
+        }
+    }
 }
 
 /// A `maxTimeMS` as the driver takes it.
@@ -956,7 +982,7 @@ impl MongoBackend for DriverBackend {
         if tx {
             let mut open = enter_tx(&self.tx).await?;
             let cursor = self.open_in_tx(req, comment, &mut open.session).await;
-            open.interrupted = false;
+            open.leave(cursor.as_ref().err());
             return Ok(Box::new(TxCursor {
                 cursor: cursor?,
                 tx: self.tx.clone(),
@@ -1016,15 +1042,15 @@ impl MongoBackend for DriverBackend {
         options.comment = Some(Bson::String(comment.to_owned()));
         let coll = self.client.database(db).collection::<Document>(coll);
         let count = coll.count_documents(filter).with_options(options);
-        let counted = if tx {
+        if tx {
             let mut open = enter_tx(&self.tx).await?;
             let counted = count.session(&mut open.session).await;
-            open.interrupted = false;
+            let counted = counted.map_err(|e| self.err(e));
+            open.leave(counted.as_ref().err());
             counted
         } else {
-            count.await
-        };
-        counted.map_err(|e| self.err(e))
+            count.await.map_err(|e| self.err(e))
+        }
     }
 
     async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError> {
@@ -1052,15 +1078,15 @@ impl MongoBackend for DriverBackend {
         options.comment = Some(Bson::String(comment.to_owned()));
         let coll = self.client.database(db).collection::<Document>(coll);
         let distinct = coll.distinct(key, filter).with_options(options);
-        let values = if tx {
+        if tx {
             let mut open = enter_tx(&self.tx).await?;
             let values = distinct.session(&mut open.session).await;
-            open.interrupted = false;
+            let values = values.map_err(|e| self.err(e));
+            open.leave(values.as_ref().err());
             values
         } else {
-            distinct.await
-        };
-        values.map_err(|e| self.err(e))
+            distinct.await.map_err(|e| self.err(e))
+        }
     }
 
     async fn list_indexes(
@@ -1091,7 +1117,7 @@ impl MongoBackend for DriverBackend {
         }
         let mut open = enter_tx(&self.tx).await?;
         let reply = self.send(op, Some(&mut open.session), comment).await;
-        open.interrupted = false;
+        open.leave(reply.as_ref().err().map(|e| &e.error));
         reply
     }
 
@@ -1143,7 +1169,7 @@ impl MongoBackend for DriverBackend {
         Ok(())
     }
 
-    async fn commit_tx(&self) -> Result<(), DbError> {
+    async fn commit_tx(&self) -> Result<(), CommitError> {
         let mut slot = self.tx.lock().await;
         let Some(tx) = slot.as_mut() else {
             return Ok(());
@@ -1151,7 +1177,7 @@ impl MongoBackend for DriverBackend {
         if tx.interrupted {
             // The error is the one of the operation that was dropped.
             let _ = self.undo(&mut slot).await;
-            return Err(interrupted());
+            return Err(CommitError::Refused(interrupted()));
         }
         tx.interrupted = true;
         match tx.session.commit_transaction().await {
@@ -1160,10 +1186,10 @@ impl MongoBackend for DriverBackend {
                 Ok(())
             }
             // It stays marked, for `undo` to close it if it is still open.
-            Err(e) if may_have_committed(&e) => Err(commit_unknown()),
+            Err(e) if may_have_committed(&e) => Err(CommitError::Unknown),
             Err(e) => {
                 *slot = None;
-                Err(self.err(e))
+                Err(CommitError::Refused(self.err(e)))
             }
         }
     }
@@ -1271,10 +1297,10 @@ impl DocStream for TxCursor {
             }
             Ok::<_, Error>(())
         }
-        .await;
-        open.interrupted = false;
-        read.map_err(|e| op_error(&e, &self.secret))?;
-        Ok(out)
+        .await
+        .map_err(|e| op_error(&e, &self.secret));
+        open.leave(read.as_ref().err());
+        read.map(|()| out)
     }
 }
 

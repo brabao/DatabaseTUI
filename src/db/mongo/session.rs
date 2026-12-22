@@ -555,7 +555,8 @@ impl Session for MongoSession {
         Ok(())
     }
 
-    /// A commit whose outcome is not known, dropped midway included, says so in
+    /// Fails when anything in the transaction failed, caught by the script or not, and undoes
+    /// it. A commit whose outcome is not known, dropped midway included, says so in
     /// [`Session::write_counts`]; the transaction is still open then, for a rollback to close
     /// what may be left of it on the server.
     async fn commit(&mut self) -> Result<(), DbError> {
@@ -564,6 +565,7 @@ impl Session for MongoSession {
         committed
     }
 
+    /// One that fails can be called again: the transaction is still open.
     async fn rollback(&mut self) -> Result<(), DbError> {
         self.tx.rollback().await
     }
@@ -937,6 +939,7 @@ mod tests {
     use super::*;
     use crate::config::connections::{ConnectionConfig, ConnectionParams};
     use crate::config::settings::MongoSettings;
+    use crate::db::mongo::backend::CommitError;
     use crate::db::mongo::writes::{Ns, WriteError, WriteOp, WriteReply};
     use crate::db::testing::{
         fake_docs_backend, fake_mongo_config, register_fake_docs, FakeDocs, FakeDocsServer,
@@ -1138,7 +1141,7 @@ mod tests {
             self.inner.begin_tx().await
         }
 
-        async fn commit_tx(&self) -> Result<(), DbError> {
+        async fn commit_tx(&self) -> Result<(), CommitError> {
             self.inner.commit_tx().await
         }
 

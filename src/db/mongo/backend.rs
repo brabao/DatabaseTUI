@@ -88,18 +88,32 @@ pub enum TxSupport {
     Sharded,
 }
 
+/// Why a commit failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommitError {
+    /// Nothing was committed.
+    Refused(DbError),
+    /// Nobody knows: there was no definite answer, and the server may have committed.
+    Unknown,
+}
+
 /// The server operations the shell API needs. Every call that reads or writes data carries
 /// `comment`, which the cancel looks for in `$currentOp`.
 ///
 /// # Transactions
 ///
 /// A backend has at most one transaction open. The operations that take `tx` run in it when
-/// `tx` is true, which is an error without one; the others never do. An operation that fails
-/// in it ends it on the server: the ones after it fail too, and so does the commit. One whose
-/// future is dropped before its end leaves the transaction to be closed: nothing more runs in
-/// it, [`commit_tx`](MongoBackend::commit_tx) undoes it and fails, and
-/// [`abort_tx`](MongoBackend::abort_tx) and [`begin_tx`](MongoBackend::begin_tx) close it on
-/// the server first. [`kill_ops`](MongoBackend::kill_ops),
+/// `tx` is true, which is an error without one; the others never do.
+///
+/// An operation that fails in it may end it on the server or not: the server refuses some
+/// commands (an unknown stage, for one) before it looks at the transaction, which goes on
+/// without them and would still commit. So the caller ends it itself after any failure, which
+/// is what [`TxControl`](super::tx::TxControl) does.
+///
+/// An operation whose future is dropped before its end leaves the transaction interrupted:
+/// nothing more runs in it, [`commit_tx`](MongoBackend::commit_tx) tries to undo it and fails,
+/// and [`abort_tx`](MongoBackend::abort_tx) and [`begin_tx`](MongoBackend::begin_tx) close it
+/// on the server first. [`kill_ops`](MongoBackend::kill_ops),
 /// [`server_version`](MongoBackend::server_version) and
 /// [`tx_support`](MongoBackend::tx_support) never wait for the operation running in it.
 #[async_trait]
@@ -166,13 +180,11 @@ pub trait MongoBackend: Send + Sync {
     async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError>;
     /// Opens a transaction, which reads from the primary whatever the connection prefers.
     async fn begin_tx(&self) -> Result<(), DbError>;
-    /// Commits the open transaction; `Ok` without one. When the server may have committed it
-    /// all the same, the error is a [`DbError::Query`] with
-    /// [`Msg::MongoCommitUnknown`](crate::i18n::Msg::MongoCommitUnknown), and
-    /// [`abort_tx`](MongoBackend::abort_tx) closes what may be left of it. After any other
-    /// error nothing of it stays.
-    async fn commit_tx(&self) -> Result<(), DbError>;
-    /// Undoes the open transaction; `Ok` without one.
+    /// Commits the open transaction; `Ok` without one. After an error,
+    /// [`abort_tx`](MongoBackend::abort_tx) closes what may be left of it on the server.
+    async fn commit_tx(&self) -> Result<(), CommitError>;
+    /// Undoes the open transaction; `Ok` without one. After an error it may still be open on
+    /// the server, and this can be called again.
     async fn abort_tx(&self) -> Result<(), DbError>;
     /// Kills the server operations whose comment is `comment`; how many there were. The
     /// server's refusal (no permission for `killOp`) is [`DbError::CancelFailed`] with

@@ -1095,9 +1095,12 @@ pub enum Msg {
     MongoCursorTxEnded,
     /// MongoDB: a commit got no definite answer.
     MongoCommitUnknown,
+    /// MongoDB: nothing else runs in the transaction, because of `{error}`.
+    MongoTxFailed,
     /// MongoDB: the transaction was undone, because of `{error}`.
     MongoTxUndone,
-    /// MongoDB, as the `{error}` of [`Msg::MongoTxUndone`]: an operation was cancelled halfway.
+    /// MongoDB, as the `{error}` of [`Msg::MongoTxFailed`] and [`Msg::MongoTxUndone`]: an
+    /// operation was cancelled halfway.
     MongoTxInterrupted,
     /// MongoDB shell: a shell method (`{name}`) called on something that is not `{kind}`.
     MongoNotBound,
@@ -3285,6 +3288,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoCommitUnknown) => {
             "O servidor não confirmou o commit: o script pode ter sido aplicado. Confira os dados antes de rodar de novo."
         }
+        (Locale::En, Msg::MongoTxFailed) => "The transaction failed: {error}",
+        (Locale::PtBr, Msg::MongoTxFailed) => "A transação falhou: {error}",
         (Locale::En, Msg::MongoTxUndone) => "The transaction was undone: {error}",
         (Locale::PtBr, Msg::MongoTxUndone) => "A transação foi desfeita: {error}",
         (Locale::En, Msg::MongoTxInterrupted) => "an operation in it was interrupted",
