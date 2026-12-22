@@ -31,7 +31,15 @@
 //! says so however it ends: its summary has the kind of the strongest operation and the
 //! documents written (a grid it also shows changes nothing), a cancel is
 //! [`DbError::CancelledAfterWrites`], and any other error gets a last log line, which also
-//! mentions a write the server never answered. Nothing is undone: there is no transaction.
+//! mentions a write the server never answered. Both count only what stays: in autocommit, all
+//! of it.
+//!
+//! **Transactions.** [`Session::set_tx_mode`] takes the manual mode when the server has
+//! transactions and the session may write; nothing in the app asks for it but the CLI and the
+//! MCP server. [`TxControl`] then sends the statements' operations in one transaction, whatever
+//! the statement, until [`Session::commit`] or [`Session::rollback`], or an operation that
+//! commits it by itself. A cancel does not end it: the caller rolls it back. The session's own
+//! operations (the listings and the sample) are never in it.
 //!
 //! **Questions.** On a production connection somebody attends, the engine asks before a
 //! destructive or administrative operation and waits for the answer. While a statement runs
@@ -69,7 +77,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinSet;
 
-use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend};
+use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend, TxSupport};
 use super::barrier::{class_of, Op, OpClass, Policy, Verdict};
 use super::convert::{scalar_rows, Shape};
 use super::engine::{
@@ -77,9 +85,11 @@ use super::engine::{
     PendingCursor,
 };
 use super::structure::{self, sample_pipeline, Inference};
+use super::tx::TxControl;
 use super::writes::WriteLog;
 use super::DEFAULT_DATABASE;
 use crate::config::connections::ConnectionParams;
+use crate::db::net::READ_ONLY_MANUAL;
 use crate::db::types::{
     ColumnInfo, ExecSummary, ForeignKey, OpQuestion, Product, RowSink, SchemaInfo, ServerVersion,
     SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
@@ -134,6 +144,9 @@ pub struct MongoSession {
     context_lost: bool,
     /// Counts the running statement's writes; shared with the engine, and replaced with it.
     writes: WriteLog,
+    /// Sends the statements' operations, in the session's transaction when there is one;
+    /// counts the writes in `writes`.
+    tx: TxControl,
     /// What the running statement wrote on an engine it lost.
     lost_writes: WriteCounts,
     /// What the statements that ended wrote, since [`Session::reset_context`].
@@ -162,7 +175,9 @@ impl MongoSession {
             .or(configured)
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| DEFAULT_DATABASE.to_string());
+        let writes = WriteLog::default();
         MongoSession {
+            tx: TxControl::new(backend.clone(), writes.clone()),
             backend,
             version: ServerVersion::new(Product::Mongodb, version),
             policy: Policy::for_target(target),
@@ -173,7 +188,7 @@ impl MongoSession {
             interrupter: Arc::default(),
             engine: None,
             context_lost: false,
-            writes: WriteLog::default(),
+            writes,
             lost_writes: WriteCounts::default(),
             written: WriteCounts::default(),
             limits: EngineLimits::from(&target.mongo),
@@ -337,7 +352,7 @@ impl MongoSession {
                     runtime: Handle::current(),
                     interrupter: self.interrupter(),
                     limits: self.limits,
-                    writes: self.writes.clone(),
+                    tx: self.tx.clone(),
                     questions,
                 };
                 // `Engine::start` waits for the thread to have the prelude ready.
@@ -367,6 +382,7 @@ impl MongoSession {
         // The abandoned engine keeps its log: the next one counts in another.
         self.lost_writes.add(self.writes.take());
         self.writes = WriteLog::default();
+        self.tx = self.tx.counting_in(self.writes.clone());
     }
 
     /// Opens the cursor a statement ended with (when the script never read from it).
@@ -379,7 +395,7 @@ impl MongoSession {
         let stream = match cursor.source {
             CursorSource::Unopened(req) => {
                 let comment = self.comment();
-                let opened = self.backend.open_cursor(&req, &comment);
+                let opened = self.tx.open_cursor(&req, &comment);
                 Some(race(stop, generation, opened).await?)
             }
             CursorSource::Open(stream) => Some(stream),
@@ -454,22 +470,24 @@ impl Session for MongoSession {
                 rows_affected: writes.affected,
                 ..summary
             }),
-            Err(DbError::Cancelled) if writes.done > 0 || writes.in_flight() => {
+            // What an open transaction holds is not written yet, and is not mentioned.
+            Err(DbError::Cancelled) if writes.kept > 0 || writes.in_flight() => {
                 Err(DbError::CancelledAfterWrites {
-                    done: writes.done,
+                    done: writes.kept,
                     in_flight: writes.in_flight(),
                     kind: writes.kind.unwrap_or(StatementKind::Other),
-                    affected: writes.affected,
+                    // The count is of all the operations, with no part for the ones kept.
+                    affected: writes.affected.filter(|_| writes.outside == writes.started),
                 })
             }
-            Err(e) if !e.is_cancelled() && (writes.done > 0 || writes.in_flight()) => {
+            Err(e) if !e.is_cancelled() && (writes.kept > 0 || writes.in_flight()) => {
                 let msg = if writes.in_flight() {
                     Msg::MongoWritesKeptInFlight
                 } else {
                     Msg::MongoWritesKept
                 };
                 // Last, after every line of the engine's own log (`is_cut_line` counts them).
-                let kept = trf(msg, &[("n", &writes.done)]);
+                let kept = trf(msg, &[("n", &writes.kept)]);
                 out.send(SinkMsg::Log(kept)).await;
                 Err(e)
             }
@@ -515,22 +533,39 @@ impl Session for MongoSession {
     }
 
     fn tx_state(&self) -> TxState {
-        TxState::Idle
-    }
-
-    async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
-        match mode {
-            TxMode::Auto => Ok(()),
-            TxMode::Manual => Err(DbError::Unsupported("transactions on MongoDB")),
+        if self.tx.is_open() {
+            TxState::Open
+        } else {
+            TxState::Idle
         }
     }
 
-    async fn commit(&mut self) -> Result<(), DbError> {
+    async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
+        if mode == TxMode::Manual {
+            if self.policy == Policy::ReadOnly {
+                return Err(DbError::Unsupported(READ_ONLY_MANUAL));
+            }
+            if self.backend.tx_support().await? == TxSupport::None {
+                return Err(DbError::Unsupported(
+                    "transactions on a standalone MongoDB server",
+                ));
+            }
+        }
+        self.tx.set_manual(mode == TxMode::Manual);
         Ok(())
     }
 
+    /// A commit whose outcome is not known, dropped midway included, says so in
+    /// [`Session::write_counts`]; the transaction is still open then, for a rollback to close
+    /// what may be left of it on the server.
+    async fn commit(&mut self) -> Result<(), DbError> {
+        let committed = self.tx.commit().await;
+        self.settle();
+        committed
+    }
+
     async fn rollback(&mut self) -> Result<(), DbError> {
-        Ok(())
+        self.tx.rollback().await
     }
 
     async fn use_database(&mut self, db: &str) -> Result<(), DbError> {
@@ -546,13 +581,18 @@ impl Session for MongoSession {
         // the caller asked for the fresh context.
         self.lose_engine();
         self.context_lost = false;
+        self.tx.reset();
         self.database = self.home.clone();
         self.lost_writes = WriteCounts::default();
         self.written = WriteCounts::default();
     }
 
     fn write_counts(&self) -> WriteCounts {
-        self.written
+        let mut counts = self.written;
+        // What a call dropped midway counted and nobody settled.
+        counts.add(self.lost_writes);
+        counts.add(self.writes.counts());
+        counts
     }
 
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
@@ -716,7 +756,7 @@ async fn sample(
         hint: None,
         options: Document::new(),
     };
-    let mut stream = backend.open_cursor(&req, &comment).await?;
+    let mut stream = backend.open_cursor(&req, false, &comment).await?;
     let mut inference = Inference::new();
     // At most `size` documents, even from a server that answers more.
     let mut left = size;
@@ -897,7 +937,7 @@ mod tests {
     use super::*;
     use crate::config::connections::{ConnectionConfig, ConnectionParams};
     use crate::config::settings::MongoSettings;
-    use crate::db::mongo::writes::{WriteError, WriteOp, WriteReply};
+    use crate::db::mongo::writes::{Ns, WriteError, WriteOp, WriteReply};
     use crate::db::testing::{
         fake_docs_backend, fake_mongo_config, register_fake_docs, FakeDocs, FakeDocsServer,
     };
@@ -1013,9 +1053,10 @@ mod tests {
         async fn open_cursor(
             &self,
             req: &CursorRequest,
+            tx: bool,
             comment: &str,
         ) -> Result<Box<dyn DocStream>, DbError> {
-            let inner = self.inner.open_cursor(req, comment).await?;
+            let inner = self.inner.open_cursor(req, tx, comment).await?;
             let now = self.open.fetch_add(1, Ordering::SeqCst) + 1;
             self.max.fetch_max(now, Ordering::SeqCst);
             Ok(Box::new(CountingStream {
@@ -1032,10 +1073,11 @@ mod tests {
             filter: Document,
             skip: Option<u64>,
             limit: Option<u64>,
+            tx: bool,
             comment: &str,
         ) -> Result<u64, DbError> {
             self.inner
-                .count_documents(db, coll, filter, skip, limit, comment)
+                .count_documents(db, coll, filter, skip, limit, tx, comment)
                 .await
         }
 
@@ -1054,9 +1096,12 @@ mod tests {
             coll: &str,
             key: &str,
             filter: Document,
+            tx: bool,
             comment: &str,
         ) -> Result<Vec<Bson>, DbError> {
-            self.inner.distinct(db, coll, key, filter, comment).await
+            self.inner
+                .distinct(db, coll, key, filter, tx, comment)
+                .await
         }
 
         async fn list_indexes(
@@ -1072,8 +1117,33 @@ mod tests {
             self.inner.run_command(db, cmd).await
         }
 
-        async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError> {
-            self.inner.write(op, comment).await
+        async fn write(
+            &self,
+            op: WriteOp,
+            tx: bool,
+            comment: &str,
+        ) -> Result<WriteReply, WriteError> {
+            self.inner.write(op, tx, comment).await
+        }
+
+        async fn tx_support(&self) -> Result<TxSupport, DbError> {
+            self.inner.tx_support().await
+        }
+
+        async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError> {
+            self.inner.takes_tx_writes(ns, comment).await
+        }
+
+        async fn begin_tx(&self) -> Result<(), DbError> {
+            self.inner.begin_tx().await
+        }
+
+        async fn commit_tx(&self) -> Result<(), DbError> {
+            self.inner.commit_tx().await
+        }
+
+        async fn abort_tx(&self) -> Result<(), DbError> {
+            self.inner.abort_tx().await
         }
 
         async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
@@ -1488,11 +1558,11 @@ mod tests {
         let backend = fake_docs_backend(host).unwrap();
         let mut m = MongoSession::new(backend, &target(host), "8.0.4".into());
         let abandoned = m.writes.clone();
-        abandoned.start(StatementKind::Insert);
-        abandoned.done(Some(1));
-        abandoned.start(StatementKind::Insert);
+        abandoned.start(StatementKind::Insert, false);
+        abandoned.done(Some(1), false);
+        abandoned.start(StatementKind::Insert, false);
         m.lose_engine();
-        abandoned.done(Some(1));
+        abandoned.done(Some(1), false);
         let counts = m.settle();
         assert_eq!((counts.started, counts.done), (2, 1));
         assert!(counts.in_flight());
@@ -1933,7 +2003,9 @@ mod tests {
         assert!(s.set_tx_mode(TxMode::Auto).await.is_ok());
         assert_eq!(
             s.set_tx_mode(TxMode::Manual).await,
-            Err(DbError::Unsupported("transactions on MongoDB"))
+            Err(DbError::Unsupported(
+                "transactions on a standalone MongoDB server"
+            ))
         );
         assert!(s.commit().await.is_ok() && s.rollback().await.is_ok());
         assert!(matches!(

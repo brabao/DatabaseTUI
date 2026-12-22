@@ -1091,6 +1091,14 @@ pub enum Msg {
     MongoKindCursor,
     /// MongoDB shell: a cursor method that changes the query, called after a read.
     MongoCursorUsed,
+    /// MongoDB shell: a read of a cursor whose transaction ended.
+    MongoCursorTxEnded,
+    /// MongoDB: a commit got no definite answer.
+    MongoCommitUnknown,
+    /// MongoDB: the transaction was undone, because of `{error}`.
+    MongoTxUndone,
+    /// MongoDB, as the `{error}` of [`Msg::MongoTxUndone`]: an operation was cancelled halfway.
+    MongoTxInterrupted,
     /// MongoDB shell: a shell method (`{name}`) called on something that is not `{kind}`.
     MongoNotBound,
     /// MongoDB shell: argument `{n}` of `{op}` is not a document.
@@ -3265,6 +3273,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoCursorUsed) => {
             "Este cursor já foi lido; rode a consulta de novo para mudá-lo."
         }
+        (Locale::En, Msg::MongoCursorTxEnded) => {
+            "This cursor was read in a transaction that ended; read it whole first, with toArray()."
+        }
+        (Locale::PtBr, Msg::MongoCursorTxEnded) => {
+            "Este cursor era lido numa transação que terminou; leia-o inteiro antes, com toArray()."
+        }
+        (Locale::En, Msg::MongoCommitUnknown) => {
+            "The server did not confirm the commit: the script may have been applied. Check the data before you run it again."
+        }
+        (Locale::PtBr, Msg::MongoCommitUnknown) => {
+            "O servidor não confirmou o commit: o script pode ter sido aplicado. Confira os dados antes de rodar de novo."
+        }
+        (Locale::En, Msg::MongoTxUndone) => "The transaction was undone: {error}",
+        (Locale::PtBr, Msg::MongoTxUndone) => "A transação foi desfeita: {error}",
+        (Locale::En, Msg::MongoTxInterrupted) => "an operation in it was interrupted",
+        (Locale::PtBr, Msg::MongoTxInterrupted) => "uma operação dela foi interrompida",
         (Locale::En, Msg::MongoNotBound) => "'{name}' must be called on {kind}.",
         (Locale::PtBr, Msg::MongoNotBound) => "'{name}' precisa ser chamado em {kind}.",
         (Locale::En, Msg::MongoArgDocument) => "{op}: argument {n} must be a document.",

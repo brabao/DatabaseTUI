@@ -81,7 +81,7 @@ use crate::config::settings::MongoSettings;
 use crate::db::mongo::backend::{CursorRequest, DocStream, MongoBackend};
 use crate::db::mongo::barrier::Policy;
 use crate::db::mongo::convert::relaxed_json;
-use crate::db::mongo::writes::WriteLog;
+use crate::db::mongo::tx::TxControl;
 use crate::db::types::OpQuestion;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -144,8 +144,9 @@ pub struct EngineConfig {
     pub interrupter: Interrupter,
     /// The heap and stack limits.
     pub limits: EngineLimits,
-    /// Where the writes of each statement are counted; the session takes the counts.
-    pub writes: WriteLog,
+    /// Sends the writes and the reads a transaction takes, and counts the writes; the session
+    /// takes the counts, and ends the transaction.
+    pub tx: TxControl,
     /// Where the questions of [`Policy::Ask`] go. The engine thread waits for the answer; one
     /// that is dropped, or that finds the channel closed, is a no.
     pub questions: UnboundedSender<OpQuestion>,
@@ -421,8 +422,8 @@ struct Shared {
     backend: Arc<dyn MongoBackend>,
     /// What the barrier lets through.
     policy: Policy,
-    /// Where writes are counted.
-    writes: WriteLog,
+    /// Where the writes go, and the reads a transaction takes.
+    tx: TxControl,
     /// Where the questions to a person go.
     questions: UnboundedSender<OpQuestion>,
     /// The session's tag in operation comments.
@@ -454,7 +455,7 @@ impl Shared {
             kept: RefCell::default(),
             backend: cfg.backend.clone(),
             policy: cfg.policy,
-            writes: cfg.writes.clone(),
+            tx: cfg.tx.clone(),
             questions: cfg.questions.clone(),
             tag: cfg.tag.clone(),
             runtime: cfg.runtime.clone(),

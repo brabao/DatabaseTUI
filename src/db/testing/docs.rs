@@ -1,6 +1,7 @@
 //! The fake document server (the "document mode" of the parent module).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
@@ -11,8 +12,13 @@ use super::lock;
 use crate::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
 };
-use crate::db::mongo::backend::{CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend};
-use crate::db::mongo::writes::{options_of, Change, UpdateSpec, WriteError, WriteOp, WriteReply};
+use crate::db::mongo::backend::{
+    CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
+};
+use crate::db::mongo::tx::{commit_is_unknown, interrupted, names_in_tx, reads_in_tx};
+use crate::db::mongo::writes::{
+    options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply,
+};
 use crate::db::types::DriverKind;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -58,6 +64,8 @@ struct DocsData {
     colls: Vec<DocColl>,
     /// What `list_indexes` answers per `(database, collection)`; `_id_` alone elsewhere.
     indexes: Vec<(String, String, Vec<Document>)>,
+    /// Goes up with every write outside a transaction and every commit.
+    revision: u64,
 }
 
 /// What goes wrong with the nth write on a collection.
@@ -77,6 +85,15 @@ enum Fault {
     Hold,
     /// It runs, and then its write concern fails.
     WriteConcern,
+}
+
+/// What goes wrong with the nth commit.
+#[derive(Clone)]
+enum CommitFault {
+    /// It fails with this error, keeping nothing.
+    Fail(DbError),
+    /// It stays pending forever, keeping nothing.
+    Hold,
 }
 
 /// A fake document server (see the module docs). Build it, then
@@ -110,6 +127,16 @@ enum Fault {
 /// `arrayFilters`, `collation` and `let` are unsupported. A unique index other than `_id_` is
 /// not enforced: documents cannot be written to its collection, nor can it be created over
 /// documents.
+///
+/// # Transactions
+///
+/// A server is standalone, with none, unless it is a [`FakeDocs::replica_set`] or
+/// [`FakeDocs::sharded`]. Each backend has its own: it works on a copy of the data, which the
+/// commit puts in place. What a real server refuses in one fails here too: `$out`, `drop` and
+/// the commands, the reads of `reads_in_tx`, `distinct` on a cluster, writes to a capped
+/// collection and the option `writeConcern`. Any operation that fails in it aborts it: the next
+/// one and the commit fail with `Transaction was aborted`. One dropped halfway leaves it as
+/// [`MongoBackend`] says. A commit after somebody else wrote is unsupported.
 #[derive(Clone)]
 pub struct FakeDocs {
     host: String,
@@ -117,6 +144,8 @@ pub struct FakeDocs {
     /// The data the server starts with.
     data: DocsData,
     write_faults: Vec<WriteFault>,
+    tx_support: TxSupport,
+    commit_faults: Vec<(usize, CommitFault)>,
     hold_reads: bool,
     deny_list_databases: bool,
     /// What `kill_ops` fails with, if anything.
@@ -138,6 +167,8 @@ impl FakeDocs {
             version: "8.0.4".to_owned(),
             data: DocsData::default(),
             write_faults: Vec::new(),
+            tx_support: TxSupport::None,
+            commit_faults: Vec::new(),
             hold_reads: false,
             deny_list_databases: false,
             kill_ops_error: None,
@@ -165,6 +196,43 @@ impl FakeDocs {
             view: true,
             ..DocColl::new(db, name, Vec::new())
         });
+        self
+    }
+
+    /// Makes `db.name` a capped collection of 1 MiB, adding it when it is not there.
+    pub fn capped(mut self, db: &str, name: &str) -> Self {
+        self.data.docs_mut(db, name);
+        for c in &mut self.data.colls {
+            if c.db == db && c.name == name {
+                c.options = doc! {"capped": true, "size": 1 << 20};
+            }
+        }
+        self
+    }
+
+    /// Makes the server a replica set, which has transactions.
+    pub fn replica_set(mut self) -> Self {
+        self.tx_support = TxSupport::ReplicaSet;
+        self
+    }
+
+    /// Makes the server a sharded cluster, which has transactions without `distinct`.
+    pub fn sharded(mut self) -> Self {
+        self.tx_support = TxSupport::Sharded;
+        self
+    }
+
+    /// Makes the `nth` commit (from 1) fail with `error`, keeping nothing. After an error that
+    /// leaves the outcome unknown ([`Msg::MongoCommitUnknown`], or anything but a
+    /// [`DbError::Query`]) the transaction is still there for `abort_tx`.
+    pub fn fail_commit(mut self, nth: usize, error: DbError) -> Self {
+        self.commit_faults.push((nth, CommitFault::Fail(error)));
+        self
+    }
+
+    /// Makes the `nth` commit (from 1) stay pending forever, keeping nothing.
+    pub fn hold_commit(mut self, nth: usize) -> Self {
+        self.commit_faults.push((nth, CommitFault::Hold));
         self
     }
 
@@ -276,6 +344,10 @@ struct DocsLog {
     writes: HashMap<(String, String), usize>,
     /// The commands received, with their database.
     commands: Vec<(String, Document)>,
+    /// Commits started.
+    commits: usize,
+    /// What was asked to decide about transactions.
+    tx_lookups: Vec<String>,
 }
 
 struct DocsState {
@@ -305,11 +377,6 @@ impl DocsState {
         lock(&self.data).docs_of(db, coll)
     }
 
-    /// The documents a read of `db.coll` answers from.
-    fn read(&self, db: &str, coll: &str) -> Result<Vec<Document>, DbError> {
-        lock(&self.data).read(db, coll)
-    }
-
     /// Pends forever when the server holds reads.
     async fn maybe_hold(&self) {
         if self.spec.hold_reads {
@@ -334,9 +401,17 @@ impl FakeDocsServer {
     /// `close db.coll` when a cursor is dropped, and for writes `insertOne db.coll` (likewise
     /// `insertMany`, `updateOne`, `updateMany`, `replaceOne`, `deleteOne`, `deleteMany`,
     /// `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete`, `drop`), `out db.coll`
-    /// (the target of a `$out`) and `command db name`.
+    /// (the target of a `$out`) and `command db name`. A transaction leaves `begin`, `commit`
+    /// and `abort`; an operation refused because it already ended leaves nothing.
     pub fn ops(&self) -> Vec<String> {
         lock(&self.0.log).ops.clone()
+    }
+
+    /// What the server was asked to decide what runs in a transaction, in order: `hello` (once
+    /// per backend), and `listCollections db.coll` for the type of a collection. Kept apart
+    /// from [`FakeDocsServer::ops`].
+    pub fn tx_lookups(&self) -> Vec<String> {
+        lock(&self.0.log).tx_lookups.clone()
     }
 
     /// The comment of each operation that carried one, in order.
@@ -387,7 +462,11 @@ pub fn register_fake_docs(docs: FakeDocs) -> FakeDocsServer {
 /// The backend of the document server registered at `host`, if any.
 pub fn fake_docs_backend(host: &str) -> Option<Arc<dyn MongoBackend>> {
     let state = lock(docs_registry()).get(host)?.clone();
-    Some(Arc::new(FakeDocsBackend(state)))
+    Some(Arc::new(FakeDocsBackend {
+        state,
+        tx: Arc::default(),
+        support: OnceLock::new(),
+    }))
 }
 
 /// A MongoDB connection to the fake document server at `host`, without a password or a
@@ -642,63 +721,108 @@ fn failure<'f>(
         .map(|(_, _, error)| error)
 }
 
-struct FakeDocsBackend(Arc<DocsState>);
+/// The transaction of a [`FakeDocsBackend`].
+struct FakeTx {
+    /// Tells it from the backend's other transactions, for its cursors.
+    number: u64,
+    /// What the operations in it see and change.
+    data: DocsData,
+    /// An operation failed in it.
+    aborted: bool,
+    /// An operation was sent and nobody waited for its end.
+    interrupted: bool,
+}
 
-#[async_trait]
-impl MongoBackend for FakeDocsBackend {
-    async fn server_version(&self) -> Result<String, DbError> {
-        Ok(self.0.spec.version.clone())
-    }
+#[derive(Default)]
+struct TxSlot {
+    begun: u64,
+    open: Option<FakeTx>,
+}
 
-    async fn list_databases(&self, comment: &str) -> Result<Vec<DatabaseEntry>, DbError> {
-        self.0.record("listDatabases".into(), comment);
-        if self.0.spec.deny_list_databases {
-            return Err(fake_query(
-                "not authorized on admin to execute command { listDatabases: 1 }",
-            ));
+impl TxSlot {
+    /// The open transaction, for one more operation or the commit.
+    fn usable(&mut self) -> Result<&mut FakeTx, DbError> {
+        match &mut self.open {
+            None => Err(fake_query("fake: no transaction is open")),
+            Some(tx) if tx.interrupted => Err(interrupted()),
+            Some(tx) if tx.aborted => Err(tx_aborted()),
+            Some(tx) => Ok(tx),
         }
-        let mut out: Vec<DatabaseEntry> = Vec::new();
-        for c in &lock(&self.0.data).colls {
-            match out.iter_mut().find(|e| e.name == c.db) {
-                Some(e) => e.empty &= c.docs.is_empty(),
-                None => out.push(DatabaseEntry {
-                    name: c.db.clone(),
-                    size_on_disk: 8192,
-                    empty: c.docs.is_empty(),
-                }),
-            }
+    }
+}
+
+fn tx_aborted() -> DbError {
+    fake_query("Transaction was aborted")
+}
+
+/// Runs `op`, with the rules of the open transaction when `tx`: dropped halfway, it leaves the
+/// transaction interrupted; failing, aborted.
+async fn in_tx<T, E: From<DbError>>(
+    slot: &Mutex<TxSlot>,
+    tx: bool,
+    op: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    if !tx {
+        return op.await;
+    }
+    lock(slot).usable()?.interrupted = true;
+    let answer = op.await;
+    if let Some(tx) = &mut lock(slot).open {
+        tx.interrupted = false;
+        tx.aborted = answer.is_err();
+    }
+    answer
+}
+
+struct FakeDocsBackend {
+    state: Arc<DocsState>,
+    tx: Arc<Mutex<TxSlot>>,
+    support: OnceLock<TxSupport>,
+}
+
+impl FakeDocsBackend {
+    /// Runs `f` over the data an operation sees: the transaction's when `tx`.
+    fn with_data<T>(&self, tx: bool, f: impl FnOnce(&mut DocsData) -> T) -> T {
+        match &mut lock(&self.tx).open {
+            Some(open) if tx => f(&mut open.data),
+            _ => f(&mut lock(&self.state.data)),
         }
-        Ok(out)
     }
 
-    async fn list_collections(&self, db: &str, comment: &str) -> Result<Vec<Document>, DbError> {
-        self.0.record(format!("listCollections {db}"), comment);
-        Ok(lock(&self.0.data)
-            .colls
-            .iter()
-            .filter(|c| c.db == db)
-            .map(|c| {
-                doc! {
-                    "name": c.name.clone(),
-                    "type": if c.view { "view" } else { "collection" },
-                    "options": c.options.clone(),
-                }
-            })
-            .collect())
+    /// The documents a read of `db.coll` answers from.
+    fn read(&self, tx: bool, db: &str, coll: &str) -> Result<Vec<Document>, DbError> {
+        self.with_data(tx, |data| data.read(db, coll))
     }
 
-    async fn open_cursor(
+    /// Refuses in a transaction (`tx`) what the server does.
+    fn check_in_tx(&self, tx: bool, allowed: bool) -> Result<(), DbError> {
+        if tx && !allowed {
+            return Err(fake_query("Operation not permitted in transaction"));
+        }
+        Ok(())
+    }
+
+    /// Undoes the open transaction, if there is one.
+    fn abort(&self) {
+        if lock(&self.tx).open.take().is_some() {
+            self.state.record("abort".into(), "");
+        }
+    }
+
+    async fn cursor(
         &self,
         req: &CursorRequest,
+        tx: bool,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError> {
-        lock(&self.0.log).cursors.push(req.clone());
+        lock(&self.state.log).cursors.push(req.clone());
         let (ns, docs) = match req {
             CursorRequest::Find { db, coll, spec } => {
-                self.0.record(format!("find {db}.{coll}"), comment);
+                self.state.record(format!("find {db}.{coll}"), comment);
+                self.check_in_tx(tx, reads_in_tx(req))?;
                 (
                     format!("{db}.{coll}"),
-                    run_find(self.0.read(db, coll)?, spec)?,
+                    run_find(self.read(tx, db, coll)?, spec)?,
                 )
             }
             CursorRequest::Aggregate {
@@ -710,59 +834,56 @@ impl MongoBackend for FakeDocsBackend {
             } => {
                 check_option_values(options)?;
                 let (ns, docs) = match coll {
-                    Some(c) => (format!("{db}.{c}"), self.0.read(db, c)),
+                    Some(c) => (format!("{db}.{c}"), self.read(tx, db, c)),
                     None => (db.clone(), Ok(Vec::new())),
                 };
-                self.0.record(format!("aggregate {ns}"), comment);
+                self.state.record(format!("aggregate {ns}"), comment);
+                self.check_in_tx(tx, reads_in_tx(req))?;
                 let docs = docs?;
                 if let Some(error) = coll
                     .as_ref()
-                    .and_then(|c| failure(&self.0.spec.aggregate_failures, db, c))
+                    .and_then(|c| failure(&self.state.spec.aggregate_failures, db, c))
                 {
                     return Err(error.clone());
                 }
-                (ns, run_pipeline(docs, pipeline, self.0.spec.oversample)?)
+                (
+                    ns,
+                    run_pipeline(docs, pipeline, self.state.spec.oversample)?,
+                )
             }
         };
-        Ok(Box::new(FakeDocStream::new(&self.0, ns, docs)))
+        let tx = tx.then(|| (self.tx.clone(), lock(&self.tx).begun));
+        Ok(Box::new(FakeDocStream::new(&self.state, ns, docs, tx)))
     }
 
-    async fn count_documents(
+    async fn count(
         &self,
-        db: &str,
-        coll: &str,
-        filter: Document,
-        skip: Option<u64>,
-        limit: Option<u64>,
+        ns: (&str, &str),
+        spec: FindSpec,
+        tx: bool,
         comment: &str,
     ) -> Result<u64, DbError> {
-        self.0.record(format!("count {db}.{coll}"), comment);
-        self.0.maybe_hold().await;
-        let spec = FindSpec {
-            filter,
-            skip,
-            limit: limit.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
-            ..Default::default()
-        };
-        Ok(run_find(self.0.read(db, coll)?, &spec)?.len() as u64)
+        let (db, coll) = ns;
+        self.state.record(format!("count {db}.{coll}"), comment);
+        self.check_in_tx(tx, names_in_tx(db, coll))?;
+        self.state.maybe_hold().await;
+        Ok(run_find(self.read(tx, db, coll)?, &spec)?.len() as u64)
     }
 
-    async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError> {
-        self.0.record(format!("count {db}.{coll}"), comment);
-        Ok(self.0.read(db, coll)?.len() as u64)
-    }
-
-    async fn distinct(
+    async fn distinct_values(
         &self,
-        db: &str,
-        coll: &str,
+        ns: (&str, &str),
         key: &str,
         filter: Document,
+        tx: bool,
         comment: &str,
     ) -> Result<Vec<Bson>, DbError> {
-        self.0.record(format!("distinct {db}.{coll}"), comment);
-        self.0.maybe_hold().await;
-        let docs = self.0.read(db, coll)?;
+        let (db, coll) = ns;
+        self.state.record(format!("distinct {db}.{coll}"), comment);
+        let cluster = self.state.spec.tx_support == TxSupport::Sharded;
+        self.check_in_tx(tx, names_in_tx(db, coll) && !cluster)?;
+        self.state.maybe_hold().await;
+        let docs = self.read(tx, db, coll)?;
         check_filter_over(&filter, &docs)?;
         let mut out: Vec<Bson> = Vec::new();
         for d in docs {
@@ -778,64 +899,28 @@ impl MongoBackend for FakeDocsBackend {
         Ok(out)
     }
 
-    async fn list_indexes(
+    async fn run_write(
         &self,
-        db: &str,
-        coll: &str,
+        op: WriteOp,
+        tx: bool,
         comment: &str,
-    ) -> Result<Vec<Document>, DbError> {
-        self.0.record(format!("listIndexes {db}.{coll}"), comment);
-        if let Some(error) = failure(&self.0.spec.list_indexes_failures, db, coll) {
-            return Err(error.clone());
-        }
-        let data = lock(&self.0.data);
-        data.read(db, coll)?;
-        Ok(data.indexes_of(db, coll))
-    }
-
-    async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError> {
-        let name = cmd.keys().next().cloned().unwrap_or_default();
-        let comment = cmd.get_str("comment").unwrap_or_default().to_owned();
-        self.0.record(format!("command {db} {name}"), &comment);
-        self.0.record_command(db, &cmd);
-        let target = cmd.get_str(&name).unwrap_or_default().to_owned();
-        match name.as_str() {
-            // `ok` is an Int32 here: the plan wants `runCommand({ping: 1}).ok` to round-trip so.
-            "ping" => Ok(doc! {"ok": 1}),
-            "buildInfo" => Ok(doc! {"version": self.0.spec.version.clone(), "ok": 1.0}),
-            "hello" => Ok(doc! {"isWritablePrimary": true, "maxWireVersion": 25, "ok": 1.0}),
-            "dbStats" => {
-                let data = lock(&self.0.data);
-                let colls = data.colls.iter().filter(|c| c.db == db);
-                let (n, objects) = colls.fold((0, 0), |(n, o), c| (n + 1, o + c.docs.len() as i64));
-                Ok(doc! {"db": db, "collections": n, "objects": objects, "ok": 1.0})
-            }
-            "collStats" => Ok(doc! {
-                "ns": format!("{db}.{target}"),
-                "count": self.0.read(db, &target)?.len() as i64,
-                "ok": 1.0,
-            }),
-            _ => Err(fake_query("fake: unsupported command")),
-        }
-    }
-
-    async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError> {
+    ) -> Result<WriteReply, WriteError> {
         check_options(&op)?;
         let mut concern_fails = false;
         let (record, target) = describe_write(&op)?;
-        self.0.record(record, comment);
+        self.state.record(record, comment);
         if let WriteOp::Command { db, cmd } = &op {
-            self.0.record_command(db, cmd);
+            self.state.record_command(db, cmd);
         }
         if let Some(target) = target {
             let nth = {
-                let mut log = lock(&self.0.log);
+                let mut log = lock(&self.state.log);
                 let n = log.writes.entry(target.clone()).or_default();
                 *n += 1;
                 *n
             };
             let fault = self
-                .0
+                .state
                 .spec
                 .write_faults
                 .iter()
@@ -847,8 +932,24 @@ impl MongoBackend for FakeDocsBackend {
                 None => {}
             }
         }
-        let oversample = self.0.spec.oversample;
-        let reply = lock(&self.0.data).write(op, oversample)?;
+        let concern_in_tx = tx && op.options().is_some_and(|o| o.contains_key("writeConcern"));
+        self.check_in_tx(tx, op.in_tx() && !concern_in_tx && !concern_fails)?;
+        let oversample = self.state.spec.oversample;
+        let reply = self.with_data(tx, |data| {
+            if let Some(ns) = op.documents_of().filter(|_| tx) {
+                if data
+                    .coll(&ns.db, &ns.coll)
+                    .is_some_and(|c| c.cap().is_some())
+                {
+                    return Err(fake_query(
+                        "Writes in transactions are not allowed on capped collections.",
+                    )
+                    .into());
+                }
+            }
+            data.revision += u64::from(!tx);
+            data.write(op, oversample)
+        })?;
         if concern_fails {
             let late = "waiting for replication timed out";
             // The driver reads the reply of a command to nobody: the error stays in it.
@@ -867,10 +968,230 @@ impl MongoBackend for FakeDocsBackend {
         }
         Ok(reply)
     }
+}
+
+#[async_trait]
+impl MongoBackend for FakeDocsBackend {
+    async fn server_version(&self) -> Result<String, DbError> {
+        Ok(self.state.spec.version.clone())
+    }
+
+    async fn list_databases(&self, comment: &str) -> Result<Vec<DatabaseEntry>, DbError> {
+        self.state.record("listDatabases".into(), comment);
+        if self.state.spec.deny_list_databases {
+            return Err(fake_query(
+                "not authorized on admin to execute command { listDatabases: 1 }",
+            ));
+        }
+        let mut out: Vec<DatabaseEntry> = Vec::new();
+        for c in &lock(&self.state.data).colls {
+            match out.iter_mut().find(|e| e.name == c.db) {
+                Some(e) => e.empty &= c.docs.is_empty(),
+                None => out.push(DatabaseEntry {
+                    name: c.db.clone(),
+                    size_on_disk: 8192,
+                    empty: c.docs.is_empty(),
+                }),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_collections(&self, db: &str, comment: &str) -> Result<Vec<Document>, DbError> {
+        self.state.record(format!("listCollections {db}"), comment);
+        Ok(lock(&self.state.data)
+            .colls
+            .iter()
+            .filter(|c| c.db == db)
+            .map(|c| {
+                doc! {
+                    "name": c.name.clone(),
+                    "type": if c.view { "view" } else { "collection" },
+                    "options": c.options.clone(),
+                }
+            })
+            .collect())
+    }
+
+    async fn open_cursor(
+        &self,
+        req: &CursorRequest,
+        tx: bool,
+        comment: &str,
+    ) -> Result<Box<dyn DocStream>, DbError> {
+        in_tx(&self.tx, tx, self.cursor(req, tx, comment)).await
+    }
+
+    async fn count_documents(
+        &self,
+        db: &str,
+        coll: &str,
+        filter: Document,
+        skip: Option<u64>,
+        limit: Option<u64>,
+        tx: bool,
+        comment: &str,
+    ) -> Result<u64, DbError> {
+        let spec = FindSpec {
+            filter,
+            skip,
+            limit: limit.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+            ..Default::default()
+        };
+        in_tx(&self.tx, tx, self.count((db, coll), spec, tx, comment)).await
+    }
+
+    async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError> {
+        self.state.record(format!("count {db}.{coll}"), comment);
+        Ok(self.read(false, db, coll)?.len() as u64)
+    }
+
+    async fn distinct(
+        &self,
+        db: &str,
+        coll: &str,
+        key: &str,
+        filter: Document,
+        tx: bool,
+        comment: &str,
+    ) -> Result<Vec<Bson>, DbError> {
+        let values = self.distinct_values((db, coll), key, filter, tx, comment);
+        in_tx(&self.tx, tx, values).await
+    }
+
+    async fn list_indexes(
+        &self,
+        db: &str,
+        coll: &str,
+        comment: &str,
+    ) -> Result<Vec<Document>, DbError> {
+        self.state
+            .record(format!("listIndexes {db}.{coll}"), comment);
+        if let Some(error) = failure(&self.state.spec.list_indexes_failures, db, coll) {
+            return Err(error.clone());
+        }
+        let data = lock(&self.state.data);
+        data.read(db, coll)?;
+        Ok(data.indexes_of(db, coll))
+    }
+
+    async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError> {
+        let name = cmd.keys().next().cloned().unwrap_or_default();
+        let comment = cmd.get_str("comment").unwrap_or_default().to_owned();
+        self.state.record(format!("command {db} {name}"), &comment);
+        self.state.record_command(db, &cmd);
+        let target = cmd.get_str(&name).unwrap_or_default().to_owned();
+        match name.as_str() {
+            // `ok` is an Int32 here: the plan wants `runCommand({ping: 1}).ok` to round-trip so.
+            "ping" => Ok(doc! {"ok": 1}),
+            "buildInfo" => Ok(doc! {"version": self.state.spec.version.clone(), "ok": 1.0}),
+            "hello" => Ok(doc! {"isWritablePrimary": true, "maxWireVersion": 25, "ok": 1.0}),
+            "dbStats" => {
+                let data = lock(&self.state.data);
+                let colls = data.colls.iter().filter(|c| c.db == db);
+                let (n, objects) = colls.fold((0, 0), |(n, o), c| (n + 1, o + c.docs.len() as i64));
+                Ok(doc! {"db": db, "collections": n, "objects": objects, "ok": 1.0})
+            }
+            "collStats" => Ok(doc! {
+                "ns": format!("{db}.{target}"),
+                "count": self.read(false, db, &target)?.len() as i64,
+                "ok": 1.0,
+            }),
+            _ => Err(fake_query("fake: unsupported command")),
+        }
+    }
+
+    async fn write(&self, op: WriteOp, tx: bool, comment: &str) -> Result<WriteReply, WriteError> {
+        in_tx(&self.tx, tx, self.run_write(op, tx, comment)).await
+    }
+
+    async fn tx_support(&self) -> Result<TxSupport, DbError> {
+        Ok(*self.support.get_or_init(|| {
+            lock(&self.state.log).tx_lookups.push("hello".into());
+            self.state.spec.tx_support
+        }))
+    }
+
+    async fn takes_tx_writes(&self, ns: &Ns, _comment: &str) -> Result<bool, DbError> {
+        let lookup = format!("listCollections {}.{}", ns.db, ns.coll);
+        lock(&self.state.log).tx_lookups.push(lookup);
+        let data = lock(&self.state.data);
+        Ok(data
+            .coll(&ns.db, &ns.coll)
+            .is_none_or(|c| c.cap().is_none()))
+    }
+
+    async fn begin_tx(&self) -> Result<(), DbError> {
+        if self.state.spec.tx_support == TxSupport::None {
+            return Err(fake_query("fake: a standalone server has no transactions"));
+        }
+        self.abort();
+        self.state.record("begin".into(), "");
+        let data = lock(&self.state.data).clone();
+        let mut slot = lock(&self.tx);
+        slot.begun += 1;
+        slot.open = Some(FakeTx {
+            number: slot.begun,
+            data,
+            aborted: false,
+            interrupted: false,
+        });
+        Ok(())
+    }
+
+    async fn commit_tx(&self) -> Result<(), DbError> {
+        let nth = {
+            let mut slot = lock(&self.tx);
+            if slot.open.is_none() {
+                return Ok(());
+            }
+            if let Err(e) = slot.usable() {
+                drop(slot);
+                self.abort();
+                return Err(e);
+            }
+            // What stands if nobody waits for the end.
+            if let Some(tx) = &mut slot.open {
+                tx.interrupted = true;
+            }
+            self.state.record("commit".into(), "");
+            let mut log = lock(&self.state.log);
+            log.commits += 1;
+            log.commits
+        };
+        let mut faults = self.state.spec.commit_faults.iter();
+        match faults.find(|(n, _)| *n == nth).map(|(_, fault)| fault) {
+            Some(CommitFault::Hold) => std::future::pending::<()>().await,
+            Some(CommitFault::Fail(error)) => {
+                if !commit_is_unknown(error) {
+                    lock(&self.tx).open = None;
+                }
+                return Err(error.clone());
+            }
+            None => {}
+        }
+        let Some(tx) = lock(&self.tx).open.take() else {
+            return Err(tx_aborted());
+        };
+        let mut data = lock(&self.state.data);
+        if data.revision != tx.data.revision {
+            return Err(fake_query(
+                "fake: unsupported commit after a write from outside",
+            ));
+        }
+        *data = tx.data;
+        data.revision += 1;
+        Ok(())
+    }
+
+    async fn abort_tx(&self) -> Result<(), DbError> {
+        self.abort();
+        Ok(())
+    }
 
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
-        lock(&self.0.log).killed.push(comment.to_owned());
-        if let Some(e) = &self.0.spec.kill_ops_error {
+        lock(&self.state.log).killed.push(comment.to_owned());
+        if let Some(e) = &self.state.spec.kill_ops_error {
             return Err(e.clone());
         }
         Ok(0)
@@ -882,21 +1203,26 @@ struct FakeDocStream {
     state: Arc<DocsState>,
     ns: String,
     docs: std::vec::IntoIter<Document>,
+    /// The transaction it reads in, by its number, if it does.
+    tx: Option<(Arc<Mutex<TxSlot>>, u64)>,
 }
 
 impl FakeDocStream {
-    fn new(state: &Arc<DocsState>, ns: String, docs: Vec<Document>) -> Self {
+    fn new(
+        state: &Arc<DocsState>,
+        ns: String,
+        docs: Vec<Document>,
+        tx: Option<(Arc<Mutex<TxSlot>>, u64)>,
+    ) -> Self {
         Self {
             state: state.clone(),
             ns,
             docs: docs.into_iter(),
+            tx,
         }
     }
-}
 
-#[async_trait]
-impl DocStream for FakeDocStream {
-    async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
+    async fn batch(&mut self, max: usize) -> Vec<Document> {
         self.state.maybe_hold().await;
         let batch: Vec<Document> = self.docs.by_ref().take(max).collect();
         if !batch.is_empty() {
@@ -905,7 +1231,24 @@ impl DocStream for FakeDocStream {
                 .entry(self.ns.clone())
                 .or_default() += 1;
         }
-        Ok(batch)
+        batch
+    }
+}
+
+#[async_trait]
+impl DocStream for FakeDocStream {
+    async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
+        let Some((slot, number)) = self.tx.clone() else {
+            return Ok(self.batch(max).await);
+        };
+        if lock(&slot)
+            .open
+            .as_ref()
+            .is_none_or(|tx| tx.number != number)
+        {
+            return Err(fake_query(tr(Msg::MongoCursorTxEnded)));
+        }
+        in_tx(&slot, true, async { Ok(self.batch(max).await) }).await
     }
 }
 
@@ -1749,7 +2092,7 @@ mod tests {
             coll: "p".into(),
             spec,
         };
-        let mut cur = b.open_cursor(&req, "dbtui:t:1").await.unwrap();
+        let mut cur = b.open_cursor(&req, false, "dbtui:t:1").await.unwrap();
         assert_eq!(
             cur.next_batch(1).await.unwrap(),
             vec![doc! {"_id": 3, "par": false}]
@@ -1777,13 +2120,15 @@ mod tests {
         );
         let b = fake_docs_backend("fake://docs-misc").unwrap();
         assert_eq!(
-            b.count_documents("loja", "a", doc! {"k": 1}, None, None, "c")
+            b.count_documents("loja", "a", doc! {"k": 1}, None, None, false, "c")
                 .await
                 .unwrap(),
             2
         );
         assert_eq!(
-            b.distinct("loja", "a", "k", doc! {}, "c").await.unwrap(),
+            b.distinct("loja", "a", "k", doc! {}, false, "c")
+                .await
+                .unwrap(),
             vec![Bson::Int32(1), Bson::Int32(2)]
         );
         let names: Vec<_> = b
@@ -1824,7 +2169,7 @@ mod tests {
             hint: None,
             options: doc! {},
         };
-        let mut cur = b.open_cursor(&agg, "k").await.unwrap();
+        let mut cur = b.open_cursor(&agg, false, "k").await.unwrap();
         assert_eq!(cur.next_batch(10).await.unwrap().len(), 2);
         let bad = CursorRequest::Aggregate {
             db: "d".into(),
@@ -1835,7 +2180,7 @@ mod tests {
             hint: None,
             options: doc! {},
         };
-        let err = b.open_cursor(&bad, "k").await.err().unwrap();
+        let err = b.open_cursor(&bad, false, "k").await.err().unwrap();
         assert!(err.to_string().contains("fake: unsupported stage"), "{err}");
         let spec = FindSpec {
             projection: Some(doc! {"x": 1, "_id": 0}),
@@ -1847,7 +2192,7 @@ mod tests {
             coll: "c".into(),
             spec,
         };
-        let mut cur = b.open_cursor(&find, "k").await.unwrap();
+        let mut cur = b.open_cursor(&find, false, "k").await.unwrap();
         assert_eq!(cur.next_batch(10).await.unwrap(), vec![doc! {"x": 10}]);
         let ping = b.run_command("d", doc! {"ping": 1}).await.unwrap();
         assert_eq!(ping.get("ok"), Some(&Bson::Int32(1)));
@@ -1869,7 +2214,7 @@ mod tests {
         ));
         let b = fake_docs_backend("fake://docs-array").unwrap();
         let err = b
-            .count_documents("loja", "p", doc! {"tags": "x"}, None, None, "c")
+            .count_documents("loja", "p", doc! {"tags": "x"}, None, None, false, "c")
             .await
             .unwrap_err();
         assert!(
@@ -1878,13 +2223,13 @@ mod tests {
         );
         // A field that is never an array still filters.
         assert_eq!(
-            b.count_documents("loja", "p", doc! {"_id": 2}, None, None, "c")
+            b.count_documents("loja", "p", doc! {"_id": 2}, None, None, false, "c")
                 .await
                 .unwrap(),
             1
         );
         let err = b
-            .distinct("loja", "p", "_id", doc! {"tags": "x"}, "c")
+            .distinct("loja", "p", "_id", doc! {"tags": "x"}, false, "c")
             .await
             .unwrap_err();
         assert!(
@@ -1904,7 +2249,7 @@ mod tests {
             coll: "p".into(),
             spec: FindSpec::default(),
         };
-        let mut stream = b.open_cursor(&req, "c").await.unwrap();
+        let mut stream = b.open_cursor(&req, false, "c").await.unwrap();
         assert_eq!(stream.next_batch(100).await.unwrap().len(), 100);
         assert_eq!(stream.next_batch(100).await.unwrap().len(), 100);
         assert_eq!(srv.batches("loja.p"), 2);
@@ -1941,13 +2286,17 @@ mod tests {
                 coll: "p".into(),
                 spec,
             };
-            let err = b.open_cursor(&req, "c").await.err().expect("refused");
+            let err = b
+                .open_cursor(&req, false, "c")
+                .await
+                .err()
+                .expect("refused");
             assert!(
                 err.to_string().contains("fake: unsupported filter"),
                 "{filter}: {err}"
             );
             let err = b
-                .count_documents("loja", "p", filter.clone(), None, None, "c")
+                .count_documents("loja", "p", filter.clone(), None, None, false, "c")
                 .await
                 .unwrap_err();
             assert!(
@@ -1965,7 +2314,11 @@ mod tests {
                 coll: "p".into(),
                 spec,
             };
-            let err = b.open_cursor(&req, "c").await.err().expect("refused");
+            let err = b
+                .open_cursor(&req, false, "c")
+                .await
+                .err()
+                .expect("refused");
             assert!(
                 err.to_string().contains("fake: unsupported projection"),
                 "{projection}"
@@ -1982,7 +2335,7 @@ mod tests {
             spec,
         };
         assert_eq!(
-            b.open_cursor(&req, "c")
+            b.open_cursor(&req, false, "c")
                 .await
                 .unwrap()
                 .next_batch(9)
@@ -2028,7 +2381,7 @@ mod tests {
             options: doc! {},
         };
         let docs = b
-            .open_cursor(&sample, "c")
+            .open_cursor(&sample, false, "c")
             .await
             .unwrap()
             .next_batch(10)
@@ -2051,7 +2404,7 @@ mod tests {
             options: doc! {},
         };
         assert!(b
-            .open_cursor(&failing, "c")
+            .open_cursor(&failing, false, "c")
             .await
             .err()
             .unwrap()
@@ -2068,7 +2421,7 @@ mod tests {
             spec: only_id,
         };
         assert_eq!(
-            b.open_cursor(&req, "c")
+            b.open_cursor(&req, false, "c")
                 .await
                 .unwrap()
                 .next_batch(1)
@@ -2091,7 +2444,7 @@ mod tests {
             hint: None,
             options: doc! {},
         };
-        let err = b.open_cursor(&bad, "c").await.err().unwrap();
+        let err = b.open_cursor(&bad, false, "c").await.err().unwrap();
         assert!(err.to_string().contains("fake: unsupported stage"), "{err}");
     }
 
@@ -2152,7 +2505,7 @@ mod tests {
     /// The error of a write that changed nothing, as text.
     async fn refused(b: &Arc<dyn MongoBackend>, op: WriteOp) -> String {
         let name = op.name().to_owned();
-        let e = b.write(op, "c").await.expect_err(&name);
+        let e = b.write(op, false, "c").await.expect_err(&name);
         assert!(!e.applied && e.inserted == 0, "{name}: {e:?}");
         e.error.to_string()
     }
@@ -2172,7 +2525,7 @@ mod tests {
             ],
         );
         let reply = b
-            .write(insert_one("p", doc! {"k": "b"}), "c1")
+            .write(insert_one("p", doc! {"k": "b"}), false, "c1")
             .await
             .unwrap();
         let WriteReply::InsertedOne(Bson::ObjectId(id)) = reply else {
@@ -2183,14 +2536,14 @@ mod tests {
         let change = doc! {"$set": {"n": 5}, "$unset": {"x": ""}};
         let op = update(doc! {"k": "a"}, change, true, doc! {});
         // The second document already is as asked.
-        assert_eq!(b.write(op, "c").await.unwrap(), updated(2, 1, None));
+        assert_eq!(b.write(op, false, "c").await.unwrap(), updated(2, 1, None));
         let op = update(
             doc! {"k": "a"},
             doc! {"$inc": {"n": 2, "m": 1}},
             true,
             doc! {},
         );
-        assert_eq!(b.write(op, "c").await.unwrap(), updated(2, 2, None));
+        assert_eq!(b.write(op, false, "c").await.unwrap(), updated(2, 2, None));
         assert_eq!(
             server.docs("loja", "p")[..2],
             [
@@ -2206,7 +2559,7 @@ mod tests {
             doc! {"upsert": true},
         );
         assert_eq!(
-            b.write(op, "c").await.unwrap(),
+            b.write(op, false, "c").await.unwrap(),
             updated(0, 0, Some(Bson::Int32(9)))
         );
         assert_eq!(server.docs("loja", "p")[3], doc! {"_id": 9, "k": "u"});
@@ -2217,7 +2570,7 @@ mod tests {
             replacement: doc! {"z": 1},
             options: doc! {},
         };
-        assert_eq!(b.write(op, "c").await.unwrap(), updated(1, 1, None));
+        assert_eq!(b.write(op, false, "c").await.unwrap(), updated(1, 1, None));
         assert_eq!(server.docs("loja", "p")[3], doc! {"_id": 9, "z": 1});
 
         let op = WriteOp::Delete {
@@ -2226,7 +2579,10 @@ mod tests {
             many: false,
             options: doc! {},
         };
-        assert_eq!(b.write(op, "c").await.unwrap(), WriteReply::Deleted(1));
+        assert_eq!(
+            b.write(op, false, "c").await.unwrap(),
+            WriteReply::Deleted(1)
+        );
         assert_eq!(server.docs("loja", "p")[0].get_i32("_id").ok(), Some(2));
 
         let op = find_and(
@@ -2235,7 +2591,7 @@ mod tests {
             doc! {"returnDocument": "after", "projection": {"n": 1}},
         );
         assert_eq!(
-            b.write(op, "c").await.unwrap(),
+            b.write(op, false, "c").await.unwrap(),
             WriteReply::Found(Some(doc! {"_id": 2, "n": 0}))
         );
         let op = find_and(
@@ -2247,11 +2603,14 @@ mod tests {
         assert!(refused(&b, op).await.contains("fake: unsupported sort"));
         let op = find_and(doc! {"_id": 9}, Change::Delete, doc! {});
         assert_eq!(
-            b.write(op, "c").await.unwrap(),
+            b.write(op, false, "c").await.unwrap(),
             WriteReply::Found(Some(doc! {"_id": 9, "z": 1}))
         );
         let op = find_and(doc! {"_id": 9}, Change::Delete, doc! {});
-        assert_eq!(b.write(op, "c").await.unwrap(), WriteReply::Found(None));
+        assert_eq!(
+            b.write(op, false, "c").await.unwrap(),
+            WriteReply::Found(None)
+        );
 
         let out = WriteOp::Aggregate {
             db: "loja".into(),
@@ -2259,7 +2618,7 @@ mod tests {
             pipeline: vec![doc! {"$match": {"_id": 2}}, doc! {"$out": "q"}],
             options: doc! {},
         };
-        assert_eq!(b.write(out, "c").await.unwrap(), WriteReply::Ran);
+        assert_eq!(b.write(out, false, "c").await.unwrap(), WriteReply::Ran);
         assert_eq!(
             server.docs("loja", "q"),
             [doc! {"_id": 2, "k": "a", "n": 0, "m": 1}]
@@ -2269,11 +2628,11 @@ mod tests {
 
         let drop = || WriteOp::Drop { ns: ns("q") };
         assert_eq!(
-            b.write(drop(), "c").await.unwrap(),
+            b.write(drop(), false, "c").await.unwrap(),
             WriteReply::Dropped(true)
         );
         assert_eq!(
-            b.write(drop(), "c").await.unwrap(),
+            b.write(drop(), false, "c").await.unwrap(),
             WriteReply::Dropped(false)
         );
         assert!(server.docs("loja", "q").is_empty());
@@ -2304,7 +2663,7 @@ mod tests {
 
         let docs = vec![doc! {"_id": 2}, doc! {"_id": 1}, doc! {"_id": 3}];
         let e = b
-            .write(insert_many("p", docs, doc! {}), "c")
+            .write(insert_many("p", docs, doc! {}), false, "c")
             .await
             .unwrap_err();
         assert!(matches!(&e.error, DbError::Query { message, .. } if message.contains("E11000")));
@@ -2313,7 +2672,7 @@ mod tests {
 
         let docs = vec![doc! {"_id": 1}, doc! {"_id": 3}, doc! {"v": 1, "_id": 4}];
         let e = b
-            .write(insert_many("p", docs, doc! {"ordered": false}), "c")
+            .write(insert_many("p", docs, doc! {"ordered": false}), false, "c")
             .await
             .unwrap_err();
         assert_eq!((e.applied, e.inserted), (true, 2));
@@ -2321,7 +2680,11 @@ mod tests {
         // `_id` goes first, as the server stores it.
         assert_eq!(server.docs("loja", "p")[3].keys().next().unwrap(), "_id");
         let reply = b
-            .write(insert_many("new", vec![doc! {"_id": 7}], doc! {}), "c")
+            .write(
+                insert_many("new", vec![doc! {"_id": 7}], doc! {}),
+                false,
+                "c",
+            )
             .await
             .unwrap();
         assert_eq!(reply, WriteReply::InsertedMany(vec![Bson::Int32(7)]));
@@ -2356,7 +2719,7 @@ mod tests {
             assert!(refused(&b, op).await.contains("immutable field '_id'"));
         }
         let op = update(doc! {}, doc! {"$set": {"_id": 1}}, false, doc! {});
-        assert_eq!(b.write(op, "c").await.unwrap(), updated(1, 0, None));
+        assert_eq!(b.write(op, false, "c").await.unwrap(), updated(1, 0, None));
         let op = WriteOp::Update {
             ns: ns("p"),
             filter: doc! {},
@@ -2447,17 +2810,17 @@ mod tests {
                 {"key": {"h": 1}, "name": "h_1"},
             ]},
         ] {
-            assert_eq!(b.write(command("loja", cmd), "c").await.unwrap(), ok);
+            assert_eq!(b.write(command("loja", cmd), false, "c").await.unwrap(), ok);
         }
         assert_eq!(names().await, ["p:collection", "a:collection", "v:view"]);
         assert_eq!(indexes("p").await, ["_id_", "k_1", "j_-1", "h_1"]);
         for index in [Bson::from("k_1"), Bson::from(doc! {"j": -1})] {
             let cmd = doc! {"dropIndexes": "p", "index": index};
-            assert_eq!(b.write(command("loja", cmd), "c").await.unwrap(), ok);
+            assert_eq!(b.write(command("loja", cmd), false, "c").await.unwrap(), ok);
         }
         assert_eq!(indexes("p").await, ["_id_", "h_1"]);
         let cmd = doc! {"dropIndexes": "p", "index": "*"};
-        assert_eq!(b.write(command("loja", cmd), "c").await.unwrap(), ok);
+        assert_eq!(b.write(command("loja", cmd), false, "c").await.unwrap(), ok);
         assert_eq!(indexes("p").await, ["_id_"]);
 
         let rename = doc! {"renameCollection": "loja.p", "to": "loja.a"};
@@ -2466,7 +2829,10 @@ mod tests {
             .contains("target namespace exists"));
         let mut rename = rename;
         rename.insert("dropTarget", true);
-        assert_eq!(b.write(command("admin", rename), "c").await.unwrap(), ok);
+        assert_eq!(
+            b.write(command("admin", rename), false, "c").await.unwrap(),
+            ok
+        );
         assert_eq!(names().await, ["a:collection", "v:view"]);
         assert_eq!(server.docs("loja", "a"), [doc! {"_id": 1}]);
 
@@ -2499,15 +2865,24 @@ mod tests {
         let unique = doc! {"createIndexes": "u", "indexes": [
             {"key": {"k": 1}, "name": "k_1", "unique": true},
         ]};
-        assert_eq!(b.write(command("loja", unique), "c").await.unwrap(), ok);
+        assert_eq!(
+            b.write(command("loja", unique), false, "c").await.unwrap(),
+            ok
+        );
         assert!(refused(&b, insert_one("u", doc! {"k": 1}))
             .await
             .contains("fake: unsupported unique index"));
 
         let admin = doc! {"fakeAdminThing": 1};
-        assert_eq!(b.write(command("admin", admin), "c").await.unwrap(), ok);
+        assert_eq!(
+            b.write(command("admin", admin), false, "c").await.unwrap(),
+            ok
+        );
         let drop_db = doc! {"dropDatabase": 1};
-        assert_eq!(b.write(command("loja", drop_db), "c").await.unwrap(), ok);
+        assert_eq!(
+            b.write(command("loja", drop_db), false, "c").await.unwrap(),
+            ok
+        );
         assert!(b.list_databases("c").await.unwrap().is_empty());
         for op in ["command loja create", "command admin renameCollection"] {
             assert!(server.ops().iter().any(|o| o == op), "{op}");
@@ -2518,7 +2893,7 @@ mod tests {
     async fn fake_docs_creates_a_capped_collection() {
         let (server, b) = fake("fake://docs-capped", vec![]);
         let create = doc! {"create": "log", "capped": true, "size": 60};
-        b.write(command("loja", create.clone()), "c1")
+        b.write(command("loja", create.clone()), false, "c1")
             .await
             .unwrap();
         b.run_command("loja", doc! {"ping": 1, "comment": "c2"})
@@ -2537,7 +2912,7 @@ mod tests {
             &doc! {"capped": true, "size": 60}
         );
         let insert = |id: i32| insert_one("log", doc! {"_id": id, "s": "0123456789"});
-        b.write(insert(1), "c").await.unwrap();
+        b.write(insert(1), false, "c").await.unwrap();
         let message = refused(&b, insert(2)).await;
         assert!(message.contains("fake: unsupported"), "{message}");
         assert_eq!(server.docs("loja", "log").len(), 1);
@@ -2558,21 +2933,21 @@ mod tests {
                 .hold_write("loja", "p", 3),
         );
         let b = fake_docs_backend("fake://docs-nth").unwrap();
-        b.write(insert_one("p", doc! {"_id": 1}), "c")
+        b.write(insert_one("p", doc! {"_id": 1}), false, "c")
             .await
             .unwrap();
         // Another collection has its own count.
-        b.write(insert_one("q", doc! {"_id": 1}), "c")
+        b.write(insert_one("q", doc! {"_id": 1}), false, "c")
             .await
             .unwrap();
         assert_eq!(refused(&b, insert_one("p", doc! {"_id": 2})).await, "boom");
-        let held = b.write(insert_one("p", doc! {"_id": 3}), "c");
+        let held = b.write(insert_one("p", doc! {"_id": 3}), false, "c");
         assert!(tokio::time::timeout(Duration::from_millis(50), held)
             .await
             .is_err());
         assert_eq!(server.docs("loja", "p"), [doc! {"_id": 1}]);
         assert_eq!(server.ops().len(), 4);
-        b.write(insert_one("p", doc! {"_id": 4}), "c")
+        b.write(insert_one("p", doc! {"_id": 4}), false, "c")
             .await
             .unwrap();
     }
@@ -2590,7 +2965,7 @@ mod tests {
         };
         let set = doc! {"$set": {"s": {"b": 2, "a": 1}}};
         let op = update(doc! {}, set, false, doc! {});
-        assert_eq!(b.write(op, "c").await.unwrap(), updated(1, 1, None));
+        assert_eq!(b.write(op, false, "c").await.unwrap(), updated(1, 1, None));
         assert_eq!(order(), ["b", "a"]);
         let op = WriteOp::Replace {
             ns: ns("p"),
@@ -2598,17 +2973,17 @@ mod tests {
             replacement: doc! {"s": {"a": 1, "b": 2}},
             options: doc! {},
         };
-        assert_eq!(b.write(op, "c").await.unwrap(), updated(1, 1, None));
+        assert_eq!(b.write(op, false, "c").await.unwrap(), updated(1, 1, None));
         assert_eq!(order(), ["a", "b"]);
         // Equality of subdocuments minds the order too.
         let filter = doc! {"s": {"b": 2, "a": 1}};
-        let count = b.count_documents("loja", "p", filter, None, None, "c");
+        let count = b.count_documents("loja", "p", filter, None, None, false, "c");
         assert_eq!(count.await.unwrap(), 0);
 
         let create = doc! {"createIndexes": "p", "indexes": [
             {"key": {"a": 1, "b": 1}, "name": "ab"},
         ]};
-        b.write(command("loja", create), "c").await.unwrap();
+        b.write(command("loja", create), false, "c").await.unwrap();
         let reordered = doc! {"createIndexes": "p", "indexes": [
             {"key": {"b": 1, "a": 1}, "name": "ab"},
         ]};
@@ -2620,7 +2995,7 @@ mod tests {
             .await
             .contains("index not found"));
         let drop = doc! {"dropIndexes": "p", "index": {"a": 1, "b": 1}};
-        b.write(command("loja", drop), "c").await.unwrap();
+        b.write(command("loja", drop), false, "c").await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2635,16 +3010,18 @@ mod tests {
             let plain = doc! {"createIndexes": "p", "indexes": [index.clone()]};
             index.extend(option.clone());
             let full = doc! {"createIndexes": "p", "indexes": [index]};
-            b.write(command("loja", full.clone()), "c").await.unwrap();
+            b.write(command("loja", full.clone()), false, "c")
+                .await
+                .unwrap();
             // The same index again changes nothing.
-            b.write(command("loja", full), "c").await.unwrap();
+            b.write(command("loja", full), false, "c").await.unwrap();
             let message = refused(&b, command("loja", plain)).await;
             assert!(
                 message.contains("fake: unsupported index conflict"),
                 "{option}: {message}"
             );
             let drop = doc! {"dropIndexes": "p", "index": "*"};
-            b.write(command("loja", drop), "c").await.unwrap();
+            b.write(command("loja", drop), false, "c").await.unwrap();
         }
     }
 
@@ -2657,7 +3034,7 @@ mod tests {
         );
         let b = fake_docs_backend("fake://docs-made-view").unwrap();
         let create = doc! {"create": "v", "viewOn": "p", "pipeline": []};
-        b.write(command("loja", create), "c").await.unwrap();
+        b.write(command("loja", create), false, "c").await.unwrap();
         let find = |coll: &str| CursorRequest::Find {
             db: "loja".into(),
             coll: coll.into(),
@@ -2679,26 +3056,26 @@ mod tests {
             options: doc! {},
         };
         let errors = [
-            b.open_cursor(&find("v"), "c").await.err().unwrap(),
-            b.open_cursor(&aggregate, "c").await.err().unwrap(),
-            b.count_documents("loja", "v", doc! {}, None, None, "c")
+            b.open_cursor(&find("v"), false, "c").await.err().unwrap(),
+            b.open_cursor(&aggregate, false, "c").await.err().unwrap(),
+            b.count_documents("loja", "v", doc! {}, None, None, false, "c")
                 .await
                 .unwrap_err(),
             b.estimated_count("loja", "v", "c").await.unwrap_err(),
-            b.distinct("loja", "v", "_id", doc! {}, "c")
+            b.distinct("loja", "v", "_id", doc! {}, false, "c")
                 .await
                 .unwrap_err(),
             b.list_indexes("loja", "v", "c").await.unwrap_err(),
             b.run_command("loja", doc! {"collStats": "v"})
                 .await
                 .unwrap_err(),
-            b.write(out, "c").await.unwrap_err().error,
+            b.write(out, false, "c").await.unwrap_err().error,
         ];
         for e in errors {
             assert!(e.to_string().contains("fake: unsupported view read"), "{e}");
         }
         // A view the test declared stays an empty one.
-        assert!(b.open_cursor(&find("declared"), "c").await.is_ok());
+        assert!(b.open_cursor(&find("declared"), false, "c").await.is_ok());
         for coll in ["v", "declared"] {
             let drop = doc! {"dropIndexes": coll, "index": "*"};
             assert!(refused(&b, command("loja", drop))
@@ -2721,7 +3098,7 @@ mod tests {
         let found = |doc: Document| WriteReply::Found(Some(doc));
         let op = find_and(doc! {}, inc(), doc! {"sort": {"n": -1}});
         assert_eq!(
-            b.write(op, "c").await.unwrap(),
+            b.write(op, false, "c").await.unwrap(),
             found(doc! {"_id": 2, "n": 3})
         );
         let op = find_and(
@@ -2730,12 +3107,12 @@ mod tests {
             doc! {"sort": {"n": 1}, "returnNewDocument": true},
         );
         assert_eq!(
-            b.write(op, "c").await.unwrap(),
+            b.write(op, false, "c").await.unwrap(),
             found(doc! {"_id": 3, "n": 11})
         );
         let op = find_and(doc! {}, Change::Delete, doc! {"sort": {"n": 1}});
         assert_eq!(
-            b.write(op, "c").await.unwrap(),
+            b.write(op, false, "c").await.unwrap(),
             found(doc! {"_id": 1, "n": 2})
         );
         assert_eq!(server.docs("loja", "p").len(), 2);
@@ -2748,11 +3125,11 @@ mod tests {
             )
         };
         assert_eq!(
-            b.write(upsert(8, "before"), "c").await.unwrap(),
+            b.write(upsert(8, "before"), false, "c").await.unwrap(),
             WriteReply::Found(None)
         );
         assert_eq!(
-            b.write(upsert(9, "after"), "c").await.unwrap(),
+            b.write(upsert(9, "after"), false, "c").await.unwrap(),
             found(doc! {"_id": 9, "n": 10})
         );
         assert_eq!(server.docs("loja", "p").len(), 4);

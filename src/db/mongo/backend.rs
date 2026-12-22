@@ -8,7 +8,7 @@
 use async_trait::async_trait;
 use bson::{Bson, Document};
 
-use super::writes::{WriteError, WriteOp, WriteReply};
+use super::writes::{Ns, WriteError, WriteOp, WriteReply};
 use crate::db::DbError;
 
 /// What `find` sends; the cursor methods of the shell fill it before it opens.
@@ -76,8 +76,32 @@ pub struct DatabaseEntry {
     pub empty: bool,
 }
 
-/// The server operations the shell API needs. Every call carries `comment`, which the
-/// cancel looks for in `$currentOp`.
+/// The transactions a server has, from what it says of itself (`hello`): the driver goes by
+/// the version and would call a standalone one that has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxSupport {
+    /// A standalone server: none.
+    None,
+    /// A replica set.
+    ReplicaSet,
+    /// A sharded cluster, where a transaction takes no `distinct`.
+    Sharded,
+}
+
+/// The server operations the shell API needs. Every call that reads or writes data carries
+/// `comment`, which the cancel looks for in `$currentOp`.
+///
+/// # Transactions
+///
+/// A backend has at most one transaction open. The operations that take `tx` run in it when
+/// `tx` is true, which is an error without one; the others never do. An operation that fails
+/// in it ends it on the server: the ones after it fail too, and so does the commit. One whose
+/// future is dropped before its end leaves the transaction to be closed: nothing more runs in
+/// it, [`commit_tx`](MongoBackend::commit_tx) undoes it and fails, and
+/// [`abort_tx`](MongoBackend::abort_tx) and [`begin_tx`](MongoBackend::begin_tx) close it on
+/// the server first. [`kill_ops`](MongoBackend::kill_ops),
+/// [`server_version`](MongoBackend::server_version) and
+/// [`tx_support`](MongoBackend::tx_support) never wait for the operation running in it.
 #[async_trait]
 pub trait MongoBackend: Send + Sync {
     /// The server version, e.g. `"8.0.4"`.
@@ -86,13 +110,17 @@ pub trait MongoBackend: Send + Sync {
     async fn list_databases(&self, comment: &str) -> Result<Vec<DatabaseEntry>, DbError>;
     /// The raw `listCollections` documents (`name`, `type`, `options`).
     async fn list_collections(&self, db: &str, comment: &str) -> Result<Vec<Document>, DbError>;
-    /// Opens a cursor for `find` or `aggregate`.
+    /// Opens a cursor for `find` or `aggregate`. One opened with `tx` reads in its transaction,
+    /// and once that ended its reads fail with
+    /// [`Msg::MongoCursorTxEnded`](crate::i18n::Msg::MongoCursorTxEnded).
     async fn open_cursor(
         &self,
         req: &CursorRequest,
+        tx: bool,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError>;
     /// `countDocuments`.
+    #[allow(clippy::too_many_arguments)]
     async fn count_documents(
         &self,
         db: &str,
@@ -100,6 +128,7 @@ pub trait MongoBackend: Send + Sync {
         filter: Document,
         skip: Option<u64>,
         limit: Option<u64>,
+        tx: bool,
         comment: &str,
     ) -> Result<u64, DbError>;
     /// `estimatedDocumentCount`.
@@ -111,6 +140,7 @@ pub trait MongoBackend: Send + Sync {
         coll: &str,
         key: &str,
         filter: Document,
+        tx: bool,
         comment: &str,
     ) -> Result<Vec<Bson>, DbError>;
     /// The raw `listIndexes` documents.
@@ -124,7 +154,26 @@ pub trait MongoBackend: Send + Sync {
     async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError>;
     /// Runs `op` with `comment` as its comment, whatever its options say. An option outside
     /// [`options_of`](super::writes::options_of) is a [`DbError::Query`] and nothing is sent.
-    async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError>;
+    ///
+    /// With `tx`, `op` is one a transaction takes ([`WriteOp::in_tx`], on a collection
+    /// [`takes_tx_writes`](MongoBackend::takes_tx_writes) says yes to), without a
+    /// `writeConcern`: that belongs to the commit.
+    async fn write(&self, op: WriteOp, tx: bool, comment: &str) -> Result<WriteReply, WriteError>;
+    /// The transactions the server has. Asked once: the answer is kept.
+    async fn tx_support(&self) -> Result<TxSupport, DbError>;
+    /// Whether the server takes writes to this collection in a transaction (not time-series
+    /// nor capped). One the user may not look up counts as one it does.
+    async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError>;
+    /// Opens a transaction, which reads from the primary whatever the connection prefers.
+    async fn begin_tx(&self) -> Result<(), DbError>;
+    /// Commits the open transaction; `Ok` without one. When the server may have committed it
+    /// all the same, the error is a [`DbError::Query`] with
+    /// [`Msg::MongoCommitUnknown`](crate::i18n::Msg::MongoCommitUnknown), and
+    /// [`abort_tx`](MongoBackend::abort_tx) closes what may be left of it. After any other
+    /// error nothing of it stays.
+    async fn commit_tx(&self) -> Result<(), DbError>;
+    /// Undoes the open transaction; `Ok` without one.
+    async fn abort_tx(&self) -> Result<(), DbError>;
     /// Kills the server operations whose comment is `comment`; how many there were. The
     /// server's refusal (no permission for `killOp`) is [`DbError::CancelFailed`] with
     /// [`Msg::MongoKillOpDenied`](crate::i18n::Msg::MongoKillOpDenied); any other failure

@@ -3,6 +3,7 @@
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use super::*;
+use crate::db::mongo::writes::WriteLog;
 use crate::db::testing::{fake_docs_backend, register_fake_docs, FakeDocs};
 
 /// The configuration of an engine on the fake document server at `host`, with nobody to
@@ -14,15 +15,16 @@ fn config(
     runtime: Handle,
     limits: EngineLimits,
 ) -> EngineConfig {
+    let backend = fake_docs_backend(host).unwrap();
     EngineConfig {
-        backend: fake_docs_backend(host).unwrap(),
+        tx: TxControl::new(backend.clone(), WriteLog::default()),
+        backend,
         policy,
         database: database.into(),
         tag: "t".into(),
         runtime,
         interrupter: Interrupter::new(),
         limits,
-        writes: WriteLog::default(),
         questions: unbounded_channel().0,
     }
 }
@@ -50,8 +52,9 @@ fn start_with(host: &str, policy: Policy, database: &str, limits: EngineLimits) 
 /// Like [`engine_on`], with the log its writes are counted in.
 pub(super) fn engine_and_log(host: &str, policy: Policy) -> (Engine, WriteLog) {
     let limits = EngineLimits::default();
-    let cfg = config(host, policy, "loja", Handle::current(), limits);
-    let writes = cfg.writes.clone();
+    let mut cfg = config(host, policy, "loja", Handle::current(), limits);
+    let writes = WriteLog::default();
+    cfg.tx = TxControl::new(cfg.backend.clone(), writes.clone());
     (Engine::start(cfg).unwrap(), writes)
 }
 

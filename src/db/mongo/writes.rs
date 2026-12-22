@@ -11,11 +11,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bson::{Bson, Document};
 
+use super::barrier::is_reserved;
 use crate::db::types::StatementKind;
 use crate::db::DbError;
 
 /// A collection in its database.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Ns {
     /// The database.
     pub db: String,
@@ -155,6 +156,29 @@ impl WriteOp {
             WriteOp::Drop { .. } => "drop",
             WriteOp::Command { cmd, .. } => cmd.keys().next().map_or("", String::as_str),
         }
+    }
+
+    /// The collection whose documents it changes; `None` for the operations that change more
+    /// than documents (`$out`, `drop`, commands).
+    pub fn documents_of(&self) -> Option<&Ns> {
+        match self {
+            WriteOp::InsertOne { ns, .. }
+            | WriteOp::InsertMany { ns, .. }
+            | WriteOp::Update { ns, .. }
+            | WriteOp::Replace { ns, .. }
+            | WriteOp::Delete { ns, .. }
+            | WriteOp::FindAndModify { ns, .. } => Some(ns),
+            WriteOp::Aggregate { .. } | WriteOp::Drop { .. } | WriteOp::Command { .. } => None,
+        }
+    }
+
+    /// Whether the server takes it in a transaction, by the operation and the name it writes
+    /// to: not `$out`, `$merge`, `drop` nor any command, and nothing in a database or a
+    /// collection of the server's own. The type of the collection may still forbid it
+    /// ([`takes_tx_writes`](super::backend::MongoBackend::takes_tx_writes)).
+    pub fn in_tx(&self) -> bool {
+        self.documents_of()
+            .is_some_and(|ns| !is_reserved(&ns.db, &ns.coll))
     }
 
     /// The user's options; `None` for the operations that take none.
@@ -402,16 +426,26 @@ pub struct WriteCounts {
     pub affected: Option<u64>,
     /// The operations sent.
     pub started: u64,
-    /// The operations known to have changed the server, or to have run to their end.
+    /// The operations known to have changed the server, or to have run to their end. The ones
+    /// in a transaction count too, whatever becomes of it.
     pub done: u64,
-    /// The operations that got an answer, good or bad.
+    /// The operations sent outside a transaction that got an answer, good or bad.
     pub ended: u64,
+    /// The operations sent outside a transaction: all of them in autocommit.
+    pub outside: u64,
+    /// The operations done for good: the ones outside a transaction, and the ones of each
+    /// transaction whose commit succeeded, counted when it does.
+    pub kept: u64,
+    /// Whether a commit was sent and its outcome is not known: what the transaction wrote may
+    /// be there, and is not in `kept`.
+    pub commit_unknown: bool,
 }
 
 impl WriteCounts {
-    /// Whether an operation was sent and never answered: it may have been applied.
+    /// Whether an operation was sent outside a transaction and never answered: it may have
+    /// been applied. One in a transaction goes with it.
     pub fn in_flight(&self) -> bool {
-        self.started > self.ended
+        self.outside > self.ended
     }
 
     /// Adds the counts of `other`.
@@ -423,6 +457,9 @@ impl WriteCounts {
         self.started += other.started;
         self.done += other.done;
         self.ended += other.ended;
+        self.outside += other.outside;
+        self.kept += other.kept;
+        self.commit_unknown |= other.commit_unknown;
     }
 
     /// Keeps `kind` if it is stronger than the one there.
@@ -459,27 +496,55 @@ fn strength(kind: StatementKind) -> u8 {
 pub struct WriteLog(Arc<Mutex<WriteCounts>>);
 
 impl WriteLog {
-    /// An operation of `kind` is about to be sent.
-    pub fn start(&self, kind: StatementKind) {
+    /// An operation of `kind` is about to be sent, in a transaction (`tx`) or outside one.
+    pub fn start(&self, kind: StatementKind, tx: bool) {
         let mut counts = self.lock();
         counts.note(kind);
         counts.started += 1;
+        counts.outside += u64::from(!tx);
     }
 
-    /// The operation sent last changed the server; `affected` is how many documents, `None`
-    /// when it does not count them.
-    pub fn done(&self, affected: Option<u64>) {
+    /// The operation sent last, in a transaction (`tx`) or not, changed the server; `affected`
+    /// is how many documents, `None` when it does not count them.
+    pub fn done(&self, affected: Option<u64>, tx: bool) {
         let mut counts = self.lock();
         counts.count(affected);
         counts.done += 1;
-        counts.ended += 1;
+        if !tx {
+            counts.ended += 1;
+            counts.kept += 1;
+        }
     }
 
-    /// The operation sent last failed, having changed `affected` documents.
-    pub fn failed(&self, affected: u64) {
+    /// The operation sent last, in a transaction (`tx`) or not, failed, having changed
+    /// `affected` documents.
+    pub fn failed(&self, affected: u64, tx: bool) {
         let mut counts = self.lock();
         counts.count((affected > 0).then_some(affected));
-        counts.ended += 1;
+        counts.ended += u64::from(!tx);
+    }
+
+    /// A commit is about to be sent: until one of the next two is called, nobody knows whether
+    /// it was applied.
+    pub fn committing(&self) {
+        self.lock().commit_unknown = true;
+    }
+
+    /// The commit sent last kept the `writes` operations of its transaction.
+    pub fn committed(&self, writes: u64) {
+        let mut counts = self.lock();
+        counts.commit_unknown = false;
+        counts.kept += writes;
+    }
+
+    /// The commit sent last kept nothing.
+    pub fn not_committed(&self) {
+        self.lock().commit_unknown = false;
+    }
+
+    /// The counts so far.
+    pub fn counts(&self) -> WriteCounts {
+        *self.lock()
     }
 
     /// The counts so far, which start again from nothing.
@@ -501,10 +566,10 @@ mod tests {
     fn a_log_counts_what_was_sent_and_answered() {
         let log = WriteLog::default();
         assert_eq!(log.take(), WriteCounts::default());
-        log.start(StatementKind::Other);
-        log.done(None);
-        log.start(StatementKind::Delete);
-        log.failed(0);
+        log.start(StatementKind::Other, false);
+        log.done(None, false);
+        log.start(StatementKind::Delete, false);
+        log.failed(0, false);
         let shared = log.clone();
         let counts = shared.take();
         assert_eq!(
@@ -515,11 +580,14 @@ mod tests {
                 started: 2,
                 done: 1,
                 ended: 2,
+                outside: 2,
+                kept: 1,
+                commit_unknown: false,
             }
         );
         assert!(!counts.in_flight());
         assert_eq!(log.take(), WriteCounts::default(), "taken");
-        log.start(StatementKind::Insert);
+        log.start(StatementKind::Insert, false);
         assert!(log.take().in_flight());
     }
 
@@ -532,6 +600,9 @@ mod tests {
             started: 2,
             done: 1,
             ended: 1,
+            outside: 2,
+            kept: 1,
+            commit_unknown: false,
         };
         let mut sum = WriteCounts::default();
         for (more, kind, affected) in [
@@ -547,5 +618,68 @@ mod tests {
             assert_eq!((sum.kind, sum.affected), (kind, affected), "{more:?}");
         }
         assert_eq!((sum.started, sum.done, sum.ended), (14, 7, 7));
+        assert_eq!((sum.outside, sum.kept), (14, 7));
+        // Unknown once, unknown for good.
+        for unknown in [true, false] {
+            sum.add(WriteCounts {
+                commit_unknown: unknown,
+                ..WriteCounts::default()
+            });
+            assert!(sum.commit_unknown);
+        }
+    }
+
+    #[test]
+    fn what_a_transaction_wrote_is_kept_by_its_commit() {
+        let log = WriteLog::default();
+        log.start(StatementKind::Insert, true);
+        assert!(!log.counts().in_flight(), "it goes with its transaction");
+        log.done(Some(1), true);
+        log.start(StatementKind::Insert, true);
+        log.failed(0, true);
+        let counts = log.counts();
+        assert_eq!((counts.started, counts.done), (2, 1));
+        assert_eq!((counts.outside, counts.kept), (0, 0));
+        log.committing();
+        assert!(log.counts().commit_unknown);
+        log.not_committed();
+        assert!(!log.counts().commit_unknown);
+        assert_eq!(log.counts().kept, 0);
+        log.committing();
+        log.committed(1);
+        assert!(!log.counts().commit_unknown);
+        assert_eq!(log.take().kept, 1);
+    }
+
+    #[test]
+    fn a_transaction_takes_writes_to_documents_only() {
+        let ns = |db: &str, coll: &str| Ns {
+            db: db.into(),
+            coll: coll.into(),
+        };
+        let insert = |db, coll| WriteOp::InsertOne {
+            ns: ns(db, coll),
+            doc: Document::new(),
+            options: Document::new(),
+        };
+        assert!(insert("loja", "c").in_tx());
+        for (db, coll) in [
+            ("admin", "c"),
+            ("config", "c"),
+            ("local", "c"),
+            ("loja", "system.js"),
+        ] {
+            assert!(!insert(db, coll).in_tx(), "{db}.{coll}");
+        }
+        assert!(!WriteOp::Drop {
+            ns: ns("loja", "c")
+        }
+        .in_tx());
+        let cmd = Document::new();
+        assert!(!WriteOp::Command {
+            db: "loja".into(),
+            cmd
+        }
+        .in_tx());
     }
 }

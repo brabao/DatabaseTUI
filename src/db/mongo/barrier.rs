@@ -132,7 +132,7 @@ pub fn class_at(op: Op<'_>, db: &str, colls: &[&str]) -> OpClass {
 /// command that takes a whole namespace (`renameCollection`) gets it joined to the
 /// collection's, and the server splits that at the first dot: `admin.system` and `users` are
 /// `admin` and `system.users`.
-fn is_reserved(db: &str, coll: &str) -> bool {
+pub(super) fn is_reserved(db: &str, coll: &str) -> bool {
     db.is_empty()
         || db.contains('.')
         || ["admin", "config", "local"]

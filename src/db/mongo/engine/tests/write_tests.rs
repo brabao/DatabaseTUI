@@ -98,6 +98,9 @@ async fn counts_add_up() {
             started: 3,
             done: 3,
             ended: 3,
+            outside: 3,
+            kept: 3,
+            commit_unknown: false,
         }
     );
     // An upsert is a document, and so is the one a `findOneAnd*` answers; reads are none.
@@ -482,6 +485,9 @@ async fn a_write_error_is_catchable() {
             started: 1,
             done: 0,
             ended: 1,
+            outside: 1,
+            kept: 0,
+            commit_unknown: false,
         }
     );
     assert_eq!(server.docs("loja", "c"), [doc! {"_id": 1}]);

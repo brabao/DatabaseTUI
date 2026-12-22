@@ -86,7 +86,8 @@ impl BulkTotals {
 impl Shared {
     /// Sends the operations of a `bulkWrite`, one at a time. An error that does not end the
     /// statement stops it when it is ordered; else the others run, and the first error is the
-    /// one thrown.
+    /// one thrown. In a transaction it always stops there, and says nothing of what was done:
+    /// nothing of it stays.
     pub(super) fn write_bulk<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -98,13 +99,16 @@ impl Shared {
         let mut first_error = None;
         for (first, op) in bulk.ops {
             let kind = kind_of(&op, Method::BulkWrite);
-            match self.raced(self.send(op, kind, &comment)) {
+            match self.raced(self.tx.write(op, kind, &comment)) {
                 Ok(reply) => done += totals.add(first, reply),
                 Err(WriteError {
                     error: DbError::Query { message, .. },
                     applied,
                     inserted,
                 }) => {
+                    if self.tx.is_open() {
+                        return Err(throw_error(ctx, false, &message));
+                    }
                     done += inserted.max(u64::from(applied));
                     first_error.get_or_insert(message);
                     if bulk.ordered {

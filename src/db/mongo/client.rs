@@ -16,26 +16,39 @@
 //! Writes: `tagged` refuses an option the operation does not take and sets the session's
 //! comment; one function per driver type (`update_options` and the rest) turns the user's
 //! options into the driver's, by hand where the driver's own `Deserialize` would skip one.
+//!
+//! Transactions: the driver's [`ClientSession`] is behind an async mutex ([`OpenTx`]), which
+//! each operation in the transaction holds until it ends; a cursor takes it for each batch.
+//! Nothing else waits for it. The driver only takes a transaction for started once its first
+//! operation ended: until then `abort_transaction`, and dropping the session, send nothing, and
+//! an operation dropped halfway may have started it on the server, which would keep it and its
+//! locks for a minute. So each operation marks the transaction while it runs, and one found
+//! marked is closed with `killSessions` too.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bson::{doc, Bson, Document};
-use mongodb::error::{Error, ErrorKind, WriteConcernError, WriteFailure};
+use mongodb::error::{
+    Error, ErrorKind, WriteConcernError, WriteFailure, UNKNOWN_TRANSACTION_COMMIT_RESULT,
+};
 use mongodb::options::{
     Acknowledgment, AggregateOptions, ClientOptions, CountOptions, DeleteOptions, DistinctOptions,
     EstimatedDocumentCountOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions,
     FindOneAndUpdateOptions, FindOptions, Hint, InsertManyOptions, InsertOneOptions,
-    ListDatabasesOptions, ReplaceOptions, ReturnDocument, RunCursorCommandOptions,
-    UpdateModifications, UpdateOptions, WriteConcern,
+    ListDatabasesOptions, ReadPreference, ReplaceOptions, ReturnDocument, RunCursorCommandOptions,
+    SelectionCriteria, UpdateModifications, UpdateOptions, WriteConcern,
 };
 use mongodb::results::UpdateResult;
-use mongodb::{Client, Collection, Cursor};
+use mongodb::{Client, ClientSession, Collection, Cursor, SessionCursor};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OnceCell};
 
-use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend};
+use super::backend::{CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport};
+use super::tx::{commit_unknown, interrupted};
 use super::writes::{
     keys_of, options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply, BULK_OPTIONS,
 };
@@ -61,6 +74,32 @@ const AUTHENTICATION_FAILED: i32 = 18;
 /// MongoDB's `NamespaceNotFound` error code.
 const NAMESPACE_NOT_FOUND: i32 = 26;
 
+/// The open transaction of a backend, shared with the cursors that read in it.
+type TxSlot = Arc<Mutex<Option<OpenTx>>>;
+
+/// A transaction (see the module documentation).
+struct OpenTx {
+    session: ClientSession,
+    /// Tells it from the backend's other transactions, for its cursors.
+    number: u64,
+    /// An operation (or the commit) is running, or was dropped halfway: when nobody holds the
+    /// lock, it is the latter.
+    interrupted: bool,
+}
+
+/// The open transaction in `slot`, for one more operation: marked as interrupted until the
+/// caller, once it ended, says otherwise.
+async fn enter_tx(slot: &Mutex<Option<OpenTx>>) -> Result<MappedMutexGuard<'_, OpenTx>, DbError> {
+    let Ok(mut tx) = MutexGuard::try_map(slot.lock().await, Option::as_mut) else {
+        return Err(bad_option("no transaction is open".to_owned()));
+    };
+    if tx.interrupted {
+        return Err(interrupted());
+    }
+    tx.interrupted = true;
+    Ok(tx)
+}
+
 /// A connected official driver (see the module documentation).
 pub(crate) struct DriverBackend {
     client: Client,
@@ -68,6 +107,12 @@ pub(crate) struct DriverBackend {
     version: String,
     /// The password, filtered out of every message.
     secret: Arc<Option<Secret>>,
+    /// The open transaction, if there is one.
+    tx: TxSlot,
+    /// How many transactions were opened.
+    begun: AtomicU64,
+    /// What the server's `hello` said of transactions, once asked.
+    tx_support: OnceCell<TxSupport>,
     /// The SOCKS5 front the driver reaches the server through over an SSH tunnel. It closes
     /// (with those connections) when the last clone of the backend is dropped, so an engine
     /// or a [`CancelHandle`](crate::db::CancelHandle) holding one never talks through a
@@ -134,6 +179,9 @@ impl DriverBackend {
             client,
             version: String::new(),
             secret,
+            tx: TxSlot::default(),
+            begun: AtomicU64::new(0),
+            tx_support: OnceCell::new(),
             _front: front,
         })
     }
@@ -169,6 +217,223 @@ impl DriverBackend {
         }
     }
 
+    /// Opens the cursor of `req` in the transaction `session` is in.
+    async fn open_in_tx(
+        &self,
+        req: &CursorRequest,
+        comment: &str,
+        session: &mut ClientSession,
+    ) -> Result<SessionCursor<Document>, DbError> {
+        match req {
+            CursorRequest::Find { db, coll, spec } => {
+                self.client
+                    .database(db)
+                    .collection::<Document>(coll)
+                    .find(spec.filter.clone())
+                    .with_options(find_options(spec, comment)?)
+                    .session(session)
+                    .await
+            }
+            CursorRequest::Aggregate {
+                db,
+                coll,
+                pipeline,
+                batch_size,
+                max_time_ms,
+                hint,
+                options,
+            } => {
+                let options = cursor_aggregate_options(
+                    options,
+                    *batch_size,
+                    *max_time_ms,
+                    hint.as_ref(),
+                    comment,
+                )?;
+                let database = self.client.database(db);
+                let pipeline = pipeline.clone();
+                match coll {
+                    Some(coll) => {
+                        database
+                            .collection::<Document>(coll)
+                            .aggregate(pipeline)
+                            .with_options(options)
+                            .session(session)
+                            .await
+                    }
+                    None => {
+                        database
+                            .aggregate(pipeline)
+                            .with_options(options)
+                            .session(session)
+                            .await
+                    }
+                }
+            }
+        }
+        .map_err(|e| self.err(e))
+    }
+
+    /// Sends a write, in the transaction `session` is in when it is one of its operations
+    /// ([`WriteOp::in_tx`]); the others never are.
+    async fn send(
+        &self,
+        op: WriteOp,
+        session: Option<&mut ClientSession>,
+        comment: &str,
+    ) -> Result<WriteReply, WriteError> {
+        match tagged(op, comment)? {
+            WriteOp::InsertOne { ns, doc, options } => {
+                let options = insert_one_options(&options)?;
+                let coll = self.collection(&ns);
+                let insert = coll.insert_one(doc).with_options(options);
+                in_session!(insert, session)
+                    .await
+                    .map(|r| WriteReply::InsertedOne(r.inserted_id))
+            }
+            WriteOp::InsertMany { ns, docs, options } => {
+                let options = insert_many_options(&options)?;
+                let ordered = options.ordered.unwrap_or(true);
+                let coll = self.collection(&ns);
+                let insert = coll.insert_many(&docs).with_options(options);
+                let inserted = in_session!(insert, session)
+                    .await
+                    .map_err(|e| insert_many_error(&e, docs.len(), ordered, &self.secret))?;
+                let mut ids: Vec<(usize, Bson)> = inserted.inserted_ids.into_iter().collect();
+                ids.sort_unstable_by_key(|(index, _)| *index);
+                Ok(WriteReply::InsertedMany(
+                    ids.into_iter().map(|(_, id)| id).collect(),
+                ))
+            }
+            WriteOp::Update {
+                ns,
+                filter,
+                update,
+                many,
+                options,
+            } => {
+                let options = update_options(&options)?;
+                let coll = self.collection(&ns);
+                let update = if many {
+                    coll.update_many(filter, update)
+                } else {
+                    coll.update_one(filter, update)
+                };
+                in_session!(update.with_options(options), session)
+                    .await
+                    .map(updated)
+            }
+            WriteOp::Replace {
+                ns,
+                filter,
+                replacement,
+                options,
+            } => {
+                let options = replace_options(&options)?;
+                let coll = self.collection(&ns);
+                let replace = coll.replace_one(filter, replacement).with_options(options);
+                in_session!(replace, session).await.map(updated)
+            }
+            WriteOp::Delete {
+                ns,
+                filter,
+                many,
+                options,
+            } => {
+                let options = delete_options(&options)?;
+                let coll = self.collection(&ns);
+                let delete = if many {
+                    coll.delete_many(filter)
+                } else {
+                    coll.delete_one(filter)
+                };
+                in_session!(delete.with_options(options), session)
+                    .await
+                    .map(|r| WriteReply::Deleted(r.deleted_count))
+            }
+            WriteOp::FindAndModify {
+                ns,
+                filter,
+                change,
+                options,
+            } => {
+                let coll = self.collection(&ns);
+                match change {
+                    Change::Update(update) => {
+                        let options = find_one_and_update_options(&options)?;
+                        let find = coll
+                            .find_one_and_update(filter, update)
+                            .with_options(options);
+                        in_session!(find, session).await
+                    }
+                    Change::Replace(replacement) => {
+                        let options = find_one_and_replace_options(&options)?;
+                        let find = coll
+                            .find_one_and_replace(filter, replacement)
+                            .with_options(options);
+                        in_session!(find, session).await
+                    }
+                    Change::Delete => {
+                        let options = find_one_and_delete_options(&options)?;
+                        let find = coll.find_one_and_delete(filter).with_options(options);
+                        in_session!(find, session).await
+                    }
+                }
+                .map(WriteReply::Found)
+            }
+            WriteOp::Aggregate {
+                db,
+                coll,
+                pipeline,
+                options,
+            } => {
+                let options = aggregate_options(&options)?;
+                let mut cursor = self
+                    .aggregate(&db, coll.as_deref(), pipeline, options)
+                    .await
+                    .map_err(|e| write_error(&e, &self.secret))?;
+                while cursor
+                    .advance()
+                    .await
+                    .map_err(|e| write_error(&e, &self.secret))?
+                {}
+                Ok(WriteReply::Ran)
+            }
+            WriteOp::Drop { ns } => {
+                let cmd = doc! {"drop": ns.coll, "comment": comment};
+                dropped(self.client.database(&ns.db).run_command(cmd).await)
+                    .map(WriteReply::Dropped)
+            }
+            WriteOp::Command { db, cmd } => self
+                .client
+                .database(&db)
+                .run_command(cmd)
+                .await
+                .map(WriteReply::Command),
+        }
+        .map_err(|e| write_error(&e, &self.secret))
+    }
+
+    /// Undoes the transaction in `slot`, which is empty afterwards. Dropped halfway, it leaves
+    /// it there, marked. The errors of the abort itself are nobody's: the server undoes what
+    /// it is not asked to commit.
+    async fn undo(&self, slot: &mut Option<OpenTx>) -> Result<(), DbError> {
+        let Some(tx) = slot.as_mut() else {
+            return Ok(());
+        };
+        let killed = if std::mem::replace(&mut tx.interrupted, true) {
+            // First: the operation that was dropped may still be running, and the abort would
+            // wait for it.
+            let kill = doc! {"killSessions": [tx.session.id().clone()]};
+            self.client.database("admin").run_command(kill).await
+        } else {
+            Ok(Document::new())
+        };
+        let _ = tx.session.abort_transaction().await;
+        *slot = None;
+        killed.map(drop).map_err(|e| self.err(e))
+    }
+
     /// The documents of a command that answers with a cursor (`listCollections`,
     /// `listIndexes`); `cmd` holds `comment`, which the `getMore`s carry too.
     async fn cursor_command(
@@ -194,6 +459,44 @@ impl DriverBackend {
     }
 }
 
+/// `$action` in the session `$session`, when there is one.
+macro_rules! in_session {
+    ($action:expr, $session:expr) => {
+        match $session {
+            Some(session) => $action.session(session),
+            None => $action,
+        }
+    };
+}
+use in_session;
+
+/// The transactions of a server that answered `hello` with `reply`.
+fn support_of(reply: &Document) -> TxSupport {
+    if reply.contains_key("setName") {
+        TxSupport::ReplicaSet
+    } else if reply.get_str("msg").ok() == Some("isdbgrid") {
+        TxSupport::Sharded
+    } else {
+        TxSupport::None
+    }
+}
+
+/// Whether the server takes writes in a transaction to the collection `listCollections`
+/// describes as `info`.
+fn collection_takes_tx_writes(info: &Document) -> bool {
+    let options = info.get_document("options").ok();
+    let capped = options.and_then(|o| o.get_bool("capped").ok()) == Some(true);
+    let time_series = info.get_str("type").ok() == Some("timeseries");
+    !capped && !time_series
+}
+
+/// Whether the server may have committed a transaction whose commit failed with `e`. One that
+/// only missed its write concern is committed, though the replica set may still undo it.
+fn may_have_committed(e: &Error) -> bool {
+    let refused = matches!(e.kind.as_ref(), ErrorKind::Command(_));
+    !refused || e.contains_label(UNKNOWN_TRANSACTION_COMMIT_RESULT)
+}
+
 /// The text of a driver error: the server's own message for a command or a write, saying so
 /// when the write was applied and only its write concern failed; else the kind's.
 pub(crate) fn describe(e: &Error) -> String {
@@ -216,6 +519,11 @@ pub(crate) fn describe(e: &Error) -> String {
 /// The text of a write that was applied without meeting its write concern.
 fn concern_failed(c: &WriteConcernError) -> String {
     trf(Msg::MongoWriteConcernFailed, &[("error", &c.message)])
+}
+
+/// Whether the user has no permission for the operation.
+fn is_unauthorized(e: &Error) -> bool {
+    matches!(e.kind.as_ref(), ErrorKind::Command(c) if c.code == UNAUTHORIZED)
 }
 
 /// Whether the server refused the login.
@@ -300,6 +608,36 @@ fn hint(value: Option<&Bson>) -> Result<Option<Hint>, DbError> {
             position: None,
         }),
     }
+}
+
+/// The options of the `find` of `spec`.
+fn find_options(spec: &FindSpec, comment: &str) -> Result<FindOptions, DbError> {
+    let mut options = FindOptions::default();
+    options.projection = spec.projection.clone();
+    options.sort = spec.sort.clone();
+    options.skip = spec.skip;
+    options.limit = spec.limit;
+    options.hint = hint(spec.hint.as_ref())?;
+    options.max_time = max_time(spec.max_time_ms);
+    options.batch_size = spec.batch_size;
+    options.comment = Some(Bson::String(comment.to_owned()));
+    Ok(options)
+}
+
+/// The options of an `aggregate` that reads: the user's, and what its cursor was told.
+fn cursor_aggregate_options(
+    options: &Document,
+    batch_size: Option<u32>,
+    max_time_ms: Option<u64>,
+    index: Option<&Bson>,
+    comment: &str,
+) -> Result<AggregateOptions, DbError> {
+    let mut options = aggregate_options(options)?;
+    options.batch_size = batch_size;
+    options.max_time = max_time(max_time_ms);
+    options.hint = hint(index)?;
+    options.comment = Some(Bson::String(comment.to_owned()));
+    Ok(options)
 }
 
 /// A `maxTimeMS` as the driver takes it.
@@ -612,25 +950,27 @@ impl MongoBackend for DriverBackend {
     async fn open_cursor(
         &self,
         req: &CursorRequest,
+        tx: bool,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError> {
-        let comment = Some(Bson::String(comment.to_owned()));
+        if tx {
+            let mut open = enter_tx(&self.tx).await?;
+            let cursor = self.open_in_tx(req, comment, &mut open.session).await;
+            open.interrupted = false;
+            return Ok(Box::new(TxCursor {
+                cursor: cursor?,
+                tx: self.tx.clone(),
+                number: open.number,
+                secret: self.secret.clone(),
+            }));
+        }
         let cursor = match req {
             CursorRequest::Find { db, coll, spec } => {
-                let mut options = FindOptions::default();
-                options.projection = spec.projection.clone();
-                options.sort = spec.sort.clone();
-                options.skip = spec.skip;
-                options.limit = spec.limit;
-                options.hint = hint(spec.hint.as_ref())?;
-                options.max_time = max_time(spec.max_time_ms);
-                options.batch_size = spec.batch_size;
-                options.comment = comment;
                 self.client
                     .database(db)
                     .collection::<Document>(coll)
                     .find(spec.filter.clone())
-                    .with_options(options)
+                    .with_options(find_options(spec, comment)?)
                     .await
             }
             CursorRequest::Aggregate {
@@ -639,14 +979,16 @@ impl MongoBackend for DriverBackend {
                 pipeline,
                 batch_size,
                 max_time_ms,
-                hint: index,
+                hint,
                 options,
             } => {
-                let mut options = aggregate_options(options)?;
-                options.batch_size = *batch_size;
-                options.max_time = max_time(*max_time_ms);
-                options.hint = hint(index.as_ref())?;
-                options.comment = comment;
+                let options = cursor_aggregate_options(
+                    options,
+                    *batch_size,
+                    *max_time_ms,
+                    hint.as_ref(),
+                    comment,
+                )?;
                 self.aggregate(db, coll.as_deref(), pipeline.clone(), options)
                     .await
             }
@@ -665,19 +1007,24 @@ impl MongoBackend for DriverBackend {
         filter: Document,
         skip: Option<u64>,
         limit: Option<u64>,
+        tx: bool,
         comment: &str,
     ) -> Result<u64, DbError> {
         let mut options = CountOptions::default();
         options.skip = skip;
         options.limit = limit;
         options.comment = Some(Bson::String(comment.to_owned()));
-        self.client
-            .database(db)
-            .collection::<Document>(coll)
-            .count_documents(filter)
-            .with_options(options)
-            .await
-            .map_err(|e| self.err(e))
+        let coll = self.client.database(db).collection::<Document>(coll);
+        let count = coll.count_documents(filter).with_options(options);
+        let counted = if tx {
+            let mut open = enter_tx(&self.tx).await?;
+            let counted = count.session(&mut open.session).await;
+            open.interrupted = false;
+            counted
+        } else {
+            count.await
+        };
+        counted.map_err(|e| self.err(e))
     }
 
     async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError> {
@@ -698,17 +1045,22 @@ impl MongoBackend for DriverBackend {
         coll: &str,
         key: &str,
         filter: Document,
+        tx: bool,
         comment: &str,
     ) -> Result<Vec<Bson>, DbError> {
         let mut options = DistinctOptions::default();
         options.comment = Some(Bson::String(comment.to_owned()));
-        self.client
-            .database(db)
-            .collection::<Document>(coll)
-            .distinct(key, filter)
-            .with_options(options)
-            .await
-            .map_err(|e| self.err(e))
+        let coll = self.client.database(db).collection::<Document>(coll);
+        let distinct = coll.distinct(key, filter).with_options(options);
+        let values = if tx {
+            let mut open = enter_tx(&self.tx).await?;
+            let values = distinct.session(&mut open.session).await;
+            open.interrupted = false;
+            values
+        } else {
+            distinct.await
+        };
+        values.map_err(|e| self.err(e))
     }
 
     async fn list_indexes(
@@ -729,136 +1081,95 @@ impl MongoBackend for DriverBackend {
             .map_err(|e| self.err(e))
     }
 
-    async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError> {
-        match tagged(op, comment)? {
-            WriteOp::InsertOne { ns, doc, options } => {
-                let options = insert_one_options(&options)?;
-                self.collection(&ns)
-                    .insert_one(doc)
-                    .with_options(options)
-                    .await
-                    .map(|r| WriteReply::InsertedOne(r.inserted_id))
-            }
-            WriteOp::InsertMany { ns, docs, options } => {
-                let options = insert_many_options(&options)?;
-                let ordered = options.ordered.unwrap_or(true);
-                let inserted = self
-                    .collection(&ns)
-                    .insert_many(&docs)
-                    .with_options(options)
-                    .await
-                    .map_err(|e| insert_many_error(&e, docs.len(), ordered, &self.secret))?;
-                let mut ids: Vec<(usize, Bson)> = inserted.inserted_ids.into_iter().collect();
-                ids.sort_unstable_by_key(|(index, _)| *index);
-                Ok(WriteReply::InsertedMany(
-                    ids.into_iter().map(|(_, id)| id).collect(),
-                ))
-            }
-            WriteOp::Update {
-                ns,
-                filter,
-                update,
-                many,
-                options,
-            } => {
-                let options = update_options(&options)?;
-                let coll = self.collection(&ns);
-                let update = if many {
-                    coll.update_many(filter, update)
-                } else {
-                    coll.update_one(filter, update)
-                };
-                update.with_options(options).await.map(updated)
-            }
-            WriteOp::Replace {
-                ns,
-                filter,
-                replacement,
-                options,
-            } => {
-                let options = replace_options(&options)?;
-                self.collection(&ns)
-                    .replace_one(filter, replacement)
-                    .with_options(options)
-                    .await
-                    .map(updated)
-            }
-            WriteOp::Delete {
-                ns,
-                filter,
-                many,
-                options,
-            } => {
-                let options = delete_options(&options)?;
-                let coll = self.collection(&ns);
-                let delete = if many {
-                    coll.delete_many(filter)
-                } else {
-                    coll.delete_one(filter)
-                };
-                delete
-                    .with_options(options)
-                    .await
-                    .map(|r| WriteReply::Deleted(r.deleted_count))
-            }
-            WriteOp::FindAndModify {
-                ns,
-                filter,
-                change,
-                options,
-            } => {
-                let coll = self.collection(&ns);
-                match change {
-                    Change::Update(update) => {
-                        let options = find_one_and_update_options(&options)?;
-                        coll.find_one_and_update(filter, update)
-                            .with_options(options)
-                            .await
-                    }
-                    Change::Replace(replacement) => {
-                        let options = find_one_and_replace_options(&options)?;
-                        coll.find_one_and_replace(filter, replacement)
-                            .with_options(options)
-                            .await
-                    }
-                    Change::Delete => {
-                        let options = find_one_and_delete_options(&options)?;
-                        coll.find_one_and_delete(filter).with_options(options).await
-                    }
-                }
-                .map(WriteReply::Found)
-            }
-            WriteOp::Aggregate {
-                db,
-                coll,
-                pipeline,
-                options,
-            } => {
-                let options = aggregate_options(&options)?;
-                let mut cursor = self
-                    .aggregate(&db, coll.as_deref(), pipeline, options)
-                    .await
-                    .map_err(|e| write_error(&e, &self.secret))?;
-                while cursor
-                    .advance()
-                    .await
-                    .map_err(|e| write_error(&e, &self.secret))?
-                {}
-                Ok(WriteReply::Ran)
-            }
-            WriteOp::Drop { ns } => {
-                let cmd = doc! {"drop": ns.coll, "comment": comment};
-                dropped(self.client.database(&ns.db).run_command(cmd).await)
-                    .map(WriteReply::Dropped)
-            }
-            WriteOp::Command { db, cmd } => self
-                .client
-                .database(&db)
-                .run_command(cmd)
-                .await
-                .map(WriteReply::Command),
+    async fn write(&self, op: WriteOp, tx: bool, comment: &str) -> Result<WriteReply, WriteError> {
+        if !tx {
+            return self.send(op, None, comment).await;
         }
-        .map_err(|e| write_error(&e, &self.secret))
+        if !op.in_tx() {
+            // It would run outside, and stay after a rollback.
+            return Err(bad_option(format!("{} takes no transaction", op.name())).into());
+        }
+        let mut open = enter_tx(&self.tx).await?;
+        let reply = self.send(op, Some(&mut open.session), comment).await;
+        open.interrupted = false;
+        reply
+    }
+
+    async fn tx_support(&self) -> Result<TxSupport, DbError> {
+        let hello = || self.run_command("admin", doc! {"hello": 1});
+        let support = self
+            .tx_support
+            .get_or_try_init(|| async { hello().await.map(|reply| support_of(&reply)) });
+        support.await.copied()
+    }
+
+    async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError> {
+        let cmd = doc! {
+            "listCollections": 1,
+            "filter": {"name": &ns.coll},
+            "comment": comment,
+        };
+        let mut options = RunCursorCommandOptions::default();
+        options.comment = Some(Bson::String(comment.to_owned()));
+        let database = self.client.database(&ns.db);
+        let found = database.run_cursor_command(cmd).with_options(options).await;
+        let cursor = match found {
+            Err(e) if is_unauthorized(&e) => return Ok(true),
+            found => found.map_err(|e| self.err(e))?,
+        };
+        let mut found = DriverCursor {
+            cursor,
+            secret: self.secret.clone(),
+        };
+        let info = found.next_batch(1).await?.pop();
+        Ok(info.is_none_or(|info| collection_takes_tx_writes(&info)))
+    }
+
+    async fn begin_tx(&self) -> Result<(), DbError> {
+        let mut slot = self.tx.lock().await;
+        self.undo(&mut slot).await?;
+        let mut session = self.client.start_session().await.map_err(|e| self.err(e))?;
+        // The driver refuses any other read preference in a transaction, the URI's too.
+        session
+            .start_transaction()
+            .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            .await
+            .map_err(|e| self.err(e))?;
+        *slot = Some(OpenTx {
+            session,
+            number: self.begun.fetch_add(1, Ordering::Relaxed) + 1,
+            interrupted: false,
+        });
+        Ok(())
+    }
+
+    async fn commit_tx(&self) -> Result<(), DbError> {
+        let mut slot = self.tx.lock().await;
+        let Some(tx) = slot.as_mut() else {
+            return Ok(());
+        };
+        if tx.interrupted {
+            // The error is the one of the operation that was dropped.
+            let _ = self.undo(&mut slot).await;
+            return Err(interrupted());
+        }
+        tx.interrupted = true;
+        match tx.session.commit_transaction().await {
+            Ok(()) => {
+                *slot = None;
+                Ok(())
+            }
+            // It stays marked, for `undo` to close it if it is still open.
+            Err(e) if may_have_committed(&e) => Err(commit_unknown()),
+            Err(e) => {
+                *slot = None;
+                Err(self.err(e))
+            }
+        }
+    }
+
+    async fn abort_tx(&self) -> Result<(), DbError> {
+        self.undo(&mut *self.tx.lock().await).await
     }
 
     /// Finds the operations whose command (or, for a `getMore`, whose cursor's command)
@@ -868,11 +1179,12 @@ impl MongoBackend for DriverBackend {
     /// with [`Msg::MongoKillOpDenied`].
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
         let admin = self.client.database("admin");
-        let refused = |e: Error| match e.kind.as_ref() {
-            ErrorKind::Command(c) if c.code == UNAUTHORIZED => {
+        let refused = |e: Error| {
+            if is_unauthorized(&e) {
                 DbError::CancelFailed(tr(Msg::MongoKillOpDenied).to_owned())
+            } else {
+                self.err(e)
             }
-            _ => self.err(e),
         };
         let pipeline = [
             doc! {"$currentOp": {}},
@@ -926,6 +1238,42 @@ impl DocStream for DriverCursor {
                     .map_err(|e| op_error(&e, &self.secret))?,
             );
         }
+        Ok(out)
+    }
+}
+
+/// A cursor opened in a transaction as a [`DocStream`]: it reads only while that transaction
+/// is open, holding it for each batch.
+struct TxCursor {
+    cursor: SessionCursor<Document>,
+    tx: TxSlot,
+    /// The transaction it was opened in ([`OpenTx::number`]).
+    number: u64,
+    secret: Arc<Option<Secret>>,
+}
+
+#[async_trait]
+impl DocStream for TxCursor {
+    async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
+        let ended = || bad_option(tr(Msg::MongoCursorTxEnded).to_owned());
+        {
+            let slot = self.tx.lock().await;
+            if slot.as_ref().is_none_or(|tx| tx.number != self.number) {
+                return Err(ended());
+            }
+        }
+        // Nothing opens a transaction while a statement reads: it is still the same one.
+        let mut open = enter_tx(&self.tx).await?;
+        let mut out = Vec::new();
+        let read = async {
+            while out.len() < max && self.cursor.advance(&mut open.session).await? {
+                out.push(self.cursor.deserialize_current()?);
+            }
+            Ok::<_, Error>(())
+        }
+        .await;
+        open.interrupted = false;
+        read.map_err(|e| op_error(&e, &self.secret))?;
         Ok(out)
     }
 }
@@ -1474,6 +1822,52 @@ mod tests {
             insert_many_error(&lost, 10, true, &None),
             WriteError::from(op_error(&lost, &None))
         );
+    }
+
+    #[test]
+    fn the_server_says_whether_it_has_transactions() {
+        for (hello, want) in [
+            (
+                doc! {"isWritablePrimary": true, "maxWireVersion": 25},
+                TxSupport::None,
+            ),
+            (
+                doc! {"isWritablePrimary": true, "setName": "rs0"},
+                TxSupport::ReplicaSet,
+            ),
+            (
+                doc! {"isWritablePrimary": true, "msg": "isdbgrid"},
+                TxSupport::Sharded,
+            ),
+        ] {
+            assert_eq!(support_of(&hello), want, "{hello}");
+        }
+        for (info, want) in [
+            (doc! {"type": "collection", "options": {}}, true),
+            (doc! {"type": "view", "options": {"viewOn": "c"}}, true),
+            (
+                doc! {"type": "collection", "options": {"capped": true, "size": 1}},
+                false,
+            ),
+            (
+                doc! {"type": "timeseries", "options": {"timeseries": {}}},
+                false,
+            ),
+        ] {
+            assert_eq!(collection_takes_tx_writes(&info), want, "{info}");
+        }
+    }
+
+    #[test]
+    fn only_a_refusal_says_that_nothing_was_committed() {
+        let refused = doc! {"code": 251, "codeName": "NoSuchTransaction", "errmsg": "aborted"};
+        let refused = ErrorKind::Command(driver_error(refused));
+        assert!(!may_have_committed(&refused.into()));
+        // Committed, but not where the write concern wanted it.
+        let late = doc! {"code": 100, "codeName": "UnsatisfiableWriteConcern", "errmsg": "no"};
+        let late = WriteFailure::WriteConcernError(driver_error(late));
+        assert!(may_have_committed(&ErrorKind::Write(late).into()));
+        assert!(may_have_committed(&ErrorKind::Shutdown.into()));
     }
 
     #[test]

@@ -49,6 +49,7 @@ use super::writes::{pipeline_and_options, undefined_at};
 use super::{op_comment, CursorSource, PendingCursor, Shared};
 use crate::db::mongo::backend::{CursorRequest, DocStream, FindSpec};
 use crate::db::mongo::barrier::{class_at, class_of, Op, OpClass, Verdict};
+use crate::db::mongo::tx::names_in_tx;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::methods;
@@ -814,7 +815,7 @@ impl Shared {
                     coll: coll_name.to_string(),
                     spec,
                 };
-                let mut stream = self.io(ctx, backend.open_cursor(&req, &comment))?;
+                let mut stream = self.io(ctx, self.tx.open_cursor(&req, &comment))?;
                 let first = self.io(ctx, stream.next_batch(1))?.into_iter().next();
                 drop(stream);
                 match first {
@@ -834,11 +835,7 @@ impl Shared {
                     }
                     _ => (None, None),
                 };
-                let n = self.io(
-                    ctx,
-                    backend.count_documents(db, coll_name, filter, skip, limit, &comment),
-                )?;
-                Ok(number(ctx, n))
+                self.count_documents(ctx, db, coll_name, filter, skip, limit)
             }
             EstimatedCount => {
                 let n = self.io(ctx, backend.estimated_count(db, coll_name, &comment))?;
@@ -847,8 +844,12 @@ impl Shared {
             Distinct => {
                 let key = args.string(0).map_err(bad)?;
                 let filter = args.doc(1).map_err(bad)?.unwrap_or_default();
-                let values =
-                    self.io(ctx, backend.distinct(db, coll_name, &key, filter, &comment))?;
+                let values = self.io(ctx, async {
+                    let tx = self.tx.read_distinct(db, coll_name).await?;
+                    backend
+                        .distinct(db, coll_name, &key, filter, tx, &comment)
+                        .await
+                })?;
                 self.js(ctx, &Bson::Array(values))
             }
             GetIndexes => {
@@ -1117,7 +1118,7 @@ impl Shared {
         if let Stream::Unopened = entry.stream {
             // The barrier classified the request when `find`/`aggregate` made it.
             let comment = self.comment();
-            let opened = self.io(ctx, self.backend.open_cursor(&entry.request, &comment))?;
+            let opened = self.io(ctx, self.tx.open_cursor(&entry.request, &comment))?;
             entry.stream = Stream::Open(opened);
         }
         let want = entry.batch_size();
@@ -1197,12 +1198,26 @@ impl Shared {
         if self.check(ctx, &op, class_of(Op::Count))? != Verdict::Run {
             return Err(self.abort(ctx, DbError::OpDeclined { op }));
         }
+        self.count_documents(ctx, &db, &coll, filter, skip, limit)
+    }
+
+    /// `countDocuments`, which the barrier let through.
+    fn count_documents<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        db: &str,
+        coll: &str,
+        filter: Document,
+        skip: Option<u64>,
+        limit: Option<u64>,
+    ) -> rquickjs::Result<Value<'js>> {
         let comment = self.comment();
-        let n = self.io(
-            ctx,
+        let n = self.io(ctx, async {
+            let tx = self.tx.read(names_in_tx(db, coll)).await?;
             self.backend
-                .count_documents(&db, &coll, filter, skip, limit, &comment),
-        )?;
+                .count_documents(db, coll, filter, skip, limit, tx, &comment)
+                .await
+        })?;
         Ok(number(ctx, n))
     }
 

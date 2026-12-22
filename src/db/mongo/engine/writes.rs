@@ -20,7 +20,7 @@ use super::shell::{shell_fn, throw_error, Call, Method, Shape};
 use super::Shared;
 use crate::db::mongo::barrier::Verdict;
 use crate::db::mongo::client::validate;
-use crate::db::mongo::writes::{Change, Ns, UpdateSpec, WriteError, WriteLog, WriteOp, WriteReply};
+use crate::db::mongo::writes::{Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply};
 use crate::db::types::StatementKind;
 use crate::db::DbError;
 use crate::i18n::{trf, Msg};
@@ -70,33 +70,12 @@ impl Shared {
         };
         let kind = kind_of(&op, method);
         let comment = self.comment();
-        let reply = self.raced(self.send(op, kind, &comment));
+        let reply = self.raced(self.tx.write(op, kind, &comment));
         let reply = reply.map_err(|e| self.throw_db(ctx, error_of(e)))?;
         match cursor {
             Some(cursor) => Ok(cursor),
             None => self.answer(ctx, answer, reply),
         }
-    }
-
-    /// Sends one operation and counts it. The counting is inside the future: an operation
-    /// cancelled before its first poll was never sent, and one cancelled later has no end.
-    pub(super) async fn send(
-        &self,
-        op: WriteOp,
-        kind: StatementKind,
-        comment: &str,
-    ) -> Result<WriteReply, WriteError> {
-        let one_document = matches!(op, WriteOp::InsertOne { .. });
-        self.writes.start(kind);
-        let mut answer = self.backend.write(op, comment).await;
-        if kind == StatementKind::Ddl {
-            answer = answer.and_then(check_concern);
-        }
-        match &answer {
-            Ok(reply) => self.writes.done(affected(reply)),
-            Err(e) => count_failure(&self.writes, one_document, e),
-        }
-        answer
     }
 
     /// What JavaScript gets for `reply`: what `answer` says or, for [`Answer::Server`], a
@@ -387,58 +366,6 @@ pub(super) fn kind_of(op: &WriteOp, method: Method) -> StatementKind {
     }
 }
 
-/// The reply to a command the engine wrote, as an error when its write concern failed: the
-/// driver leaves that in the reply, and the user would see a plain success.
-fn check_concern(reply: WriteReply) -> Result<WriteReply, WriteError> {
-    let failed = match &reply {
-        WriteReply::Command(reply) => reply.get("writeConcernError"),
-        _ => None,
-    };
-    let Some(failed) = failed else {
-        return Ok(reply);
-    };
-    let text = failed.as_document().and_then(|d| d.get_str("errmsg").ok());
-    let text = text.map_or_else(|| failed.to_string(), str::to_string);
-    Err(WriteError {
-        error: DbError::Query {
-            message: trf(Msg::MongoWriteConcernFailed, &[("error", &text)]),
-            position: None,
-        },
-        applied: true,
-        inserted: 0,
-    })
-}
-
-/// How many documents `reply` says were inserted, modified, upserted or deleted; `None` when
-/// it does not count them.
-fn affected(reply: &WriteReply) -> Option<u64> {
-    match reply {
-        WriteReply::InsertedOne(_) => Some(1),
-        WriteReply::InsertedMany(ids) => Some(ids.len() as u64),
-        WriteReply::Updated {
-            modified,
-            upserted_id,
-            ..
-        } => Some(modified + u64::from(upserted_id.is_some())),
-        WriteReply::Deleted(n) => Some(*n),
-        WriteReply::Found(found) => Some(u64::from(found.is_some())),
-        WriteReply::Ran | WriteReply::Dropped(_) | WriteReply::Command(_) => None,
-    }
-}
-
-/// Counts a failed write in `log`. One known to have changed data counts as done: the
-/// document of an `insertOne` (`one_document`), those of an `insertMany`, and for the rest no
-/// number, which the server did not say. One that ends the statement without the server's
-/// answer (a lost connection) has no end: it may have been applied.
-fn count_failure(log: &WriteLog, one_document: bool, e: &WriteError) {
-    if e.applied {
-        let inserted = if one_document { 1 } else { e.inserted };
-        log.done((inserted > 0).then_some(inserted));
-    } else if matches!(e.error, DbError::Query { .. }) {
-        log.failed(e.inserted);
-    }
-}
-
 /// The error of a failed write, with the documents that went in all the same.
 fn error_of(e: WriteError) -> DbError {
     match e.error {
@@ -462,7 +389,6 @@ pub(super) fn number(n: u64) -> Bson {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::mongo::writes::WriteCounts;
 
     fn query(message: &str) -> DbError {
         DbError::Query {
@@ -472,43 +398,23 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_counts_what_it_changed() {
-        let lost = DbError::ConnectionLost("gone".into());
-        // error, applied, inserted, insertOne -> affected, done, ended
-        for (error, applied, inserted, one, want) in [
-            (query("no"), false, 0, true, (None, 0, 1)),
-            // Only the write concern failed.
-            (query("late"), true, 0, true, (Some(1), 1, 1)),
-            (query("late"), true, 0, false, (None, 1, 1)),
-            // An `insertMany` that stopped halfway.
-            (query("dup"), true, 2, false, (Some(2), 1, 1)),
-            // No answer.
-            (lost, false, 0, false, (None, 0, 0)),
+    fn an_insert_many_that_stopped_says_how_many_it_inserted() {
+        for (inserted, shown) in [
+            (0, query("dup")),
+            (
+                2,
+                query(&trf(
+                    Msg::MongoInsertManyFailed,
+                    &[("error", &"dup"), ("n", &2)],
+                )),
+            ),
         ] {
-            let log = WriteLog::default();
-            log.start(StatementKind::Insert);
             let given = WriteError {
-                error: error.clone(),
-                applied,
+                error: query("dup"),
+                applied: inserted > 0,
                 inserted,
             };
-            count_failure(&log, one, &given);
-            let got = error_of(given.clone());
-            let WriteCounts {
-                affected,
-                done,
-                ended,
-                ..
-            } = log.take();
-            assert_eq!((affected, done, ended), want, "{given:?}");
-            let shown = match &error {
-                DbError::Query { message, .. } if inserted > 0 => query(&trf(
-                    Msg::MongoInsertManyFailed,
-                    &[("error", message), ("n", &inserted)],
-                )),
-                _ => error,
-            };
-            assert_eq!(got, shown);
+            assert_eq!(error_of(given), shown);
         }
     }
 
