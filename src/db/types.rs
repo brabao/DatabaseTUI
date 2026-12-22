@@ -253,7 +253,8 @@ pub enum SinkMsg {
     /// had written, which is the last message. SQL sessions never send it.
     Log(String),
     /// The statement waits for a person to say whether an operation may run
-    /// (MongoDB on a production connection). Dropping it is a no.
+    /// (MongoDB on a production connection, or in the AI agent's session).
+    /// Dropping it is a no.
     Confirm(OpQuestion),
     /// The statement is about to fail and what it wrote stays, or may: the
     /// strongest kind of its writes (MongoDB). Sent before the lines of the
@@ -274,13 +275,20 @@ pub struct OpQuestion {
     pub class: OpClass,
     /// The call as it will be sent, cut to a line: `shop.c.deleteMany({})`.
     pub detail: String,
+    /// Whether the operation runs outside the session's transaction, where
+    /// no rollback undoes it. Only found out in the AI agent's session,
+    /// whose questions may be about nothing else; `false` in any other.
+    pub leaves_tx: bool,
+    /// Whether a transaction with earlier work is open, which running the
+    /// operation commits first. Only with [`OpQuestion::leaves_tx`].
+    pub saves_earlier: bool,
     /// Where the answer goes; `None` once given.
     answer: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
 }
 
 impl OpQuestion {
-    /// A question and where its answer arrives: an error there (every clone
-    /// was dropped) is a no.
+    /// A question that says nothing of the transaction, and where its answer
+    /// arrives: an error there (every clone was dropped) is a no.
     pub fn new(
         op: String,
         class: OpClass,
@@ -293,6 +301,8 @@ impl OpQuestion {
             op,
             class,
             detail,
+            leaves_tx: false,
+            saves_earlier: false,
             answer: Arc::new(Mutex::new(Some(tx))),
         };
         (question, rx)

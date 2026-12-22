@@ -1426,6 +1426,9 @@ fn session_event(
             op,
             class,
             detail,
+            // For the agent's dialog.
+            leaves_tx: _,
+            saves_earlier: _,
         } => {
             let stopping = tab.pending.as_ref().is_some_and(|r| r.cancel_requested);
             if !stopping {
@@ -2459,6 +2462,8 @@ mod tests {
             op: "db.c.drop".into(),
             class: OpClass::Destructive,
             detail: "test.c.drop()".into(),
+            leaves_tx: false,
+            saves_earlier: false,
         };
         let shown = |tab: &EditorTab| tab.question.as_ref().map(|q| (q.run_id, q.question));
         let start = |tab: &mut EditorTab, id: u64| {
@@ -2534,6 +2539,8 @@ mod tests {
                 op: "db.c.drop".into(),
                 class: OpClass::Destructive,
                 detail: sql.clone(),
+                leaves_tx: false,
+                saves_earlier: false,
             };
             let _ = on_tab_event(tab, started, &mut 0);
             let _ = on_tab_event(tab, asks, &mut 0);

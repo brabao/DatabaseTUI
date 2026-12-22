@@ -16,9 +16,10 @@ use rquickjs::{Ctx, Value};
 use super::bulk::{bulk, Bulk};
 use super::convert::{undefined_in, undefined_within};
 use super::ddl::{change_collections, create_indexes, index_to_drop};
+use super::question::Leaving;
 use super::shell::{shell_fn, throw_error, Call, Method, Shape};
 use super::Shared;
-use crate::db::mongo::barrier::{writing_stage, Verdict};
+use crate::db::mongo::barrier::writing_stage;
 use crate::db::mongo::client::validate;
 use crate::db::mongo::writes::{Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply};
 use crate::db::types::StatementKind;
@@ -44,17 +45,26 @@ pub(super) enum Answer {
     Reply(Bson),
 }
 
+impl Plan {
+    /// What a transaction takes or not, as a whole.
+    fn placed_by(&self) -> Option<&WriteOp> {
+        match self {
+            Plan::One(op, _) => Some(op),
+            Plan::Bulk(bulk) => bulk.any_op(),
+        }
+    }
+}
+
 impl Shared {
-    /// Runs a write the barrier did not refuse: checks its arguments, asks when `verdict` is
-    /// a question, then sends it. No JavaScript may run from [`Shared::confirm`] on until it
-    /// is sent.
+    /// Runs a write the barrier did not refuse: checks its arguments, asks when the policy's
+    /// verdict is a question, then sends it. No JavaScript may run from [`Shared::confirm`] on
+    /// until it is sent.
     pub(super) fn write<'js>(
         &self,
         ctx: &Ctx<'js>,
         method: Method,
         shape: Shape<'_>,
         call: &Call<'_>,
-        verdict: Verdict,
     ) -> rquickjs::Result<Value<'js>> {
         let plan = plan(method, shape, call).map_err(|message| throw_error(ctx, true, &message))?;
         // Made first: past the limit of cursors nothing is asked or sent.
@@ -65,18 +75,53 @@ impl Shared {
             _ => None,
         };
         self.rethrow_kept(ctx)?;
-        self.confirm(ctx, call, verdict)?;
+        let inside = self.place(&plan).map_err(|e| self.throw_db(ctx, e))?;
+        let leaves_tx = inside == Some(false);
+        let leaving = Leaving {
+            leaves_tx,
+            saves_earlier: leaves_tx && self.tx.is_open(),
+        };
+        let verdict = self.policy.get().verdict(call.class, inside != Some(true));
+        self.confirm(ctx, call, verdict, leaving)?;
         let (op, answer) = match plan {
             Plan::One(op, answer) => (op, answer),
-            Plan::Bulk(bulk) => return self.write_bulk(ctx, bulk),
+            Plan::Bulk(bulk) => return self.write_bulk(ctx, bulk, inside),
         };
         let kind = kind_of(&op, method);
-        let comment = self.comment();
-        let reply = self.raced(self.tx.write(op, kind, &comment));
+        let reply = self.send(op, kind, inside);
         let reply = reply.map_err(|e| self.throw_db(ctx, error_of(e)))?;
         match cursor {
             Some(cursor) => Ok(cursor),
             None => self.answer(ctx, answer, reply),
+        }
+    }
+
+    /// Whether `plan` runs in the transaction. Only decided for the agent, whose verdict and
+    /// question depend on it; for any other session it is `None`, and is known as the write is
+    /// sent.
+    fn place(&self, plan: &Plan) -> Result<Option<bool>, DbError> {
+        if !self.policy.get().is_free_agent() {
+            return Ok(None);
+        }
+        let Some(op) = plan.placed_by() else {
+            return Ok(Some(false));
+        };
+        let comment = self.comment();
+        self.raced(self.tx.stays_inside(op, &comment)).map(Some)
+    }
+
+    /// Sends `op`: where [`Shared::place`] decided, which is what was confirmed, or where it
+    /// goes.
+    pub(super) fn send(
+        &self,
+        op: WriteOp,
+        kind: StatementKind,
+        inside: Option<bool>,
+    ) -> Result<WriteReply, WriteError> {
+        let comment = self.comment();
+        match inside {
+            Some(inside) => self.raced(self.tx.write_at(op, kind, inside, &comment)),
+            None => self.raced(self.tx.write(op, kind, &comment)),
         }
     }
 

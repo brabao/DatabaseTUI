@@ -6,6 +6,9 @@
 //! channel nobody reads are [`DbError::OpDeclined`], which ends the statement like a refusal;
 //! an interrupt is a cancel, whatever the answer was.
 //!
+//! The question of the AI agent's session also says what becomes of the transaction
+//! ([`Leaving`]), which is decided before the question and is where the operation then runs.
+//!
 //! What the question shows ([`detail`]) comes from the arguments as they were converted, which
 //! are what is sent, and never from the script. It names what the call acts on in full, and then
 //! the start of the call, with a `…` when anything is missing. That is written into a [`Line`]
@@ -35,6 +38,16 @@ const DETAIL_MAX: usize = 200;
 /// a database and its collection together.
 const NAME_MAX: usize = 255;
 
+/// What an operation does to the session's transaction, for the question about it
+/// ([`OpQuestion::leaves_tx`], [`OpQuestion::saves_earlier`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Leaving {
+    /// It runs outside.
+    pub(super) leaves_tx: bool,
+    /// One is open, which it commits.
+    pub(super) saves_earlier: bool,
+}
+
 impl Shared {
     /// Asks about the operation of `call` when its `verdict` is a question: `Ok` when it may
     /// run. Anything but a yes is kept, and nothing JavaScript does goes past it.
@@ -43,10 +56,11 @@ impl Shared {
         ctx: &Ctx<'_>,
         call: &Call<'_>,
         verdict: Verdict,
+        leaving: Leaving,
     ) -> rquickjs::Result<()> {
         let allowed = match verdict {
             Verdict::Run => return Ok(()),
-            Verdict::Ask => self.ask(call),
+            Verdict::Ask => self.ask(call, leaving),
             Verdict::Refuse => Ok(false),
         };
         let declined = || DbError::OpDeclined {
@@ -60,9 +74,11 @@ impl Shared {
     }
 
     /// Waits for the answer to the question about `call`.
-    fn ask(&self, call: &Call<'_>) -> Result<bool, DbError> {
+    fn ask(&self, call: &Call<'_>, leaving: Leaving) -> Result<bool, DbError> {
         let allowed = self.raced(async {
-            let (question, answer) = OpQuestion::new(call.op.clone(), call.class, detail(call));
+            let (mut question, answer) = OpQuestion::new(call.op.clone(), call.class, detail(call));
+            question.leaves_tx = leaving.leaves_tx;
+            question.saves_earlier = leaving.saves_earlier;
             // A closed channel gives the question back, and dropping it is a no.
             drop(self.questions.send(question));
             Ok::<bool, DbError>(answer.await.unwrap_or(false))

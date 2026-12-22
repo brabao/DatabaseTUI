@@ -154,7 +154,7 @@ pub struct EngineConfig {
     /// Sends the writes and the reads a transaction takes, and counts the writes; the session
     /// takes the counts, and ends the transaction.
     pub tx: TxControl,
-    /// Where the questions of [`Policy::Ask`] go. The engine thread waits for the answer; one
+    /// Where the questions of the policies that ask go. The engine thread waits for the answer; one
     /// that is dropped, or that finds the channel closed, is a no.
     pub questions: UnboundedSender<OpQuestion>,
 }

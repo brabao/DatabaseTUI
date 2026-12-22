@@ -23,6 +23,10 @@
 //!   common, and it changes nothing inside. Nor does an argument refused before anything is
 //!   sent.
 //!
+//! The AI agent is asked before a write runs outside, so it is decided before it is sent:
+//! [`TxControl::stays_inside`] says where it goes, and [`TxControl::write_at`] sends it there or
+//! fails, whatever changed meanwhile.
+//!
 //! With [`OpensOn::Write`] the statements come one at a time, and [`TxControl::end_statement`]
 //! undoes the transaction as soon as the statement that opened it fails: there is nothing else
 //! in it to keep. The next commit, which may already be on its way, then says so instead of
@@ -451,6 +455,56 @@ impl TxControl {
         comment: &str,
     ) -> Result<WriteReply, WriteError> {
         let tx = self.place(&op, comment).await?;
+        self.send(op, kind, tx, comment).await
+    }
+
+    /// Whether the transaction takes `op`, which may be the write that opens it: `false` when
+    /// `op` would run outside, for [`TxControl::write_at`]. In autocommit everything does.
+    ///
+    /// The type of the collection is looked up as before a write, and kept: one that fails with
+    /// a transaction open ends it, and is the error. With none open there is nothing to lose,
+    /// and the answer is `false`: nobody knows that it would stay inside.
+    pub async fn stays_inside(&self, op: &WriteOp, comment: &str) -> Result<bool, DbError> {
+        self.leftover_undone().await;
+        if !self.is_active() {
+            return Ok(false);
+        }
+        self.check_not_over()?;
+        let Some(ns) = op.documents_of().filter(|_| op.in_tx()) else {
+            return Ok(false);
+        };
+        if self.is_open() {
+            return self.takes_writes(ns, comment).await;
+        }
+        match self.in_flight(self.type_takes_writes(ns, comment)).await {
+            Err(lost @ DbError::ConnectionLost(_)) => Err(lost),
+            answer => Ok(answer.unwrap_or(false)),
+        }
+    }
+
+    /// [`TxControl::write`] where [`TxControl::stays_inside`] said: `inside` the transaction,
+    /// where the server fails it if it no longer takes it, or outside, after committing the
+    /// open one.
+    pub async fn write_at(
+        &self,
+        op: WriteOp,
+        kind: StatementKind,
+        inside: bool,
+        comment: &str,
+    ) -> Result<WriteReply, WriteError> {
+        self.leftover_undone().await;
+        self.put(&op, inside).await?;
+        self.send(op, kind, inside, comment).await
+    }
+
+    /// Sends one write, in the transaction when `tx`, and counts it.
+    async fn send(
+        &self,
+        op: WriteOp,
+        kind: StatementKind,
+        tx: bool,
+        comment: &str,
+    ) -> Result<WriteReply, WriteError> {
         let one_document = matches!(op, WriteOp::InsertOne { .. });
         let halfway = op.may_fail_halfway();
         self.writes.start(kind, tx);
@@ -610,6 +664,18 @@ impl TxControl {
     /// so does dropping this future before its end, after which nothing here runs. The mark that
     /// one leaves is kept: this does not take it for its own.
     async fn inside<T>(&self, op: impl Future<Output = Result<T, DbError>>) -> Result<T, DbError> {
+        let answer = self.in_flight(op).await.map_err(|e| self.own(e));
+        if let Err(e) = &answer {
+            if self.is_active() {
+                self.lock().end(End::Failed(e.clone()));
+            }
+        }
+        answer.map_err(shown)
+    }
+
+    /// Runs `op` so that dropping this future before its end ends the transaction. What `op`
+    /// answers does not.
+    async fn in_flight<T>(&self, op: impl Future<Output = T>) -> T {
         {
             let mut state = self.lock();
             if state.in_flight {
@@ -617,14 +683,9 @@ impl TxControl {
             }
             state.in_flight = true;
         }
-        let answer = op.await.map_err(|e| self.own(e));
+        let answer = op.await;
         self.lock().in_flight = false;
-        if let Err(e) = &answer {
-            if self.is_active() {
-                self.lock().end(End::Failed(e.clone()));
-            }
-        }
-        answer.map_err(shown)
+        answer
     }
 
     /// The error of an operation of the transaction as this keeps it: a caller that ends its own
@@ -680,12 +741,21 @@ impl TxControl {
             return Ok(false);
         }
         self.check_not_over()?;
-        if let Some(ns) = op.documents_of().filter(|_| op.in_tx()) {
-            if self.takes_writes(ns, comment).await? {
-                self.join().await?;
-                self.lock().last = Some(ns.clone());
-                return Ok(true);
-            }
+        let inside = match op.documents_of().filter(|_| op.in_tx()) {
+            Some(ns) => self.takes_writes(ns, comment).await?,
+            None => false,
+        };
+        self.put(op, inside).await?;
+        Ok(inside)
+    }
+
+    /// Makes the transaction ready for `op`: open when it goes `inside`, else committed.
+    async fn put(&self, op: &WriteOp, inside: bool) -> Result<(), DbError> {
+        self.check_not_over()?;
+        if inside {
+            self.join().await?;
+            self.lock().last = op.documents_of().cloned();
+            return Ok(());
         }
         if self.lock().open {
             self.ready_to_commit().await?;
@@ -695,7 +765,7 @@ impl TxControl {
             // It may change the type of a collection.
             self.lock().takes_writes.clear();
         }
-        Ok(false)
+        Ok(())
     }
 
     /// Opens the transaction if there is none.
@@ -756,14 +826,18 @@ impl TxControl {
         }
     }
 
-    /// Whether a transaction takes writes to `ns`, asked once for each collection.
+    /// Whether a transaction takes writes to `ns`. Not knowing ends it.
     async fn takes_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError> {
+        self.inside(self.type_takes_writes(ns, comment)).await
+    }
+
+    /// Whether the type of `ns` lets a transaction write to it, asked once for each collection.
+    async fn type_takes_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError> {
         let known = self.lock().takes_writes.get(ns).copied();
         if let Some(takes) = known {
             return Ok(takes);
         }
-        let asked = self.backend.takes_tx_writes(ns, comment);
-        let takes = self.inside(asked).await?;
+        let takes = self.backend.takes_tx_writes(ns, comment).await?;
         self.lock().takes_writes.insert(ns.clone(), takes);
         Ok(takes)
     }

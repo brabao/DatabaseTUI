@@ -2969,23 +2969,63 @@ fn the_agent_never_falls_back_to_autocommit() {
         register_fake_docs(FakeDocs::new(standalone)),
         register_fake_docs(FakeDocs::new(replica).replica_set()),
     ];
-    for (host, why) in [
-        (standalone, "transactions on a standalone MongoDB server"),
-        (
-            replica,
-            "writes by the AI agent on MongoDB; use its read-only mode",
-        ),
-    ] {
-        let (tx, rx) = mpsc::channel();
-        let h = spawn_session(rt.handle(), ID, mongo_agent(host, false), tx);
-        exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
-        let failed = SessionEvent::ConnectFailed(DbError::Unsupported(why));
-        assert_eq!(wait_stopped(&rx), [failed]);
-        // The one that only reads opens on either, and has no manual mode.
+    // Without transactions it does not open, and says what to do.
+    let (tx, rx) = mpsc::channel();
+    let h = spawn_session(rt.handle(), ID, mongo_agent(standalone, false), tx);
+    exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
+    let why = "writes by the AI agent on a standalone MongoDB server, which has no \
+               transactions; use its read-only mode";
+    let failed = SessionEvent::ConnectFailed(DbError::Unsupported(why));
+    assert_eq!(wait_stopped(&rx), [failed]);
+    // With them, what it writes waits in one.
+    let (h, rx, evs) = open_spec(&rt, mongo_agent(replica, false));
+    assert_eq!(evs, mongo_opened(Some(true), TxMode::Manual));
+    exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(is_done(evs.last().unwrap(), 1), "{evs:?}");
+    assert_eq!(servers[1].ops(), ["begin", "insertOne test.c"]);
+    // The one that only reads opens on either, and has no manual mode.
+    for host in [standalone, replica] {
         let (_h, _rx, evs) = open_spec(&rt, mongo_agent(host, true));
         assert_eq!(evs, mongo_opened(Some(false), TxMode::Auto));
     }
-    assert!(servers.iter().all(|s| s.ops().is_empty()));
+    assert!(servers[0].ops().is_empty());
+}
+
+/// The question of the agent's session says what becomes of the transaction.
+#[test]
+fn a_question_about_leaving_the_transaction_says_so() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-agent-asks";
+    let server = register_fake_docs(FakeDocs::new(host).replica_set());
+    let (h, rx, _) = open_spec(&rt, mongo_agent(host, false));
+    let mut run_id = 0;
+    let mut ask = |js: &str, allow| {
+        run_id += 1;
+        exec(&h, run_id, &[js]);
+        let is_question = |e: &SessionEvent| matches!(e, SessionEvent::ConfirmOp { .. });
+        let evs = collect_until(&rx, is_question, TIMEOUT);
+        let Some(SessionEvent::ConfirmOp {
+            question,
+            leaves_tx,
+            saves_earlier,
+            ..
+        }) = evs.last()
+        else {
+            panic!("{evs:?}");
+        };
+        h.send(SessionCommand::ConfirmOpAnswer {
+            run_id,
+            question: *question,
+            allow,
+        });
+        collect_until(&rx, |e| is_end(e, run_id), TIMEOUT);
+        (*leaves_tx, *saves_earlier)
+    };
+    assert_eq!(ask("db.c.createIndex({a: 1})", true), (true, false));
+    let js = "db.c.insertOne({_id: 1}); db.c.createIndex({b: 1})";
+    assert_eq!(ask(js, true), (true, true));
+    assert_eq!(server.docs("test", "c").len(), 1);
 }
 
 #[test]

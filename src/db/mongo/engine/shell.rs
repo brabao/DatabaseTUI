@@ -14,12 +14,13 @@
 //! session's operation comment in place of any the user gave.
 //!
 //! **Writes.** An operation that is not a read goes to `Shared::write` (`engine/writes.rs`),
-//! never to [`Shared::run`]. There the order is: the refusal, the check of the arguments, the
-//! question ([`Verdict::Ask`]), the I/O. So a session that may not write always answers its
-//! refusal, and nobody confirms a malformed call. An `undefined` inside the arguments is sent
-//! as `null`, as in mongosh, except where [`undefined_at`] finds one (the filters of a write
-//! and a command that is not a read), where it is an error: most likely a mistyped name, and
-//! `null` matches every document without the field.
+//! never to [`Shared::run`]. There the order is: the refusal, the check of the arguments, for
+//! the AI agent whether it runs in the transaction, the question ([`Verdict::Ask`]), the I/O.
+//! So a session that may not write always answers its refusal, and nobody confirms a malformed
+//! call. An `undefined` inside the arguments is sent as `null`, as in mongosh, except where
+//! [`undefined_at`] finds one (the filters of a write and a command that is not a read), where
+//! it is an error: most likely a mistyped name, and `null` matches every document without the
+//! field.
 //!
 //! **Cursors.** `find` and `aggregate` only classify: their request goes to a table here and
 //! JavaScript gets a cursor object made by the prelude around its id, which closes the
@@ -44,7 +45,7 @@ use rquickjs::object::Property;
 use rquickjs::{qjs, Array, Ctx, Object, Value};
 
 use super::convert::{argument_to_bson, has_own, to_js, undefined_to_null, ConvertError};
-use super::question::shown_name;
+use super::question::{shown_name, Leaving};
 use super::writes::{message_of, options, pipeline_and_options, undefined_at};
 use super::{op_comment, CursorSource, PendingCursor, Shared};
 use crate::db::mongo::backend::{
@@ -726,19 +727,21 @@ impl Shared {
             values: &values,
         };
         if class == OpClass::Read {
-            self.confirm(ctx, &call, verdict)?;
+            self.confirm(ctx, &call, verdict, Leaving::default())?;
             self.run(ctx, method, shape, call)
         } else {
-            self.write(ctx, method, shape, &call, verdict)
+            self.write(ctx, method, shape, &call)
         }
     }
 
     /// The barrier: what the policy says of an operation it does not refuse, else the
-    /// refusal, kept. The operation runs only past [`Shared::confirm`].
+    /// refusal, kept. It is as if the operation ran outside the transaction, where no policy
+    /// lets more run: [`Shared::write`] asks again once it knows. The operation runs only past
+    /// [`Shared::confirm`].
     fn check(&self, ctx: &Ctx<'_>, op: &str, class: OpClass) -> rquickjs::Result<Verdict> {
         self.policy
             .get()
-            .check(op, class)
+            .check(op, class, true)
             .map_err(|refusal| self.abort(ctx, refusal))
     }
 

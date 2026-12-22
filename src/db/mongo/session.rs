@@ -53,7 +53,10 @@
 //! and a tab or the agent may leave it open for longer.
 //!
 //! **Questions.** On a production connection somebody attends, the engine asks before a
-//! destructive or administrative operation and waits for the answer. While a statement runs
+//! destructive or administrative operation and waits for the answer. For the AI agent's Free mode
+//! it does so on any connection, before an administrative operation and any write that would run
+//! outside the transaction, which nobody could undo; on production before a destructive one in it
+//! too ([`Policy::Agent`]). While a statement runs
 //! the session passes each question on as [`SinkMsg::Confirm`]; a sink that is gone drops it,
 //! which is a no. However long the answer takes, only a cancel starts the watchdog.
 //!
@@ -143,8 +146,10 @@ const SAMPLE_TIME_MS: u64 = 15_000;
 /// The sampled documents read (and added to the inference) at a time.
 const SAMPLE_BATCH: usize = 16;
 
-/// Why an agent's session that was opened to write has no manual mode.
-const AGENT_ONLY_READS: &str = "writes by the AI agent on MongoDB; use its read-only mode";
+/// Why the agent's Free mode does not open on a standalone server: without a transaction, what it
+/// writes would not wait for a person.
+const AGENT_STANDALONE: &str = "writes by the AI agent on a standalone MongoDB server, which has \
+                                no transactions; use its read-only mode";
 
 /// A session on a MongoDB server (see the module documentation).
 pub struct MongoSession {
@@ -238,12 +243,12 @@ impl MongoSession {
         if self.read_only {
             return Ok(Some(READ_ONLY_MANUAL));
         }
-        if self.backend.tx_support().await? == TxSupport::None {
-            return Ok(Some("transactions on a standalone MongoDB server"));
-        }
-        // The agent's, which only reads even when it was not opened to.
-        let only_reads = self.policy == Policy::ReadOnly;
-        Ok(only_reads.then_some(AGENT_ONLY_READS))
+        let standalone = self.backend.tx_support().await? == TxSupport::None;
+        Ok(standalone.then_some(if self.policy.is_free_agent() {
+            AGENT_STANDALONE
+        } else {
+            "transactions on a standalone MongoDB server"
+        }))
     }
 
     /// The interrupter cancels go to now.
@@ -894,7 +899,7 @@ impl Session for MongoSession {
 /// `Ok` when `policy` lets the session's own operation `op`, of class `class`, through (plan
 /// decision 3). They are all reads, which no policy asks about: a question counts as a no.
 fn allow(policy: Policy, op: &str, class: OpClass) -> Result<(), DbError> {
-    match policy.check(op, class)? {
+    match policy.check(op, class, true)? {
         Verdict::Run => Ok(()),
         Verdict::Ask | Verdict::Refuse => Err(DbError::OpDeclined { op: op.to_string() }),
     }
@@ -1158,6 +1163,9 @@ async fn send_values(out: &mut Out, values: &[Bson]) {
         }
     }
 }
+
+#[cfg(test)]
+mod agent_tests;
 
 #[cfg(test)]
 mod explain_tests;
@@ -1935,8 +1943,6 @@ mod tests {
             };
             let backend = fake_docs_backend(host).unwrap();
             let mut m = MongoSession::new(backend, &target, "8.0.4".into());
-            // The agent's is read-only for now, which has no manual mode.
-            m.policy = Policy::Free;
             m.set_tx_mode(TxMode::Manual).await.unwrap();
             let mut s: Box<dyn Session> = Box::new(m);
             assert!(run(&mut s, "db.c.findOne()").await.1.is_ok());

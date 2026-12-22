@@ -232,7 +232,7 @@ pub fn writing_stage(pipeline: &[Document]) -> Option<&'static str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
     /// CLI and MCP without `--write` (or on production without
-    /// `--allow-production`) and the AI agent: reads only.
+    /// `--allow-production`) and the AI agent in its Read-only mode: reads only.
     ReadOnly,
     /// The TUI outside production: everything runs.
     Free,
@@ -242,6 +242,13 @@ pub enum Policy {
     Unattended,
     /// CLI and MCP with writes on production: neither destructive nor administrative.
     UnattendedProduction,
+    /// The AI agent in its Free mode, outside production. What it writes waits in a
+    /// transaction for a person to commit it, so whatever the transaction does not take is
+    /// asked first, and so is what is administrative.
+    Agent,
+    /// The AI agent in its Free mode, on production: as [`Policy::Agent`], and what is
+    /// destructive is asked in the transaction too.
+    AgentProduction,
     /// A statement that is being explained, in any session: reads only.
     Explain,
 }
@@ -259,8 +266,10 @@ pub enum Verdict {
 }
 
 impl Policy {
-    /// What this policy does with an operation of `class`.
-    pub fn verdict(self, class: OpClass) -> Verdict {
+    /// What this policy does with an operation of `class`, which runs `outside` the session's
+    /// transaction or in it. Only the agent's policies tell the two apart; no policy refuses in
+    /// one place what it lets run in the other.
+    pub fn verdict(self, class: OpClass, outside: bool) -> Verdict {
         use OpClass::{Admin, Destructive, Read, Write};
         match (self, class) {
             (_, Read) | (Policy::Free, _) => Verdict::Run,
@@ -271,14 +280,23 @@ impl Policy {
             (Policy::UnattendedProduction, Write) => Verdict::Run,
             (Policy::Unattended, Admin) => Verdict::Refuse,
             (Policy::UnattendedProduction, Destructive | Admin) => Verdict::Refuse,
+            (Policy::Agent | Policy::AgentProduction, Write) if !outside => Verdict::Run,
+            (Policy::Agent, Destructive) if !outside => Verdict::Run,
+            (Policy::Agent | Policy::AgentProduction, Write | Destructive | Admin) => Verdict::Ask,
         }
+    }
+
+    /// Whether it is one of the agent's Free mode, whose verdicts depend on where the operation
+    /// runs.
+    pub fn is_free_agent(self) -> bool {
+        matches!(self, Policy::Agent | Policy::AgentProduction)
     }
 
     /// `Ok` with the verdict when `class` may run, at once ([`Verdict::Run`]) or once
     /// confirmed ([`Verdict::Ask`]); else the refusal for operation `op`
-    /// (e.g. `db.c.insertOne`).
-    pub fn check(self, op: &str, class: OpClass) -> Result<Verdict, DbError> {
-        match self.verdict(class) {
+    /// (e.g. `db.c.insertOne`). `outside` is as in [`Policy::verdict`].
+    pub fn check(self, op: &str, class: OpClass, outside: bool) -> Result<Verdict, DbError> {
+        match self.verdict(class, outside) {
             Verdict::Refuse => Err(DbError::OpRefused {
                 op: op.to_string(),
                 class,
@@ -288,12 +306,20 @@ impl Policy {
         }
     }
 
-    /// The policy of a session opened on `target`. A read-only session and the AI agent's
-    /// only read; otherwise it depends on whether a person is there to answer
-    /// ([`ConnectTarget::attended`]) and on whether the connection is production.
+    /// The policy of a session opened on `target`. A read-only session only reads; the AI
+    /// agent's has its own; otherwise it depends on whether a person is there to answer
+    /// ([`ConnectTarget::attended`]). All but the first depend on whether the connection is
+    /// production.
     pub fn for_target(target: &ConnectTarget) -> Policy {
-        if target.read_only || target.agent {
+        if target.read_only {
             return Policy::ReadOnly;
+        }
+        if target.agent {
+            return if target.config.production {
+                Policy::AgentProduction
+            } else {
+                Policy::Agent
+            };
         }
         match (target.attended, target.config.production) {
             (true, true) => Policy::Ask,
@@ -323,11 +349,17 @@ pub(crate) fn refusal_text(op: &str, class: OpClass, policy: Policy) -> String {
         (Policy::Unattended, OpClass::Admin) => Msg::MongoRefusedAdmin,
         (Policy::UnattendedProduction, _) => Msg::MongoRefusedProduction,
         (Policy::Explain, _) => Msg::MongoExplainRefused,
-        // `Free` and `Ask` refuse nothing, and `Unattended` only administrative commands;
-        // the read-only text keeps this total.
-        (Policy::ReadOnly | Policy::Free | Policy::Ask | Policy::Unattended, _) => {
-            Msg::MongoReadOnlyRefused
-        }
+        // `Free`, `Ask` and the agent's refuse nothing, and `Unattended` only administrative
+        // commands; the read-only text keeps this total.
+        (
+            Policy::ReadOnly
+            | Policy::Free
+            | Policy::Ask
+            | Policy::Unattended
+            | Policy::Agent
+            | Policy::AgentProduction,
+            _,
+        ) => Msg::MongoReadOnlyRefused,
     };
     trf(msg, &[("op", &op), ("class", &class.localized())])
 }
@@ -628,20 +660,48 @@ mod tests {
             (Policy::UnattendedProduction, [Run, Run, No, No]),
             (Policy::Explain, [Run, No, No, No]),
         ] {
-            for (class, want) in classes.into_iter().zip(want) {
-                assert_eq!(policy.verdict(class), want, "{policy:?} {class:?}");
-                let checked = policy.check("db.c.op", class);
-                match want {
-                    No => assert_eq!(
-                        checked,
-                        Err(DbError::OpRefused {
-                            op: "db.c.op".into(),
-                            class,
-                            policy
-                        })
-                    ),
-                    verdict => assert_eq!(checked, Ok(verdict)),
+            // Where the operation runs changes nothing for them.
+            for outside in [false, true] {
+                for (class, want) in classes.into_iter().zip(want) {
+                    let verdict = policy.verdict(class, outside);
+                    assert_eq!(verdict, want, "{policy:?} {class:?} {outside}");
+                    let checked = policy.check("db.c.op", class, outside);
+                    match want {
+                        No => assert_eq!(
+                            checked,
+                            Err(DbError::OpRefused {
+                                op: "db.c.op".into(),
+                                class,
+                                policy
+                            })
+                        ),
+                        verdict => assert_eq!(checked, Ok(verdict)),
+                    }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_agents_table() {
+        use OpClass::*;
+        use Verdict::{Ask as Q, Run};
+        // Inside the transaction, outside it. No transaction takes an administrative command:
+        // one said to be inside is a question all the same.
+        for (class, agent, production) in [
+            (Read, [Run, Run], [Run, Run]),
+            (Write, [Run, Q], [Run, Q]),
+            (Destructive, [Run, Q], [Q, Q]),
+            (Admin, [Q, Q], [Q, Q]),
+        ] {
+            for (policy, want) in [
+                (Policy::Agent, agent),
+                (Policy::AgentProduction, production),
+            ] {
+                let verdicts = [false, true].map(|outside| policy.verdict(class, outside));
+                assert_eq!(verdicts, want, "{policy:?} {class:?}");
+                let checked = [false, true].map(|outside| policy.check("db.c.op", class, outside));
+                assert_eq!(checked, want.map(Ok), "{policy:?} {class:?}");
             }
         }
     }
@@ -652,8 +712,12 @@ mod tests {
         for (flags, want) in [
             ((true, false, true, false), Policy::ReadOnly),
             ((true, true, false, true), Policy::ReadOnly),
-            ((false, true, true, false), Policy::ReadOnly),
-            ((false, true, false, true), Policy::ReadOnly),
+            ((true, true, true, false), Policy::ReadOnly),
+            // Whether somebody attends the connection says nothing of the agent's.
+            ((false, true, true, false), Policy::Agent),
+            ((false, true, false, false), Policy::Agent),
+            ((false, true, true, true), Policy::AgentProduction),
+            ((false, true, false, true), Policy::AgentProduction),
             ((false, false, true, true), Policy::Ask),
             ((false, false, true, false), Policy::Free),
             ((false, false, false, true), Policy::UnattendedProduction),
@@ -688,8 +752,12 @@ mod tests {
 
     #[test]
     fn refusals_say_why() {
-        let text =
-            |policy: Policy, class| policy.check("db.c.dropIt", class).unwrap_err().localized();
+        let text = |policy: Policy, class| {
+            policy
+                .check("db.c.dropIt", class, true)
+                .unwrap_err()
+                .localized()
+        };
         let mut all = Vec::new();
         for policy in [
             Policy::ReadOnly,

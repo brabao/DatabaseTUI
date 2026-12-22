@@ -181,8 +181,11 @@ impl CliError {
                     ErrorCode::Rejected
                 }
                 (Policy::UnattendedProduction, OpClass::Destructive) => ErrorCode::Destructive,
-                // No flag lets one run.
-                (Policy::Explain, _) => ErrorCode::Rejected,
+                // No flag lets one run. The agent's policies, which are not of a session of
+                // these, refuse nothing.
+                (Policy::Explain | Policy::Agent | Policy::AgentProduction, _) => {
+                    ErrorCode::Rejected
+                }
                 _ => ErrorCode::ReadOnly,
             },
             DbError::OpDeclined { .. } => ErrorCode::Rejected,
@@ -200,7 +203,7 @@ impl CliError {
         let error = CliError::new(code, e.localized());
         match e {
             DbError::OpRefused {
-                policy: Policy::Explain,
+                policy: Policy::Explain | Policy::Agent | Policy::AgentProduction,
                 ..
             } => error,
             DbError::OpRefused { .. } => match code {
@@ -292,8 +295,11 @@ mod tests {
             assert_eq!(e.code, code, "{policy:?} {class:?}");
             assert_eq!(e.hint.as_deref(), Some(hint), "{policy:?} {class:?}");
         }
-        let e = refused(Policy::Explain, Write);
-        assert_eq!((e.code, e.hint), (Rejected, None));
+        // No flag of the CLI would change these.
+        for policy in [Policy::Explain, Policy::Agent, Policy::AgentProduction] {
+            let e = refused(policy, Write);
+            assert_eq!((e.code, e.hint), (Rejected, None), "{policy:?}");
+        }
         let e = CliError::from_db(DbError::OpDeclined {
             op: "db.c.x".into(),
         });

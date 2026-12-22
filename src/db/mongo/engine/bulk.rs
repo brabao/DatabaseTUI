@@ -83,23 +83,31 @@ impl BulkTotals {
     }
 }
 
+impl Bulk {
+    /// One of the operations, which all write to the documents of one collection: a transaction
+    /// takes them all or none.
+    pub(super) fn any_op(&self) -> Option<&WriteOp> {
+        self.ops.first().map(|(_, op)| op)
+    }
+}
+
 impl Shared {
-    /// Sends the operations of a `bulkWrite`, one at a time. An error that does not end the
-    /// statement stops it when it is ordered; else the others run, and the first error is the
-    /// one thrown. In a transaction it always stops there, and says nothing of what was done:
-    /// nothing of it stays.
+    /// Sends the operations of a `bulkWrite`, one at a time; `inside` is as in
+    /// [`Shared::send`]. An error that does not end the statement stops it when it is ordered;
+    /// else the others run, and the first error is the one thrown. In a transaction it always
+    /// stops there, and says nothing of what was done: nothing of it stays.
     pub(super) fn write_bulk<'js>(
         &self,
         ctx: &Ctx<'js>,
         bulk: Bulk,
+        inside: Option<bool>,
     ) -> rquickjs::Result<Value<'js>> {
-        let comment = self.comment();
         let mut totals = BulkTotals::default();
         let mut done = 0;
         let mut first_error = None;
         for (first, op) in bulk.ops {
             let kind = kind_of(&op, Method::BulkWrite);
-            match self.raced(self.tx.write(op, kind, &comment)) {
+            match self.send(op, kind, inside) {
                 Ok(reply) => done += totals.add(first, reply),
                 Err(WriteError {
                     error: DbError::Query { message, .. },
