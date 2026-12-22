@@ -14,8 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its own tools and needs no API key, notice or mode. One ACP session per conversation; the
   agent's tool calls and the answers to its permission requests show as trace lines in the
   thinking. The AI tab's mode key (`Ctrl+L`) walks the provider's ladder
-  (`[ai.providers.<name>.ladder.<step>]`, a model and an effort each) and the header shows
-  the step in use. See `[ai]` in the config reference.
+  (`[ai.providers.<name>.ladder.<step>]`, a model and an effort each); the header and the
+  mode button show the step in use, the button under a ladder icon rather than the lock of
+  the Read-only mode, which such a provider does not have. See `[ai]` in the config reference.
 
 ## [0.16.0] - 2026-12-17
 

@@ -117,6 +117,8 @@ pub enum Icon {
     ModeReadOnly,
     /// The agent's Free mode.
     ModeFree,
+    /// The step of a provider's ladder in use (an ACP agent has no modes).
+    ModeRung,
     /// The API key.
     ApiKey,
     /// Show or hide Files.
@@ -198,6 +200,7 @@ impl Icon {
         Icon::NewConversation,
         Icon::ModeReadOnly,
         Icon::ModeFree,
+        Icon::ModeRung,
         Icon::ApiKey,
         Icon::PanelFiles,
         Icon::PanelDatabases,
@@ -250,6 +253,7 @@ fn unicode(icon: Icon) -> Option<&'static str> {
         Icon::Send => "➤",
         Icon::NewConversation => "✚",
         Icon::ModeReadOnly | Icon::ModeFree => "◐",
+        Icon::ModeRung => "⇅",
         Icon::ApiKey => "⚿",
         Icon::PanelFiles => "▤",
         Icon::PanelDatabases => "⛁",
@@ -337,6 +341,8 @@ fn nerd(icon: Icon) -> &'static str {
         Icon::NewConversation => "\u{f1412}",
         Icon::ModeReadOnly => "\u{f0341}",
         Icon::ModeFree => "\u{f0fc7}",
+        // md-speedometer.
+        Icon::ModeRung => "\u{f04c5}",
         Icon::ApiKey => "\u{f0dd6}",
         Icon::PanelFiles => "\u{f0256}",
         Icon::PanelDatabases => "\u{f1632}",

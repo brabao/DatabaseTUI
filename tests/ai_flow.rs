@@ -26,6 +26,7 @@ use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::{RunSource, RunStatus};
 use databasetui::secrets::{Secret, SecretStore};
 use databasetui::sql::safety::DestructiveReason;
+use databasetui::ui::icons::Icon;
 use databasetui::ui::modal::{AiConfirmKind, Modal};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -2350,6 +2351,16 @@ fn the_mode_key_walks_the_ladder_of_an_acp_provider() {
         FakeStep::Reply(text("two")),
     ]);
     assert_eq!(t.app.ai_rung().as_deref(), Some("fast"));
+    // The mode button names the step, and is no lock: the agent has no modes.
+    let mode_button = |t: &TestApp| {
+        t.app
+            .dock_buttons(BottomTab::Ai)
+            .into_iter()
+            .find(|b| matches!(b.label.as_str(), "fast" | "thinking"))
+            .expect("the mode button")
+    };
+    assert_eq!(mode_button(&t).icon, Icon::ModeRung);
+    assert_ne!(mode_button(&t).icon, Icon::ModeReadOnly);
     toggle_mode(&mut t);
     assert_eq!(t.app.ai_rung().as_deref(), Some("thinking"));
     let said = trf(Msg::AiRung, &[("name", &"thinking")]);
