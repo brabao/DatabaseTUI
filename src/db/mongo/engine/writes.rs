@@ -2,11 +2,13 @@
 //! `bulkWrite`, as several), its I/O and count, and the server's answer as what the shell
 //! shows.
 //!
-//! Nothing here runs JavaScript before the operation is sent: [`plan`] reads the BSON the
-//! barrier classified, checks the whole call (the backend's `validate` included), and what it
-//! builds is what goes to the backend. The document of an answer is marked by the prelude
-//! (`shell.reply`), so that a statement that ends with it shows it in the log and not in the
-//! grid.
+//! [`plan`] reads the BSON the barrier classified, checks the whole call (the backend's
+//! `validate` included), and what it builds is what goes to the backend. From there to the
+//! sending no user code runs. The one JavaScript that does is the prelude's, which makes the
+//! cursor an `$out` or `$merge` answers; it comes before the question, and an error kept
+//! meanwhile ends the call there. So nothing at all runs between the question and the
+//! sending. The document of an answer is marked by the prelude (`shell.reply`), so that a
+//! statement that ends with it shows it in the log and not in the grid.
 
 use bson::{doc, Bson, Document};
 use rquickjs::{Ctx, Value};
@@ -115,7 +117,8 @@ impl BulkTotals {
 
 impl Shared {
     /// Runs a write the barrier did not refuse: checks its arguments, asks when `verdict` is
-    /// a question, then sends it.
+    /// a question, then sends it. No JavaScript may run from [`Shared::confirm`] on until it
+    /// is sent.
     pub(super) fn write<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -125,15 +128,16 @@ impl Shared {
         verdict: Verdict,
     ) -> rquickjs::Result<Value<'js>> {
         let plan = plan(method, shape, call).map_err(|message| throw_error(ctx, true, &message))?;
+        // Made first: past the limit of cursors nothing is asked or sent.
+        let cursor = match &plan {
+            Plan::One(WriteOp::Aggregate { .. }, _) => Some(self.spent_cursor(ctx)?),
+            _ => None,
+        };
+        self.rethrow_kept(ctx)?;
         self.confirm(ctx, &call.op, verdict)?;
         let (op, answer) = match plan {
             Plan::One(op, answer) => (op, answer),
             Plan::Bulk(bulk) => return self.write_bulk(ctx, bulk),
-        };
-        // Made first: past the limit of cursors nothing is sent.
-        let cursor = match op {
-            WriteOp::Aggregate { .. } => Some(self.spent_cursor(ctx)?),
-            _ => None,
         };
         let kind = kind_of(&op, method);
         let comment = self.comment();

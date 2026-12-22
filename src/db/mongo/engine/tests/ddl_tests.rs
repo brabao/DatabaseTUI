@@ -376,6 +376,40 @@ async fn out_never_runs_without_a_cursor_to_answer() {
         panic!("not a number")
     };
     assert_eq!(server.ops().len(), usize::try_from(made).unwrap());
+    // Nor is anything asked.
+    let e = engine_on("fake://out-cursors", Policy::Ask);
+    let js = "const all = []; for (let i = 0; i < 1000; i++) all.push(db.a.find()); \
+              db.a.aggregate([{$out: 'b'}])";
+    let want = trf(Msg::MongoTooManyCursors, &[("n", &1000)]);
+    assert_eq!(failure(&e, js).await, format!("Error: {want}"));
+}
+
+/// The object of a cursor is made while a write waits to be sent: user code run then could
+/// send another before it, or be what stops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_user_code_runs_while_a_cursor_is_made() {
+    let docs = vec![doc! {"_id": 1}];
+    let server = register_fake_docs(FakeDocs::new("fake://out-getter").collection(
+        "loja",
+        "a",
+        docs.clone(),
+    ));
+    let e = engine_on("fake://out-getter", Policy::Free);
+    // What `defineProperty` reads of a descriptor with a prototype.
+    let js = "var hits = 0; \
+              for (const key of ['get', 'set', 'value', 'writable', 'enumerable', 'configurable']) \
+                Object.defineProperty(Object.prototype, key, {__proto__: null, configurable: true, \
+                  get() { hits++; db.x.insertOne({}); }}); \
+              db.a.aggregate([{$out: 'b'}]); \
+              const n = db.a.find().map(d => d._id).length; \
+              [n, hits]";
+    match e.eval(js, 1).await.result {
+        Ok(Final::Values(got)) => assert_eq!(got, [Bson::Int32(1), Bson::Int32(0)]),
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("not the two numbers"),
+    }
+    assert_eq!(server.docs("loja", "b"), docs);
+    assert_eq!(server.ops(), ["out loja.b", "find loja.a", "close loja.a"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

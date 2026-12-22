@@ -7,7 +7,9 @@
 // The builtins used after this function returns are kept in constants here, before any
 // user code runs, so replacing `Date.prototype.getTime`, `JSON.parse`, `Proxy` or
 // `Reflect.apply` later changes nothing below. Code that runs after this function
-// returns calls no method of a builtin prototype (`.call`, `.apply`, `.map`...).
+// returns calls no method of a builtin prototype (`.call`, `.apply`, `.map`...), and gives
+// `defineProperty` only descriptors with no prototype: it reads the fields a descriptor does
+// not have (`get`, `set`) from `Object.prototype`, where user code may have put a getter.
 (function (host) {
   "use strict";
   const defineProperty = Object.defineProperty;
@@ -318,6 +320,7 @@
         let k = 0;
         each(this, "map", (doc) => {
           defineProperty(out, k++, {
+            __proto__: null,
             value: apply(fn, undefined, [doc]),
             writable: true,
             enumerable: true,
@@ -345,6 +348,7 @@
   function cursor(id, methods, names) {
     const target = setPrototypeOf({}, methods);
     defineProperty(target, "__cursor", {
+      __proto__: null,
       value: id,
       writable: false,
       enumerable: false,
