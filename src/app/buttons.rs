@@ -665,6 +665,13 @@ impl App {
             )
         };
         mode.active = free;
+        // A provider with a ladder has no modes: the step in use is the
+        // button's name (the key walks the ladder).
+        if let Some(rung) = self.ai_rung() {
+            mode.label = rung;
+            mode.description = tr(Msg::TipAiRung).to_string();
+            mode.active = false;
+        }
         let mut buttons = vec![
             b(
                 Action::AiSend,

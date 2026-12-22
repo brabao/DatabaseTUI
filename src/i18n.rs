@@ -477,6 +477,17 @@ pub enum Msg {
     AiErrorNetwork,
     /// The provider's reply was not understood; arg `msg`.
     AiErrorProtocol,
+    /// The agent standing in for the model failed (it could not start, or
+    /// it exited); arg `msg`.
+    AiErrorAgent,
+    /// The provider has no ladder for the mode key to walk.
+    AiNoLadder,
+    /// The provider's ladder was stepped to `name`.
+    AiRung,
+    /// Label of the ladder's step, where the AI tab shows its mode.
+    AiRungLabel,
+    /// A ladder step was ignored: its name comes twice; args `key`, `name`.
+    AiLadderDuplicate,
     /// Title of the AI tab of the bottom dock.
     AiTitle,
     /// The AI tab of a tab without connection; arg `key` (the picker's).
@@ -1298,6 +1309,8 @@ pub enum Msg {
     TipModeReadOnly,
     /// Tooltip: Mode: Free · the agent may change data, inside a transaction that you commit
     TipModeFree,
+    /// Tooltip: the next step of the ladder (model and effort)
+    TipAiRung,
     /// Tooltip: Set the API key
     TipApiKey,
     /// Tooltip: Show or hide the selected call's details
@@ -2209,6 +2222,20 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiErrorNetwork) => "Erro de rede ao falar com o provedor: {msg}",
         (Locale::En, Msg::AiErrorProtocol) => "Unexpected reply from the provider: {msg}",
         (Locale::PtBr, Msg::AiErrorProtocol) => "Resposta inesperada do provedor: {msg}",
+        (Locale::En, Msg::AiErrorAgent) => "The AI agent failed: {msg}",
+        (Locale::PtBr, Msg::AiErrorAgent) => "O agente de IA falhou: {msg}",
+        (Locale::En, Msg::AiNoLadder) => "This provider has no ladder to step through",
+        (Locale::PtBr, Msg::AiNoLadder) => "Este provedor não tem uma escada para percorrer",
+        (Locale::En, Msg::AiRung) => "AI ladder: {name}",
+        (Locale::PtBr, Msg::AiRung) => "Escada da IA: {name}",
+        (Locale::En, Msg::AiRungLabel) => "ladder",
+        (Locale::PtBr, Msg::AiRungLabel) => "escada",
+        (Locale::En, Msg::AiLadderDuplicate) => {
+            "Ignored {key}: the step {name} comes twice"
+        }
+        (Locale::PtBr, Msg::AiLadderDuplicate) => {
+            "{key} ignorado: o degrau {name} aparece duas vezes"
+        }
         (Locale::En, Msg::AiTitle) => "AI",
         (Locale::PtBr, Msg::AiTitle) => "IA",
         (Locale::En, Msg::AiNoConnection) => {
@@ -3170,6 +3197,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TipModeReadOnly) => "Modo: Leitura · o agente só lê dados",
         (Locale::En, Msg::TipModeFree) => "Mode: Free · the agent may change data, inside a transaction that you commit",
         (Locale::PtBr, Msg::TipModeFree) => "Modo: Livre · o agente pode alterar dados, dentro de uma transação que você confirma",
+        (Locale::En, Msg::TipAiRung) => "Ladder: the next step (model and effort)",
+        (Locale::PtBr, Msg::TipAiRung) => "Escada: o próximo degrau (modelo e esforço)",
         (Locale::En, Msg::TipApiKey) => "Set the API key",
         (Locale::PtBr, Msg::TipApiKey) => "Define a chave da API",
         (Locale::En, Msg::TipExpandCall) => "Show or hide the selected call's details",

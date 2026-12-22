@@ -129,6 +129,12 @@ impl TestApp {
         Self::build_with(None, Keymap::Standard, extra, None)
     }
 
+    /// Like [`TestApp::with_extra`], with `tweak` applied to the settings
+    /// first.
+    pub fn with_extra_and_settings(extra: &str, tweak: impl FnOnce(&mut Settings)) -> TestApp {
+        Self::build_full(None, Keymap::Standard, extra, None, tweak)
+    }
+
     /// Like [`TestApp::new`], with `tweak` applied to the settings first.
     pub fn with_settings(tweak: impl FnOnce(&mut Settings)) -> TestApp {
         Self::build_full(None, Keymap::Standard, "", None, tweak)

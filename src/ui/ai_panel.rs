@@ -56,6 +56,9 @@ pub struct AiPanel<'a> {
     /// The provider's label, `provider · model` (or the configured model
     /// before any question).
     pub model: &'a str,
+    /// The ladder's step in use, when the provider has one (an ACP agent);
+    /// it stands in for the mode.
+    pub rung: Option<String>,
     /// Whether the header shows the agent's mode: when no mode button
     /// does (`buttons = false`).
     pub show_mode: bool,
@@ -306,17 +309,30 @@ impl AiPanel<'_> {
     }
 
     /// The header: the provider and model, and, when no button shows it,
-    /// the mode on the right.
+    /// the ladder's step (a provider with a ladder) or the mode on the
+    /// right.
     fn header(&self, width: u16) -> Line<'static> {
         let th = self.theme;
         let w = usize::from(width);
         let mode = self.conv.map_or(AgentMode::ReadOnly, |c| c.mode);
-        let (mode_name, mode_color) = match mode {
-            AgentMode::ReadOnly => (self.t(Msg::AiModeReadOnly), th.ok),
-            AgentMode::Free => (self.t(Msg::AiModeFree), th.warning),
+        let (mode_label, mode_text, mode_color) = match self.rung.as_deref() {
+            Some(rung) => (
+                format!("{}: ", self.t(Msg::AiRungLabel)),
+                format!("● {rung}"),
+                th.accent,
+            ),
+            None => {
+                let (mode_name, color) = match mode {
+                    AgentMode::ReadOnly => (self.t(Msg::AiModeReadOnly), th.ok),
+                    AgentMode::Free => (self.t(Msg::AiModeFree), th.warning),
+                };
+                (
+                    format!("{}: ", self.t(Msg::AiModeLabel)),
+                    format!("● {mode_name}"),
+                    color,
+                )
+            }
         };
-        let mode_label = format!("{}: ", self.t(Msg::AiModeLabel));
-        let mode_text = format!("● {mode_name}");
         let right_w = if self.show_mode {
             mode_label.width() + mode_text.width()
         } else {
@@ -584,6 +600,7 @@ mod tests {
         AiPanel {
             conv,
             model: "claude-opus-5-5",
+            rung: None,
             show_mode: true,
             waiting_confirm: false,
             blocker,
@@ -769,6 +786,24 @@ mod tests {
             assert!(h.ends_with(want), "{h}");
             // The connection and the agent's transaction are elsewhere.
             assert!(!h.contains("vendas_prod"), "{h}");
+        }
+    }
+
+    #[test]
+    fn ai_header_shows_the_ladder_step_in_place_of_the_mode() {
+        let theme = Theme::default();
+        let c = Conversation::new();
+        for (locale, want) in [
+            (Locale::En, "ladder: ● thinking"),
+            (Locale::PtBr, "escada: ● thinking"),
+        ] {
+            let mut p = panel(Some(&c), None, &theme, locale);
+            p.model = "opencode · glm-5.4";
+            p.rung = Some("thinking".to_string());
+            let h = header_row(p, 100);
+            assert!(h.starts_with("opencode · glm-5.4 "), "{h}");
+            assert!(h.ends_with(want), "{h}");
+            assert!(!h.contains("Read-only"), "{h}");
         }
     }
 

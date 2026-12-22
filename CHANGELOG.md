@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An ACP provider for the AI tab: `[ai.providers.<name>] kind = "acp"` talks to an external
+  agent over the Agent Client Protocol on stdio (`opencode acp` by default), which brings
+  its own tools and needs no API key, notice or mode. One ACP session per conversation; the
+  agent's tool calls and the answers to its permission requests show as trace lines in the
+  thinking. The AI tab's mode key (`Ctrl+L`) walks the provider's ladder
+  (`[ai.providers.<name>.ladder.<step>]`, a model and an effort each) and the header shows
+  the step in use. See `[ai]` in the config reference.
+
 ## [0.16.0] - 2026-12-17
 
 ### Added

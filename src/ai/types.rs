@@ -140,6 +140,9 @@ pub enum ProviderError {
     Network(String),
     /// A reply that could not be understood, or a cut stream.
     Protocol(String),
+    /// The agent standing in for the model failed, with why (it could not
+    /// be started, or it exited).
+    Agent(String),
 }
 
 impl ProviderError {
@@ -152,6 +155,7 @@ impl ProviderError {
             ProviderError::BadRequest(m) => trf(Msg::AiErrorBadRequest, &[("msg", m)]),
             ProviderError::Network(m) => trf(Msg::AiErrorNetwork, &[("msg", m)]),
             ProviderError::Protocol(m) => trf(Msg::AiErrorProtocol, &[("msg", m)]),
+            ProviderError::Agent(m) => trf(Msg::AiErrorAgent, &[("msg", m)]),
         }
     }
 }

@@ -81,6 +81,7 @@ impl App {
     pub(in crate::app) fn ai_prefetch_key(&mut self) {
         if self.ai.key_lookup == KeyLookup::Idle
             && self.ai.env_key.is_none()
+            && !self.ai_is_acp()
             && self.vis.bottom == Some(crate::app::layout::BottomTab::Ai)
         {
             self.ai_start_lookup(None);
@@ -181,13 +182,17 @@ impl App {
     }
 
     /// Whether the active tab's connection still has to accept the notice.
+    /// Never for an agent with tools of its own: its statements do not go
+    /// through the app, so there are no rows of ours to warn about.
     pub(super) fn ai_notice_pending(&self) -> bool {
-        self.tabs
-            .active()
-            .connection_id
-            .as_deref()
-            .and_then(|id| self.store.get(id))
-            .is_some_and(|c| !c.ai_notice_accepted)
+        !self.ai_is_acp()
+            && self
+                .tabs
+                .active()
+                .connection_id
+                .as_deref()
+                .and_then(|id| self.store.get(id))
+                .is_some_and(|c| !c.ai_notice_accepted)
     }
 
     /// Asks for the notice before the question waiting in the input line

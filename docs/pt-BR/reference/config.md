@@ -121,7 +121,7 @@ seus); a paleta de 256 cores usa índices próprios.
 ## `[ai]`
 
 O provedor da aba IA e os limites do agente (veja o [guia do agente de IA](../guides/ai-agent.md)). A chave de API nunca fica no
-arquivo: vem de `ANTHROPIC_API_KEY` ou do chaveiro do sistema. Um valor inválido gera um aviso e
+arquivo: vem de `ANTHROPIC_API_KEY` ou do chaveiro do sistema (um provedor `acp` não precisa de chave). Um valor inválido gera um aviso e
 fica com o padrão.
 
 | Chave | Tipo | Padrão | Valores | Significado |
@@ -134,9 +134,47 @@ Uma tabela por provedor; `anthropic` existe sem precisar ser escrito. Qualquer n
 
 | Chave | Tipo | Padrão | Valores | Significado |
 |---|---|---|---|---|
-| `kind` | texto | `"anthropic"` | `"anthropic"` (`"openai-compatible"` é reconhecido, mas ainda não é suportado) | Com qual API a entrada conversa |
+| `kind` | texto | `"anthropic"` | `"anthropic"`, `"acp"` (`"openai-compatible"` é reconhecido, mas ainda não é suportado) | Com qual API a entrada conversa. `"acp"`: um agente com quem se fala pelo Agent Client Protocol em stdio, como o `opencode acp`, que traz as próprias ferramentas e não precisa de chave de API |
 | `model` | texto | `"claude-opus-5-5"` | um id de modelo | O modelo |
-| `effort` | texto | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | Quanto esforço de raciocínio o modelo gasta |
+| `effort` | texto | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | Quanto esforço de raciocínio o modelo gasta (um agente `acp` recebe `low`, `default`, `high` ou `max`) |
+| `command` | texto | `"opencode"` | um executável | `acp`: o executável do agente |
+| `args` | lista de textos | `["acp"]` | | `acp`: os argumentos dele |
+| `mode` | texto | `"build"` | `"build"`, `"plan"` | `acp`: o modo da sessão do agente; `plan` é o agente somente de leitura, quando ele existe |
+| `ladder` | tabela ou lista | nenhum | veja abaixo | `acp`: os degraus nomeados (modelo e esforço) que a tecla de modo da aba IA percorre |
+
+Um provedor `acp` não precisa de chave de API, não pede o aviso de primeiro uso e não tem os modos
+Leitura / Livre: o agente executa as instruções ele mesmo, com as próprias ferramentas (um
+servidor MCP do usuário, por exemplo, que pode servir as mesmas conexões pelo nome). A tecla de
+modo da aba IA (`Ctrl+L`) percorre a escada no lugar disso, e o cabeçalho mostra o degrau em uso.
+
+## `[ai.providers.<nome>.ladder.<degrau>]`
+
+Uma tabela por degrau, com o nome na chave (em ordem alfabética), ou uma lista de tabelas com um
+`name` cada (na ordem escrita):
+
+```toml
+[ai]
+provider = "opencode"
+
+[ai.providers.opencode]
+kind = "acp"
+mode = "build"                               # agente somente de leitura: "plan"
+model = "zhipuai-coding-plan/glm-5.3-flash"  # o degrau em uso
+effort = "low"
+
+[ai.providers.opencode.ladder.fast]
+model = "zhipuai-coding-plan/glm-5.3-flash"
+effort = "low"
+
+[ai.providers.opencode.ladder.thinking]
+model = "zhipuai-coding-plan/glm-5.4"
+effort = "high"
+```
+
+| Chave | Tipo | Padrão | Valores | Significado |
+|---|---|---|---|---|
+| `model` | texto | obrigatório | um id de modelo | O modelo do degrau |
+| `effort` | texto | o da entrada | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | O esforço do degrau |
 
 ## `[ai.agent]`
 
@@ -214,12 +252,19 @@ keyword = "#7aa2f7"
 string = 114
 
 [ai]
-provider = "anthropic"
+provider = "opencode"
 
-[ai.providers.anthropic]
-kind = "anthropic"
-model = "claude-sonnet-5-5"
-effort = "medium"
+[ai.providers.opencode]
+kind = "acp"
+command = "opencode"
+args = ["acp"]
+mode = "build"
+model = "zhipuai-coding-plan/glm-5.3-flash"
+effort = "low"
+
+[ai.providers.opencode.ladder.fast]
+model = "zhipuai-coding-plan/glm-5.3-flash"
+effort = "low"
 
 [ai.agent]
 max_rows = 100
