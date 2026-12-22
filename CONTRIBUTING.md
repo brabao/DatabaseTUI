@@ -62,9 +62,9 @@ transaction that is rolled back, or under names no other test uses.
 | `ssh-inner` | the `ssh-bastion` image (built once) | none |
 
 Every server has database `dbtui` and, except `mongo60` and `mongo80-rs` (no
-authentication), user `dbtui`; PostgreSQL also has a database `other`. The password, `p@ss:w/ord ção"'\`,
-mixes the characters that break naive quoting in URLs, shells and SQL
-(`tests/common/net.rs` has it as `PASSWORD`). PostgreSQL runs with TLS on, using the
+authentication), user `dbtui`; PostgreSQL also has a database `other`. The password,
+`p@ss:w/ord ção"'\`, mixes the characters that break naive quoting in URLs, shells and
+SQL (`tests/common/net.rs` has it as `PASSWORD`). PostgreSQL runs with TLS on, using the
 Debian "snakeoil" self-signed certificate that ships in the image: enough for
 `tls = "require"`, which does not verify the certificate. MySQL and MariaDB 11.4 make
 their own self-signed certificates, and MariaDB 10.6 gets one generated when its
@@ -74,8 +74,8 @@ authentication (the tests connect with no user and no password), and `mongo80` h
 `tests/fixtures/tls`, signed by the test CA there (`ca.pem`, for the names `localhost`,
 `mongo60`, `mongo80` and `127.0.0.1`). `mongo80-rs` is the one with transactions, which a
 standalone server does not have: the tests of a write that is all or nothing need it. Its
-health check creates the replica set, whose member is `localhost:27081`: the driver goes on
-to that address, so the container listens on the published port. The MongoDB tests
+health check creates the replica set, whose member is `localhost:27081`: the driver goes
+on to that address, so the container listens on the published port. The MongoDB tests
 (`tests/net_mongo.rs`) work in collections named after the test and the process id, which
 they drop at the end; `tests/net_cli.rs` and `tests/net_mcp.rs` also run against the three
 of them (`scripts/it.sh mongo60 mongo80 mongo80-rs`). The two SSH servers

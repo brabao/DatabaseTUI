@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use bson::{doc, DateTime, Document};
+use bson::{doc, Bson, DateTime, Document};
 use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode,
 };
@@ -957,7 +957,8 @@ async fn create_validated(t: &Target, name: &str) {
 }
 
 /// Every option of the CRUD methods but `writeConcern`, each where the answer shows that the
-/// server used it.
+/// server used it. `1` and `2` both match the `findOneAnd*` with a `sort`: without it, or
+/// without the `collation`, the server takes `1`.
 const OPTIONS_IN_USE: &[(&str, &str)] = &[
     (
         "$c.insertOne({_id: 10}, {bypassDocumentValidation: true}).insertedId",
@@ -1030,25 +1031,29 @@ const OPTIONS_IN_USE: &[(&str, &str)] = &[
         r#"{"_id":1}"#,
     ),
     (
-        "$c.findOneAndReplace({s: 'A', $expr: {$eq: ['$k', '$$v']}}, {s: 'x'}, \
-         {let: {v: 1}, collation: {locale: 'en', strength: 2}, hint: 'n_1', sort: {_id: -1}, \
+        "$c.findOneAndReplace({s: 'a', $expr: {$lte: ['$n', '$$v']}}, {s: 'A'}, \
+         {let: {v: 2}, collation: {locale: 'en', strength: 2}, hint: 'n_1', sort: {_id: -1}, \
          bypassDocumentValidation: true, projection: {n: 1}, returnDocument: 'before', \
          maxTimeMS: 60000})",
-        r#"{"_id":1,"n":1}"#,
+        r#"{"_id":2,"n":2}"#,
     ),
     (
         "$c.findOneAndReplace({_id: 31}, {n: 31}, {upsert: true, returnNewDocument: true})",
         r#"{"_id":31,"n":31}"#,
     ),
     (
-        "$c.findOneAndDelete({s: 'X', $expr: {$eq: ['$_id', '$$v']}}, \
-         {let: {v: 1}, collation: {locale: 'en', strength: 2}, hint: '_id_', sort: {_id: -1}, \
+        "$c.findOneAndReplace({_id: 31}, {n: 32}, {returnDocument: 'after'})",
+        r#"{"_id":31,"n":32}"#,
+    ),
+    (
+        "$c.findOneAndDelete({s: 'a', $expr: {$lte: ['$_id', '$$v']}}, \
+         {let: {v: 2}, collation: {locale: 'en', strength: 2}, hint: '_id_', sort: {_id: -1}, \
          projection: {_id: 0, s: 1}, maxTimeMS: 60000})",
-        r#"{"s":"x"}"#,
+        r#"{"s":"A"}"#,
     ),
     (
         "$c.find().sort({_id: 1}).toArray().map(d => d._id)",
-        "[2,10,11,12,20,30,31]",
+        "[1,10,11,12,20,30,31]",
     ),
 ];
 
@@ -1109,6 +1114,11 @@ async fn options_that_fail_on_the_server_say_why() {
             "findOneAndReplace({n: 1}, {n: 2}, {hint: 'nope'})",
             "findOneAndDelete({n: 1}, {hint: 'nope'})",
             &format!("aggregate({merge}, {{hint: 'nope'}})"),
+            "bulkWrite([{updateOne: {filter: {n: 1}, update: {$set: {k: 1}}, hint: 'nope'}}])",
+            "bulkWrite([{updateMany: {filter: {n: 1}, update: {$set: {k: 1}}, hint: 'nope'}}])",
+            "bulkWrite([{replaceOne: {filter: {n: 1}, replacement: {n: 2}, hint: 'nope'}}])",
+            "bulkWrite([{deleteOne: {filter: {n: 1}, hint: 'nope'}}])",
+            "bulkWrite([{deleteMany: {filter: {n: 1}, hint: 'nope'}}])",
         ] {
             let js = format!("db.{name}.{call}");
             let e = message(run(&mut s, &js).await.unwrap_err());
@@ -1128,16 +1138,24 @@ async fn options_that_fail_on_the_server_say_why() {
         let concern = "writeConcern: {w: 2, wtimeout: 100}";
         for (call, left) in [
             (format!("insertOne({{_id: 2, n: 1}}, {{{concern}}})"), 2),
-            (format!("insertMany([{{_id: 3, n: 1}}], {{{concern}}})"), 3),
+            (
+                format!("insertMany([{{_id: 3, n: 1}}, {{_id: 4, n: 1}}], {{{concern}}})"),
+                4,
+            ),
             (
                 format!("updateMany({{}}, {{$set: {{n: 2}}}}, {{{concern}}})"),
-                3,
+                4,
+            ),
+            (
+                format!("updateOne({{_id: 2}}, {{$set: {{n: 7}}}}, {{{concern}}})"),
+                4,
             ),
             (
                 format!("replaceOne({{_id: 2}}, {{n: 3}}, {{{concern}}})"),
-                3,
+                4,
             ),
-            (format!("deleteOne({{_id: 2}}, {{{concern}}})"), 2),
+            (format!("deleteOne({{_id: 2}}, {{{concern}}})"), 3),
+            (format!("deleteMany({{_id: 4}}, {{{concern}}})"), 2),
             (
                 format!("findOneAndUpdate({{_id: 3}}, {{$set: {{n: 4}}}}, {{{concern}}})"),
                 2,
@@ -1208,12 +1226,152 @@ async fn bulk_write_counts_every_item() {
                 &[("error", &""), ("done", &done), ("total", &4)],
             );
             assert!(e.contains("E11000") && e.ends_with(&end), "{}: {e}", t.name);
-            let left: Vec<bson::Bson> = left.into_iter().map(Into::into).collect();
+            let left: Vec<Bson> = left.into_iter().map(Into::into).collect();
             assert_eq!(ids(&t, name).await, left, "{} ordered={ordered}", t.name);
             run(&mut s, &format!("db.{name}.deleteOne({{_id: 11}})"))
                 .await
                 .unwrap();
         }
+    }
+}
+
+/// The options of a `bulkWrite` go to each of its operations, and the ones of an item to its
+/// own. The collection asks for an `n`, so what is without one needs `bypassDocumentValidation`;
+/// and `$$v` is an error without `let`.
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_write_hands_its_options_on() {
+    for t in targets() {
+        let scratch = Scratch::new(&t, "bulk_options");
+        let name = scratch.name();
+        create_validated(&t, name).await;
+        let before = vec![
+            doc! {"_id": 1, "n": 1, "s": "a", "l": [1, 5]},
+            doc! {"_id": 2, "n": 2, "s": "A", "l": [1, 5]},
+            doc! {"_id": 3, "n": 3, "s": "b"},
+            doc! {"_id": 4, "n": 4, "s": "c"},
+            doc! {"_id": 5, "n": 5, "s": "d"},
+            doc! {"_id": 6, "n": 6},
+            doc! {"_id": 7, "n": 7},
+            doc! {"_id": 8, "n": 8},
+            doc! {"_id": 9, "n": 9},
+        ];
+        seed(&t, DB, name, before.clone()).await;
+        // `$$v` is 6; the items look for it, and for the numbers after it.
+        let nth = |i: i32| format!("{{$expr: {{$eq: ['$n', {{$add: ['$$v', {i}]}}]}}}}");
+        let same = "collation: {locale: 'en', strength: 2}";
+        let items = [
+            // Alone, and two in a row, which go together.
+            "{insertOne: {document: {_id: 10}}}".to_owned(),
+            format!(
+                "{{updateOne: {{filter: {}, update: [{{$unset: 'n'}}]}}}}",
+                nth(0)
+            ),
+            "{insertOne: {document: {_id: 11}}}".to_owned(),
+            "{insertOne: {document: {_id: 12}}}".to_owned(),
+            format!(
+                "{{updateMany: {{filter: {}, update: [{{$set: {{m: '$$v'}}}}, {{$unset: 'n'}}]}}}}",
+                nth(1)
+            ),
+            format!(
+                "{{replaceOne: {{filter: {}, replacement: {{r: 1}}}}}}",
+                nth(2)
+            ),
+            format!("{{deleteOne: {{filter: {}}}}}", nth(3)),
+            // Their own options.
+            format!(
+                "{{updateMany: {{filter: {{s: 'a'}}, update: {{$set: {{'l.$[big]': 0}}}}, \
+                 arrayFilters: [{{big: {{$gt: 3}}}}], {same}}}}}"
+            ),
+            format!("{{replaceOne: {{filter: {{s: 'B'}}, replacement: {{n: 33}}, {same}}}}}"),
+            format!("{{deleteOne: {{filter: {{s: 'C'}}, {same}}}}}"),
+            format!("{{deleteMany: {{filter: {{s: 'D'}}, {same}}}}}"),
+            "{updateOne: {filter: {_id: 20}, update: {$set: {n: 20}}, upsert: true}}".to_owned(),
+            "{replaceOne: {filter: {_id: 21}, replacement: {n: 21}, upsert: true}}".to_owned(),
+        ];
+        let items = items.join(", ");
+        let js = |options: &str| format!("db.{name}.bulkWrite([{items}], {{{options}}})");
+        let mut s = open(&t).await;
+        // One without the other fails at the first item that needs it.
+        let e = run(&mut s, &js("let: {v: 6}")).await.unwrap_err();
+        assert!(message(e).contains("validation"), "{}", t.name);
+        assert_eq!(docs(&t, name).await, before, "{}", t.name);
+        run(&mut s, &js("let: {v: 6}, bypassDocumentValidation: true"))
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e:?}", t.name));
+        let after = [
+            doc! {"_id": 1, "n": 1, "s": "a", "l": [1, 0]},
+            doc! {"_id": 2, "n": 2, "s": "A", "l": [1, 0]},
+            doc! {"_id": 3, "n": 33},
+            doc! {"_id": 6},
+            doc! {"_id": 7, "m": 6},
+            doc! {"_id": 8, "r": 1},
+            doc! {"_id": 10},
+            doc! {"_id": 11},
+            doc! {"_id": 12},
+            doc! {"_id": 20, "n": 20},
+            doc! {"_id": 21, "n": 21},
+        ];
+        assert_eq!(docs(&t, name).await, after, "{}", t.name);
+    }
+}
+
+/// The options that change neither an answer nor a document, and every key inside `collation`
+/// and `writeConcern`, in the command as the server's profiler has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn options_nobody_sees_are_in_the_command() {
+    for t in targets() {
+        // The profiler is of a whole database.
+        let scratch = Scratch::database(&t, "profiled");
+        seed(
+            &t,
+            scratch.db(),
+            "c",
+            vec![doc! {"_id": 1}, doc! {"_id": 2}],
+        )
+        .await;
+        let db = client(&t).database(scratch.db());
+        db.run_command(doc! {"profile": 2}).await.unwrap();
+        let collation = doc! {
+            "locale": "en", "strength": 2, "caseLevel": true, "caseFirst": "lower",
+            "numericOrdering": true, "alternate": "shifted", "maxVariable": "space",
+            "normalization": true, "backwards": true,
+        };
+        let sent = Bson::from(collation.clone()).into_relaxed_extjson();
+        let mut s = open_with(&config(&t), Some(scratch.db()), &ctx(), false).await;
+        for (js, command, want) in [
+            (
+                format!(
+                    "db.c.aggregate([{{$merge: 'out'}}], {{allowDiskUse: true, maxTimeMS: 60000, \
+                     collation: {sent}, writeConcern: {{w: 1, j: true, wtimeout: 5000}}}})"
+                ),
+                "aggregate",
+                doc! {"allowDiskUse": true, "maxTimeMS": 60000, "collation": collation.clone(),
+                "writeConcern": {"w": 1, "j": true, "wtimeout": 5000}},
+            ),
+            (
+                format!(
+                    "db.c.findOneAndDelete({{_id: 1}}, {{collation: {sent}, \
+                     writeConcern: {{w: 'majority', j: false, wtimeoutMS: 6000}}}})"
+                ),
+                "findAndModify",
+                doc! {"collation": collation.clone(),
+                "writeConcern": {"w": "majority", "j": false, "wtimeout": 6000}},
+            ),
+        ] {
+            run(&mut s, &js)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {js}: {e:?}", t.name));
+            let filter = doc! {format!("command.{command}"): "c"};
+            let profile = db.collection::<Document>("system.profile");
+            let entry = profile.find_one(filter).await.unwrap().unwrap();
+            let got = entry.get_document("command").unwrap();
+            for (option, want) in &want {
+                let got = got.get(option).map(|v| v.clone().into_relaxed_extjson());
+                let want = want.clone().into_relaxed_extjson();
+                assert_eq!(got, Some(want), "{}: {command}: {option}", t.name);
+            }
+        }
+        db.run_command(doc! {"profile": 0}).await.unwrap();
     }
 }
 
@@ -1344,6 +1502,7 @@ async fn out_and_merge_write_whoever_reads_the_cursor() {
         let elsewhere = Scratch::database(&t, "out_and_merge");
         let name = scratch.name().to_owned();
         let out = scratch.also(format!("{name}_out")).to_owned();
+        let collated = scratch.also(format!("{name}_collated")).to_owned();
         create_validated(&t, &out).await;
         seed(
             &t,
@@ -1351,7 +1510,7 @@ async fn out_and_merge_write_whoever_reads_the_cursor() {
             &name,
             vec![
                 doc! {"_id": 1, "n": 1},
-                doc! {"_id": 2, "n": 2},
+                doc! {"_id": 2, "n": 2, "s": "a"},
                 doc! {"_id": 3},
             ],
         )
@@ -1377,6 +1536,12 @@ async fn out_and_merge_write_whoever_reads_the_cursor() {
         let sent = run(&mut s, &js).await.unwrap();
         assert_eq!(sent.rows, [[Value::Int(0)]], "{}", t.name);
         assert_eq!(ids(&t, &out).await, [1.into(), 2.into()], "{}", t.name);
+        let js = format!(
+            "db.{name}.aggregate([{{$match: {{s: 'A'}}}}, {{$merge: '{collated}'}}], \
+             {{collation: {{locale: 'en', strength: 2}}}})"
+        );
+        run(&mut s, &js).await.unwrap();
+        assert_eq!(ids(&t, &collated).await, [2.into()], "{}", t.name);
         // The last document has no `n`, which `out` asks for.
         let js = |options: &str| format!("db.{name}.aggregate([{{$merge: '{out}'}}], {options})");
         let e = message(run(&mut s, &js("{}")).await.unwrap_err());
@@ -1730,23 +1895,60 @@ async fn what_a_transaction_does_not_take_commits_it() {
     let name = scratch.name().to_owned();
     let other = scratch.also(format!("{name}_other")).to_owned();
     let moved = scratch.also(format!("{name}_moved")).to_owned();
-    for (outside, kept) in [
-        ("db.<o>.drop()", 2),
-        ("db.<c>.createIndex({a: 1})", 2),
+    let db = client(&t).database(DB);
+    // What the operations below change, as the server has it.
+    let state = || async {
+        let mut found = doc! {"other": Bson::Null, "moved": Bson::Null, "level": Bson::Null};
+        let mut all = db.list_collections().await.unwrap();
+        while all.advance().await.unwrap() {
+            let coll = all.deserialize_current().unwrap();
+            if coll.name == other {
+                found.insert("other", ids(&t, &other).await);
+            } else if coll.name == moved {
+                found.insert("moved", ids(&t, &moved).await);
+            } else if coll.name == name {
+                let level = coll.options.validation_level;
+                found.insert("level", level.map(|l| bson::serialize_to_bson(&l).unwrap()));
+            }
+        }
+        let indexes = db.collection::<Document>(&name).list_index_names().await;
+        found.insert("indexes", indexes.unwrap());
+        found
+    };
+    for (outside, kept, changes) in [
+        ("db.<o>.drop()", 2, doc! {"other": Bson::Null}),
+        (
+            "db.<c>.createIndex({a: 1})",
+            2,
+            doc! {"indexes": ["_id_", "a_1"]},
+        ),
         (
             "db.<o>.insertOne({_id: 1}); db.<o>.renameCollection('<m>', true)",
             3,
+            doc! {"other": Bson::Null, "moved": [1, 50]},
         ),
-        ("db.<c>.aggregate([{$out: '<o>'}])", 2),
-        ("db.<c>.aggregate([{$merge: '<o>'}]).toArray()", 2),
-        ("db.runCommand({collMod: '<c>', validationLevel: 'off'})", 2),
+        ("db.<c>.aggregate([{$out: '<o>'}])", 2, doc! {"other": [1]}),
+        (
+            "db.<c>.aggregate([{$merge: '<o>'}]).toArray()",
+            2,
+            doc! {"other": [1, 50]},
+        ),
+        (
+            "db.runCommand({collMod: '<c>', validationLevel: 'off'})",
+            2,
+            doc! {"level": "off"},
+        ),
     ] {
-        client(&t)
-            .database(DB)
-            .collection::<Document>(&name)
-            .delete_many(doc! {})
-            .await
-            .unwrap();
+        for name in [&name, &other, &moved] {
+            db.collection::<Document>(name).drop().await.unwrap();
+        }
+        db.create_collection(&name).await.unwrap();
+        seed(&t, DB, &other, vec![doc! {"_id": 50}]).await;
+        let mut want = state().await;
+        let before =
+            doc! {"other": [50], "moved": Bson::Null, "level": Bson::Null, "indexes": ["_id_"]};
+        assert_eq!(want, before, "{outside}");
+        want.extend(changes);
         // `collMod` is an administrative command: only a session somebody attends runs it.
         let mut s = open_with(&config(&t), None, &attended(), false).await;
         s.set_tx_mode(TxMode::Manual).await.unwrap();
@@ -1763,6 +1965,7 @@ async fn what_a_transaction_does_not_take_commits_it() {
         assert_eq!(ids(&t, &name).await, [1.into()], "{js}");
         let counts = s.write_counts();
         assert_eq!((counts.outside, counts.kept), (1, kept), "{js}");
+        assert_eq!(state().await, want, "{js}");
     }
     assert_no_transaction_left(&t, &name).await;
 }
