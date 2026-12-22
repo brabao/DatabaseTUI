@@ -122,7 +122,9 @@ impl App {
 
     /// The agent session of tab `tab_id` answered a transaction command:
     /// a Commit or Rollback that worked ends its transaction, the status
-    /// says how it went, and an action waiting for it goes on.
+    /// says how it went, and an action waiting for it goes on. The rollback
+    /// the app sent by itself for a failed transaction answers nobody: it
+    /// only leaves the session without one.
     pub(super) fn ai_tx_done(
         &mut self,
         tab_id: u64,
@@ -133,9 +135,15 @@ impl App {
             && self
                 .ai_session_mut(tab_id)
                 .is_some_and(|s| std::mem::take(&mut s.discarding));
+        if discarded {
+            // How the transaction ended was reported already.
+            match result {
+                Ok(()) => self.ai_tx_ended(tab_id),
+                Err(e) => self.set_status(e.localized(), MessageLevel::Error),
+            }
+            return Control::Continue;
+        }
         match (op, result) {
-            // The rollback of an aborted transaction, already reported.
-            (TxOp::Rollback, Ok(())) if discarded => self.ai_tx_ended(tab_id),
             (_, Err(e)) => self.set_status(e.localized(), MessageLevel::Error),
             (TxOp::Commit, Ok(())) => {
                 self.ai_tx_ended(tab_id);

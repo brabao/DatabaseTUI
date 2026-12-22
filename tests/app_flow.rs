@@ -4247,13 +4247,111 @@ fn the_close_dialog_answers_only_for_the_transaction_it_asked_about() {
             a.tabs().active().running.is_none() && a.tabs().active().tx == TxState::Open
         });
         assert_eq!(t.plain(KeyCode::Char(key)), Control::Continue);
-        assert!(status_is(&t.app, tr(Msg::NoTransaction)));
+        // Not "no open transaction": there is one.
+        assert!(status_is(&t.app, tr(Msg::TxAskedOver)));
         stays_open(&mut t);
         assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
         assert_eq!(t.app.tabs().active().id, id);
         assert_eq!(t.app.tabs().active().tx, TxState::Open);
         assert_eq!((server.commits(), server.rollbacks()), (0, 0));
     }
+}
+
+/// The same answer with a rollback: that the transaction is gone is all it
+/// asked for, so the action goes on.
+#[test]
+fn a_rollback_answered_before_the_transaction_ended_goes_on() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, _server) = fake_pg_app("close_dialog_rollback_first", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx("insert 2", FakeExec::Affected(1), TxState::Idle)
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('r'));
+    gate.notify_one();
+    // Then the unsaved console asks as usual.
+    t.pump_until("the discard question", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::Confirm { .. }))
+    });
+}
+
+/// The answer came first, the transaction asked about ended, and the commit
+/// found another one open: that one was committed, and the status bar says
+/// so before anything else.
+#[test]
+fn a_commit_of_a_later_transaction_is_still_said() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, server) = fake_pg_app("close_dialog_later_commit", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx("insert 2", FakeExec::Affected(1), TxState::Idle)
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2; begin;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('c'));
+    gate.notify_one();
+    t.pump_until("the commit", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && !status_is(a, tr(Msg::TxBusy))
+    });
+    stays_open(&mut t);
+    let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
+    let want = format!("{} · {}", tr(Msg::TxCommitted), tr(Msg::NoTransaction));
+    assert_eq!(said, want);
+    assert_eq!(server.commits(), 1);
+    assert_eq!(t.app.tabs().active().id, id);
+    assert_eq!(t.app.tabs().active().tx, TxState::Idle);
+}
+
+/// The same of a transaction that waited for its turn: its tab has another
+/// one open.
+#[test]
+fn a_waiting_tab_with_another_transaction_is_not_said_to_have_none() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, server) = fake_pg_app("close_dialog_waiting_other_tx", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx("insert 2", FakeExec::Affected(1), TxState::Idle)
+    });
+    for _ in 0..2 {
+        t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        pick_fake_database(&mut t, 0);
+        t.type_str("begin");
+        run_all(&mut t, TxState::Open);
+    }
+    let title = t.app.tabs().active().title.clone();
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2; begin;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    let asked = tx_close(&t.app).map(|(tab, _)| tab).expect("the question");
+    assert_ne!(asked, t.app.tabs().active().id);
+    gate.notify_one();
+    t.pump_until("the second transaction", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().tx == TxState::Open
+    });
+    t.plain(KeyCode::Char('c'));
+    t.pump_until("the first tab's commit", TIMEOUT, |a| {
+        a.tabs().get(asked).unwrap().tx == TxState::Idle
+    });
+    stays_open(&mut t);
+    let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
+    let want = format!("{title}: {}", tr(Msg::TxAskedOver));
+    assert!(said.starts_with(&want), "{said}");
+    assert_eq!(server.commits(), 1);
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
 }
 
 /// A `COMMIT` typed in the run behind the dialog lost nothing: the answer

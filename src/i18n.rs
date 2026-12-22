@@ -449,6 +449,9 @@ pub enum Msg {
     Draining,
     /// Commit or Rollback with no transaction open in the active tab.
     NoTransaction,
+    /// Status: the transaction the dialog asked about ended before the answer, and another is
+    /// open now.
+    TxAskedOver,
     /// Title of the dialog asking what to do with an open transaction.
     TxCloseTitle,
     /// The dialog's question; arg `tab` (the tab's title).
@@ -2364,6 +2367,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::WorkerDied) => "Erro interno na sessão: {message}",
         (Locale::En, Msg::Draining) => "Discarding the result…",
         (Locale::PtBr, Msg::Draining) => "Descartando resultado…",
+        (Locale::En, Msg::TxAskedOver) => "That transaction is already over: nothing was done.",
+        (Locale::PtBr, Msg::TxAskedOver) => "Aquela transação já terminou: nada foi feito.",
         (Locale::En, Msg::NoTransaction) => "No open transaction",
         (Locale::PtBr, Msg::NoTransaction) => "Nenhuma transação aberta",
         (Locale::En, Msg::TxCloseTitle) => "Open transaction",

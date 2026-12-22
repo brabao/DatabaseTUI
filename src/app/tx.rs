@@ -96,6 +96,8 @@ pub(super) struct AskedTx {
     /// A later statement started since it ended: what the session says now
     /// is about something else.
     said_all: bool,
+    /// Since it ended, the session opened another one, still open.
+    another: bool,
 }
 
 /// What became of an [`AskedTx`].
@@ -108,7 +110,8 @@ enum Fate {
     /// Nothing in it is left to lose: committed or rolled back by the user,
     /// or failed already when the action was asked for.
     Settled,
-    /// It ended (or failed) by itself.
+    /// It ended (or failed) by itself. It stays so whatever happens next in
+    /// its session.
     Ended,
 }
 
@@ -156,6 +159,10 @@ impl AskedTx {
     /// Takes in `news` of its session, which put `said` in the status bar.
     /// `agreed`: the statement that ran commits it, and the user let it.
     fn hears(&mut self, news: TxNews, said: Option<&(String, MessageLevel)>, agreed: bool) {
+        if let TxNews::State(state) = news {
+            let open = matches!(state, TxState::Open | TxState::Unknown);
+            self.another = self.fate == Fate::Ended && open;
+        }
         match news {
             TxNews::Started => {
                 self.typed_end = false;
@@ -468,6 +475,7 @@ impl App {
             typed_end: false,
             said: None,
             said_all: false,
+            another: false,
         })
     }
 
@@ -525,8 +533,14 @@ impl App {
             let Some(tab) = self.tabs.get(a.tab) else {
                 continue;
             };
-            let none = || (tr(Msg::NoTransaction).to_string(), MessageLevel::Warning);
-            let (mut msg, level) = a.said.clone().unwrap_or_else(none);
+            // Never "none is open" about a session that shows one.
+            let over = if self.tx_open(tab, a.target) {
+                Msg::TxAskedOver
+            } else {
+                Msg::NoTransaction
+            };
+            let over = || (tr(over).to_string(), MessageLevel::Warning);
+            let (mut msg, level) = a.said.clone().unwrap_or_else(over);
             if a.tab != active || asked != Some((a.tab, a.target)) {
                 msg = about_tab(&tab.title, &msg);
             }
@@ -769,13 +783,16 @@ impl App {
             }
             return Control::Continue;
         }
-        let mut lost = false;
+        // The transaction asked about ended while the Commit waited for a
+        // statement: that saved nothing of it, but maybe another one.
+        let (mut lost, mut committed) = (false, false);
         if let (TxOp::Commit | TxOp::Rollback, Ok(())) = (op, result) {
             for a in self.tx_asked.iter_mut().filter(|a| a.is(tab_id, target)) {
-                // It ended while the Commit waited for a statement: that
-                // committed nothing. Of a Rollback nobody expects more.
-                lost |= op == TxOp::Commit && a.fate == Fate::Ended;
-                if !lost {
+                if a.fate == Fate::Ended {
+                    lost = op == TxOp::Commit;
+                    committed = lost && a.another;
+                    a.another = false;
+                } else {
                     a.fate = Fate::Settled;
                 }
             }
@@ -790,24 +807,36 @@ impl App {
         let Some(TxWait { then, .. }) = self.tx_wait.take() else {
             return Control::Continue;
         };
+        if result.is_ok() {
+            // The worker's `TxState` (Idle) follows; the next question must
+            // not find this transaction again.
+            match target {
+                TxTarget::Editor => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        tab.tx = TxState::Idle;
+                    }
+                }
+                TxTarget::Agent => self.ai_tx_ended(tab_id),
+            }
+        }
         if lost {
-            if let Some((msg, level)) = self.ended_txs(Some((tab_id, target))) {
-                self.set_status(msg, level);
+            match self.ended_txs(Some((tab_id, target))) {
+                // After what the bar says of the commit that did happen.
+                Some((msg, level)) if committed => self.append_status(msg, level),
+                Some((msg, level)) => self.set_status(msg, level),
+                None => {}
             }
         }
         if lost || result.is_err() {
             self.tx_given_up();
             return Control::Continue;
         }
-        // The worker's `TxState` (Idle) follows; the next question must
-        // not find this transaction again.
-        match target {
-            TxTarget::Editor => {
-                if let Some(tab) = self.tabs.get_mut(tab_id) {
-                    tab.tx = TxState::Idle;
-                }
-            }
-            TxTarget::Agent => self.ai_tx_ended(tab_id),
+        // Answered, also when it ended before its Rollback, of which nobody
+        // expects more. Watched on, for one opened before the action goes on.
+        for a in self.tx_asked.iter_mut().filter(|a| a.is(tab_id, target)) {
+            a.fate = Fate::Settled;
+            a.said = None;
+            a.said_all = false;
         }
         if self.modal.is_some() {
             // Opened by the user while waiting: never replaced. The action

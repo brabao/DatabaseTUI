@@ -1448,96 +1448,118 @@ fn stays_open(t: &mut TestApp) {
     }
 }
 
+/// A fake Postgres where `insert 1` and `insert 3` write in the agent's
+/// transaction, and `insert 2` fails and leaves it as `end`: over, or
+/// failed, for the app to roll back.
+fn ends_as(b: FakeBehaviour, end: databasetui::db::types::TxState) -> FakeBehaviour {
+    b.respond("insert 1", FakeExec::Affected(1))
+        .respond("insert 3", FakeExec::Affected(1))
+        .respond_tx(
+            "insert 2",
+            FakeExec::Fail(DbError::Query {
+                message: "deadlock found".into(),
+                position: None,
+            }),
+            end,
+        )
+}
+
 /// The agent's transaction ends and its next statement opens another while
 /// the dialog about the first is open: the answer commits nothing.
 #[test]
 fn the_dialog_about_an_agent_transaction_answers_only_for_it() {
-    let hold = Arc::new(Notify::new());
-    let (mut t, _fake, server) = fake_ai_app(
-        "ai_dialog_other_tx",
-        |b| lossy(b, Arc::new(Notify::new())).respond("insert 3", FakeExec::Affected(1)),
-        vec![
-            sql_call("c1", "insert 1"),
-            FakeStep::Hold(
-                hold.clone(),
-                call("c2", "run_sql", json!({"sql": "insert 2"})),
-            ),
-            sql_call("c3", "insert 3"),
-            FakeStep::Reply(text("ok")),
-        ],
-        |_| {},
-    );
-    toggle_mode(&mut t);
-    ask(&mut t, "escreva");
-    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
-    let id = t.app.tabs().active().id;
-    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
-    assert_eq!(tx_close(&t.app), Some((id, TxTarget::Agent, AfterTx::Quit)));
-    hold.notify_one();
-    t.pump_until("the second transaction", TIMEOUT, |a| {
-        done(a) && agent_tx(a) == Some(1)
-    });
-    assert_eq!(t.plain(KeyCode::Char('c')), Control::Continue);
-    assert!(status_is(&t.app, tr(Msg::TxLost)));
-    stays_open(&mut t);
-    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
-    assert_eq!(agent_tx(&t.app), Some(1));
-    assert_eq!(server.commits(), 0);
+    use databasetui::db::types::TxState;
+    for end in [TxState::Idle, TxState::Failed] {
+        let hold = Arc::new(Notify::new());
+        let (mut t, _fake, server) = fake_ai_app(
+            &format!("ai_dialog_other_tx_{end:?}").to_lowercase(),
+            |b| ends_as(b, end),
+            vec![
+                sql_call("c1", "insert 1"),
+                FakeStep::Hold(
+                    hold.clone(),
+                    call("c2", "run_sql", json!({"sql": "insert 2"})),
+                ),
+                sql_call("c3", "insert 3"),
+                FakeStep::Reply(text("ok")),
+            ],
+            |_| {},
+        );
+        toggle_mode(&mut t);
+        ask(&mut t, "escreva");
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+        let id = t.app.tabs().active().id;
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert_eq!(tx_close(&t.app), Some((id, TxTarget::Agent, AfterTx::Quit)));
+        hold.notify_one();
+        t.pump_until("the second transaction", TIMEOUT, |a| {
+            done(a) && agent_tx(a) == Some(1)
+        });
+        assert_eq!(t.plain(KeyCode::Char('c')), Control::Continue);
+        assert!(status_is(&t.app, tr(Msg::TxLost)));
+        stays_open(&mut t);
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        assert_eq!(agent_tx(&t.app), Some(1));
+        assert_eq!(server.commits(), 0);
+    }
 }
 
 /// The tab's editor and its agent have a transaction each: the agent's ends
 /// while the dialog asks about the editor's.
 #[test]
 fn an_agent_transaction_that_ends_while_it_waits_keeps_the_tab() {
-    let hold = Arc::new(Notify::new());
-    let (mut t, _fake, server) = fake_ai_app(
-        "ai_dialog_waiting_agent",
-        |b| lossy(b, Arc::new(Notify::new())),
-        vec![
-            sql_call("c1", "insert 1"),
-            FakeStep::Hold(
-                hold.clone(),
-                call("c2", "run_sql", json!({"sql": "insert 2"})),
-            ),
-            FakeStep::Reply(text("ok")),
-        ],
-        |_| {},
-    );
-    toggle_mode(&mut t);
-    ask(&mut t, "escreva");
-    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
-    t.key(KeyCode::Char('1'), KeyModifiers::ALT);
-    t.key(KeyCode::Right, KeyModifiers::ALT);
-    assert_eq!(t.app.focus(), Focus::Editor);
-    t.type_str("begin");
-    t.plain(KeyCode::F(5));
-    t.pump_until("the editor's transaction", TIMEOUT, |a| {
-        a.tabs().active().tx == databasetui::db::types::TxState::Open
-    });
-    let (id, title) = {
-        let tab = t.app.tabs().active();
-        (tab.id, tab.title.clone())
-    };
-    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
-    assert_eq!(
-        tx_close(&t.app),
-        Some((id, TxTarget::Editor, AfterTx::CloseTab))
-    );
-    hold.notify_one();
-    t.pump_until("the end of the agent's", TIMEOUT, |a| {
-        done(a) && agent_tx(a).is_none()
-    });
-    t.plain(KeyCode::Char('c'));
-    t.pump_until("the commit", TIMEOUT, |a| {
-        a.tabs().active().tx == databasetui::db::types::TxState::Idle
-    });
-    stays_open(&mut t);
-    let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
-    let want = format!("{title}: {}", tr(Msg::TxLost));
-    assert!(said.starts_with(&want), "{said}");
-    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
-    assert_eq!(t.app.tabs().active().id, id);
-    assert_eq!(server.commits(), 1);
+    use databasetui::db::types::TxState;
+    for end in [TxState::Idle, TxState::Failed] {
+        let hold = Arc::new(Notify::new());
+        let (mut t, _fake, server) = fake_ai_app(
+            &format!("ai_dialog_waiting_agent_{end:?}").to_lowercase(),
+            |b| ends_as(b, end),
+            vec![
+                sql_call("c1", "insert 1"),
+                FakeStep::Hold(
+                    hold.clone(),
+                    call("c2", "run_sql", json!({"sql": "insert 2"})),
+                ),
+                FakeStep::Reply(text("ok")),
+            ],
+            |_| {},
+        );
+        toggle_mode(&mut t);
+        ask(&mut t, "escreva");
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+        t.key(KeyCode::Char('1'), KeyModifiers::ALT);
+        t.key(KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(t.app.focus(), Focus::Editor);
+        t.type_str("begin");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the editor's transaction", TIMEOUT, |a| {
+            a.tabs().active().tx == databasetui::db::types::TxState::Open
+        });
+        let (id, title) = {
+            let tab = t.app.tabs().active();
+            (tab.id, tab.title.clone())
+        };
+        t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(
+            tx_close(&t.app),
+            Some((id, TxTarget::Editor, AfterTx::CloseTab))
+        );
+        hold.notify_one();
+        t.pump_until("the end of the agent's", TIMEOUT, |a| {
+            done(a) && agent_tx(a).is_none()
+        });
+        t.plain(KeyCode::Char('c'));
+        t.pump_until("the commit", TIMEOUT, |a| {
+            a.tabs().active().tx == databasetui::db::types::TxState::Idle
+        });
+        stays_open(&mut t);
+        let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
+        let want = format!("{title}: {}", tr(Msg::TxLost));
+        assert!(said.starts_with(&want), "{said}");
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        assert_eq!(t.app.tabs().active().id, id);
+        assert_eq!(server.commits(), 1);
+    }
 }
 
 /// The worker reports the state a failure left before the failure, so the
