@@ -1076,6 +1076,8 @@ pub enum Msg {
     MongoTooLarge,
     /// MongoDB shell: the statement ended with a promise that never settles.
     MongoPromisePending,
+    /// MongoDB shell: a promise was rejected with no handler, and its reason is not known.
+    MongoUnhandledRejection,
     /// MongoDB shell: a JavaScript value with no BSON form (`{type}`).
     MongoUnsupportedValue,
     /// MongoDB shell: not a valid value of a BSON type (`{type}`): a constructor's argument
@@ -3250,6 +3252,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::MongoTooLarge) => {
             "O valor passa de {mb} MB, o limite de documento do MongoDB."
+        }
+        (Locale::En, Msg::MongoUnhandledRejection) => {
+            "A promise was rejected and nothing handled it."
+        }
+        (Locale::PtBr, Msg::MongoUnhandledRejection) => {
+            "Uma promessa foi rejeitada e nada tratou a rejeição."
         }
         (Locale::En, Msg::MongoPromisePending) => {
             "The script ended with a promise that never settles."

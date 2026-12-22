@@ -650,6 +650,41 @@ mod tests {
         assert!(!srv.ops().contains(&"commit".into()), "{:?}", srv.ops());
     }
 
+    /// An `async` callback that fails with nobody to tell is a failure of the script.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_failure_nobody_waits_for_ends_the_script() {
+        let script = "[1, 2, 3].forEach(async i => { db.c.insertOne({_id: i}); \
+                      if (i == 2) throw new Error('bad row ' + i) })";
+        let host = "fake://run-unhandled-tx";
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set());
+        let e = mongo_write(host, script).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Database, "{e:?}");
+        assert!(e.message.contains("bad row 2"), "{e:?}");
+        assert_eq!(e.atomic, Some(true));
+        assert_eq!(srv.docs("loja", "c"), Vec::<Document>::new());
+        assert!(!srv.ops().contains(&"commit".into()), "{:?}", srv.ops());
+        // A standalone keeps what was written, and the count says how much.
+        let host = "fake://run-unhandled-alone";
+        let srv =
+            register_fake_docs(FakeDocs::new(host).collection("loja", "c", vec![doc! {"_id": 2}]));
+        let script = "[1, 2, 3].forEach(async i => { await null; db.c.insertOne({_id: i}) })";
+        let e = mongo_write(host, script).await.unwrap_err();
+        assert!(e.message.contains("E11000"), "{e:?}");
+        assert_eq!(e.atomic, Some(false));
+        assert_eq!(e.log, [trf(Msg::MongoWritesKept, &[("n", &2)])]);
+        assert_eq!(srv.docs("loja", "c").len(), 3);
+        // The next script starts clean, and a handled failure is none.
+        let script = "Promise.allSettled([4, 2].map(async i => db.c.insertOne({_id: i})))\n\
+                      db.c.countDocuments({})";
+        let o = mongo_write(host, script).await.unwrap();
+        assert_eq!(o.rows, [[Value::Int(4)]]);
+        // A script that only reads too.
+        let e = mongo_run(host, "(async () => { nope() })(); 1", None)
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("nope"), "{e:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn mongo_standalone_says_not_atomic() {
         let host = "fake://run-alone";

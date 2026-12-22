@@ -55,11 +55,17 @@
 //! Tested against those paths with and without a `catch` around them; nothing proves it
 //! for every program (where each stop falls depends on the loop), so the session's
 //! watchdog is the last resort.
+//!
+//! **Errors nobody handled.** What fails in a callback nobody waits for (an `async` one of a
+//! `forEach`) rejects a promise with no handler. Once the statement's queued jobs ran, one
+//! that is left is the statement's error (`engine/rejections.rs`), unless it has its own: a
+//! success would confirm what a script wrote before it failed.
 
 mod bulk;
 pub mod convert;
 mod ddl;
 mod question;
+mod rejections;
 mod shell;
 mod writes;
 
@@ -76,6 +82,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch};
 
 use self::convert::{construct, to_bson, ConvertError, Limits};
+use self::rejections::{Rejections, Unhandled};
 use self::shell::{is_reply, point_db, shell_name, Cursors};
 use crate::config::settings::MongoSettings;
 use crate::db::mongo::backend::{CursorRequest, DocStream, MongoBackend};
@@ -442,6 +449,9 @@ struct Shared {
     /// Cursors closed while an error was kept: dropped (closed on the server) once the
     /// statement is over, so that no I/O follows a refusal.
     closing: RefCell<Vec<shell::Cursor>>,
+    /// The failures of the running statement nothing handled so far. Emptied before the
+    /// runtime goes ([`Worker`]'s drop): it holds values of it.
+    rejections: RefCell<Rejections>,
     /// The heap limit, for [`Shared::unclamp`] and the out-of-memory message.
     memory: usize,
 }
@@ -465,6 +475,7 @@ impl Shared {
             stops: Cell::new(0),
             clamped: Cell::new(None),
             closing: RefCell::default(),
+            rejections: RefCell::default(),
             memory: cfg.limits.memory,
         }
     }
@@ -575,6 +586,39 @@ impl Shared {
         }
     }
 
+    /// The rejection tracker: `promise` was rejected with no handler, or got one after.
+    fn rejection<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        promise: &Value<'js>,
+        reason: Value<'js>,
+        is_handled: bool,
+    ) {
+        if is_handled {
+            // Dropped past the borrow: it can free a whole graph of values.
+            let reason = self.rejections.borrow_mut().handled(promise);
+            drop(reason);
+        } else {
+            self.rejections.borrow_mut().rejected(ctx, promise, reason);
+        }
+    }
+
+    /// Forgets the rejections recorded.
+    fn forget_rejections(&self) {
+        let old = std::mem::take(&mut *self.rejections.borrow_mut());
+        drop(old);
+    }
+
+    /// Runs every queued job, whatever each one throws; what one throws is an error nobody
+    /// handled.
+    fn drain_jobs(&self, ctx: &Ctx<'_>) {
+        while let Err(e) = ctx.drain_jobs() {
+            if let Ok(value) = e.into_value(ctx) {
+                self.rejections.borrow_mut().thrown(ctx, value);
+            }
+        }
+    }
+
     /// A conversion budget for the running statement.
     fn limits(&self) -> Limits<'_> {
         Limits::new(&self.interrupter, self.generation.get())
@@ -652,6 +696,13 @@ struct Worker {
     _runtime: Runtime,
 }
 
+impl Drop for Worker {
+    /// A value held past its runtime aborts the process. A panic in a statement can leave some.
+    fn drop(&mut self) {
+        self.shared.forget_rejections();
+    }
+}
+
 impl Worker {
     fn new(cfg: EngineConfig) -> Result<Worker, DbError> {
         let shared = Rc::new(Shared::new(&cfg));
@@ -661,6 +712,12 @@ impl Worker {
         runtime.set_max_stack_size(cfg.limits.stack);
         let watch = shared.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || watch.should_stop())));
+        let seen = shared.clone();
+        runtime.set_host_promise_rejection_tracker(Some(Box::new(
+            move |ctx, promise, reason, is_handled| {
+                seen.rejection(&ctx, &promise, reason, is_handled)
+            },
+        )));
         let context = Context::full(&runtime).map_err(failed)?;
         context
             .with(|ctx| install(&ctx, &shared, &cfg.database))
@@ -692,6 +749,7 @@ impl Worker {
                         point_db(&ctx, &db)
                             .map_err(|e| self.error(&ctx, &Rewritten::unchanged(""), e))
                     });
+                    self.shared.forget_rejections();
                     let _ = reply.send(out);
                 }
             }
@@ -706,6 +764,8 @@ impl Worker {
         let stmt = rewrite_declarations(stmt);
         let result = self.context.with(|ctx| {
             let result = self.statement(&ctx, &stmt);
+            // Nothing of this statement is the next one's.
+            self.shared.forget_rejections();
             // The next statement has the whole heap again.
             self.shared.unclamp(&ctx);
             result
@@ -733,16 +793,49 @@ impl Worker {
         // Read the exception first: a job that throws would replace it.
         let outcome = outcome.map_err(|e| self.error(ctx, stmt, e));
         // Reactions the statement queued and did not wait for run now, not in the next one.
-        drain_jobs(ctx);
+        self.shared.drain_jobs(ctx);
         // A cancel that came while they ran is the statement's outcome too.
-        if self
-            .shared
-            .interrupter
-            .is_interrupted(self.shared.generation.get())
-        {
+        self.not_interrupted()?;
+        let value = outcome?;
+        self.nothing_unhandled(ctx, stmt)?;
+        let value = self.final_value(ctx, stmt, value)?;
+        // The conversion ran the getters of the value, which can start more.
+        self.shared.drain_jobs(ctx);
+        self.not_interrupted()?;
+        self.nothing_unhandled(ctx, stmt)?;
+        Ok(value)
+    }
+
+    /// A cancel, once the running statement was interrupted.
+    fn not_interrupted(&self) -> Result<(), DbError> {
+        let generation = self.shared.generation.get();
+        if self.shared.interrupter.is_interrupted(generation) {
             return Err(DbError::Cancelled);
         }
-        let value = outcome?;
+        Ok(())
+    }
+
+    /// The first failure of the statement that nothing handled, as its error.
+    fn nothing_unhandled(&self, ctx: &Ctx<'_>, stmt: &Rewritten) -> Result<(), DbError> {
+        // Out of the borrow: reading an error runs JavaScript, which can reject more.
+        let first = self.shared.rejections.borrow().first(ctx);
+        match first {
+            None => Ok(()),
+            Some(Unhandled::Reason(reason)) => Err(self.error(ctx, stmt, ctx.throw(reason))),
+            Some(Unhandled::Unknown) => Err(DbError::Query {
+                message: tr(Msg::MongoUnhandledRejection).into(),
+                position: None,
+            }),
+        }
+    }
+
+    /// The final value of a statement.
+    fn final_value<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        stmt: &Rewritten,
+        value: Value<'js>,
+    ) -> Result<Final, DbError> {
         if value.is_undefined() {
             return Ok(Final::Nothing);
         }
@@ -907,11 +1000,6 @@ fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, database: &str) -> rquickjs
     let prelude: Function = ctx.eval_with_options(PRELUDE, opts)?;
     prelude.call::<_, ()>((host,))?;
     point_db(ctx, database)
-}
-
-/// Runs every queued job, whatever each one throws.
-fn drain_jobs(ctx: &Ctx<'_>) {
-    while ctx.drain_jobs().is_err() {}
 }
 
 /// The out-of-memory error; collects the garbage the statement left.

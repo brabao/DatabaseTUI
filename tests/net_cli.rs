@@ -539,6 +539,29 @@ fn mongo_cli_a_failed_script_says_what_stayed() {
     }
 }
 
+/// A failure in an `async` callback nobody waits for ends the script: nothing of it is
+/// committed where there are transactions, and what stayed is said where there are not.
+#[test]
+fn mongo_cli_a_failure_nobody_waits_for() {
+    for t in mongo_targets() {
+        let scratch = Scratch::new(&t, "cli_unhandled");
+        let name = scratch.name();
+        let in_tx = t.name == MONGO_RS;
+        let script = format!(
+            "[1, 2, 3].forEach(async i => {{ db.{name}.insertOne({{_id: i}}); \
+             if (i == 2) throw new Error('bad row ' + i) }})"
+        );
+        let (code, v) = mongo_write(&t, "", &script, &[]);
+        let what = format!("{}: {v}", t.name);
+        assert_eq!(code, Some(1), "{what}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("bad row 2"), "{what}");
+        assert_eq!(v["error"]["atomic"], in_tx, "{what}");
+        let left = block_on(ids(&t, name)).len();
+        assert_eq!(left, if in_tx { 0 } else { 3 }, "{what}");
+    }
+}
+
 /// An `updateMany` that stops at a duplicate key leaves what it had changed, if there is no
 /// transaction, and the log says that it may have.
 #[test]

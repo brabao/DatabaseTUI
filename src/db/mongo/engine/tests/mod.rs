@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bson::doc;
 
-use self::test_support::{engine, scalar};
+use self::test_support::{engine, engine_with_limits, failure, scalar};
 use super::*;
 use crate::mongo::methods;
 
@@ -433,4 +433,138 @@ async fn method_lists_match_the_shell() {
             "{g}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejection_nobody_handles_is_the_statement_s_error() {
+    let e = engine("fake://engine-unhandled", Policy::ReadOnly);
+    // A callback nobody waits for, a promise with no `catch`, a job, and what a `throw` of
+    // something that is not an `Error` gives.
+    for (js, wanted) in [
+        (
+            "[1, 2, 3].forEach(async i => { if (i > 1) throw new Error('bad row ' + i) })",
+            "Error: bad row 2",
+        ),
+        (
+            "[1, 2, 3].forEach(async i => { await null; if (i > 1) throw new Error('late ' + i) }); 7",
+            "Error: late 2",
+        ),
+        ("Promise.reject(new TypeError('no')).then(() => 1); 7", "TypeError: no"),
+        ("queueMicrotask(() => { throw new Error('job') }); 7", "Error: job"),
+        ("(async () => { throw 'text' })(); 7", "text"),
+        ("(async () => { throw undefined })(); 7", "undefined"),
+        ("(async () => { throw 42 })(); 7", "42"),
+        // The value of the statement is converted after its jobs: what that starts counts.
+        ("({get a() { (async () => { throw new Error('getter') })(); return 1 }})", "Error: getter"),
+        // A handler that throws is a rejection of its own.
+        ("Promise.reject(1).catch(() => { throw new Error('again') }); 7", "Error: again"),
+    ] {
+        assert_eq!(failure(&e, js).await, wanted, "{js}");
+        // It ends with its statement.
+        assert_eq!(scalar(&e, "1", 2).await, Bson::Int32(1), "{js}");
+    }
+    // The statement's own error wins, and what it printed stays.
+    let own = "print('here'); (async () => { throw new Error('lost') })(); throw new Error('own')";
+    let out = e.eval(own, 3).await;
+    assert_eq!(out.log, vec!["here".to_string()]);
+    assert!(
+        matches!(&out.result, Err(DbError::Query { message, .. }) if message == "Error: own"),
+        "{:?}",
+        out.result.err()
+    );
+    // The position is the one of the `throw`.
+    let js = "(async () => { throw new Error('at') })(); 7";
+    match e.eval(js, 4).await.result {
+        Err(DbError::Query { position, .. }) => assert_eq!(position, js.find("Error(")),
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejection_handled_in_its_statement_is_no_error() {
+    let e = engine("fake://engine-handled", Policy::ReadOnly);
+    for js in [
+        "{ const p = (async () => { throw new Error('x') })(); p.catch(() => {}) } 7",
+        // The handler comes in a later job.
+        "{ const p = Promise.reject(1); Promise.resolve().then(() => p.catch(() => {})) } 7",
+        "(async () => { const fail = async i => { throw i }; \
+          await Promise.allSettled([1, 2, 3].map(fail)); return 7 })()",
+        "(async () => { const fail = async i => { throw i }; \
+          for (let i = 0; i < 500; i++) { try { await fail(i) } catch (e) {} } return 7 })()",
+        // More of them at once than the engine holds.
+        "(async () => { const all = []; for (let i = 0; i < 5000; i++) all.push(Promise.reject(i)); \
+          await Promise.allSettled(all); return 7 })()",
+        "(async () => { try { await Promise.all([Promise.reject(1), Promise.reject(2)]) } \
+          catch (e) {} return 7 })()",
+    ] {
+        assert_eq!(scalar(&e, js, 1).await, Bson::Int32(7), "{js}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejection_does_not_cross_to_the_next_statement() {
+    let e = engine("fake://engine-crossing", Policy::ReadOnly);
+    assert_eq!(
+        failure(&e, "var p = Promise.reject(new Error('one'))").await,
+        "Error: one"
+    );
+    assert_eq!(scalar(&e, "7", 2).await, Bson::Int32(7));
+    // A handler for the promise of another statement takes back nothing of this one.
+    let js = "(async () => { throw new Error('two') })(); p.catch(() => {}); 7";
+    assert_eq!(failure(&e, js).await, "Error: two");
+    let many = "for (let i = 0; i < 100; i++) Promise.reject(i); p = Promise.reject(1); 7";
+    assert_eq!(failure(&e, many).await, "0");
+    assert_eq!(scalar(&e, "p.catch(() => {}); 7", 3).await, Bson::Int32(7));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejections_in_a_long_loop_stay_small() {
+    let e = engine_with_limits(
+        "fake://engine-many-rejections",
+        EngineLimits {
+            memory: 16 << 20,
+            stack: STACK_LIMIT,
+        },
+    );
+    // Held, their errors would take some 200 MB.
+    let js = "for (let i = 0; i < 20000; i++) \
+              (async () => { throw new Error(i + 'x'.repeat(10000)) })(); 7";
+    let message = failure(&e, js).await;
+    assert!(message.starts_with("Error: 0xxx"), "{:.80}", message);
+    // Past what is held, only that there was one is known.
+    let js = "(async () => { const all = []; for (let i = 0; i < 1000; i++) all.push(Promise.reject(i)); \
+              await Promise.allSettled(all.slice(0, 999)); return 7 })()";
+    assert_eq!(
+        failure(&e, js).await,
+        crate::i18n::tr(crate::i18n::Msg::MongoUnhandledRejection)
+    );
+    assert_eq!(scalar(&e, "7", 2).await, Bson::Int32(7));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_or_a_cancel_wins_over_a_rejection() {
+    let e = engine("fake://engine-rejection-refused", Policy::ReadOnly);
+    for js in [
+        "(async () => { throw new Error('x') })(); db.c.insertOne({})",
+        "(async () => { throw new Error('x') })(); (async () => { await null; db.c.insertOne({}) })(); 7",
+    ] {
+        assert!(
+            matches!(
+                e.eval(js, 1).await.result,
+                Err(DbError::OpRefused { .. })
+            ),
+            "{js}"
+        );
+    }
+    let stop = e.interrupter();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.interrupt(2);
+    });
+    let js = "(async () => { throw new Error('x') })(); for (;;) {}";
+    assert!(matches!(
+        e.eval(js, 2).await.result,
+        Err(DbError::Cancelled)
+    ));
+    assert_eq!(scalar(&e, "7", 3).await, Bson::Int32(7));
 }
