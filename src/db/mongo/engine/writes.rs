@@ -1,6 +1,6 @@
 //! The writes of the shell API: the converted arguments of a call as a [`WriteOp`] (or, for
-//! `bulkWrite`, as several), its I/O and count, and the server's answer as what the shell
-//! shows.
+//! `bulkWrite`, as several: `engine/bulk.rs`; the indexes and collections are in
+//! `engine/ddl.rs`), its I/O and count, and the server's answer as what the shell shows.
 //!
 //! [`plan`] reads the BSON the barrier classified, checks the whole call (the backend's
 //! `validate` included), and what it builds is what goes to the backend. From there to the
@@ -13,15 +13,14 @@
 use bson::{doc, Bson, Document};
 use rquickjs::{Ctx, Value};
 
+use super::bulk::{bulk, Bulk};
 use super::convert::{undefined_in, undefined_within};
+use super::ddl::{change_collections, create_indexes, index_to_drop};
 use super::shell::{shell_fn, throw_error, Call, Method, Shape};
 use super::Shared;
 use crate::db::mongo::barrier::Verdict;
-use crate::db::mongo::client::{bulk_is_ordered, validate};
-use crate::db::mongo::writes::{
-    bulk_keys_of, options_of, Change, Ns, UpdateSpec, WriteError, WriteLog, WriteOp, WriteReply,
-    BULK_OPERATIONS,
-};
+use crate::db::mongo::client::validate;
+use crate::db::mongo::writes::{Change, Ns, UpdateSpec, WriteError, WriteLog, WriteOp, WriteReply};
 use crate::db::types::StatementKind;
 use crate::db::DbError;
 use crate::i18n::{trf, Msg};
@@ -36,83 +35,13 @@ enum Plan {
 }
 
 /// What JavaScript gets for an operation that ran.
-enum Answer {
+pub(super) enum Answer {
     /// The server's answer, in the shell's form.
     Server,
     /// This value, as it is.
     Value(Bson),
     /// This value, marked as a reply.
     Reply(Bson),
-}
-
-/// The operations of a `bulkWrite`.
-struct Bulk {
-    /// Each operation, with the position of its first item. The `insertOne`s in a row are one
-    /// `insertMany`; any other item is an operation of its own.
-    ops: Vec<(usize, WriteOp)>,
-    /// How many items there are.
-    items: usize,
-    /// Whether it stops at the first error.
-    ordered: bool,
-}
-
-/// What the operations of a `bulkWrite` did so far.
-#[derive(Default)]
-struct BulkTotals {
-    inserted_ids: Document,
-    matched: u64,
-    modified: u64,
-    deleted: u64,
-    upserted_ids: Document,
-}
-
-impl BulkTotals {
-    /// Adds the answer to an operation whose first item is item `first`; how many items it had.
-    fn add(&mut self, first: usize, reply: WriteReply) -> u64 {
-        match reply {
-            WriteReply::InsertedOne(id) => {
-                self.inserted_ids.insert(first.to_string(), id);
-            }
-            WriteReply::InsertedMany(ids) => {
-                let items = ids.len() as u64;
-                for (i, id) in ids.into_iter().enumerate() {
-                    self.inserted_ids.insert((first + i).to_string(), id);
-                }
-                return items;
-            }
-            WriteReply::Updated {
-                matched,
-                modified,
-                upserted_id,
-            } => {
-                self.matched += matched;
-                self.modified += modified;
-                if let Some(id) = upserted_id {
-                    self.upserted_ids.insert(first.to_string(), id);
-                }
-            }
-            WriteReply::Deleted(n) => self.deleted += n,
-            // No item is answered so.
-            WriteReply::Found(_)
-            | WriteReply::Ran
-            | WriteReply::Dropped(_)
-            | WriteReply::Command(_) => {}
-        }
-        1
-    }
-
-    fn into_reply(self) -> Document {
-        doc! {
-            "acknowledged": true,
-            "insertedCount": number(self.inserted_ids.len() as u64),
-            "insertedIds": self.inserted_ids,
-            "matchedCount": number(self.matched),
-            "modifiedCount": number(self.modified),
-            "deletedCount": number(self.deleted),
-            "upsertedCount": number(self.upserted_ids.len() as u64),
-            "upsertedIds": self.upserted_ids,
-        }
-    }
 }
 
 impl Shared {
@@ -149,45 +78,9 @@ impl Shared {
         }
     }
 
-    /// Sends the operations of a `bulkWrite`, one at a time. An error that does not end the
-    /// statement stops it when it is ordered; else the others run, and the first error is the
-    /// one thrown.
-    fn write_bulk<'js>(&self, ctx: &Ctx<'js>, bulk: Bulk) -> rquickjs::Result<Value<'js>> {
-        let comment = self.comment();
-        let mut totals = BulkTotals::default();
-        let mut done = 0;
-        let mut first_error = None;
-        for (first, op) in bulk.ops {
-            let kind = kind_of(&op, Method::BulkWrite);
-            match self.raced(self.send(op, kind, &comment)) {
-                Ok(reply) => done += totals.add(first, reply),
-                Err(WriteError {
-                    error: DbError::Query { message, .. },
-                    applied,
-                    inserted,
-                }) => {
-                    done += inserted.max(u64::from(applied));
-                    first_error.get_or_insert(message);
-                    if bulk.ordered {
-                        break;
-                    }
-                }
-                Err(e) => return Err(self.throw_db(ctx, e.error)),
-            }
-        }
-        if let Some(error) = first_error {
-            let message = trf(
-                Msg::MongoBulkFailed,
-                &[("error", &error), ("done", &done), ("total", &bulk.items)],
-            );
-            return Err(throw_error(ctx, false, &message));
-        }
-        self.reply(ctx, &Bson::Document(totals.into_reply()))
-    }
-
     /// Sends one operation and counts it. The counting is inside the future: an operation
     /// cancelled before its first poll was never sent, and one cancelled later has no end.
-    async fn send(
+    pub(super) async fn send(
         &self,
         op: WriteOp,
         kind: StatementKind,
@@ -257,7 +150,7 @@ impl Shared {
     }
 
     /// A value as JavaScript, marked as the reply of a write.
-    fn reply<'js>(&self, ctx: &Ctx<'js>, shown: &Bson) -> rquickjs::Result<Value<'js>> {
+    pub(super) fn reply<'js>(&self, ctx: &Ctx<'js>, shown: &Bson) -> rquickjs::Result<Value<'js>> {
         let shown = self.js(ctx, shown)?;
         shell_fn(ctx, "reply")?.call((shown,))
     }
@@ -319,12 +212,12 @@ fn plan(method: Method, shape: Shape<'_>, call: &Call<'_>) -> Result<Plan, Strin
 }
 
 /// The backend's `validate`, with its error as a message.
-fn check(op: &WriteOp) -> Result<(), String> {
+pub(super) fn check(op: &WriteOp) -> Result<(), String> {
     validate(op).map_err(message_of)
 }
 
 /// The text of an error found before anything is sent.
-fn message_of(e: DbError) -> String {
+pub(super) fn message_of(e: DbError) -> String {
     match e {
         DbError::Query { message, .. } => message,
         other => other.localized(),
@@ -420,7 +313,7 @@ fn build(method: Method, shape: Shape<'_>, call: &Call<'_>) -> Result<(WriteOp, 
 }
 
 /// Where the call goes. The collection is empty for a method of a database, which has none.
-fn namespace(call: &Call<'_>) -> Ns {
+pub(super) fn namespace(call: &Call<'_>) -> Ns {
     Ns {
         db: call.db.clone(),
         coll: call.coll.clone().unwrap_or_default(),
@@ -428,7 +321,7 @@ fn namespace(call: &Call<'_>) -> Ns {
 }
 
 /// The first argument as an array of documents.
-fn documents(shape: Shape<'_>, call: &Call<'_>) -> Result<Vec<Document>, String> {
+pub(super) fn documents(shape: Shape<'_>, call: &Call<'_>) -> Result<Vec<Document>, String> {
     if shape.whole_list {
         Ok(shape.list)
     } else {
@@ -468,278 +361,14 @@ fn update(call: &Call<'_>, i: usize) -> Result<UpdateSpec, String> {
 }
 
 /// Argument `i` as options, without the user's `comment`: the session's takes its place.
-fn options(call: &Call<'_>, i: usize) -> Result<Document, String> {
+pub(super) fn options(call: &Call<'_>, i: usize) -> Result<Document, String> {
     let mut options = call.doc(i)?.unwrap_or_default();
     options.remove("comment");
     Ok(options)
 }
 
-/// Argument `i` as the options of a DDL command, which the server checks. The ones in `taken`
-/// are refused: they would replace an argument the barrier classified, or that the call
-/// answers with. So is any `$...`, which would speak to the server past the command (`$db`).
-fn ddl_options(call: &Call<'_>, i: usize, taken: &[&str]) -> Result<Document, String> {
-    let options = options(call, i)?;
-    let reserved = |name: &&String| name.starts_with('$') || taken.contains(&name.as_str());
-    match options.keys().find(reserved) {
-        None => Ok(options),
-        Some(name) => Err(trf(
-            Msg::MongoNotAnOption,
-            &[("op", &call.op), ("name", name)],
-        )),
-    }
-}
-
-/// `createIndex` and `createIndexes`, which answer the names of the indexes.
-fn create_indexes(
-    method: Method,
-    shape: Shape<'_>,
-    call: &Call<'_>,
-) -> Result<(WriteOp, Answer), String> {
-    let one = method == Method::CreateIndex;
-    let keys = if one {
-        vec![call.required_doc(0)?]
-    } else {
-        documents(shape, call)?
-    };
-    if keys.is_empty() {
-        return Err(trf(Msg::MongoNoDocuments, &[("op", &call.op)]));
-    }
-    let options = ddl_options(call, 1, &["key"])?;
-    let (mut names, mut indexes) = (Vec::new(), Vec::new());
-    for keys in keys {
-        let name = index_name(&keys);
-        let mut index = doc! {"key": keys, "name": name};
-        index.extend(options.clone());
-        names.extend(index.get("name").cloned());
-        indexes.push(Bson::Document(index));
-    }
-    let ns = namespace(call);
-    let cmd = doc! {"createIndexes": ns.coll, "indexes": indexes};
-    let answer = match names.pop() {
-        Some(name) if one => Answer::Value(name),
-        last => {
-            names.extend(last);
-            Answer::Reply(Bson::Array(names))
-        }
-    };
-    Ok((WriteOp::Command { db: ns.db, cmd }, answer))
-}
-
-/// The name an index gets when the user gives none: `a_1_b_-1`.
-fn index_name(keys: &Document) -> String {
-    let parts: Vec<String> = keys
-        .iter()
-        .map(|(field, order)| match order {
-            Bson::String(kind) => format!("{field}_{kind}"),
-            Bson::Double(n) => format!("{field}_{n}"),
-            other => format!("{field}_{other}"),
-        })
-        .collect();
-    parts.join("_")
-}
-
-/// The index a `dropIndex` or `dropIndexes` names. Only a `dropIndexes()` with no argument
-/// means every index: not one that got `undefined`, nor a `dropIndex("*")`.
-fn index_to_drop(method: Method, call: &Call<'_>) -> Result<Bson, String> {
-    let many = method == Method::DropIndexes;
-    if many && call.count() == 0 {
-        return Ok("*".into());
-    }
-    match call.get(0) {
-        Some(Bson::String(name)) if many || name != "*" => Ok(name.as_str().into()),
-        Some(Bson::Document(keys)) => Ok(keys.clone().into()),
-        Some(Bson::Array(names)) if many && names.iter().all(|n| n.as_str().is_some()) => {
-            Ok(names.clone().into())
-        }
-        _ => Err(call.bad_arg(Msg::MongoArgIndex, 0)),
-    }
-}
-
-/// `renameCollection`, `createCollection`, `createView` and `dropDatabase`.
-fn change_collections(method: Method, call: &Call<'_>) -> Result<(WriteOp, Answer), String> {
-    let ns = namespace(call);
-    let mut reply = doc! {"ok": 1};
-    let (db, cmd) = match method {
-        Method::RenameCollection => {
-            let to = call.string(0)?;
-            let drop_target = match call.get(1) {
-                None => false,
-                Some(Bson::Boolean(drop)) => *drop,
-                Some(_) => return Err(call.bad_arg(Msg::MongoArgBoolean, 1)),
-            };
-            let cmd = doc! {
-                "renameCollection": format!("{}.{}", ns.db, ns.coll),
-                "to": format!("{}.{to}", ns.db),
-                "dropTarget": drop_target,
-            };
-            ("admin".to_string(), cmd)
-        }
-        Method::CreateView => {
-            let mut cmd = doc! {"create": call.string(0)?, "viewOn": call.string(1)?};
-            let pipeline = match call.get(2) {
-                None => Vec::new(),
-                Some(Bson::Array(stages)) if stages.iter().all(|s| s.as_document().is_some()) => {
-                    stages.clone()
-                }
-                Some(_) => return Err(trf(Msg::MongoArgPipeline, &[("op", &call.op)])),
-            };
-            cmd.insert("pipeline", pipeline);
-            cmd.extend(ddl_options(call, 3, &["create", "viewOn", "pipeline"])?);
-            (ns.db, cmd)
-        }
-        Method::DropDatabase => {
-            reply.insert("dropped", ns.db.clone());
-            (ns.db, doc! {"dropDatabase": 1})
-        }
-        Method::CreateCollection => {
-            let mut cmd = doc! {"create": call.string(0)?};
-            cmd.extend(ddl_options(call, 1, &["create"])?);
-            (ns.db, cmd)
-        }
-        _ => return Err(call.not_a_method()),
-    };
-    Ok((WriteOp::Command { db, cmd }, Answer::Reply(reply.into())))
-}
-
-/// The operations of a `bulkWrite`, all of them checked.
-fn bulk(shape: &Shape<'_>, call: &Call<'_>) -> Result<Bulk, String> {
-    if !shape.whole_list {
-        return Err(call.bad_arg(Msg::MongoArgDocuments, 0));
-    }
-    if shape.items.is_empty() {
-        return Err(trf(Msg::MongoNoDocuments, &[("op", &call.op)]));
-    }
-    let options = options(call, 1)?;
-    let ordered = bulk_is_ordered(&options).map_err(message_of)?;
-    let ns = namespace(call);
-    let mut ops: Vec<(usize, WriteOp)> = Vec::new();
-    for (i, item) in shape.list.iter().enumerate() {
-        let mut op = bulk_operation(&ns, i, item, call)?;
-        share_options(&mut op, &options);
-        check(&op).map_err(|message| format!("{}: [{i}]: {message}", call.op))?;
-        // What an `insertMany` checks of each document, an `insertOne` does too.
-        match (ops.last_mut(), op) {
-            (Some((_, WriteOp::InsertMany { docs, .. })), WriteOp::InsertOne { doc, .. }) => {
-                docs.push(doc)
-            }
-            (Some((_, last @ WriteOp::InsertOne { .. })), WriteOp::InsertOne { doc, .. }) => {
-                if let WriteOp::InsertOne { doc: first, .. } = last {
-                    let docs = vec![std::mem::take(first), doc];
-                    *last = WriteOp::InsertMany {
-                        ns: ns.clone(),
-                        docs,
-                        options: Document::new(),
-                    };
-                    share_options(last, &options);
-                }
-            }
-            (_, op) => ops.push((i, op)),
-        }
-    }
-    Ok(Bulk {
-        ops,
-        items: shape.items.len(),
-        ordered,
-    })
-}
-
-/// Gives `op` the options of its `bulkWrite` that it takes.
-fn share_options(op: &mut WriteOp, shared: &Document) {
-    let accepted = options_of(op);
-    if let Some(options) = op.options_mut() {
-        for (name, value) in shared {
-            if accepted.contains(&name.as_str()) {
-                options.insert(name, value.clone());
-            }
-        }
-    }
-}
-
-/// Item `i` of a `bulkWrite` (`{updateOne: {filter, update, ...}}`) as an operation.
-fn bulk_operation(ns: &Ns, i: usize, item: &Document, call: &Call<'_>) -> Result<WriteOp, String> {
-    let mut keys = item.iter();
-    let named = match (keys.next(), keys.next()) {
-        (Some((name, body)), None) => bulk_keys_of(name).map(|accepted| (name, body, accepted)),
-        _ => None,
-    };
-    let Some((name, body, accepted)) = named else {
-        return Err(trf(
-            Msg::MongoBulkItem,
-            &[
-                ("op", &call.op),
-                ("n", &i),
-                ("list", &BULK_OPERATIONS.join(", ")),
-            ],
-        ));
-    };
-    let path = format!("[{i}].{name}");
-    let not_a_document =
-        |path: String| trf(Msg::MongoPathDocument, &[("op", &call.op), ("path", &path)]);
-    let Bson::Document(body) = body else {
-        return Err(not_a_document(path));
-    };
-    if let Some(key) = body.keys().find(|key| !accepted.contains(&key.as_str())) {
-        return Err(trf(
-            Msg::MongoUnknownOption,
-            &[
-                ("op", &format!("{}: {path}", call.op)),
-                ("name", key),
-                ("list", &accepted.join(", ")),
-            ],
-        ));
-    }
-    let mut options = body.clone();
-    let mut required = |key: &str| match options.remove(key) {
-        Some(Bson::Document(d)) => Ok(d),
-        _ => Err(not_a_document(format!("{path}.{key}"))),
-    };
-    let ns = ns.clone();
-    Ok(match name.as_str() {
-        "insertOne" => WriteOp::InsertOne {
-            ns,
-            doc: required("document")?,
-            options,
-        },
-        "deleteOne" | "deleteMany" => WriteOp::Delete {
-            ns,
-            filter: required("filter")?,
-            many: name == "deleteMany",
-            options,
-        },
-        "replaceOne" => WriteOp::Replace {
-            ns,
-            filter: required("filter")?,
-            replacement: required("replacement")?,
-            options,
-        },
-        // `updateOne` and `updateMany`: no other name has accepted keys.
-        _ => {
-            let filter = required("filter")?;
-            let update = match body.get("update") {
-                Some(Bson::Array(stages)) => {
-                    let stage = |(n, stage): (usize, &Bson)| {
-                        let stage = stage.as_document().cloned();
-                        stage.ok_or_else(|| not_a_document(format!("{path}.update.{n}")))
-                    };
-                    let stages = stages.iter().enumerate().map(stage);
-                    UpdateSpec::Pipeline(stages.collect::<Result<_, _>>()?)
-                }
-                _ => UpdateSpec::Document(required("update")?),
-            };
-            options.remove("update");
-            WriteOp::Update {
-                ns,
-                filter,
-                update,
-                many: name == "updateMany",
-                options,
-            }
-        }
-    })
-}
-
 /// The kind of statement `op`, made by `method`, is.
-fn kind_of(op: &WriteOp, method: Method) -> StatementKind {
+pub(super) fn kind_of(op: &WriteOp, method: Method) -> StatementKind {
     match op {
         WriteOp::InsertOne { .. } | WriteOp::InsertMany { .. } | WriteOp::Aggregate { .. } => {
             StatementKind::Insert
@@ -825,7 +454,7 @@ fn error_of(e: WriteError) -> DbError {
 }
 
 /// A count as the BSON of a JavaScript number.
-fn number(n: u64) -> Bson {
+pub(super) fn number(n: u64) -> Bson {
     // Far below 2⁵³: the cast is exact.
     i32::try_from(n).map_or(Bson::Double(n as f64), Bson::Int32)
 }
@@ -887,28 +516,5 @@ mod tests {
     fn a_large_count_is_still_a_number() {
         assert_eq!(number(7), Bson::Int32(7));
         assert_eq!(number(3_000_000_000), Bson::Double(3e9));
-    }
-
-    #[test]
-    fn the_names_of_the_barrier_are_the_operations_of_a_bulk() {
-        assert!(BULK_OPERATIONS.is_sorted());
-        for name in BULK_OPERATIONS {
-            assert!(
-                bulk_keys_of(name).is_some_and(|keys| keys.is_sorted()),
-                "{name}"
-            );
-        }
-        assert_eq!(bulk_keys_of("insertMany"), None);
-    }
-
-    #[test]
-    fn index_names_are_the_ones_of_the_shell() {
-        for (keys, want) in [
-            (doc! {"a": 1, "b": -1}, "a_1_b_-1"),
-            (doc! {"a.b": 1_i64, "$**": 1.0}, "a.b_1_$**_1"),
-            (doc! {"t": "text"}, "t_text"),
-        ] {
-            assert_eq!(index_name(&keys), want);
-        }
     }
 }

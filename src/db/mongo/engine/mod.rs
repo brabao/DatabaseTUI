@@ -18,7 +18,8 @@
 //! replace anything the prelude defines; it cannot get past the Rust functions, which are
 //! where every check lives: the barrier of the shell API is in `__dbtui.call`
 //! (`engine/shell.rs`), which classifies every operation and refuses what the policy does not
-//! let through before any I/O (the writes are in `engine/writes.rs`). The prelude also hangs
+//! let through before any I/O (the writes are in `engine/writes.rs`, with `engine/bulk.rs` and
+//! `engine/ddl.rs`). The prelude also hangs
 //! on it, read-only, the record of the BSON types (`__dbtui.types`: the prototypes of
 //! `ObjectId`, `NumberLong`, ... and helpers over builtins saved before any user code ran),
 //! which the conversions in [`convert`] read, and the constructor of `db` and the mark of the
@@ -55,7 +56,9 @@
 //! for every program (where each stop falls depends on the loop), so the session's
 //! watchdog is the last resort.
 
+mod bulk;
 pub mod convert;
+mod ddl;
 mod shell;
 mod writes;
 
