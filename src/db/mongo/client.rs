@@ -60,7 +60,7 @@ use tokio::task::AbortHandle;
 
 use super::backend::{
     CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
-    Verbosity, DEFAULT_TX_LIFETIME,
+    Verbosity, DEFAULT_TX_LIFETIME, READ_CONCERN_LEVELS,
 };
 use super::barrier::pipeline_writes;
 use super::tx::interrupted;
@@ -838,6 +838,16 @@ fn count_options(
     Ok(out)
 }
 
+/// The options of an `estimatedDocumentCount`.
+fn estimated_count_options(
+    options: &Document,
+    comment: &str,
+) -> Result<EstimatedDocumentCountOptions, DbError> {
+    let mut options: EstimatedDocumentCountOptions = read_options(options)?;
+    options.comment = Some(Bson::String(comment.to_owned()));
+    Ok(options)
+}
+
 /// The options of a `distinct`.
 fn distinct_options(options: &Document, comment: &str) -> Result<DistinctOptions, DbError> {
     let mut options: DistinctOptions = read_options(options)?;
@@ -882,6 +892,12 @@ pub(crate) fn validate_count(options: &Document) -> Result<(), DbError> {
     count_options(None, None, options, "").map(drop)
 }
 
+/// Refuses options of an `estimatedDocumentCount` of a type the driver does not take, before it
+/// is sent.
+pub(crate) fn validate_estimated_count(options: &Document) -> Result<(), DbError> {
+    estimated_count_options(options, "").map(drop)
+}
+
 /// Refuses options of a `distinct` of a type the driver does not take, before it is sent.
 pub(crate) fn validate_distinct(options: &Document) -> Result<(), DbError> {
     distinct_options(options, "").map(drop)
@@ -901,16 +917,13 @@ fn bad_option(message: String) -> DbError {
 }
 
 /// Refuses an option of `op` outside `accepted`, and a key its `writeConcern`, `collation` or
-/// `readConcern` does not take: the driver would ignore both in silence.
+/// `readConcern` does not take: the driver would ignore both in silence. Refuses a `readConcern`
+/// of an unknown level too, whose query the server would refuse, but not its `explain`.
 pub(crate) fn check_option_names(
     op: &str,
     accepted: &[&str],
     options: &Document,
 ) -> Result<(), DbError> {
-    let keys_of = |name: &str| match name {
-        "readConcern" => Some(&["level"][..]),
-        name => keys_of(name),
-    };
     let unknown = |name: &str, accepted: &[&str]| {
         bad_option(trf(
             Msg::MongoUnknownOption,
@@ -926,6 +939,18 @@ pub(crate) fn check_option_names(
         };
         if let Some(key) = inner.keys().find(|key| !keys.contains(&key.as_str())) {
             return Err(unknown(&format!("{name}.{key}"), keys));
+        }
+        // One that is not a string is refused when the driver's type is read from it.
+        let level = match (name.as_str(), inner.get("level")) {
+            ("readConcern", Some(Bson::String(level))) => level,
+            _ => continue,
+        };
+        if !READ_CONCERN_LEVELS.contains(&level.as_str()) {
+            let list = READ_CONCERN_LEVELS.join(", ");
+            return Err(bad_option(trf(
+                Msg::MongoReadConcernLevel,
+                &[("op", &op), ("level", level), ("list", &list)],
+            )));
         }
     }
     Ok(())
@@ -1275,7 +1300,8 @@ impl MongoBackend for DriverBackend {
     ) -> Result<Document, DbError> {
         validate_read(req)?;
         if matches!(req, CursorRequest::Aggregate { pipeline, .. } if pipeline_writes(pipeline)) {
-            return Err(bad_option(tr(Msg::MongoExplainUsed).to_owned()));
+            let refused = trf(Msg::MongoExplainRefused, &[("op", &"aggregate")]);
+            return Err(bad_option(refused));
         }
         let database = self.client.database(req.db());
         let mut explain = database.run_command(req.explain_command(verbosity, comment));
@@ -1312,9 +1338,14 @@ impl MongoBackend for DriverBackend {
         }
     }
 
-    async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError> {
-        let mut options = EstimatedDocumentCountOptions::default();
-        options.comment = Some(Bson::String(comment.to_owned()));
+    async fn estimated_count(
+        &self,
+        db: &str,
+        coll: &str,
+        options: &Document,
+        comment: &str,
+    ) -> Result<u64, DbError> {
+        let options = estimated_count_options(options, comment)?;
         self.client
             .database(db)
             .collection::<Document>(coll)
@@ -1613,7 +1644,7 @@ mod tests {
 
     use super::*;
     use crate::db::mongo::backend::{
-        COUNT_OPTIONS, DISTINCT_OPTIONS, FIND_ONE_OPTIONS, FIND_OPTIONS,
+        COUNT_OPTIONS, DISTINCT_OPTIONS, ESTIMATED_COUNT_OPTIONS, FIND_ONE_OPTIONS, FIND_OPTIONS,
     };
 
     fn ns() -> Ns {
@@ -1931,6 +1962,7 @@ mod tests {
                 accepted!(hint),
                 accepted!(let),
                 accepted!(maxTimeMS),
+                accepted!(readConcern),
                 accepted!(writeConcern),
             ],
         );
@@ -2011,6 +2043,12 @@ mod tests {
                 accepted!(maxTimeMS),
                 accepted!(readConcern),
             ],
+        );
+        check_read::<EstimatedDocumentCountOptions>(
+            ESTIMATED_COUNT_OPTIONS,
+            &[],
+            |options| estimated_count_options(options, "c"),
+            &[accepted!(maxTimeMS), accepted!(readConcern)],
         );
         check_read::<DistinctOptions>(
             DISTINCT_OPTIONS,

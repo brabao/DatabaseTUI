@@ -49,11 +49,11 @@ use super::writes::{message_of, options, pipeline_and_options, undefined_at};
 use super::{op_comment, CursorSource, PendingCursor, Shared};
 use crate::db::mongo::backend::{
     CursorRequest, DocStream, FindSpec, Verbosity, COUNT_OPTIONS, DISTINCT_OPTIONS,
-    FIND_ONE_OPTIONS, FIND_OPTIONS,
+    ESTIMATED_COUNT_OPTIONS, FIND_ONE_OPTIONS, FIND_OPTIONS,
 };
 use crate::db::mongo::barrier::{class_at, class_of, Op, OpClass, Policy, Verdict};
 use crate::db::mongo::client::{
-    check_option_names, validate_count, validate_distinct, validate_read,
+    check_option_names, validate_count, validate_distinct, validate_estimated_count, validate_read,
 };
 use crate::db::mongo::tx::TxControl;
 use crate::db::mongo::writes::Ns;
@@ -125,6 +125,11 @@ impl Cursors {
         Some(entry)
     }
 
+    /// The stage of cursor `id` that wrote: see [`Cursor::wrote`].
+    fn wrote(&self, id: u64) -> Option<&'static str> {
+        self.entries.get(&id)?.wrote
+    }
+
     /// The request of cursor `id`, while nothing read from it.
     fn unread(&self, id: u64) -> Option<CursorRequest> {
         let entry = self.entries.get(&id)?;
@@ -154,6 +159,8 @@ pub(super) struct Cursor {
     request: CursorRequest,
     request_bytes: usize,
     stream: Stream,
+    /// The stage that wrote, of an `aggregate` that ran before the script had this.
+    wrote: Option<&'static str>,
     buffered: VecDeque<(Document, usize)>,
     buffered_bytes: usize,
 }
@@ -544,10 +551,13 @@ fn equality_only(filter: &Document) -> bool {
 fn read_options(call: &Call<'_>, i: usize, accepted: &[&str]) -> Result<Document, String> {
     let options = options(call, i)?;
     check_option_names(call.method(), accepted, &options).map_err(message_of)?;
-    let given = options
-        .into_iter()
-        .filter(|(_, v)| !matches!(v, Bson::Null));
-    Ok(given.collect())
+    Ok(not_null(options))
+}
+
+/// `options` without the ones that are `null`, which are not given.
+fn not_null(options: Document) -> Document {
+    let given = options.into_iter();
+    given.filter(|(_, v)| !matches!(v, Bson::Null)).collect()
 }
 
 /// What a `find` or a `findOne` sends, from its arguments; `accepted` are the options it takes.
@@ -859,6 +869,7 @@ impl Shared {
                 let mut take = |name| options.remove(name).filter(|b| !matches!(b, Bson::Null));
                 let (batch_size, max_time_ms) = (take("batchSize"), take("maxTimeMS"));
                 let hint = take("hint");
+                options = not_null(options);
                 self.new_cursor(
                     ctx,
                     CursorRequest::Aggregate {
@@ -902,7 +913,10 @@ impl Shared {
                 self.count_documents(ctx, ns, filter, (skip, limit), &options)
             }
             EstimatedCount => {
-                let n = self.io(ctx, backend.estimated_count(db, coll_name, &comment))?;
+                let options = read_options(&args, 0, ESTIMATED_COUNT_OPTIONS).map_err(bad)?;
+                validate_estimated_count(&options).map_err(refused)?;
+                let counted = backend.estimated_count(db, coll_name, &options, &comment);
+                let n = self.io(ctx, counted)?;
                 Ok(number(ctx, n))
             }
             Distinct => {
@@ -981,11 +995,16 @@ impl Shared {
         ctx: &Ctx<'js>,
         request: CursorRequest,
     ) -> rquickjs::Result<Value<'js>> {
-        self.add_cursor(ctx, request, Stream::Unopened)
+        self.add_cursor(ctx, request, Stream::Unopened, None)
     }
 
-    /// The cursor of an aggregate that answers no documents (`$out`): already read.
-    pub(super) fn spent_cursor<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    /// The cursor of an aggregate that answers no documents, as its stage `wrote` them:
+    /// already read.
+    pub(super) fn spent_cursor<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        wrote: Option<&'static str>,
+    ) -> rquickjs::Result<Value<'js>> {
         let request = CursorRequest::Aggregate {
             db: String::new(),
             coll: None,
@@ -995,7 +1014,7 @@ impl Shared {
             hint: None,
             options: Document::new(),
         };
-        self.add_cursor(ctx, request, Stream::Exhausted)
+        self.add_cursor(ctx, request, Stream::Exhausted, wrote)
     }
 
     /// Adds a cursor and gives the prelude's cursor object around its id (which closes it
@@ -1006,12 +1025,14 @@ impl Shared {
         ctx: &Ctx<'js>,
         request: CursorRequest,
         stream: Stream,
+        wrote: Option<&'static str>,
     ) -> rquickjs::Result<Value<'js>> {
         let find = matches!(request, CursorRequest::Find { .. });
         let entry = Cursor {
             request_bytes: request_size(&request),
             request,
             stream,
+            wrote,
             buffered: VecDeque::new(),
             buffered_bytes: 0,
         };
@@ -1125,6 +1146,7 @@ impl Shared {
             match id.and_then(|id| cursors.entries.get_mut(&id)) {
                 Some(Cursor {
                     stream: Stream::Unopened,
+                    wrote: None,
                     request,
                     ..
                 }) => match request {
@@ -1284,6 +1306,11 @@ impl Shared {
         id: Option<u64>,
         verbosity: Option<Bson>,
     ) -> rquickjs::Result<Value<'js>> {
+        // First: whatever else is wrong with the call, that is what the user has to know.
+        if let Some(stage) = id.and_then(|id| self.cursors.borrow().wrote(id)) {
+            let message = trf(Msg::MongoExplainRan, &[("stage", &stage)]);
+            return Err(throw_error(ctx, false, &message));
+        }
         let mut known = Verbosity::ALL.into_iter();
         let verbosity = match verbosity {
             None | Some(Bson::Null) => Some(Verbosity::QueryPlanner),

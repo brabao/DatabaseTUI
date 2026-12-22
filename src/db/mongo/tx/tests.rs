@@ -1565,3 +1565,49 @@ async fn a_server_that_does_not_say_the_lifetime_does_not_hold_the_question() {
     assert_eq!(asked, Ok(Ok(true)));
     assert_eq!(s.tx_limit(), Some(Duration::from_secs(60)));
 }
+
+/// Refused before it is sent, a `readConcern` ends nothing; outside the transaction it is fine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_concern_in_the_transaction_is_refused_and_ends_nothing() {
+    let concern = "{readConcern: {level: 'majority'}}";
+    for attended in [true, false] {
+        // A tab's user opened the transaction; a script's did not.
+        let why = tr(if attended {
+            Msg::MongoReadConcernInTx
+        } else {
+            Msg::MongoReadConcernInScript
+        });
+        let host = format!("fake://tx-concern-{attended}");
+        let docs = FakeDocs::new(&host).replica_set();
+        let (server, mut s) = if attended {
+            tab(&host, docs).await
+        } else {
+            manual(&host, docs).await
+        };
+        run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+        for read in [
+            format!("db.c.find({{}}, {{}}, {concern}).toArray()"),
+            format!("db.c.findOne({{}}, {{}}, {concern})"),
+            format!("db.c.countDocuments({{}}, {concern})"),
+            format!("db.c.distinct('_id', {{}}, {concern})"),
+            format!("db.c.aggregate([], {concern}).toArray()"),
+        ] {
+            let js = format!("try {{ {read} }} catch (e) {{ print(e.message) }}");
+            let (lines, ended) = run(&mut s, &js).await;
+            ended.unwrap();
+            assert_eq!(lines, [why], "{read}");
+        }
+        assert_eq!(s.tx_state(), TxState::Open);
+        // Those run outside; the last one saves what came before.
+        for outside in [
+            format!("db.c.estimatedDocumentCount({concern})"),
+            format!("db.getCollection('system.views').find({{}}, {{}}, {concern}).toArray()"),
+            format!("db.c.aggregate([{{$out: 'x'}}], {concern})"),
+        ] {
+            let ended = run(&mut s, &format!("{outside}; 1")).await.1;
+            assert!(ended.is_ok(), "{outside}: {ended:?}");
+        }
+        assert_eq!(s.tx_state(), TxState::Idle);
+        assert_eq!(server.docs("test", "x"), [doc! {"_id": 1}]);
+    }
+}

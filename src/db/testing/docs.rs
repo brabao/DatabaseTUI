@@ -507,7 +507,7 @@ struct DocsLog {
     begins: usize,
     /// Calls to `abort_tx` with a transaction open.
     aborts: usize,
-    /// The options of each `count_documents` and `distinct`.
+    /// The options of each `count_documents`, `estimated_count` and `distinct`.
     read_options: Vec<Document>,
     /// Batches asked of the cursors, per `db.coll`.
     batches_asked: HashMap<String, usize>,
@@ -614,8 +614,8 @@ impl FakeDocsServer {
         lock(&self.0.log).cursors.clone()
     }
 
-    /// The options every `count_documents` and `distinct` received, in order (refused ones
-    /// included).
+    /// The options every `count_documents`, `estimated_count` and `distinct` received, in order
+    /// (refused ones included).
     pub fn read_options(&self) -> Vec<Document> {
         lock(&self.0.log).read_options.clone()
     }
@@ -1081,7 +1081,7 @@ impl FakeDocsBackend {
                     lock(&self.tx).spare();
                     return Err(error.clone());
                 }
-                self.check_in_tx(tx, reads_in_tx(req))?;
+                self.check_in_tx(tx, reads_in_tx(req) && !has_concern(options))?;
                 let docs = docs?;
                 if let Some(error) = coll
                     .as_ref()
@@ -1317,8 +1317,16 @@ impl MongoBackend for FakeDocsBackend {
         in_tx(&self.tx, tx, self.count((db, coll), spec, tx, comment)).await
     }
 
-    async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError> {
+    async fn estimated_count(
+        &self,
+        db: &str,
+        coll: &str,
+        options: &Document,
+        comment: &str,
+    ) -> Result<u64, DbError> {
+        lock(&self.state.log).read_options.push(options.clone());
         self.state.record(format!("count {db}.{coll}"), comment);
+        check_option_values(options)?;
         Ok(self.read(false, db, coll)?.len() as u64)
     }
 
@@ -3054,7 +3062,10 @@ mod tests {
             [doc! {"_id": 2, "k": "a", "n": 0, "m": 1}]
         );
         // Reads see what was written.
-        assert_eq!(b.estimated_count("loja", "q", "c").await.unwrap(), 1);
+        assert_eq!(
+            b.estimated_count("loja", "q", &doc! {}, "c").await.unwrap(),
+            1
+        );
 
         let drop = || WriteOp::Drop { ns: ns("q") };
         assert_eq!(
@@ -3492,7 +3503,9 @@ mod tests {
             b.count_documents("loja", "v", doc! {}, None, None, &doc! {}, false, "c")
                 .await
                 .unwrap_err(),
-            b.estimated_count("loja", "v", "c").await.unwrap_err(),
+            b.estimated_count("loja", "v", &Document::new(), "c")
+                .await
+                .unwrap_err(),
             b.distinct("loja", "v", "_id", doc! {}, &doc! {}, false, "c")
                 .await
                 .unwrap_err(),

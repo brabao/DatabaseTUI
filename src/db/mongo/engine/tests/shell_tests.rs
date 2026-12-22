@@ -9,7 +9,8 @@ use super::test_support::{
 };
 use super::*;
 use crate::db::mongo::backend::{
-    FindSpec, COUNT_OPTIONS, DISTINCT_OPTIONS, FIND_ONE_OPTIONS, FIND_OPTIONS,
+    FindSpec, COUNT_OPTIONS, DISTINCT_OPTIONS, ESTIMATED_COUNT_OPTIONS, FIND_ONE_OPTIONS,
+    FIND_OPTIONS, READ_CONCERN_LEVELS,
 };
 use crate::db::mongo::barrier::OpClass;
 use crate::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
@@ -1111,16 +1112,29 @@ async fn cursor_explain_returns_the_document() {
         let message = failure(&e, js).await;
         assert!(message.contains(&unknown), "{js}: {message}");
     }
-    // A pipeline that writes ran already, and so did a cursor that was read.
-    for js in [
-        "db.c.aggregate([{$out: 'x'}]).explain()",
-        "const r = db.c.find(); r.next(); r.explain()",
+    // A pipeline that writes has run already, and what is said is that, whatever was asked.
+    let ran = format!(
+        "Error: {}",
+        trf(Msg::MongoExplainRan, &[("stage", &"$out")])
+    );
+    let used = format!("Error: {}", tr(Msg::MongoExplainUsed));
+    for (js, wanted) in [
+        ("db.c.aggregate([{$out: 'x'}]).explain()", &ran),
+        (
+            "db.c.aggregate([{$match: {}}, {$out: 'x'}]).explain('bad')",
+            &ran,
+        ),
+        (
+            "const w = db.c.aggregate([{$out: 'x'}]); w.toArray(); w.explain()",
+            &ran,
+        ),
+        ("const r = db.c.find(); r.next(); r.explain()", &used),
+        (
+            "const a = db.c.aggregate([]); a.toArray(); a.explain()",
+            &used,
+        ),
     ] {
-        let message = failure(&e, js).await;
-        assert!(
-            message.contains(tr(Msg::MongoExplainUsed)),
-            "{js}: {message}"
-        );
+        assert_eq!(&failure(&e, js).await, wanted, "{js}");
     }
     // Where nothing may be written it does not run.
     let read_only = engine_on(host, Policy::ReadOnly);
@@ -1144,12 +1158,17 @@ async fn reads_refuse_unknown_options() {
         ("findOne", "{}, {}", FIND_ONE_OPTIONS),
         ("countDocuments", "{}", COUNT_OPTIONS),
         ("count", "{}", COUNT_OPTIONS),
+        ("estimatedDocumentCount", "", ESTIMATED_COUNT_OPTIONS),
         ("distinct", "'a', {}", DISTINCT_OPTIONS),
     ] {
         assert!(list.is_sorted(), "{method}");
+        let args = match args {
+            "" => String::new(),
+            args => format!("{args}, "),
+        };
         // One mongosh takes and this does not is no different.
         for name in ["foo", "readPreference"] {
-            let js = format!("db.pedidos.{method}({args}, {{{name}: 1}})");
+            let js = format!("db.pedidos.{method}({args}{{{name}: 1}})");
             let message = failure(&e, &js).await;
             let wanted = unknown_option(method, name, &list.join(", "));
             assert!(message.contains(&wanted), "{js}: {message}");
@@ -1162,7 +1181,35 @@ async fn reads_refuse_unknown_options() {
             "{hint: 1}",
             "7",
         ] {
-            failure(&e, &format!("db.pedidos.{method}({args}, {bad})")).await;
+            failure(&e, &format!("db.pedidos.{method}({args}{bad})")).await;
+        }
+    }
+    // The server would refuse the query, but plan it.
+    let writer = engine_on("fake://shell-unknown-options", Policy::Free);
+    let levels = READ_CONCERN_LEVELS.join(", ");
+    for (method, args) in [
+        ("find", "{}, {}, "),
+        ("findOne", "{}, {}, "),
+        ("countDocuments", "{}, "),
+        ("count", "{}, "),
+        ("estimatedDocumentCount", ""),
+        ("distinct", "'a', {}, "),
+        ("aggregate", "[], "),
+        ("aggregate", "[{$out: 'x'}], "),
+    ] {
+        let js = format!("db.pedidos.{method}({args}{{readConcern: {{level: 'Majority'}}}})");
+        let message = failure(&writer, &js).await;
+        let wanted = trf(
+            Msg::MongoReadConcernLevel,
+            &[("op", &method), ("level", &"Majority"), ("list", &levels)],
+        );
+        assert!(message.contains(&wanted), "{js}: {message}");
+        for level in READ_CONCERN_LEVELS {
+            if !args.contains("$out") {
+                let js =
+                    format!("db.pedidos.{method}({args}{{readConcern: {{level: '{level}'}}}}); 1");
+                assert_eq!(scalar(&writer, &js, 1).await, Bson::Int32(1));
+            }
         }
     }
     // The ones that make no sense for one document.
@@ -1175,7 +1222,17 @@ async fn reads_refuse_unknown_options() {
         let wanted = unknown_option("findOne", name, &FIND_ONE_OPTIONS.join(", "));
         assert!(message.contains(&wanted), "{message}");
     }
-    assert!(server.ops().is_empty(), "{:?}", server.ops());
+    assert!(!server.ops().iter().any(|op| op.contains("out")));
+    let sent: Vec<_> = server.read_options();
+    let known = |options: &Document| {
+        let level = options
+            .get_document("readConcern")
+            .unwrap()
+            .get_str("level");
+        options.len() == 1 && READ_CONCERN_LEVELS.contains(&level.unwrap())
+    };
+    assert_eq!(sent.len(), 4 * READ_CONCERN_LEVELS.len());
+    assert!(sent.iter().all(known), "{sent:?}");
 }
 
 /// Every accepted option goes to the server, but the user's comment.
@@ -1240,6 +1297,22 @@ async fn read_options_reach_the_request() {
     let sent = doc! {"hint": "n_1", "maxTimeMS": 5, "readConcern": {"level": "local"}};
     assert_eq!(server.read_options(), [sent.clone(), sent]);
     assert!(server.comments().iter().all(|c| c.starts_with("dbtui:")));
+
+    let js = "db.pedidos.estimatedDocumentCount({maxTimeMS: 5, readConcern: {level: 'local'}, \
+              comment: 'mine'})";
+    assert_eq!(scalar(&e, js, 5).await, Bson::Int32(3));
+    let sent = doc! {"maxTimeMS": 5, "readConcern": {"level": "local"}};
+    assert_eq!(server.read_options().pop(), Some(sent));
+
+    let options = "{readConcern: {level: 'majority'}, allowDiskUse: null, writeConcern: null}";
+    let js = format!("db.pedidos.aggregate([], {options}).toArray().length");
+    assert_eq!(scalar(&e, &js, 5).await, Bson::Int32(3));
+    match server.cursor_requests().pop() {
+        Some(CursorRequest::Aggregate { options, .. }) => {
+            assert_eq!(options, doc! {"readConcern": {"level": "majority"}});
+        }
+        other => panic!("{other:?}"),
+    }
 
     // What counting a cursor keeps of it, and what it cannot.
     let js = "db.pedidos.find({}, {}, {readConcern: {level: 'local'}}).sort({n: 1}).hint('n_1').maxTimeMS(5).count()";

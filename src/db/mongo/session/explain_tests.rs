@@ -357,7 +357,34 @@ async fn a_failed_execution_is_an_error() {
         ),
         (
             doc! {"executionStats": {"executionStages": {"shards": [shard]}}},
-            error,
+            error.clone(),
+        ),
+        // The other collection of a `$unionWith`, planned apart: in a cluster, where the
+        // results are merged or in each shard, and in a single server.
+        (
+            doc! {"splitPipeline": {"shardsPart": [], "mergerPart": [
+                {"$mergeCursors": {}},
+                {"$unionWith": {"coll": "d", "pipeline": {
+                    "shards": {"a": {"executionStats": failed.clone()}},
+                }}},
+            ]}, "shards": {"a": {"executionStats": succeeded.clone()}}},
+            error.clone(),
+        ),
+        (
+            doc! {"splitPipeline": {"shardsPart": [
+                {"$unionWith": {"coll": "d", "pipeline": {"executionStats": failed.clone()}}},
+            ]}},
+            error.clone(),
+        ),
+        (
+            doc! {"stages": [{"$unionWith": {"coll": "d", "pipeline": [
+                {"$cursor": {"executionStats": failed.clone()}},
+            ]}}]},
+            error.clone(),
+        ),
+        (
+            doc! {"splitPipeline": null, "shards": {"a": {"executionStats": succeeded.clone()}}},
+            Ok(()),
         ),
         (doc! {"executionStats": succeeded}, Ok(())),
         // Not what the server says of the execution: somebody's own filter.
@@ -375,6 +402,36 @@ async fn a_failed_execution_is_an_error() {
         let got = s.explain("db.c.find()", true).await.map(drop);
         assert_eq!(got, wanted, "{reply}");
     }
+}
+
+/// `explain()` comes after the `$out` ran, which saved the transaction as any other does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shell_says_that_an_explained_write_already_ran() {
+    let host = "fake://explain-wrote";
+    let server = register_fake_docs(FakeDocs::new(host).replica_set());
+    let mut s = open(host, true).await;
+    s.set_tx_mode(TxMode::Manual).await.unwrap();
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    assert_eq!(s.tx_state(), TxState::Open);
+    let js = "db.c.insertOne({_id: 2}); db.c.aggregate([{$out: 'x'}]).explain()";
+    let (lines, ended) = run(&mut s, js).await;
+    match ended {
+        Err(DbError::Query { message, .. }) => assert_eq!(
+            message,
+            format!(
+                "Error: {}",
+                trf(Msg::MongoExplainRan, &[("stage", &"$out")])
+            )
+        ),
+        other => panic!("{other:?}"),
+    }
+    let kept = trf(Msg::MongoWritesKept, &[("n", &3)]);
+    assert_eq!(lines.last(), Some(&kept), "{lines:?}");
+    assert_eq!(s.tx_state(), TxState::Idle);
+    let both = [doc! {"_id": 1}, doc! {"_id": 2}];
+    assert_eq!(server.docs("test", "c"), both);
+    assert_eq!(server.docs("test", "x"), both);
+    assert!(server.commands().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

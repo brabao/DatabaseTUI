@@ -18,7 +18,7 @@ use super::convert::{undefined_in, undefined_within};
 use super::ddl::{change_collections, create_indexes, index_to_drop};
 use super::shell::{shell_fn, throw_error, Call, Method, Shape};
 use super::Shared;
-use crate::db::mongo::barrier::Verdict;
+use crate::db::mongo::barrier::{writing_stage, Verdict};
 use crate::db::mongo::client::validate;
 use crate::db::mongo::writes::{Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply};
 use crate::db::types::StatementKind;
@@ -59,7 +59,9 @@ impl Shared {
         let plan = plan(method, shape, call).map_err(|message| throw_error(ctx, true, &message))?;
         // Made first: past the limit of cursors nothing is asked or sent.
         let cursor = match &plan {
-            Plan::One(WriteOp::Aggregate { .. }, _) => Some(self.spent_cursor(ctx)?),
+            Plan::One(WriteOp::Aggregate { pipeline, .. }, _) => {
+                Some(self.spent_cursor(ctx, writing_stage(pipeline))?)
+            }
             _ => None,
         };
         self.rethrow_kept(ctx)?;

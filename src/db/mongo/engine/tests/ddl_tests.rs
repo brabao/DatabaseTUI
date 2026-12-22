@@ -371,7 +371,7 @@ async fn out_runs_even_when_nobody_reads_the_cursor() {
         Bson::from("boom")
     );
     let list = "allowDiskUse, batchSize, bypassDocumentValidation, collation, comment, hint, \
-                let, maxTimeMS, writeConcern";
+                let, maxTimeMS, readConcern, writeConcern";
     let sent = server.ops().len();
     assert_eq!(
         failure(&e, "db.a.aggregate([{$out: 'b'}], {alowDiskUse: true})").await,
@@ -455,7 +455,7 @@ async fn aggregate_options_reach_the_server() {
     );
     let sent = server.ops().len();
     let list = "allowDiskUse, batchSize, bypassDocumentValidation, collation, comment, hint, \
-                let, maxTimeMS, writeConcern";
+                let, maxTimeMS, readConcern, writeConcern";
     for call in ["db.c.aggregate", "db.aggregate"] {
         assert_eq!(
             failure(&e, &format!("{call}([], {{alowDiskUse: true}})")).await,

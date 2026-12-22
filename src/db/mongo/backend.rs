@@ -88,6 +88,13 @@ pub const COUNT_OPTIONS: &[&str] = &[
     "skip",
 ];
 
+/// The options `estimatedDocumentCount` takes, sorted.
+pub const ESTIMATED_COUNT_OPTIONS: &[&str] = &["comment", "maxTimeMS", "readConcern"];
+
+/// The levels a `readConcern` takes, from the weakest.
+pub const READ_CONCERN_LEVELS: &[&str] =
+    &["available", "local", "majority", "snapshot", "linearizable"];
+
 /// The options `distinct` takes, sorted.
 pub const DISTINCT_OPTIONS: &[&str] = &["collation", "comment", "hint", "maxTimeMS", "readConcern"];
 
@@ -158,6 +165,14 @@ impl CursorRequest {
     pub fn db(&self) -> &str {
         match self {
             CursorRequest::Find { db, .. } | CursorRequest::Aggregate { db, .. } => db,
+        }
+    }
+
+    /// The user's options that have no field of their own here.
+    pub fn options(&self) -> &Document {
+        match self {
+            CursorRequest::Find { spec, .. } => &spec.options,
+            CursorRequest::Aggregate { options, .. } => options,
         }
     }
 
@@ -332,8 +347,15 @@ pub trait MongoBackend: Send + Sync {
         tx: bool,
         comment: &str,
     ) -> Result<u64, DbError>;
-    /// `estimatedDocumentCount`.
-    async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError>;
+    /// `estimatedDocumentCount`, with `options` among the ones [`ESTIMATED_COUNT_OPTIONS`]
+    /// lists.
+    async fn estimated_count(
+        &self,
+        db: &str,
+        coll: &str,
+        options: &Document,
+        comment: &str,
+    ) -> Result<u64, DbError>;
     /// `distinct`, with `options` among the ones [`DISTINCT_OPTIONS`] lists.
     #[allow(clippy::too_many_arguments)]
     async fn distinct(

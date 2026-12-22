@@ -378,9 +378,7 @@ impl TxControl {
         if self.takes_reads() {
             validate_read(req)?;
         }
-        if let CursorRequest::Find { spec, .. } = req {
-            self.check_concern(in_tx, &spec.options)?;
-        }
+        self.check_concern(in_tx, req.options())?;
         let tx = self.read(in_tx).await?;
         let opened = self.backend.open_cursor(req, tx, comment);
         if !tx {
@@ -647,8 +645,13 @@ impl TxControl {
     /// too, but as a failure that ends it. `in_tx` is as in [`TxControl::read`].
     fn check_concern(&self, in_tx: bool, options: &Document) -> Result<(), DbError> {
         if in_tx && self.takes_reads() && options.contains_key("readConcern") {
+            let msg = match self.opens_on {
+                OpensOn::Write => Msg::MongoReadConcernInTx,
+                // Nobody asked for this one: the text says that there is one.
+                OpensOn::AnyOperation => Msg::MongoReadConcernInScript,
+            };
             return Err(DbError::Query {
-                message: tr(Msg::MongoReadConcernInTx).to_owned(),
+                message: tr(msg).to_owned(),
                 position: None,
             });
         }

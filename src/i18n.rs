@@ -1107,8 +1107,11 @@ pub enum Msg {
     MongoKindCursor,
     /// MongoDB shell: a cursor method that changes the query, called after a read.
     MongoCursorUsed,
-    /// MongoDB shell: `explain()` of a cursor that was read, or whose pipeline writes.
+    /// MongoDB shell: `explain()` of a cursor that was read.
     MongoExplainUsed,
+    /// MongoDB shell: `explain()` of an `aggregate` that already wrote, with its `{stage}`
+    /// (`$out` or `$merge`).
+    MongoExplainRan,
     /// MongoDB shell: `explain()` got something other than one of the verbosities in `{list}`.
     MongoExplainVerbosity,
     /// MongoDB: a statement to explain does not end with a cursor that nothing read.
@@ -1117,8 +1120,12 @@ pub enum Msg {
     MongoExplainRefused,
     /// MongoDB: a statement to explain reads a cursor of the open transaction.
     MongoExplainTxCursor,
-    /// MongoDB shell: a read in a transaction got a `readConcern`.
+    /// MongoDB shell: a read in the user's transaction got a `readConcern`.
     MongoReadConcernInTx,
+    /// The same, of a script that runs whole in a transaction the user did not ask for.
+    MongoReadConcernInScript,
+    /// MongoDB shell: the `readConcern` of `{op}` has a `{level}` outside `{list}`.
+    MongoReadConcernLevel,
     /// MongoDB shell: a read of a cursor whose transaction ended.
     MongoCursorTxEnded,
     /// MongoDB: a commit got no definite answer.
@@ -3333,10 +3340,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "Este cursor já foi lido; rode a consulta de novo para mudá-lo."
         }
         (Locale::En, Msg::MongoExplainUsed) => {
-            "cursor.explain: the cursor was already read, or its pipeline writes ($out, $merge)."
+            "cursor.explain: the cursor was already read."
         }
-        (Locale::PtBr, Msg::MongoExplainUsed) => {
-            "cursor.explain: o cursor já foi lido, ou o pipeline dele escreve ($out, $merge)."
+        (Locale::PtBr, Msg::MongoExplainUsed) => "cursor.explain: o cursor já foi lido.",
+        (Locale::En, Msg::MongoExplainRan) => {
+            "cursor.explain: this pipeline writes ({stage}) and has already run. Explain it without that stage."
+        }
+        (Locale::PtBr, Msg::MongoExplainRan) => {
+            "cursor.explain: este pipeline escreve ({stage}) e já foi executado. Peça o explain sem esse estágio."
         }
         (Locale::En, Msg::MongoExplainVerbosity) => {
             "cursor.explain: unknown verbosity (it takes: {list})"
@@ -3365,6 +3376,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::MongoReadConcernInTx) => {
             "Uma leitura numa transação não aceita readConcern."
+        }
+        (Locale::En, Msg::MongoReadConcernInScript) => {
+            "This script runs in a transaction: a read in it takes no readConcern."
+        }
+        (Locale::PtBr, Msg::MongoReadConcernInScript) => {
+            "Este script roda numa transação: uma leitura nele não aceita readConcern."
+        }
+        (Locale::En, Msg::MongoReadConcernLevel) => {
+            "{op}: unknown readConcern level {level} (it takes: {list})"
+        }
+        (Locale::PtBr, Msg::MongoReadConcernLevel) => {
+            "{op}: nível de readConcern desconhecido {level} (aceita: {list})"
         }
         (Locale::En, Msg::MongoCursorTxEnded) => {
             "This cursor was read in a transaction that ended; read it whole first, with toArray()."

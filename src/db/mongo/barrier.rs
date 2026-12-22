@@ -217,9 +217,15 @@ pub fn command_class(cmd: &Document) -> OpClass {
 
 /// Whether a pipeline has a top-level `$out` or `$merge` stage (any key of any stage).
 pub fn pipeline_writes(pipeline: &[Document]) -> bool {
-    pipeline
-        .iter()
-        .any(|stage| stage.keys().any(|k| k == "$out" || k == "$merge"))
+    writing_stage(pipeline).is_some()
+}
+
+/// The first `$out` or `$merge` of a pipeline: its name.
+pub fn writing_stage(pipeline: &[Document]) -> Option<&'static str> {
+    let names = pipeline.iter().flat_map(Document::keys);
+    names
+        .filter_map(|name| ["$out", "$merge"].into_iter().find(|stage| stage == name))
+        .next()
 }
 
 /// What a session lets through: one policy per row of the table of spec §7.8.

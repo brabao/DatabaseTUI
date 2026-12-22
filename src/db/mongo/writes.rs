@@ -380,6 +380,7 @@ pub fn options_of(op: &WriteOp) -> &'static [&'static str] {
             "hint",
             "let",
             "maxTimeMS",
+            "readConcern",
             "writeConcern",
         ],
         WriteOp::Drop { .. } | WriteOp::Command { .. } => &[],
@@ -429,6 +430,7 @@ pub fn bulk_keys_of(operation: &str) -> Option<&'static [&'static str]> {
 /// the driver would ignore in silence; `None` for any other option.
 pub fn keys_of(name: &str) -> Option<&'static [&'static str]> {
     match name {
+        "readConcern" => Some(&["level"]),
         "writeConcern" => Some(&["j", "w", "wtimeout", "wtimeoutMS"]),
         "collation" => Some(&[
             "alternate",

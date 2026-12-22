@@ -948,41 +948,55 @@ fn needs_cursor() -> DbError {
 
 /// Why the query of an explained `reply` failed while the server measured it, which the server
 /// answers as a success: the plan of a `find`, the ones inside the stages of an `aggregate`, and
-/// the ones of each shard of a cluster.
+/// the ones of each shard of a cluster and of what it does with their results.
 fn failed_execution(reply: &Document) -> Option<DbError> {
-    fn failed(stats: &Document) -> Option<DbError> {
-        if stats.get_bool("executionSuccess").unwrap_or(true) {
-            return None;
-        }
-        let message = stats
-            .get_str("errorMessage")
-            .unwrap_or("executionSuccess: false");
-        Some(DbError::Query {
-            message: message.to_owned(),
-            position: None,
+    let own = reply.get_document("executionStats").ok();
+    own.and_then(failed_plan)
+        .or_else(|| failed_stages(reply.get_array("stages").ok()?))
+        .or_else(|| {
+            let split = reply.get_document("splitPipeline").ok()?;
+            let parts = ["shardsPart", "mergerPart"].into_iter();
+            let mut parts = parts.filter_map(|part| split.get_array(part).ok());
+            parts.find_map(|stages| failed_stages(stages))
         })
+        .or_else(|| {
+            let shards = reply.get_document("shards").ok()?;
+            let mut plans = shards.values().filter_map(Bson::as_document);
+            plans.find_map(failed_execution)
+        })
+}
+
+/// [`failed_execution`] of one plan's `executionStats`: its own, or a shard's.
+fn failed_plan(stats: &Document) -> Option<DbError> {
+    if !stats.get_bool("executionSuccess").unwrap_or(true) {
+        let message = stats.get_str("errorMessage");
+        return Some(DbError::Query {
+            message: message.unwrap_or("executionSuccess: false").to_owned(),
+            position: None,
+        });
     }
-    fn list<'a>(doc: &'a Document, name: &str) -> impl Iterator<Item = &'a Document> {
-        let items = doc.get_array(name).into_iter().flatten();
-        items.filter_map(Bson::as_document)
-    }
-    let own = reply.get_document("executionStats").ok().and_then(|stats| {
-        let stages = stats.get_document("executionStages").ok();
-        let mut shards = stages.into_iter().flat_map(|s| list(s, "shards"));
-        failed(stats).or_else(|| shards.find_map(failed))
-    });
-    own.or_else(|| {
-        let cursors = |stage: &Document| {
-            let cursor = stage.get_document("$cursor").ok()?;
-            failed_execution(cursor)
-        };
-        list(reply, "stages").find_map(cursors)
-    })
-    .or_else(|| {
-        let shards = reply.get_document("shards").ok()?;
-        let mut plans = shards.values().filter_map(Bson::as_document);
-        plans.find_map(failed_execution)
-    })
+    let stages = stats.get_document("executionStages").ok()?;
+    let shards = stages.get_array("shards").ok()?;
+    shards
+        .iter()
+        .filter_map(Bson::as_document)
+        .find_map(failed_plan)
+}
+
+/// [`failed_execution`] of the stages of a pipeline that have a plan: the `$cursor` it reads,
+/// and each `$unionWith`, whose own pipeline is a whole reply or a list of stages.
+fn failed_stages(stages: &[Bson]) -> Option<DbError> {
+    let failed = |stage: &Document| {
+        if let Ok(cursor) = stage.get_document("$cursor") {
+            return failed_execution(cursor);
+        }
+        match stage.get_document("$unionWith").ok()?.get("pipeline")? {
+            Bson::Document(reply) => failed_execution(reply),
+            Bson::Array(stages) => failed_stages(stages),
+            _ => None,
+        }
+    };
+    stages.iter().filter_map(Bson::as_document).find_map(failed)
 }
 
 /// The summary of a statement that changed nothing (`execute` adds what one wrote).
@@ -1311,9 +1325,10 @@ mod tests {
             &self,
             db: &str,
             coll: &str,
+            options: &Document,
             comment: &str,
         ) -> Result<u64, DbError> {
-            self.inner.estimated_count(db, coll, comment).await
+            self.inner.estimated_count(db, coll, options, comment).await
         }
 
         async fn distinct(
