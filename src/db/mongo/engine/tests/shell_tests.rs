@@ -22,7 +22,7 @@ fn pedidos(host: &str) -> FakeDocsServer {
 #[tokio::test(flavor = "multi_thread")]
 async fn find_is_lazy_and_reads_on_demand() {
     let server = pedidos("fake://shell-find");
-    let e = engine_on("fake://shell-find", Policy::ReadsOnly);
+    let e = engine_on("fake://shell-find", Policy::ReadOnly);
     match e
         .eval(
             "db.pedidos.find({status: 'pago'}).sort({n: -1}).limit(2)",
@@ -56,7 +56,7 @@ async fn find_is_lazy_and_reads_on_demand() {
 #[tokio::test(flavor = "multi_thread")]
 async fn read_methods() {
     pedidos("fake://shell-reads");
-    let e = engine_on("fake://shell-reads", Policy::ReadsOnly);
+    let e = engine_on("fake://shell-reads", Policy::ReadOnly);
     for (js, want) in [
         ("db.pedidos.findOne({_id: 2}).n", Bson::Int32(20)),
         (
@@ -125,7 +125,7 @@ async fn read_methods() {
 #[tokio::test(flavor = "multi_thread")]
 async fn other_reads_and_their_errors() {
     let server = pedidos("fake://shell-other");
-    let e = engine_on("fake://shell-other", Policy::ReadsOnly);
+    let e = engine_on("fake://shell-other", Policy::ReadOnly);
     let text = |s: &str| Bson::String(s.into());
     for (js, want) in [
         ("db.pedidos.getIndexes()[0].name", text("_id_")),
@@ -235,7 +235,7 @@ async fn other_reads_and_their_errors() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cursor_state_lives_in_rust() {
     let server = pedidos("fake://shell-cursor-state");
-    let e = engine_on("fake://shell-cursor-state", Policy::ReadsOnly);
+    let e = engine_on("fake://shell-cursor-state", Policy::ReadOnly);
     // A cursor read in part ends the statement with what is left.
     match e
         .eval("const c = db.pedidos.find().batchSize(2); c.next(); c", 1)
@@ -296,7 +296,7 @@ async fn cursor_state_lives_in_rust() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_methods_list_what_exists() {
     pedidos("fake://shell-nomethod");
-    let e = engine_on("fake://shell-nomethod", Policy::ReadsOnly);
+    let e = engine_on("fake://shell-nomethod", Policy::ReadOnly);
     let err = e.eval("db.pedidos.fnd()", 1).await.result.err().unwrap();
     let DbError::Query { message, position } = err else {
         panic!()
@@ -350,7 +350,7 @@ async fn unknown_methods_list_what_exists() {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_non_read_is_refused_before_the_backend() {
     let server = pedidos("fake://shell-refuse");
-    let e = engine_on("fake://shell-refuse", Policy::ReadsOnly);
+    let e = engine_on("fake://shell-refuse", Policy::ReadOnly);
     for (js, op, class) in [
         (
             "db.pedidos.insertOne({a: 1})",
@@ -407,7 +407,7 @@ async fn every_non_read_is_refused_before_the_backend() {
             Some(DbError::OpRefused {
                 op: op.into(),
                 class,
-                policy: Policy::ReadsOnly
+                policy: Policy::ReadOnly
             }),
             "{js}"
         );
@@ -616,7 +616,7 @@ async fn the_cursors_in_rust_are_bounded() {
             .collection("loja", "many", many)
             .collection("loja", "huge", huge),
     );
-    let fresh = || engine_on("fake://shell-cursor-caps", Policy::ReadsOnly);
+    let fresh = || engine_on("fake://shell-cursor-caps", Policy::ReadOnly);
     let text =
         |m: Msg, args: &[(&str, &dyn std::fmt::Display)]| Bson::String(crate::i18n::trf(m, args));
     // At most 1000 cursors, whoever asks for them (the host function directly too); the
@@ -724,7 +724,7 @@ async fn a_getter_is_read_once_and_documents_keep_every_field() {
         "proto",
         vec![doc! {"_id": 1, "__proto__": {"x": 1}, "a": [1, 2]}],
     ));
-    let e = engine_on("fake://shell-fields", Policy::ReadsOnly);
+    let e = engine_on("fake://shell-fields", Policy::ReadOnly);
     // What the barrier classified is what is sent: a getter that answers a read first
     // and a write later is read once.
     match e
@@ -773,7 +773,7 @@ async fn a_getter_is_read_once_and_documents_keep_every_field() {
 #[tokio::test(flavor = "multi_thread")]
 async fn use_moves_db_whatever_the_script_did() {
     pedidos("fake://shell-use");
-    let e = engine_on("fake://shell-use", Policy::ReadsOnly);
+    let e = engine_on("fake://shell-use", Policy::ReadOnly);
     let name = |s: &str| Bson::String(s.into());
     // After a cancelled statement: not stopped by the cancel of its generation.
     e.interrupter().interrupt(1);

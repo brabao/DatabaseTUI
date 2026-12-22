@@ -1034,8 +1034,6 @@ pub enum Msg {
     MongoNoTransactions,
     /// AI tab: the agent does not work with MongoDB connections yet.
     AiMongoLater,
-    /// MongoDB barrier: a non-read was refused in the TUI (`{op}`, `{class}`).
-    MongoWriteLater,
     /// MongoDB barrier: a non-read was refused in a read-only session (`{op}`, `{class}`).
     MongoReadOnlyRefused,
     /// MongoDB barrier: an administrative command was refused outside the app (`{op}`).
@@ -1104,6 +1102,12 @@ pub enum Msg {
     MongoKillOpDenied,
     /// MongoDB shell: the engine was restarted after a statement that ignored a cancel.
     MongoContextLost,
+    /// MongoDB log: a statement failed after `{n}` write operations had run.
+    MongoWritesKept,
+    /// MongoDB cancel: after `{n}` write operations had run.
+    MongoCancelledAfterWrites,
+    /// MongoDB cancel: after `{n}` write operations had run, with one more unanswered.
+    MongoCancelledInFlight,
     /// MongoDB connect: a `mongodb+srv://` connection with an SSH tunnel.
     MongoSrvWithSsh,
     /// MongoDB metadata: collection `{name}` is not in database `{db}`.
@@ -3136,12 +3140,6 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::AiMongoLater) => "The AI agent does not work with MongoDB connections yet.",
         (Locale::PtBr, Msg::AiMongoLater) => "O agente de IA ainda não funciona com conexões MongoDB.",
-        (Locale::En, Msg::MongoWriteLater) => {
-            "{op} changes the database ({class}); writing to MongoDB arrives in a later version of DatabaseTUI. Nothing was sent."
-        }
-        (Locale::PtBr, Msg::MongoWriteLater) => {
-            "{op} altera o banco ({class}); a escrita no MongoDB chega numa versão futura do DatabaseTUI. Nada foi enviado."
-        }
         (Locale::En, Msg::MongoReadOnlyRefused) => {
             "Read-only session: {op} ({class}) was refused before reaching the server."
         }
@@ -3287,6 +3285,24 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoContextLost) => {
             "O statement anterior não parou ao ser cancelado e o motor JavaScript foi \
              reiniciado: as variáveis dos statements anteriores se perderam."
+        }
+        (Locale::En, Msg::MongoWritesKept) => {
+            "Write operations completed before the error: {n}. What they wrote stays."
+        }
+        (Locale::PtBr, Msg::MongoWritesKept) => {
+            "Operações de escrita completadas antes do erro: {n}. O que elas gravaram fica."
+        }
+        (Locale::En, Msg::MongoCancelledAfterWrites) => {
+            "Cancelled. Write operations completed: {n}; what they wrote stays."
+        }
+        (Locale::PtBr, Msg::MongoCancelledAfterWrites) => {
+            "Cancelado. Operações de escrita completadas: {n}; o que elas gravaram fica."
+        }
+        (Locale::En, Msg::MongoCancelledInFlight) => {
+            "Cancelled. Write operations completed: {n}; one more was running and may have been applied."
+        }
+        (Locale::PtBr, Msg::MongoCancelledInFlight) => {
+            "Cancelado. Operações de escrita completadas: {n}; mais uma estava em andamento e pode ter sido aplicada."
         }
         (Locale::En, Msg::MongoSrvWithSsh) => {
             "mongodb+srv:// cannot go through an SSH tunnel: the tunnel reaches a single host. \

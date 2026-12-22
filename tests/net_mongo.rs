@@ -571,21 +571,14 @@ async fn the_barrier_holds_against_the_server() {
             format!("db.{name}.aggregate([{{$out: \"{out}\"}}])"),
             "db.runCommand({dropDatabase: 1})".to_owned(),
         ];
-        // The TUI's session, then a read-only one (CLI, MCP, AI).
-        for read_only in [false, true] {
-            let mut s = open_with(&config(&t), None, &ctx(), read_only).await;
-            for js in &refused {
-                match run(&mut s, js).await {
-                    Err(DbError::OpRefused { policy, .. }) => {
-                        let want = if read_only {
-                            Policy::ReadOnly
-                        } else {
-                            Policy::ReadsOnly
-                        };
-                        assert_eq!(policy, want, "{}: {js}", t.name)
-                    }
-                    other => panic!("{} (read_only {read_only}): {js}: {other:?}", t.name),
+        // A read-only session (CLI, MCP, AI).
+        let mut s = open_with(&config(&t), None, &ctx(), true).await;
+        for js in &refused {
+            match run(&mut s, js).await {
+                Err(DbError::OpRefused { policy, .. }) => {
+                    assert_eq!(policy, Policy::ReadOnly, "{}: {js}", t.name)
                 }
+                other => panic!("{}: {js}: {other:?}", t.name),
             }
         }
         // Nothing reached the server.

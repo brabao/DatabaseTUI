@@ -17,7 +17,7 @@ use crate::mongo::methods;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn values_and_the_persistent_context() {
-    let e = engine("fake://engine-ctx", Policy::ReadsOnly);
+    let e = engine("fake://engine-ctx", Policy::ReadOnly);
     assert_eq!(scalar(&e, "1 + 1", 1).await, Bson::Int32(2));
     assert!(matches!(
         e.eval("const x = 40", 2).await.result,
@@ -76,7 +76,7 @@ async fn values_and_the_persistent_context() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rerunning_a_declaration_works() {
-    let e = engine("fake://engine-redecl", Policy::ReadsOnly);
+    let e = engine("fake://engine-redecl", Policy::ReadOnly);
     for n in 1..=2 {
         assert!(e.eval("const ids = [1, 2]", n).await.result.is_ok());
         assert!(e.eval("let k = 1", n).await.result.is_ok());
@@ -86,7 +86,7 @@ async fn rerunning_a_declaration_works() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rerunning_a_class_works() {
-    let e = engine("fake://engine-class", Policy::ReadsOnly);
+    let e = engine("fake://engine-class", Policy::ReadOnly);
     assert!(e
         .eval("class A { m() { return 1 } }", 1)
         .await
@@ -141,7 +141,7 @@ async fn rerunning_a_class_works() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn print_and_printjson_go_to_the_log() {
-    let e = engine("fake://engine-print", Policy::ReadsOnly);
+    let e = engine("fake://engine-print", Policy::ReadOnly);
     let out = e
         .eval(
             "print('a', 1, {b: 2, a: 1}); printjson({c: [1]}); console.log(undefined)",
@@ -173,7 +173,7 @@ async fn print_and_printjson_go_to_the_log() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sandbox_has_no_host_access() {
-    let e = engine("fake://engine-sandbox", Policy::ReadsOnly);
+    let e = engine("fake://engine-sandbox", Policy::ReadOnly);
     for name in [
         "require",
         "std",
@@ -209,7 +209,7 @@ async fn the_sandbox_has_no_host_access() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn infinite_loop_is_interrupted() {
-    let e = engine("fake://engine-loop", Policy::ReadsOnly);
+    let e = engine("fake://engine-loop", Policy::ReadOnly);
     for (n, js) in [
         (1, "try { while (true) {} } catch (e) {}"),
         (2, "(async () => { for (;;) await null })()"),
@@ -229,7 +229,7 @@ async fn infinite_loop_is_interrupted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_seen_by_a_conversion_cannot_be_caught() {
-    let e = engine("fake://engine-kept", Policy::ReadsOnly);
+    let e = engine("fake://engine-kept", Policy::ReadOnly);
     // `fill` is native: the conversion inside `print` is what sees the interrupt.
     e.interrupter().interrupt(1);
     let out = e
@@ -252,7 +252,7 @@ async fn a_cancel_seen_by_a_conversion_cannot_be_caught() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_during_the_queued_jobs_is_a_cancel() {
-    let e = engine("fake://engine-cancel-jobs", Policy::ReadsOnly);
+    let e = engine("fake://engine-cancel-jobs", Policy::ReadOnly);
     let stop = e.interrupter();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -271,7 +271,7 @@ async fn a_cancel_during_the_queued_jobs_is_a_cancel() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_dropped_by_quickjs_still_ends_the_statement() {
-    let e = engine("fake://engine-swallowed-cancel", Policy::ReadsOnly);
+    let e = engine("fake://engine-swallowed-cancel", Policy::ReadOnly);
     // QuickJS-ng drops the uncatchable interrupt in a `Promise` executor, in the
     // resumption of an async generator and in the job of a thenable; the outer loop
     // would start the inner one again forever.
@@ -335,7 +335,7 @@ async fn the_interrupter_tracks_the_highest_generation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_limit_is_an_error_of_the_statement() {
-    let e = engine("fake://engine-oom", Policy::ReadsOnly);
+    let e = engine("fake://engine-oom", Policy::ReadOnly);
     // Inside a function: the memory comes back when the statement ends.
     let err = e
         .eval(
@@ -355,7 +355,7 @@ async fn memory_limit_is_an_error_of_the_statement() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cyclic_and_deep_values_are_errors() {
-    let e = engine("fake://engine-deep", Policy::ReadsOnly);
+    let e = engine("fake://engine-deep", Policy::ReadOnly);
     for js in [
         "const a = {}; a.a = a; print(a)",
         "(() => { let o = {}; for (let i = 0; i < 1e5; i++) o = {o}; return o })()",
@@ -372,7 +372,7 @@ async fn cyclic_and_deep_values_are_errors() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn errors_carry_their_position() {
-    let e = engine("fake://engine-pos", Policy::ReadsOnly);
+    let e = engine("fake://engine-pos", Policy::ReadOnly);
     let src = "db_x.find(\n  {a: }";
     match e.eval(src, 1).await.result {
         Err(DbError::Query {
@@ -416,7 +416,7 @@ async fn method_lists_match_the_shell() {
         let names = &text[text.rfind(": ").expect("a list") + 2..];
         names.split(", ").map(str::to_owned).collect()
     }
-    let e = engine("fake://engine-methods", Policy::ReadsOnly);
+    let e = engine("fake://engine-methods", Policy::ReadOnly);
     for (js, want) in [
         ("db.zz()", methods::DATABASE),
         ("db.c.zz()", methods::COLLECTION),

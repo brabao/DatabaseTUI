@@ -396,7 +396,8 @@ impl Log {
 /// `before` counts every log line of the statement, so a line sent outside the engine's
 /// `Log` ahead of the engine's own inflates it, and a printed line can then pass for the cut
 /// line. Today only the session's `MongoContextLost` notice does that, and the CLI and the
-/// MCP server never get it: `reset_context` clears it.
+/// MCP server never get it: `reset_context` clears it. The session's `MongoWritesKept` goes
+/// after them all; when the engine's log is already full it passes for the cut line.
 pub(crate) fn is_cut_line(line: &str, before: usize) -> bool {
     before + line.len() > LOG_LIMIT
 }

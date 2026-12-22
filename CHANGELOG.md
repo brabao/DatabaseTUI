@@ -15,12 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tunnels that still check the server's certificate by its name, and Docker containers.
   The editor runs mongosh-style JavaScript in an embedded engine: `db.<collection>.find()`,
   `aggregate`, `countDocuments`, `distinct`, `use`, `show dbs`, `show collections`,
-  variables and loops, with documents in the result grid. For now every operation that
-  changes the database is refused before it is sent, and the Databases tree lists
-  databases and collections (`n` on one opens a console in that database), with each
-  collection's fields (inferred from a sample of its documents) and its indexes (unique,
-  TTL and partial marked). Autocomplete suggests collections, methods and databases.
-  MongoDB 6.0 or newer. A guide in English and Portuguese.
+  variables and loops, with documents in the result grid. It also writes: inserts,
+  updates, replacements and deletes, `bulkWrite`, `findOneAnd*`, indexes, collections and
+  views, `$out` and `$merge`. The reply is shown as text, the summary and the history count
+  the documents written, and a statement that fails or is cancelled says how many write
+  operations had completed, since what they wrote stays. On a production connection,
+  destructive and administrative operations are refused before they are sent. The
+  Databases tree lists databases and collections (`n` on one opens a console in that
+  database), with each collection's fields (inferred from a sample of its documents) and
+  its indexes (unique, TTL and partial marked). Autocomplete suggests collections, methods
+  and databases. MongoDB 6.0 or newer. A guide in English and Portuguese.
 - `[mongodb]` in `config.toml`: how many documents are sampled per collection
   (`sample_size`) and the memory and stack a tab's JavaScript may use (`memory_limit_mb`,
   `stack_limit_kb`).

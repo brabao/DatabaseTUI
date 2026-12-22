@@ -137,7 +137,7 @@ impl CliError {
             DbError::Ssh(_) => ErrorCode::Ssh,
             DbError::Docker(_) => ErrorCode::Docker,
             DbError::Timeout => ErrorCode::Timeout,
-            DbError::Cancelled => ErrorCode::Interrupted,
+            DbError::Cancelled | DbError::CancelledAfterWrites { .. } => ErrorCode::Interrupted,
             DbError::Query { .. }
             | DbError::Unsupported(_)
             | DbError::Refused(_)
@@ -230,7 +230,7 @@ mod tests {
             (Policy::ReadOnly, Write, ReadOnly, MONGO_WRITES_LATER),
             (Policy::ReadOnly, Admin, ReadOnly, MONGO_WRITES_LATER),
             (
-                Policy::ReadsOnly,
+                Policy::ReadOnly,
                 OpClass::Destructive,
                 ReadOnly,
                 MONGO_WRITES_LATER,
@@ -270,6 +270,15 @@ mod tests {
             (DbError::PasswordRequired, PasswordRequired),
             (DbError::Timeout, Timeout),
             (DbError::Cancelled, Interrupted),
+            (
+                DbError::CancelledAfterWrites {
+                    done: 1,
+                    in_flight: false,
+                    kind: crate::db::types::StatementKind::Insert,
+                    affected: Some(1),
+                },
+                Interrupted,
+            ),
             (
                 DbError::OpRefused {
                     op: "db.c.drop".into(),

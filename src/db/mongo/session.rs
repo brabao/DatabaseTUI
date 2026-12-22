@@ -25,6 +25,14 @@
 //! of the statement that opened it, so cancelling the later one stops its read in the
 //! process but does not kill that `getMore` on the server, which ends by itself.
 //!
+//! **Writes.** What a statement may write is the session's [`Policy`], chosen when it opens
+//! ([`Policy::for_target`]). The engine counts the write operations in a log the session
+//! shares, so the counts survive an engine the watchdog gave up, and a statement that wrote
+//! says so however it ends: its summary has the kind of the strongest operation and the
+//! documents written (a grid it also shows changes nothing), a cancel is
+//! [`DbError::CancelledAfterWrites`], and any other error gets a last log line. Nothing is
+//! undone: there is no transaction.
+//!
 //! **Structure.** `describe_table` and `schema_columns` infer a collection's fields from a
 //! sample of its documents (`aggregate` with a single `$sample` stage, under `maxTimeMS`),
 //! read 16 documents at a time; `schema_columns` samples at most four collections at once,
@@ -34,8 +42,8 @@
 //!
 //! **Watchdog.** QuickJS-ng drops the interrupt in a few shapes of code (a job that queues
 //! itself again inside a loop that catches everything, see the engine's documentation). When
-//! the engine has not answered three seconds after a cancel, the session answers
-//! [`DbError::Cancelled`] and gives the engine up: its thread keeps running, detached, until
+//! the engine has not answered three seconds after a cancel, the session answers that the
+//! statement was cancelled and gives the engine up: its thread keeps running, detached, until
 //! the script ends by itself, which it may never do (a core stays busy until the app
 //! exits). Its clone of the backend keeps the backend's SOCKS5 front, and so an SSH tunnel,
 //! open for as long (plan decision 18). The next statement starts a fresh engine, with a
@@ -68,7 +76,7 @@ use super::DEFAULT_DATABASE;
 use crate::config::connections::ConnectionParams;
 use crate::db::types::{
     ColumnInfo, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo, ServerVersion, SinkMsg,
-    StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
+    StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState, WriteCounts,
 };
 use crate::db::{CancelHandle, ConnectTarget, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
@@ -99,7 +107,7 @@ pub struct MongoSession {
     /// Where every operation goes.
     backend: Arc<dyn MongoBackend>,
     version: ServerVersion,
-    /// What the barrier lets through: reads only, worded for the TUI or for read-only access.
+    /// What the barrier does with each class of operation ([`Policy::for_target`]).
     policy: Policy,
     /// The session's random tag in operation comments.
     tag: String,
@@ -116,6 +124,12 @@ pub struct MongoSession {
     engine: Option<Engine>,
     /// The engine was given up: the next statement says the context is gone.
     context_lost: bool,
+    /// Counts the running statement's writes; shared with the engine, and replaced with it.
+    writes: WriteLog,
+    /// What the running statement wrote on an engine it lost.
+    lost_writes: WriteCounts,
+    /// What the statements that ended wrote, since [`Session::reset_context`].
+    written: WriteCounts,
     /// The JavaScript engine's heap and stack limits (`[mongodb]`).
     limits: EngineLimits,
     /// The documents sampled per collection to infer its fields (`[mongodb]`).
@@ -143,11 +157,7 @@ impl MongoSession {
         MongoSession {
             backend,
             version: ServerVersion::new(Product::Mongodb, version),
-            policy: if target.read_only {
-                Policy::ReadOnly
-            } else {
-                Policy::ReadsOnly
-            },
+            policy: Policy::for_target(target),
             tag: session_tag(),
             database: home.clone(),
             home,
@@ -155,6 +165,9 @@ impl MongoSession {
             interrupter: Arc::default(),
             engine: None,
             context_lost: false,
+            writes: WriteLog::default(),
+            lost_writes: WriteCounts::default(),
+            written: WriteCounts::default(),
             limits: EngineLimits::from(&target.mongo),
             sample_size: usize::try_from(target.mongo.sample_size).unwrap_or(usize::MAX),
         }
@@ -168,15 +181,6 @@ impl MongoSession {
     /// The operation comment of the current generation.
     fn comment(&self) -> String {
         op_comment(&self.tag, self.generation)
-    }
-
-    /// `Ok` when the barrier lets operation `op` of class `class` through (plan decision 3).
-    fn allow(&self, op: &str, class: OpClass) -> Result<(), DbError> {
-        match self.policy.check(op, class)? {
-            Verdict::Run => Ok(()),
-            // The session's own reads are never asked about.
-            Verdict::Ask | Verdict::Refuse => Err(DbError::OpDeclined { op: op.to_string() }),
-        }
     }
 
     /// Runs statement `sql` of generation `generation`.
@@ -306,7 +310,7 @@ impl MongoSession {
                     runtime: Handle::current(),
                     interrupter: self.interrupter(),
                     limits: self.limits,
-                    writes: WriteLog::default(),
+                    writes: self.writes.clone(),
                 };
                 // `Engine::start` waits for the thread to have the prelude ready.
                 tokio::task::spawn_blocking(move || Engine::start(cfg))
@@ -317,12 +321,23 @@ impl MongoSession {
         Ok(self.engine.insert(engine))
     }
 
+    /// Ends a statement's counts: what it wrote, which the session's counts now include.
+    fn settle(&mut self) -> WriteCounts {
+        let mut counts = std::mem::take(&mut self.lost_writes);
+        counts.add(self.writes.take());
+        self.written.add(counts);
+        counts
+    }
+
     /// Gives the engine up after it ignored a cancel (see the module documentation).
     fn lose_engine(&mut self) {
         // The engine's drop spends its interrupter: cancels go to a fresh one from now on.
         *lock(&self.interrupter) = Interrupter::new();
         self.engine = None;
         self.context_lost = true;
+        // The abandoned engine keeps its log: the next one counts in another.
+        self.lost_writes.add(self.writes.take());
+        self.writes = WriteLog::default();
     }
 
     /// Opens the cursor a statement ended with (when the script never read from it).
@@ -358,7 +373,7 @@ impl MongoSession {
 
     /// The databases the user may see (`listDatabases`).
     async fn databases(&self, comment: &str) -> Result<Vec<DatabaseEntry>, DbError> {
-        self.allow("listDatabases", class_of(Op::ListDatabases))?;
+        allow(self.policy, "listDatabases", class_of(Op::ListDatabases))?;
         self.backend.list_databases(comment).await
     }
 
@@ -368,7 +383,11 @@ impl MongoSession {
         db: &str,
         comment: &str,
     ) -> Result<Vec<(String, TableType)>, DbError> {
-        self.allow("listCollections", class_of(Op::ListCollections))?;
+        allow(
+            self.policy,
+            "listCollections",
+            class_of(Op::ListCollections),
+        )?;
         let infos = self.backend.list_collections(db, comment).await?;
         let mut out: Vec<(String, TableType)> = infos
             .iter()
@@ -393,11 +412,35 @@ impl MongoSession {
 #[async_trait]
 impl Session for MongoSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
+        // What a call dropped midway wrote is not this statement's.
+        self.settle();
         let generation = self.generation;
         let mut out = Out { sink, open: true };
         let result = self.statement(sql, &mut out, generation).await;
         self.generation = generation + 1;
-        result
+        let writes = self.settle();
+        match result {
+            Ok(summary) if writes.done > 0 => Ok(ExecSummary {
+                kind: writes.kind.unwrap_or(summary.kind),
+                rows_affected: writes.affected,
+                ..summary
+            }),
+            Err(DbError::Cancelled) if writes.done > 0 || writes.in_flight() => {
+                Err(DbError::CancelledAfterWrites {
+                    done: writes.done,
+                    in_flight: writes.in_flight(),
+                    kind: writes.kind.unwrap_or(StatementKind::Other),
+                    affected: writes.affected,
+                })
+            }
+            Err(e) if !e.is_cancelled() && writes.done > 0 => {
+                // Last, after every line of the engine's own log (`is_cut_line` counts them).
+                let kept = trf(Msg::MongoWritesKept, &[("n", &writes.done)]);
+                out.send(SinkMsg::Log(kept)).await;
+                Err(e)
+            }
+            result => result,
+        }
     }
 
     async fn explain(&mut self, _sql: &str, _analyze: bool) -> Result<RawPlan, DbError> {
@@ -470,6 +513,12 @@ impl Session for MongoSession {
         self.lose_engine();
         self.context_lost = false;
         self.database = self.home.clone();
+        self.lost_writes = WriteCounts::default();
+        self.written = WriteCounts::default();
+    }
+
+    fn write_counts(&self) -> WriteCounts {
+        self.written
     }
 
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
@@ -531,7 +580,7 @@ impl Session for MongoSession {
             Vec::new()
         } else {
             let op = format!("db.{table}.getIndexes");
-            self.allow(&op, class_of(Op::ListIndexes))?;
+            allow(self.policy, &op, class_of(Op::ListIndexes))?;
             structure::indexes(&self.backend.list_indexes(schema, table, &comment).await?)
         };
         Ok(TableDetail {
@@ -600,6 +649,15 @@ impl Session for MongoSession {
     }
 }
 
+/// `Ok` when `policy` lets the session's own operation `op`, of class `class`, through (plan
+/// decision 3). They are all reads, which no policy asks about: a question counts as a no.
+fn allow(policy: Policy, op: &str, class: OpClass) -> Result<(), DbError> {
+    match policy.check(op, class)? {
+        Verdict::Run => Ok(()),
+        Verdict::Ask | Verdict::Refuse => Err(DbError::OpDeclined { op: op.to_string() }),
+    }
+}
+
 /// The fields of `db.coll` inferred from a sample of `size` documents (plan decision 2): the
 /// barrier first, then an `aggregate` with a single `$sample` stage under [`SAMPLE_TIME_MS`],
 /// read [`SAMPLE_BATCH`] documents at a time, each batch added to the inference and let go,
@@ -614,7 +672,7 @@ async fn sample(
 ) -> Result<Vec<ColumnInfo>, DbError> {
     let pipeline = sample_pipeline(size);
     let op = format!("db.{coll}.aggregate");
-    policy.check(&op, class_of(Op::Aggregate(&pipeline)))?;
+    allow(policy, &op, class_of(Op::Aggregate(&pipeline)))?;
     let req = CursorRequest::Aggregate {
         db,
         coll: Some(coll),
@@ -641,7 +699,7 @@ async fn sample(
     Ok(inference.columns())
 }
 
-/// The summary of a statement that changed nothing.
+/// The summary of a statement that changed nothing (`execute` adds what one wrote).
 fn summary(kind: StatementKind) -> ExecSummary {
     ExecSummary {
         kind,
@@ -806,7 +864,9 @@ mod tests {
     use crate::config::connections::{ConnectionConfig, ConnectionParams};
     use crate::config::settings::MongoSettings;
     use crate::db::mongo::writes::{WriteError, WriteOp, WriteReply};
-    use crate::db::testing::{fake_docs_backend, fake_mongo_config, register_fake_docs, FakeDocs};
+    use crate::db::testing::{
+        fake_docs_backend, fake_mongo_config, register_fake_docs, FakeDocs, FakeDocsServer,
+    };
     use crate::db::types::{DriverKind, Value};
     use crate::db::{open_session, ConnectContext};
     use crate::secrets::{MemorySecretStore, Secrets};
@@ -1219,14 +1279,208 @@ mod tests {
                 ..
             })
         ));
+        // Refused, so nothing was written to say anything about.
+        assert_eq!(s.write_counts(), WriteCounts::default());
+        // The same write on a session that may write.
         let mut s = open("fake://sess-ro", false).await;
-        assert!(matches!(
-            run(&mut s, "db.c.insertOne({})").await.1,
-            Err(DbError::OpRefused {
-                policy: Policy::ReadsOnly,
-                ..
-            })
+        assert!(run(&mut s, "db.c.insertOne({})").await.1.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_has_its_summary() {
+        let server = register_fake_docs(FakeDocs::new("fake://sess-write"));
+        let mut s = open("fake://sess-write", false).await;
+        let (msgs, res) = run(&mut s, "db.c.insertOne({_id: 1})").await;
+        let of = |kind, rows_affected| ExecSummary {
+            kind,
+            rows_affected,
+            extra_results: 0,
+        };
+        assert_eq!(res.unwrap(), of(StatementKind::Insert, Some(1)));
+        assert!(
+            matches!(&msgs[..], [SinkMsg::Log(t)] if t.contains("insertedId")),
+            "{msgs:?}"
+        );
+        assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+        // The rows of a statement that also wrote are shown, and it is a write all the same.
+        let (msgs, res) = run(&mut s, "db.c.insertMany([{_id: 2}, {_id: 3}]); db.c.find()").await;
+        assert_eq!(res.unwrap(), of(StatementKind::Insert, Some(2)));
+        assert!(
+            matches!(&msgs[..], [SinkMsg::Columns(_), SinkMsg::Rows(r)] if r.len() == 3),
+            "{msgs:?}"
+        );
+        // The strongest kind, and no count for what does not count documents.
+        let (_, res) = run(&mut s, "db.c.updateOne({_id: 9}, {$set: {a: 1}})").await;
+        assert_eq!(res.unwrap(), of(StatementKind::Update, Some(0)));
+        let (_, res) = run(&mut s, "db.createCollection('d')").await;
+        assert_eq!(res.unwrap(), of(StatementKind::Ddl, None));
+        // A write that failed and was caught wrote nothing: what is left is a read.
+        let js = "try { db.c.insertOne({_id: 1}) } catch (e) {} db.c.countDocuments()";
+        let (_, res) = run(&mut s, js).await;
+        assert_eq!(res.unwrap(), of(StatementKind::Select, None));
+        // The next statement starts from nothing; the session adds them all up until it
+        // is asked for a fresh context.
+        assert_eq!(
+            run(&mut s, "1").await.1,
+            Ok(of(StatementKind::Select, None))
+        );
+        let all = s.write_counts();
+        assert_eq!((all.started, all.done, all.ended), (5, 4, 5));
+        assert_eq!(
+            (all.kind, all.affected),
+            (Some(StatementKind::Ddl), Some(3))
+        );
+        s.reset_context();
+        assert_eq!(s.write_counts(), WriteCounts::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_error_after_writes_says_what_stays() {
+        register_fake_docs(FakeDocs::new("fake://sess-kept"));
+        let mut s = open("fake://sess-kept", false).await;
+        let kept = |n: u64| trf(Msg::MongoWritesKept, &[("n", &n)]);
+        let (msgs, res) = run(&mut s, "db.c.insertOne({_id: 1}); print('a'); nope").await;
+        assert!(
+            matches!(&res, Err(DbError::Query { message, .. }) if message.contains("nope")),
+            "{res:?}"
+        );
+        // The line of the session goes after the engine's own.
+        assert!(
+            matches!(&msgs[..], [SinkMsg::Log(a), SinkMsg::Log(b)] if a == "a" && *b == kept(1)),
+            "{msgs:?}"
+        );
+        // A refusal by the server is not a write; the one before it is.
+        let (msgs, res) = run(&mut s, "db.c.insertOne({_id: 2}); db.c.insertOne({_id: 1})").await;
+        assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
+        assert!(
+            matches!(&msgs[..], [SinkMsg::Log(t)] if *t == kept(1)),
+            "{msgs:?}"
+        );
+        // Nothing written, nothing said.
+        let (msgs, res) = run(&mut s, "db.c.insertOne({_id: 1})").await;
+        assert!(res.is_err());
+        assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    /// Runs `js`, cancelled once `server` has started `writes` operations.
+    async fn cancelled_after(
+        s: &mut Box<dyn Session>,
+        server: &FakeDocsServer,
+        writes: usize,
+        js: &str,
+    ) -> DbError {
+        let h = s.cancel_handle();
+        let server = server.clone();
+        let cancel = tokio::spawn(async move {
+            // Bounded: without the writes the checks fail instead of this waiting.
+            for _ in 0..1000 {
+                if server.ops().len() >= writes {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            h.cancel().await.unwrap()
+        });
+        let (_, res) = run(s, js).await;
+        cancel.await.unwrap();
+        res.unwrap_err()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_cancel_after_writes_says_how_many() {
+        let host = "fake://sess-cancel-writes";
+        let server = register_fake_docs(FakeDocs::new(host).hold_write("test", "c", 2));
+        let mut s = open(host, false).await;
+        let js = "db.c.insertOne({_id: 1}); db.c.deleteOne({_id: 1})";
+        let e = cancelled_after(&mut s, &server, 2, js).await;
+        let want = |done, in_flight, kind, affected| DbError::CancelledAfterWrites {
+            done,
+            in_flight,
+            kind,
+            affected,
+        };
+        assert_eq!(e, want(1, true, StatementKind::Delete, Some(1)));
+        assert_eq!(
+            e.localized(),
+            trf(Msg::MongoCancelledInFlight, &[("n", &1)])
+        );
+        // The session goes on, and nothing of that statement is left in the next one.
+        let e = cancelled_after(&mut s, &server, 0, "while (true) {}").await;
+        assert_eq!(e, DbError::Cancelled);
+        // Every write answered: none may have been applied behind its back.
+        let js = "db.c.insertOne({_id: 2}); while (true) {}";
+        let e = cancelled_after(&mut s, &server, 3, js).await;
+        assert_eq!(e, want(1, false, StatementKind::Insert, Some(1)));
+        assert_eq!(
+            e.localized(),
+            trf(Msg::MongoCancelledAfterWrites, &[("n", &1)])
+        );
+        // The first one in flight: none completed, but one may have been applied.
+        let host = "fake://sess-cancel-first-write";
+        let server = register_fake_docs(FakeDocs::new(host).hold_write("test", "c", 1));
+        let mut s = open(host, false).await;
+        let e = cancelled_after(&mut s, &server, 1, "db.c.insertOne({})").await;
+        assert_eq!(e, want(0, true, StatementKind::Insert, None));
+    }
+
+    /// The engine the watchdog gives up keeps the log it counts in: what it did counts for
+    /// the statement, and nothing it does later counts for anyone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_abandoned_engine_cannot_touch_the_next_counts() {
+        let host = "fake://sess-abandoned";
+        register_fake_docs(FakeDocs::new(host));
+        let backend = fake_docs_backend(host).unwrap();
+        let mut m = MongoSession::new(backend, &target(host), "8.0.4".into());
+        let abandoned = m.writes.clone();
+        abandoned.start(StatementKind::Insert);
+        abandoned.done(Some(1));
+        abandoned.start(StatementKind::Insert);
+        m.lose_engine();
+        abandoned.done(Some(1));
+        let counts = m.settle();
+        assert_eq!((counts.started, counts.done), (2, 1));
+        assert!(counts.in_flight());
+        assert_eq!(m.settle(), WriteCounts::default());
+        assert_eq!(m.write_counts(), counts);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn production_asks_and_metadata_does_not() {
+        let host = "fake://sess-production";
+        let server = register_fake_docs(FakeDocs::new(host).collection(
+            "test",
+            "c",
+            vec![doc! {"_id": 1, "a": 1}],
         ));
+        let ctx = ConnectContext {
+            attended: true,
+            ..ctx()
+        };
+        let mut cfg = config(host);
+        cfg.production = true;
+        let timeout = Duration::from_secs(10);
+        let mut s = open_session(&cfg, None, &ctx, timeout, false)
+            .await
+            .unwrap();
+        // What the session reads by itself is never asked about.
+        let detail = s.describe_table("test", "c").await.unwrap();
+        assert_eq!(detail.columns.len(), 2);
+        assert_eq!(s.schema_columns("test").await.unwrap().len(), 1);
+        // A common write runs; a destructive one is a question, a no until someone answers.
+        assert!(run(&mut s, "db.c.insertOne({_id: 2})").await.1.is_ok());
+        assert_eq!(
+            run(&mut s, "db.c.drop()").await.1,
+            Err(DbError::OpDeclined {
+                op: "db.c.drop".into()
+            })
+        );
+        assert_eq!(server.docs("test", "c").len(), 2);
+        // Outside production the same tab runs it.
+        cfg.production = false;
+        let mut s = open_session(&cfg, None, &ctx, timeout, false)
+            .await
+            .unwrap();
+        assert!(run(&mut s, "db.c.drop()").await.1.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread")]

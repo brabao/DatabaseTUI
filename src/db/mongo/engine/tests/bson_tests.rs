@@ -10,7 +10,7 @@ const HEX: &str = "65f0a1b2c3d4e5f6a7b8c9d0";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bson_types_round_trip() {
-    let e = engine("fake://engine-bson", Policy::ReadsOnly);
+    let e = engine("fake://engine-bson", Policy::ReadOnly);
     let oid = bson::oid::ObjectId::parse_str("65f0a1b2c3d4e5f6a7b8c9d0").unwrap();
     let re = bson::Regex {
         pattern: "ab".try_into().unwrap(),
@@ -63,7 +63,7 @@ async fn bson_types_round_trip() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn printing_typed_values() {
-    let e = engine("fake://engine-print-types", Policy::ReadsOnly);
+    let e = engine("fake://engine-print-types", Policy::ReadOnly);
     let out = e
         .eval(
             "print({b: NumberLong(2)}); printjson({c: ObjectId('65f0a1b2c3d4e5f6a7b8c9d0')})",
@@ -81,7 +81,7 @@ async fn printing_typed_values() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_other_constructors() {
-    let e = engine("fake://engine-ctors", Policy::ReadsOnly);
+    let e = engine("fake://engine-ctors", Policy::ReadOnly);
     let uuid = "0123456789abcdef0123456789abcdef";
     assert_eq!(
         scalar(&e, &format!("UUID('{uuid}')"), 1).await,
@@ -121,7 +121,7 @@ async fn the_other_constructors() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn typed_values_behave_in_javascript() {
-    let e = engine("fake://engine-typed-js", Policy::ReadsOnly);
+    let e = engine("fake://engine-typed-js", Policy::ReadOnly);
     for (js, want) in [
         (
             format!("ObjectId('{HEX}') instanceof ObjectId"),
@@ -152,7 +152,7 @@ async fn typed_values_behave_in_javascript() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_constructor_works_with_new() {
-    let e = engine("fake://engine-new", Policy::ReadsOnly);
+    let e = engine("fake://engine-new", Policy::ReadOnly);
     let oid = bson::oid::ObjectId::parse_str(HEX).unwrap();
     match e
         .eval(
@@ -213,7 +213,7 @@ async fn every_constructor_works_with_new() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn brands_are_own_properties_and_forgeries_are_checked() {
-    let e = engine("fake://engine-forged", Policy::ReadsOnly);
+    let e = engine("fake://engine-forged", Policy::ReadOnly);
     let oid = bson::oid::ObjectId::parse_str(HEX).unwrap();
     // Any own `__bson`, enumerable or not, is a brand.
     assert_eq!(

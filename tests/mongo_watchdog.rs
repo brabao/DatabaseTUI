@@ -13,7 +13,7 @@ use databasetui::config::connections::{
 };
 use databasetui::db::mongo::session::WATCHDOG;
 use databasetui::db::testing::{register_fake_docs, FakeDocs};
-use databasetui::db::types::{DriverKind, ExecSummary, SinkMsg, Value};
+use databasetui::db::types::{DriverKind, ExecSummary, SinkMsg, StatementKind, Value};
 use databasetui::db::{open_session, ConnectContext, DbError, Session};
 use databasetui::i18n::{tr, Msg};
 use databasetui::secrets::{MemorySecretStore, Secrets};
@@ -125,4 +125,26 @@ async fn a_statement_that_swallows_the_cancel_loses_the_engine() {
     assert!(started.elapsed() < WATCHDOG);
     cancel.await.unwrap();
     assert!(run(&mut s, "2").await.1.is_ok());
+    // What a statement wrote before it lost its engine is not lost with it. Last on purpose:
+    // from here on another engine spins.
+    let h = s.cancel_handle();
+    let cancel = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        h.cancel().await.unwrap()
+    });
+    let started = Instant::now();
+    let (_, res) = run(&mut s, &format!("db.c.insertOne({{_id: 1}}); {js}")).await;
+    let want = DbError::CancelledAfterWrites {
+        done: 1,
+        in_flight: false,
+        kind: StatementKind::Insert,
+        affected: Some(1),
+    };
+    assert_eq!(res.err(), Some(want));
+    assert!(started.elapsed() >= WATCHDOG);
+    cancel.await.unwrap();
+    // The next statement, on another engine, has none of it.
+    let (_, res) = run(&mut s, "3").await;
+    assert_eq!(res.unwrap().kind, StatementKind::Select);
+    assert_eq!(s.write_counts().done, 1);
 }

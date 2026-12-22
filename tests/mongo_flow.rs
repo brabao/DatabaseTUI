@@ -10,7 +10,9 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use databasetui::app::keys::Action;
 use databasetui::app::layout::Focus;
 use databasetui::db::testing::{register_fake_docs, FakeDocs};
+use databasetui::db::types::StatementKind;
 use databasetui::i18n::{tr, trf, Msg};
+use databasetui::output::RunStatus;
 use databasetui::result_text::TextView;
 use databasetui::ui::button_bar::ButtonId;
 use databasetui::ui::modal::Modal;
@@ -46,7 +48,13 @@ fn app_on(name: &str, docs: Vec<Document>) -> TestApp {
 fn app_with(toml: &str, name: &str, docs: Vec<Document>) -> TestApp {
     let host = format!("fake://{name}");
     register_fake_docs(FakeDocs::new(&host).collection("test", "c", docs));
-    let mut t = TestApp::with_connections_toml(&toml.replace("fake://mongo-flow", &host));
+    bound(&toml.replace("fake://mongo-flow", &host))
+}
+
+/// An app whose active tab is on the first connection of `toml`, a MongoDB
+/// one on a fake server already registered.
+fn bound(toml: &str) -> TestApp {
+    let mut t = TestApp::with_connections_toml(toml);
     t.plain(KeyCode::F(6));
     t.plain(KeyCode::Enter);
     // The database step: `Enter` before the list loads takes the default.
@@ -179,6 +187,129 @@ fn run(t: &mut TestApp, script: &str) {
     t.pump_until("the statement", TIMEOUT, |a| {
         a.tabs().active().running.is_none()
     });
+}
+
+/// What the Output says of the one statement run.
+fn only_entry(t: &mut TestApp) -> databasetui::output::HistoryEntry {
+    t.pump_until("the history entry", TIMEOUT, |a| {
+        !a.output().entries.is_empty()
+    });
+    t.app.output().entries[0].clone()
+}
+
+#[test]
+fn f5_writes_and_shows_the_reply() {
+    let server = register_fake_docs(FakeDocs::new("fake://mongo-flow-write"));
+    let mut t = bound(&TOML.replace("mongo-flow", "mongo-flow-write"));
+    run(&mut t, "db.c.insertOne({_id: 7, a: 1})");
+    // Nothing asked, and the document is there.
+    assert!(t.app.modal().is_none());
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 7, "a": 1}]);
+    // The reply is text, not a grid of one row.
+    let rs = TestApp::result(&t.app).expect("the reply keeps its tab");
+    assert!(rs.columns().is_empty(), "{:?}", rs.columns());
+    assert_eq!(rs.summary.as_ref().unwrap().rows_affected, Some(1));
+    assert!(text_view(&t).is_some());
+    let s = t.screen();
+    assert!(s.contains("\"insertedId\": 7"), "{s}");
+    assert!(
+        s.contains(&trf(Msg::ResultAffected, &[("n", &1)])),
+        "the summary: {s}"
+    );
+    let e = only_entry(&mut t);
+    assert_eq!(
+        (e.status, e.kind, e.rows),
+        (RunStatus::Ok, StatementKind::Insert, Some(1))
+    );
+}
+
+#[test]
+fn a_cancelled_write_is_history_cancelled() {
+    use databasetui::editor::RunMark;
+    let server = register_fake_docs(
+        FakeDocs::new("fake://mongo-flow-write-cancel").hold_write("test", "c", 2),
+    );
+    let mut t = bound(&TOML.replace("mongo-flow", "mongo-flow-write-cancel"));
+    // One statement: a loop, whose second write never answers.
+    t.type_str("for (let i = 0; i < 3; i++) db.c.insertOne({_id: i})");
+    t.plain(KeyCode::F(5));
+    // The tree's and the completion's own reads are there too.
+    t.pump_until("the second write", TIMEOUT, |_| {
+        let ops = server.ops();
+        ops.iter().filter(|op| *op == "insertOne test.c").count() == 2
+    });
+    t.plain(KeyCode::F(9));
+    t.pump_until("the cancelled run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    // The status and the result say what stays.
+    let msg = trf(Msg::MongoCancelledInFlight, &[("n", &1)]);
+    assert_eq!(status(&t).as_deref(), Some(msg.as_str()));
+    let rs = TestApp::result(&t.app).expect("the cancelled statement's tab");
+    assert_eq!(rs.error.as_deref(), Some(msg.as_str()));
+    assert_eq!(
+        t.app.tabs().active().gutter_marks(),
+        vec![(0, RunMark::Cancelled)]
+    );
+    let e = only_entry(&mut t);
+    assert_eq!((e.status, e.error), (RunStatus::Cancelled, None));
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 0}]);
+}
+
+/// Feeds events until the Databases tree has (`there`) or no longer has a
+/// row labelled `label`.
+fn tree_until(t: &mut TestApp, label: &str, there: bool) {
+    t.pump_until(&format!("{label} in the tree: {there}"), TIMEOUT, |a| {
+        a.db_tree_rows().iter().any(|r| r.label == label) == there
+    });
+}
+
+/// Creating or dropping a collection from the editor updates the tree and
+/// the completion, as DDL does in SQL.
+#[test]
+fn ddl_from_the_editor_refreshes_the_tree_and_the_completion() {
+    let server =
+        register_fake_docs(FakeDocs::new("fake://mongo-flow-ddl").collection("test", "c", vec![]));
+    let mut t = bound(&TOML.replace("mongo-flow", "mongo-flow-ddl"));
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    t.select_tree_row("mongo");
+    t.plain(KeyCode::Enter);
+    tree_until(&mut t, "test", true);
+    t.select_tree_row("test");
+    t.plain(KeyCode::Enter);
+    tree_until(&mut t, "c", true);
+    // Back to the editor.
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor, "{}", t.screen());
+    run(&mut t, "db.createCollection('novos')");
+    tree_until(&mut t, "novos", true);
+    let tables = |t: &TestApp| {
+        let (key, _) = t.app.completion_catalog(t.app.tabs().active().id).unwrap();
+        let tables = t.app.metadata().tables(&key, "test").unwrap_or_default();
+        tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(tables(&t), ["c", "novos"]);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Delete);
+    run(&mut t, "db.novos.drop()");
+    tree_until(&mut t, "novos", false);
+    assert_eq!(tables(&t), ["c"]);
+    // One cancelled after it created the collection left it there.
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Delete);
+    t.type_str("{ db.createCollection('fica'); while (true) {} }");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the collection", TIMEOUT, |_| {
+        let created = server.commands();
+        created
+            .iter()
+            .any(|(_, c)| c.get_str("create").is_ok_and(|name| name == "fica"))
+    });
+    t.plain(KeyCode::F(9));
+    t.pump_until("the cancelled run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    tree_until(&mut t, "fica", true);
 }
 
 #[test]

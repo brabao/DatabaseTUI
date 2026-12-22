@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use super::tx::Tracker;
 use super::types::{
     ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState, TableColumns,
-    TableDetail, TableInfo, TxMode, TxState, Value,
+    TableDetail, TableInfo, TxMode, TxState, Value, WriteCounts,
 };
 use super::{CancelHandle, ConnectTarget, DbError, Release, Session};
 use crate::plan::RawPlan;
@@ -654,6 +654,9 @@ impl Session for Tunneled {
     fn reset_context(&mut self) {
         self.inner.reset_context()
     }
+    fn write_counts(&self) -> WriteCounts {
+        self.inner.write_counts()
+    }
     fn sync_after(&self) -> bool {
         self.inner.sync_after()
     }
@@ -972,6 +975,22 @@ mod tests {
             s.current_database(),
             Some(crate::db::mongo::DEFAULT_DATABASE)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunneled_session_reports_its_writes() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-writes";
+        register_fake_docs(FakeDocs::new(host));
+        let target = target(fake_mongo_config(host));
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(s.execute("db.c.insertOne({_id: 1})", tx).await.is_ok());
+        // Without the forward: the trait's default, which counts nothing.
+        let counts = s.write_counts();
+        assert_eq!((counts.done, counts.affected), (1, Some(1)));
     }
 
     #[test]

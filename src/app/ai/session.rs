@@ -591,7 +591,7 @@ impl App {
         let Some(run) = self.ai_run_mut(tab_id, run_id) else {
             return;
         };
-        let timed_out = run.timed_out && error == DbError::Cancelled;
+        let timed_out = run.timed_out && error.is_cancelled();
         let note = if timed_out {
             self.ai_timeout(None)
         } else {

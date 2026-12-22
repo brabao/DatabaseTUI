@@ -361,6 +361,15 @@ async fn run_one<I: Future<Output = ()>>(
                         rows_affected: None,
                         extra_results: 0,
                     }),
+                    Err(DbError::CancelledAfterWrites { kind, affected, .. })
+                        if collect.truncated =>
+                    {
+                        Ok(ExecSummary {
+                            kind,
+                            rows_affected: affected,
+                            extra_results: 0,
+                        })
+                    }
                     Err(e) => Err(db_error(e)),
                 };
             },

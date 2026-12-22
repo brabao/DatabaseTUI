@@ -985,8 +985,15 @@ impl App {
             SessionEvent::TxDone { op, result } => Some((*op, result.clone())),
             _ => None,
         };
-        let ddl =
-            matches!(&ev, SessionEvent::Done { summary, .. } if summary.kind == StatementKind::Ddl);
+        let ddl = match &ev {
+            SessionEvent::Done { summary, .. } => summary.kind == StatementKind::Ddl,
+            // Cancelled with nothing undone: what it created or dropped stays.
+            SessionEvent::Failed {
+                error: DbError::CancelledAfterWrites { kind, .. },
+                ..
+            } => *kind == StatementKind::Ddl,
+            _ => false,
+        };
         // A COMMIT or ROLLBACK typed as SQL counts as the command.
         let typed_tx = match &ev {
             SessionEvent::Done { run_id, index, .. } => self.typed_tx_end(tab_id, *run_id, *index),
@@ -1627,7 +1634,7 @@ fn statement_event(
             // A run the worker dropped before it started (`F9` behind a
             // drain) reports this alone: older runs never start either.
             let replaced = replaced_runs(tab, run_id);
-            let cancelled = error == DbError::Cancelled;
+            let cancelled = error.is_cancelled();
             let mark = if cancelled {
                 RunMark::Cancelled
             } else {

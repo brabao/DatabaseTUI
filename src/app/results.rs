@@ -11,7 +11,6 @@ use crate::clipboard::CopyResult;
 use crate::clipboard::OSC52_MAX;
 use crate::db::types::{Column, Value};
 use crate::db::worker::SessionCommand;
-use crate::db::DbError;
 use crate::export::job::{
     is_rerunnable, spawn_file_export, spawn_query_export, ConnectSpec, ExportEvent, ExportHandle,
     ExportRequest, ExportScope, QuerySource,
@@ -470,7 +469,7 @@ impl App {
                 }
                 // Cancelled while the attempt was failing anyway, or given
                 // up at an SSH question.
-                if job.handle.is_cancelled() || error == DbError::Cancelled {
+                if job.handle.is_cancelled() || error.is_cancelled() {
                     self.set_status(tr(Msg::ExportCancelled), MessageLevel::Warning);
                     return;
                 }

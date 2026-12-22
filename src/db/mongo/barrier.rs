@@ -228,8 +228,6 @@ pub enum Policy {
     /// CLI and MCP without `--write` (or on production without
     /// `--allow-production`) and the AI agent: reads only.
     ReadOnly,
-    /// The TUI until writes exist: reads only, refusals say writes come later.
-    ReadsOnly,
     /// The TUI outside production: everything runs.
     Free,
     /// The TUI on production: destructive and administrative operations are asked first.
@@ -241,6 +239,7 @@ pub enum Policy {
 }
 
 /// What a [`Policy`] does with an operation of some class.
+#[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// It runs.
@@ -257,7 +256,7 @@ impl Policy {
         use OpClass::{Admin, Destructive, Read, Write};
         match (self, class) {
             (_, Read) | (Policy::Free, _) => Verdict::Run,
-            (Policy::ReadOnly | Policy::ReadsOnly, _) => Verdict::Refuse,
+            (Policy::ReadOnly, _) => Verdict::Refuse,
             (Policy::Ask, Write) => Verdict::Run,
             (Policy::Ask, Destructive | Admin) => Verdict::Ask,
             (Policy::Unattended, Write | Destructive) => Verdict::Run,
@@ -315,7 +314,6 @@ pub(crate) fn refusal_text(op: &str, class: OpClass, policy: Policy) -> String {
     let msg = match (policy, class) {
         (Policy::Unattended, OpClass::Admin) => Msg::MongoRefusedAdmin,
         (Policy::UnattendedProduction, _) => Msg::MongoRefusedProduction,
-        (Policy::ReadsOnly, _) => Msg::MongoWriteLater,
         // `Free` and `Ask` refuse nothing, and `Unattended` only administrative commands;
         // the read-only text keeps this total.
         (Policy::ReadOnly | Policy::Free | Policy::Ask | Policy::Unattended, _) => {
@@ -619,7 +617,6 @@ mod tests {
             (Policy::Ask, [Run, Run, Q, Q]),
             (Policy::Unattended, [Run, Run, Run, No]),
             (Policy::UnattendedProduction, [Run, Run, No, No]),
-            (Policy::ReadsOnly, [Run, No, No, No]),
         ] {
             for (class, want) in classes.into_iter().zip(want) {
                 assert_eq!(policy.verdict(class), want, "{policy:?} {class:?}");
@@ -692,7 +689,6 @@ mod tests {
             all.push(text(policy, OpClass::Admin));
         }
         all.push(text(Policy::UnattendedProduction, OpClass::Destructive));
-        all.push(text(Policy::ReadsOnly, OpClass::Destructive));
         for (i, msg) in all.iter().enumerate() {
             assert!(msg.contains("db.c.dropIt"), "{msg}");
             assert!(!all[i + 1..].contains(msg), "{all:?}");

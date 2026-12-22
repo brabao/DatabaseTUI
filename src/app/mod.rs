@@ -1823,3 +1823,35 @@ fn ws_error_text(e: &WorkspaceError) -> String {
         WorkspaceError::Io(io) => trf(Msg::WsIo, &[("msg", io)]),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::MemorySecretStore;
+    use crate::ssh::prompt::DenyPrompter;
+    use crate::ssh::SshEnv;
+
+    /// A session asks its questions, and lets destructive operations through,
+    /// only where someone is there to answer: the editor tabs'.
+    #[test]
+    fn only_the_editor_tabs_are_attended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let app = App::new(
+            AppPaths::under(tmp.path()).unwrap(),
+            Settings::default(),
+            Secrets::new(Arc::new(MemorySecretStore::new())),
+            Tunnels::new(SshEnv::isolated(tmp.path())),
+            Arc::new(DenyPrompter),
+            rt.handle().clone(),
+            tx,
+        )
+        .unwrap();
+        assert!(app.connect_ctx().attended);
+        let unattended = app.unattended_ctx();
+        assert!(!unattended.attended && unattended.interactive);
+        let quiet = app.quiet_ctx();
+        assert!(!quiet.attended && !quiet.interactive);
+    }
+}

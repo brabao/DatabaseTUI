@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use super::caps::Caps;
+pub use super::mongo::writes::WriteCounts;
 
 /// Supported database engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -242,7 +243,8 @@ pub enum SinkMsg {
     /// them.
     MoreColumns(Vec<Column>),
     /// Text the statement printed (MongoDB `print`, a write's reply); sent
-    /// before `Columns`. SQL sessions never send it.
+    /// before `Columns`, but for the line of a statement that failed after it
+    /// had written, which is the last message. SQL sessions never send it.
     Log(String),
 }
 

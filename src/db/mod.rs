@@ -29,8 +29,8 @@ use crate::ssh::prompt::DenyPrompter;
 use crate::ssh::tunnel::LeaseRequest;
 use crate::ssh::{ConnectStage, Prompter, SshError, TunnelLease, Tunnels};
 use types::{
-    DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState,
-    TableColumns, TableDetail, TableInfo, TxMode, TxState,
+    DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, StatementKind,
+    SyncedState, TableColumns, TableDetail, TableInfo, TxMode, TxState, WriteCounts,
 };
 
 /// Errors produced by drivers.
@@ -63,6 +63,20 @@ pub enum DbError {
     /// The statement was cancelled by the user.
     #[error("cancelled")]
     Cancelled,
+    /// The statement was cancelled by the user after it had written to the
+    /// server, without a transaction to undo it (MongoDB): what the finished
+    /// operations wrote stays.
+    #[error("cancelled after {done} write operations")]
+    CancelledAfterWrites {
+        /// The write operations known to have run.
+        done: u64,
+        /// One more had been sent and not answered: it may have been applied.
+        in_flight: bool,
+        /// The strongest kind among the operations sent.
+        kind: StatementKind,
+        /// The documents written, when they are known.
+        affected: Option<u64>,
+    },
     /// The operation is not supported by this driver.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
@@ -106,6 +120,15 @@ pub enum DbError {
 }
 
 impl DbError {
+    /// Whether the statement ended because the user cancelled it, having
+    /// written something or not.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            DbError::Cancelled | DbError::CancelledAfterWrites { .. }
+        )
+    }
+
     /// Localized, user-facing text of the error (its `Display` is English
     /// only and meant for logs).
     pub fn localized(&self) -> String {
@@ -113,6 +136,16 @@ impl DbError {
         match self {
             DbError::Query { message, .. } => message.clone(),
             DbError::Cancelled => tr(Msg::RunCancelled).to_string(),
+            DbError::CancelledAfterWrites {
+                done, in_flight, ..
+            } => {
+                let msg = if *in_flight {
+                    Msg::MongoCancelledInFlight
+                } else {
+                    Msg::MongoCancelledAfterWrites
+                };
+                trf(msg, &[("n", done)])
+            }
             DbError::Connect(m) => trf(Msg::ConnectFailed, &[("msg", m)]),
             DbError::PasswordRequired => tr(Msg::PasswordRequired).to_string(),
             DbError::AuthFailed(m) => trf(Msg::AuthFailed, &[("msg", m)]),
@@ -346,7 +379,8 @@ pub trait Session: Send {
     /// cancels on its own (with [`Release::DrainOnly`] that would abort the
     /// open transaction; cancelling is the worker's decision, through the
     /// [`CancelHandle`]) and never leaves unread results for the next call.
-    /// A MongoDB session sends [`SinkMsg::Log`](types::SinkMsg::Log) before `Columns`, and when
+    /// A MongoDB session sends [`SinkMsg::Log`](types::SinkMsg::Log) before `Columns` (one line
+    /// more may end a statement that fails after it wrote), and when
     /// the receiver is dropped it stops reading and drops its cursor
     /// instead of draining it: the protocol keeps no state to drain (plan
     /// 2a, decision 16).
@@ -458,6 +492,12 @@ pub trait Session: Send {
     /// Forgets what earlier statements left behind (variables, `use`), so the next statement
     /// starts as on a new session. Only sessions with a script context (MongoDB) do anything.
     fn reset_context(&mut self) {}
+    /// What the statements run since [`Session::reset_context`] (or since the session was
+    /// opened) wrote, whatever they ended with. Only sessions that count their operations
+    /// (MongoDB) say anything.
+    fn write_counts(&self) -> WriteCounts {
+        WriteCounts::default()
+    }
     /// Whether the last executed statement may have changed session state
     /// the session cannot track by itself; the caller then calls
     /// [`Session::sync_state`].
@@ -746,6 +786,40 @@ mod tests {
             ..t
         };
         assert!(none.duplicate().password.is_none());
+    }
+
+    /// A driver that refuses to connect, recording whether the target was attended.
+    struct Attended(std::sync::Mutex<Vec<(bool, bool)>>);
+
+    #[async_trait]
+    impl Driver for Attended {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Postgres
+        }
+        async fn connect(&self, t: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
+            let seen = (t.attended, t.duplicate().attended);
+            self.0.lock().unwrap().push(seen);
+            Err(DbError::Connect("not here".into()))
+        }
+    }
+
+    /// The driver, and the side connections it opens, see what the context says; nobody is
+    /// there in a context without a UI.
+    #[tokio::test]
+    async fn the_target_is_attended_when_the_context_is() {
+        let driver = Attended(Default::default());
+        let cfg = network(PasswordMode::None);
+        let headless = headless(&secrets());
+        let attended = ConnectContext {
+            attended: true,
+            ..headless.clone()
+        };
+        for ctx in [&headless, &attended] {
+            let timeout = Duration::from_secs(5);
+            let access = Access::default();
+            let _ = connect_with(&driver, &cfg, None, ctx, timeout, access).await;
+        }
+        assert_eq!(*driver.0.lock().unwrap(), [(false, false), (true, true)]);
     }
 
     #[test]
@@ -1050,6 +1124,22 @@ mod tests {
             trf(Msg::CancelFailed, &[("msg", &"x")])
         );
         assert_eq!(DbError::CancelTimeout.localized(), tr(Msg::CancelTimeout));
+        let after = |in_flight| DbError::CancelledAfterWrites {
+            done: 2,
+            in_flight,
+            kind: StatementKind::Insert,
+            affected: None,
+        };
+        assert_eq!(
+            after(false).localized(),
+            trf(Msg::MongoCancelledAfterWrites, &[("n", &2)])
+        );
+        assert_eq!(
+            after(true).localized(),
+            trf(Msg::MongoCancelledInFlight, &[("n", &2)])
+        );
+        assert!(after(true).is_cancelled() && DbError::Cancelled.is_cancelled());
+        assert!(!DbError::CancelTimeout.is_cancelled());
         assert_eq!(
             DbError::Refused(Msg::TxBlocksStatement).localized(),
             tr(Msg::TxBlocksStatement)

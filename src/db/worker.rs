@@ -132,7 +132,10 @@
 //! with the `rows_affected` the driver knows. A write interrupted before it
 //! produced rows that the interrupt rolled back is `Failed { error: Cancelled }`.
 //! `Cancelled` always means the user's cancel took effect; a consumer that
-//! merely went away is not one.
+//! merely went away is not one. A session whose writes are not undone
+//! (MongoDB) says [`DbError::CancelledAfterWrites`] instead when the statement
+//! had written; everything said here of `Cancelled` holds for it, and the
+//! event carries it as the session returned it.
 //!
 //! A new `Execute` or `Explain` while a statement is running cancels the
 //! old run the same way (it gets its `Done`/`Failed`), then starts the new
@@ -165,7 +168,8 @@
 //!   remaining rows were dropped) while the transaction stays open.
 //!
 //! A query released for a transaction command (or cut at its first page)
-//! reports `Done` with the rows delivered; one released by a `Cancel` reports
+//! reports `Done` with the rows delivered (and what the statement wrote, when
+//! it says so); one released by a `Cancel` reports
 //! `Failed { error: Cancelled }`.
 //!
 //! # Commands between runs
@@ -1031,18 +1035,19 @@ impl Report<'_> {
     }
 
     /// Reports a statement an abort interrupted that has nothing else to
-    /// show: the real error if one raced the cancel (a lost connection
-    /// stops the worker), `Cancelled` otherwise, even when the driver
+    /// show: the error the driver returned, be it the cancel, with what the
+    /// statement had written by then, or a real one that raced it (a lost
+    /// connection stops the worker), and `Cancelled` even when the driver
     /// returned success. The run ends with `next` (see
     /// [`StmtEnd::after_failure`]).
     fn interrupted<T>(&self, res: Result<T, DbError>, elapsed: Duration, next: StmtEnd) -> StmtEnd {
         match res {
             Err(error @ DbError::ConnectionLost(_)) => self.failed(error, elapsed),
-            Err(error) if error != DbError::Cancelled => {
+            Err(error) => {
                 self.emit_failed(error, elapsed);
                 next.after_failure()
             }
-            _ => {
+            Ok(_) => {
                 self.emit_failed(DbError::Cancelled, elapsed);
                 next.after_failure()
             }
@@ -2099,6 +2104,14 @@ impl Statement<'_> {
                     extra_results: 0,
                 })
             }
+            // The same of a statement that also wrote.
+            Err(DbError::CancelledAfterWrites { kind, affected, .. }) if released => {
+                done(ExecSummary {
+                    kind,
+                    rows_affected: affected,
+                    extra_results: 0,
+                })
+            }
             // A genuine error that raced the cancel; otherwise interrupted,
             // or a query whose remaining rows are dropped.
             res => return self.report().interrupted(res, elapsed, next),
@@ -2141,6 +2154,16 @@ mod tests {
         /// What [`Session::tx_state`] answers: `"abort"` fails and leaves it
         /// `Failed`, as a PostgreSQL error inside a transaction does.
         tx: TxState,
+    }
+
+    /// How `"select after writes"` ends.
+    fn after_writes() -> DbError {
+        DbError::CancelledAfterWrites {
+            done: 2,
+            in_flight: false,
+            kind: StatementKind::Insert,
+            affected: Some(3),
+        }
     }
 
     #[async_trait]
@@ -2200,6 +2223,19 @@ mod tests {
                             });
                         }
                     }
+                }
+                // Writes, then sends one row beyond the first page and waits to
+                // be interrupted: what it wrote stays, as on MongoDB.
+                "select after writes" => {
+                    let col = Column {
+                        name: "x".into(),
+                        type_name: String::new(),
+                    };
+                    let rows = (0..=PAGE_SIZE as i64).map(|i| vec![Value::Int(i)]);
+                    let _ = sink.send(SinkMsg::Columns(vec![col])).await;
+                    let _ = sink.send(SinkMsg::Rows(rows.collect())).await;
+                    self.cancel_called.notified().await;
+                    return Err(after_writes());
                 }
                 // One row beyond the first page, then a column that the
                 // rows sent so far do not have.
@@ -2524,6 +2560,69 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Runs `"select after writes"` followed by `rest`, up to its first page.
+    fn first_page_after_writes(h: &Harness, rest: &[&str]) {
+        let statements = std::iter::once("select after writes").chain(rest.iter().copied());
+        h.handle.send(SessionCommand::Execute {
+            run_id: 1,
+            statements: statements.map(str::to_owned).collect(),
+        });
+        assert!(matches!(h.next(), SessionEvent::Started { index: 0, .. }));
+        assert!(matches!(h.next(), SessionEvent::Columns { .. }));
+        assert!(matches!(h.next(), SessionEvent::Rows { .. }));
+        h.entered.recv_timeout(TIMEOUT).expect("execute entered");
+    }
+
+    #[test]
+    fn a_cancel_after_writes_keeps_its_counts() {
+        let h = spawn_fake_writes_done(true);
+        first_page_after_writes(&h, &[]);
+        h.handle.send(SessionCommand::Cancel);
+        match h.next() {
+            SessionEvent::Failed {
+                index: 0, error, ..
+            } => assert_eq!(error, after_writes()),
+            other => panic!("{other:?}"),
+        }
+        h.assert_quiet();
+    }
+
+    /// The rest of the page was not wanted, by nobody's cancel: the statement
+    /// is done, and what it wrote is its summary.
+    #[test]
+    fn a_cut_page_of_a_writing_statement_is_done() {
+        let done = |h: &Harness| match h.next() {
+            SessionEvent::Done {
+                index: 0,
+                summary,
+                rows_fetched,
+                ..
+            } => {
+                assert_eq!(
+                    summary,
+                    ExecSummary {
+                        kind: StatementKind::Insert,
+                        rows_affected: Some(3),
+                        extra_results: 0,
+                    }
+                );
+                assert_eq!(rows_fetched, PAGE_SIZE as u64);
+            }
+            other => panic!("{other:?}"),
+        };
+        let h = spawn_fake_writes_done(true);
+        first_page_after_writes(&h, &["quick"]);
+        done(&h);
+        assert!(matches!(h.next(), SessionEvent::Started { index: 1, .. }));
+        assert!(matches!(h.next(), SessionEvent::Done { index: 1, .. }));
+        // The same when a transaction command releases the page.
+        let h = spawn_fake_writes_done(true);
+        first_page_after_writes(&h, &[]);
+        h.handle.send(SessionCommand::Commit);
+        done(&h);
+        assert!(matches!(h.next(), SessionEvent::TxDone { .. }));
     }
 
     #[test]
