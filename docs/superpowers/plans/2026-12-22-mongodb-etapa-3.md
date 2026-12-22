@@ -559,7 +559,7 @@ Serviço `mongo80-rs`: `mongo:8.0`, `command: ["--replSet", "rs0", "--bind_ip_al
 **Files:**
 - Modify: `README.md`, `docs/{en,pt-BR}/guides/mongodb.md`, `docs/{en,pt-BR}/reference/limitations.md`, visão geral, `docs/ARCHITECTURE.md`, `CONTRIBUTING.md` (o parágrafo do driver que não fala SQL), o site (`features.ts`, `landing.ts` onde dizem "só leitura"), `CHANGELOG.md`, spec (Status, §7.5, §7.8, §7.10, §7.11, §12), progresso
 
-- [ ] **Step 1:** `grep -rniE "read-only|only read|somente leitura|só lê|só leitura" README.md docs site src/i18n.rs` e corrigir o que ficou falso; o que continua verdade (padrão do CLI, agente, usuário com papel `read`) fica.
+- [ ] **Step 1:** `grep -rniE "read-only|only read|somente leitura|só lê|só leitura" README.md docs site src/i18n.rs` e corrigir o que ficou falso; o que continua verdade (padrão do CLI, agente, usuário com papel `read`) fica. `guides/connections.md` e `guides/production-safety.md` (nos dois idiomas) dizem que toda conexão de produção começa em modo manual: no MongoDB, não.
 - [ ] **Step 2:** o guia ganha "Writing"/"Escrita": o que roda, a tabela de §7.8, a confirmação, onde aparece a resposta, transação no CLI/MCP, `atomic`, 60 s, 16 MB por chamada, o que cancelar deixa, o cursor que não atravessa um `drop`, as leituras que ficam fora da transação, `writeConcern` numa operação (o servidor o recusa dentro da transação do CLI). Limitações: o terceiro argumento de `find` é ignorado; sem F7/F8 ainda, `insertOne` não põe o `_id` gerado no objeto do script.
 - [ ] **Step 3:** spec: emendas da etapa 3 com as decisões 3, 6, 8, 9, 10, 13, 14, 15, 16, 19, 20 e 21.
 - [ ] **Step 4:** todos os comandos dos Global Constraints e a integração da Task 14.

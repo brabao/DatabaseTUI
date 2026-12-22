@@ -551,7 +551,7 @@ Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
 
 | Task | Estado | Commits |
 |---|---|---|
-| 1. itens de abertura e a conexão de produção | concluída | |
+| 1. itens de abertura e a conexão de produção | concluída | `5574d9e` |
 | 2. `WriteOp` e o driver |  | |
 | 3. o servidor falso escreve |  | |
 | 4. políticas e recusas |  | |
