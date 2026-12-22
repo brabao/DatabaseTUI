@@ -16,6 +16,7 @@ use bson::{doc, DateTime, Document};
 use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode,
 };
+use databasetui::db::mongo::barrier::Policy;
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{open_session, ConnectContext, DbError, Session};
@@ -575,8 +576,13 @@ async fn the_barrier_holds_against_the_server() {
             let mut s = open_with(&config(&t), None, &ctx(), read_only).await;
             for js in &refused {
                 match run(&mut s, js).await {
-                    Err(DbError::OpRefused { read_only: ro, .. }) => {
-                        assert_eq!(ro, read_only, "{}: {js}", t.name)
+                    Err(DbError::OpRefused { policy, .. }) => {
+                        let want = if read_only {
+                            Policy::ReadOnly
+                        } else {
+                            Policy::ReadsOnly
+                        };
+                        assert_eq!(policy, want, "{}: {js}", t.name)
                     }
                     other => panic!("{} (read_only {read_only}): {js}: {other:?}", t.name),
                 }

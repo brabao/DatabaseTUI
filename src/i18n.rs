@@ -1038,6 +1038,12 @@ pub enum Msg {
     MongoWriteLater,
     /// MongoDB barrier: a non-read was refused in a read-only session (`{op}`, `{class}`).
     MongoReadOnlyRefused,
+    /// MongoDB barrier: an administrative command was refused outside the app (`{op}`).
+    MongoRefusedAdmin,
+    /// MongoDB barrier: refused on a production connection outside the app (`{op}`, `{class}`).
+    MongoRefusedProduction,
+    /// MongoDB barrier: the operation was not confirmed (`{op}`).
+    MongoOpDeclined,
     /// Operation class: write.
     MongoClassWrite,
     /// Operation class: destructive.
@@ -3113,6 +3119,20 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoReadOnlyRefused) => {
             "Sessão somente leitura: {op} ({class}) foi recusado antes de chegar ao servidor."
         }
+        (Locale::En, Msg::MongoRefusedAdmin) => {
+            "{op} is an administrative command, which does not run outside the app."
+        }
+        (Locale::PtBr, Msg::MongoRefusedAdmin) => {
+            "{op} é um comando administrativo, que não roda fora do aplicativo."
+        }
+        (Locale::En, Msg::MongoRefusedProduction) => {
+            "{op} ({class}) does not run on a production connection outside the app."
+        }
+        (Locale::PtBr, Msg::MongoRefusedProduction) => {
+            "{op} ({class}) não roda numa conexão de produção fora do aplicativo."
+        }
+        (Locale::En, Msg::MongoOpDeclined) => "{op} was not confirmed; the script stopped there.",
+        (Locale::PtBr, Msg::MongoOpDeclined) => "{op} não foi confirmada; o script parou ali.",
         (Locale::En, Msg::MongoClassWrite) => "write",
         (Locale::PtBr, Msg::MongoClassWrite) => "escrita",
         (Locale::En, Msg::MongoClassDestructive) => "destructive",

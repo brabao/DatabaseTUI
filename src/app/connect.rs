@@ -117,7 +117,7 @@ impl App {
         }
         self.next_connect_test += 1;
         let form_id = self.next_connect_test;
-        let ctx = self.connect_ctx();
+        let ctx = self.unattended_ctx();
         let events = self.events.clone();
         let timeout = self.connect_timeout;
         let task = self.rt.spawn(async move {

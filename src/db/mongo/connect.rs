@@ -394,6 +394,7 @@ mod tests {
             via: None,
             read_only: false,
             agent: false,
+            attended: false,
             mongo: crate::config::settings::MongoSettings::default(),
         }
     }

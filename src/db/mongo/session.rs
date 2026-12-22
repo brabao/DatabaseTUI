@@ -56,7 +56,7 @@ use tokio::runtime::Handle;
 use tokio::task::JoinSet;
 
 use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend};
-use super::barrier::{class_of, Op, OpClass, Policy};
+use super::barrier::{class_of, Op, OpClass, Policy, Verdict};
 use super::convert::{scalar_rows, Shape};
 use super::engine::{
     op_comment, CursorSource, Engine, EngineConfig, EngineLimits, Evaluated, Final, Interrupter,
@@ -171,7 +171,11 @@ impl MongoSession {
 
     /// `Ok` when the barrier lets operation `op` of class `class` through (plan decision 3).
     fn allow(&self, op: &str, class: OpClass) -> Result<(), DbError> {
-        self.policy.check(op, class)
+        match self.policy.check(op, class)? {
+            Verdict::Run => Ok(()),
+            // The session's own reads are never asked about.
+            Verdict::Ask | Verdict::Refuse => Err(DbError::OpDeclined { op: op.to_string() }),
+        }
     }
 
     /// Runs statement `sql` of generation `generation`.
@@ -840,6 +844,7 @@ mod tests {
             via: None,
             read_only: false,
             agent: false,
+            attended: false,
             mongo: MongoSettings::default(),
         }
     }
@@ -1207,7 +1212,7 @@ mod tests {
         assert!(matches!(
             run(&mut s, "db.c.insertOne({})").await.1,
             Err(DbError::OpRefused {
-                read_only: true,
+                policy: Policy::ReadOnly,
                 ..
             })
         ));
@@ -1215,7 +1220,7 @@ mod tests {
         assert!(matches!(
             run(&mut s, "db.c.insertOne({})").await.1,
             Err(DbError::OpRefused {
-                read_only: false,
+                policy: Policy::ReadsOnly,
                 ..
             })
         ));

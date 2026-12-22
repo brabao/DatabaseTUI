@@ -338,7 +338,7 @@ impl App {
                 let spec = ConnectSpec {
                     config: cfg,
                     database: source.database.clone(),
-                    ctx: self.connect_ctx(),
+                    ctx: self.unattended_ctx(),
                     timeout: self.connect_timeout,
                 };
                 let sql = source.sql.clone();

@@ -39,7 +39,7 @@ use rquickjs::{qjs, Array, Ctx, Object, Value};
 use super::convert::{has_own, to_bson, to_js, ConvertError};
 use super::{op_comment, CursorSource, PendingCursor, Shared};
 use crate::db::mongo::backend::{CursorRequest, DocStream, FindSpec};
-use crate::db::mongo::barrier::{class_of, Op, OpClass, Policy};
+use crate::db::mongo::barrier::{class_of, Op, OpClass, Verdict};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 
@@ -546,21 +546,24 @@ impl Shared {
     }
 
     /// The barrier: `Ok` for an operation the policy lets through, else the refusal, kept.
+    /// Nobody can be asked yet, so a question is answered "no".
     fn check(&self, ctx: &Ctx<'_>, op: &str, class: OpClass) -> rquickjs::Result<()> {
-        self.policy
-            .check(op, class)
-            .map_err(|refusal| self.abort(ctx, refusal))
+        match self.policy.check(op, class) {
+            Ok(Verdict::Ask) => Err(self.abort(ctx, DbError::OpDeclined { op: op.to_string() })),
+            Ok(_) => Ok(()),
+            Err(refusal) => Err(self.abort(ctx, refusal)),
+        }
     }
 
-    /// The refusal of a write that got past the check (none can with today's policies, which
-    /// refuse every class but `Read`): there is no write path in this stage.
+    /// The refusal of a write that got past the check (none does with the policies sessions
+    /// use today, which refuse every class but `Read`): there is no write path yet.
     fn refuse(&self, ctx: &Ctx<'_>, call: &Call<'_>) -> rquickjs::Error {
         self.abort(
             ctx,
             DbError::OpRefused {
                 op: call.op.clone(),
                 class: call.class,
-                read_only: self.policy == Policy::ReadOnly,
+                policy: self.policy,
             },
         )
     }

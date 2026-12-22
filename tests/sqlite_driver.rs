@@ -44,6 +44,7 @@ async fn open_as(path: PathBuf, read_only: bool) -> Result<Box<dyn Session>, DbE
         via: None,
         read_only,
         agent: read_only,
+        attended: false,
         mongo: MongoSettings::default(),
     };
     driver_for(DriverKind::Sqlite)

@@ -68,7 +68,7 @@ impl App {
             cfg.clone(),
             database.clone(),
             read_only,
-            self.connect_ctx(),
+            self.unattended_ctx(),
             self.connect_timeout,
         );
         let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());

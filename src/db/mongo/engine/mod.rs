@@ -2136,9 +2136,47 @@ mod shell_tests {
                 Some(DbError::OpRefused {
                     op: op.into(),
                     class,
-                    read_only: false
+                    policy: Policy::ReadsOnly
                 }),
                 "{js}"
+            );
+        }
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_is_a_no_until_someone_can_be_asked() {
+        let server = pedidos("fake://shell-ask");
+        let e = engine_on("fake://shell-ask", Policy::Ask);
+        for (js, op) in [
+            ("db.pedidos.drop()", "db.pedidos.drop"),
+            (
+                "try { db.pedidos.deleteMany({}) } catch (e) {} db.pedidos.find().toArray()",
+                "db.pedidos.deleteMany",
+            ),
+            ("db.adminCommand({killOp: 1, op: 5})", "db.adminCommand"),
+        ] {
+            let got = e.eval(js, 1).await.result.err();
+            assert_eq!(got, Some(DbError::OpDeclined { op: op.into() }), "{js}");
+        }
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_written_yet_even_when_the_policy_lets_it() {
+        let server = pedidos("fake://shell-free");
+        let e = engine_on("fake://shell-free", Policy::Free);
+        for js in ["db.pedidos.insertOne({})", "db.pedidos.drop()"] {
+            let got = e.eval(js, 1).await.result.err();
+            assert!(
+                matches!(
+                    got,
+                    Some(DbError::OpRefused {
+                        policy: Policy::Free,
+                        ..
+                    })
+                ),
+                "{js}: {got:?}"
             );
         }
         assert!(server.ops().is_empty(), "{:?}", server.ops());
@@ -2190,7 +2228,13 @@ mod shell_tests {
         ] {
             let got = e.eval(js, 1).await.result.err();
             assert!(
-                matches!(got, Some(DbError::OpRefused { read_only: true, .. })),
+                matches!(
+                    got,
+                    Some(DbError::OpRefused {
+                        policy: Policy::ReadOnly,
+                        ..
+                    })
+                ),
                 "{js}: {got:?}"
             );
             assert_eq!(
@@ -2237,7 +2281,7 @@ mod shell_tests {
                 matches!(
                     got,
                     Some(DbError::OpRefused {
-                        read_only: true,
+                        policy: Policy::ReadOnly,
                         ..
                     })
                 ),

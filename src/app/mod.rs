@@ -763,8 +763,10 @@ impl App {
             .collect()
     }
 
-    /// What a new connection needs: the passwords, the tunnels and the
-    /// app's prompter.
+    /// What the connection of an editor tab needs: the passwords, the tunnels
+    /// and the app's prompter. A person is there to answer its questions
+    /// (see [`ConnectContext::attended`]); every other connection of the app
+    /// uses [`App::unattended_ctx`].
     fn connect_ctx(&self) -> ConnectContext {
         ConnectContext {
             secrets: self.secrets.clone(),
@@ -772,17 +774,28 @@ impl App {
             prompter: self.prompter.clone(),
             progress: None,
             interactive: true,
+            attended: true,
             mongo: self.mongo_settings,
         }
     }
 
-    /// What a load nobody asked for needs: like [`App::connect_ctx`], but
+    /// What a connection that is not an editor tab's needs (metadata, the AI
+    /// agent, exports, connection tests): like [`App::connect_ctx`], but
+    /// nobody answers for what it runs.
+    fn unattended_ctx(&self) -> ConnectContext {
+        ConnectContext {
+            attended: false,
+            ..self.connect_ctx()
+        }
+    }
+
+    /// What a load nobody asked for needs: like [`App::unattended_ctx`], but
     /// it never asks for a password or an SSH answer and never opens a
     /// tunnel (see [`ConnectContext::interactive`]).
     fn quiet_ctx(&self) -> ConnectContext {
         ConnectContext {
             interactive: false,
-            ..self.connect_ctx()
+            ..self.unattended_ctx()
         }
     }
 

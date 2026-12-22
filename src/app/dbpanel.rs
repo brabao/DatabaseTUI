@@ -534,7 +534,7 @@ impl App {
             config: cfg,
             database: key.database.clone(),
             ctx: if interactive {
-                self.connect_ctx()
+                self.unattended_ctx()
             } else {
                 self.quiet_ctx()
             },

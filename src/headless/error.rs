@@ -1,12 +1,18 @@
 //! Errors of the CLI mode: a stable code (for scripts and agents), a
 //! message and an optional hint saying what to do.
 
+use crate::db::mongo::barrier::{OpClass, Policy};
 use crate::db::DbError;
 
 /// The hint of a MongoDB write the session's barrier refused: the CLI and the MCP server only
 /// read MongoDB, whatever the flags say.
 pub const MONGO_WRITES_LATER: &str = "Writing to MongoDB from the command line and the MCP \
      server arrives in a later version; nothing was sent.";
+
+/// The hint of an operation a session that writes from outside the app
+/// refuses (administrative, or destructive on production).
+pub const MONGO_USE_THE_APP: &str = "Use the TUI for it: it asks before destructive and \
+administrative operations on production.";
 
 /// The kind of a CLI error. [`ErrorCode::as_str`] is part of the CLI's
 /// interface: agents and scripts match on it.
@@ -120,7 +126,14 @@ impl CliError {
                 ErrorCode::Connection
             }
             DbError::PasswordRequired => ErrorCode::PasswordRequired,
-            DbError::OpRefused { .. } => ErrorCode::ReadOnly,
+            DbError::OpRefused { class, policy, .. } => match (policy, class) {
+                (Policy::Unattended | Policy::UnattendedProduction, OpClass::Admin) => {
+                    ErrorCode::Rejected
+                }
+                (Policy::UnattendedProduction, OpClass::Destructive) => ErrorCode::Destructive,
+                _ => ErrorCode::ReadOnly,
+            },
+            DbError::OpDeclined { .. } => ErrorCode::Rejected,
             DbError::Ssh(_) => ErrorCode::Ssh,
             DbError::Docker(_) => ErrorCode::Docker,
             DbError::Timeout => ErrorCode::Timeout,
@@ -133,7 +146,10 @@ impl CliError {
         };
         let error = CliError::new(code, e.localized());
         match e {
-            DbError::OpRefused { .. } => error.with_hint(MONGO_WRITES_LATER),
+            DbError::OpRefused { .. } => match code {
+                ErrorCode::Rejected | ErrorCode::Destructive => error.with_hint(MONGO_USE_THE_APP),
+                _ => error.with_hint(MONGO_WRITES_LATER),
+            },
             _ => error,
         }
     }
@@ -148,6 +164,7 @@ impl std::fmt::Display for CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::mongo::barrier::Policy;
 
     #[test]
     fn exit_codes() {
@@ -186,11 +203,55 @@ mod tests {
     }
 
     #[test]
+    fn refusals_of_the_policies_have_their_codes() {
+        use crate::db::mongo::barrier::OpClass::{self, Admin, Write};
+        use ErrorCode::*;
+        let refused = |policy, class| {
+            CliError::from_db(DbError::OpRefused {
+                op: "db.c.x".into(),
+                class,
+                policy,
+            })
+        };
+        for (policy, class, code, hint) in [
+            (Policy::Unattended, Admin, Rejected, MONGO_USE_THE_APP),
+            (
+                Policy::UnattendedProduction,
+                OpClass::Destructive,
+                Destructive,
+                MONGO_USE_THE_APP,
+            ),
+            (
+                Policy::UnattendedProduction,
+                Admin,
+                Rejected,
+                MONGO_USE_THE_APP,
+            ),
+            (Policy::ReadOnly, Write, ReadOnly, MONGO_WRITES_LATER),
+            (Policy::ReadOnly, Admin, ReadOnly, MONGO_WRITES_LATER),
+            (
+                Policy::ReadsOnly,
+                OpClass::Destructive,
+                ReadOnly,
+                MONGO_WRITES_LATER,
+            ),
+        ] {
+            let e = refused(policy, class);
+            assert_eq!(e.code, code, "{policy:?} {class:?}");
+            assert_eq!(e.hint.as_deref(), Some(hint), "{policy:?} {class:?}");
+        }
+        let e = CliError::from_db(DbError::OpDeclined {
+            op: "db.c.x".into(),
+        });
+        assert_eq!((e.code, e.hint), (Rejected, None));
+    }
+
+    #[test]
     fn op_refused_gets_the_writes_later_hint() {
         let e = CliError::from_db(DbError::OpRefused {
             op: "db.c.insertOne".into(),
             class: crate::db::mongo::barrier::OpClass::Write,
-            read_only: true,
+            policy: Policy::ReadOnly,
         });
         assert_eq!(e.code, ErrorCode::ReadOnly);
         assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
@@ -213,7 +274,7 @@ mod tests {
                 DbError::OpRefused {
                     op: "db.c.drop".into(),
                     class: crate::db::mongo::barrier::OpClass::Destructive,
-                    read_only: true,
+                    policy: Policy::ReadOnly,
                 },
                 ReadOnly,
             ),

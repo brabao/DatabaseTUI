@@ -85,17 +85,23 @@ pub enum DbError {
     /// reached (not found, stopped, port not published).
     #[error("docker: {0:?}")]
     Docker(crate::docker::LinkError),
-    /// The barrier refused a MongoDB operation that is not a read, before it
-    /// reached the server.
+    /// The barrier refused a MongoDB operation the session's policy does not
+    /// let through, before it reached the server.
     #[error("refused: {op}")]
     OpRefused {
         /// The operation, e.g. `db.c.insertOne`.
         op: String,
         /// What the operation does.
         class: mongo::barrier::OpClass,
-        /// Whether the session is read-only (CLI, MCP, AI) rather than a
-        /// stage that has no writes yet.
-        read_only: bool,
+        /// The policy of the session that refused it.
+        policy: mongo::barrier::Policy,
+    },
+    /// A MongoDB operation that needs a person's confirmation did not get
+    /// it, so it never reached the server.
+    #[error("declined: {op}")]
+    OpDeclined {
+        /// The operation, e.g. `db.c.drop`.
+        op: String,
     },
 }
 
@@ -117,11 +123,10 @@ impl DbError {
             DbError::CancelFailed(m) => trf(Msg::CancelFailed, &[("msg", m)]),
             DbError::CancelTimeout => tr(Msg::CancelTimeout).to_string(),
             DbError::Ssh(e) => e.localized(),
-            DbError::OpRefused {
-                op,
-                class,
-                read_only,
-            } => mongo::barrier::refusal_text(op, *class, *read_only),
+            DbError::OpRefused { op, class, policy } => {
+                mongo::barrier::refusal_text(op, *class, *policy)
+            }
+            DbError::OpDeclined { op } => trf(Msg::MongoOpDeclined, &[("op", op)]),
             DbError::Docker(e) => match e {
                 crate::docker::LinkError::NotFound(name) => {
                     trf(Msg::DockerNotFound, &[("name", name)])
@@ -208,6 +213,9 @@ pub struct ConnectTarget {
     /// server also checks by preparing it first (a prepared statement
     /// holds exactly one).
     pub agent: bool,
+    /// Whether a person is there to answer the session's questions (see
+    /// [`ConnectContext::attended`]).
+    pub attended: bool,
     /// The `[mongodb]` settings (the MongoDB driver's engine limits).
     pub mongo: MongoSettings,
 }
@@ -228,6 +236,7 @@ impl ConnectTarget {
             via: self.via.clone(),
             read_only: self.read_only,
             agent: self.agent,
+            attended: self.attended,
             mongo: self.mongo,
         }
     }
@@ -258,6 +267,11 @@ pub struct ConnectContext {
     /// open ([`Tunnels::lease_existing`]): it never starts one, so it never
     /// asks an SSH question.
     pub interactive: bool,
+    /// Whether a person is there to answer questions about what the session
+    /// runs: `true` only for the sessions of the app's editor tabs. A
+    /// session asks or lets destructive operations through only when this is
+    /// set; in doubt it is `false`.
+    pub attended: bool,
     /// The `[mongodb]` settings, handed to MongoDB sessions through
     /// [`ConnectTarget::mongo`]; headless callers use the defaults.
     pub mongo: MongoSettings,
@@ -274,6 +288,7 @@ impl ConnectContext {
             prompter: Arc::new(DenyPrompter),
             progress: None,
             interactive: true,
+            attended: false,
             mongo: MongoSettings::default(),
         }
     }
@@ -285,6 +300,7 @@ impl std::fmt::Debug for ConnectContext {
             .field("tunnels", &self.tunnels)
             .field("progress", &self.progress.is_some())
             .field("interactive", &self.interactive)
+            .field("attended", &self.attended)
             .finish_non_exhaustive()
     }
 }
@@ -609,6 +625,7 @@ async fn connect_with(
         via: via.clone(),
         read_only: access.read_only,
         agent: access.agent || access.read_only,
+        attended: ctx.attended,
         mongo: ctx.mongo,
     };
     let connected = tokio::time::timeout(timeout, driver.connect(&target))
@@ -715,6 +732,7 @@ mod tests {
             via: None,
             read_only: false,
             agent: true,
+            attended: false,
             mongo: MongoSettings::default(),
         };
         let d = t.duplicate();

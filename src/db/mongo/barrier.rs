@@ -5,7 +5,7 @@
 
 use bson::{Bson, Document};
 
-use crate::db::DbError;
+use crate::db::{ConnectTarget, DbError};
 use crate::i18n::{tr, trf, Msg};
 
 /// What an operation does to the server (spec §7.8).
@@ -161,25 +161,77 @@ pub fn pipeline_writes(pipeline: &[Document]) -> bool {
         .any(|stage| stage.keys().any(|k| k == "$out" || k == "$merge"))
 }
 
-/// What a session lets through.
+/// What a session lets through: one policy per row of the table of spec §7.8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
-    /// CLI, MCP and the AI's read mode: reads only, refusals say "read-only".
+    /// CLI and MCP without `--write` (or on production without
+    /// `--allow-production`) and the AI agent: reads only.
     ReadOnly,
-    /// The TUI in stage 2a: reads only, refusals say writes come later.
+    /// The TUI until writes exist: reads only, refusals say writes come later.
     ReadsOnly,
+    /// The TUI outside production: everything runs.
+    Free,
+    /// The TUI on production: destructive and administrative operations are asked first.
+    Ask,
+    /// CLI and MCP with writes, outside production: everything but administrative.
+    Unattended,
+    /// CLI and MCP with writes on production: neither destructive nor administrative.
+    UnattendedProduction,
+}
+
+/// What a [`Policy`] does with an operation of some class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It runs.
+    Run,
+    /// It runs only after a person confirms it.
+    Ask,
+    /// It does not run.
+    Refuse,
 }
 
 impl Policy {
-    /// `Ok` when `class` may run; else the refusal for operation `op` (e.g. `db.c.insertOne`).
-    pub fn check(self, op: &str, class: OpClass) -> Result<(), DbError> {
-        match class {
-            OpClass::Read => Ok(()),
-            _ => Err(DbError::OpRefused {
+    /// What this policy does with an operation of `class`.
+    pub fn verdict(self, class: OpClass) -> Verdict {
+        use OpClass::{Admin, Destructive, Read, Write};
+        match (self, class) {
+            (_, Read) | (Policy::Free, _) => Verdict::Run,
+            (Policy::ReadOnly | Policy::ReadsOnly, _) => Verdict::Refuse,
+            (Policy::Ask, Write) => Verdict::Run,
+            (Policy::Ask, Destructive | Admin) => Verdict::Ask,
+            (Policy::Unattended, Write | Destructive) => Verdict::Run,
+            (Policy::UnattendedProduction, Write) => Verdict::Run,
+            (Policy::Unattended, Admin) => Verdict::Refuse,
+            (Policy::UnattendedProduction, Destructive | Admin) => Verdict::Refuse,
+        }
+    }
+
+    /// `Ok` with the verdict when `class` may run, at once ([`Verdict::Run`]) or once
+    /// confirmed ([`Verdict::Ask`]); else the refusal for operation `op`
+    /// (e.g. `db.c.insertOne`).
+    pub fn check(self, op: &str, class: OpClass) -> Result<Verdict, DbError> {
+        match self.verdict(class) {
+            Verdict::Refuse => Err(DbError::OpRefused {
                 op: op.to_string(),
                 class,
-                read_only: self == Policy::ReadOnly,
+                policy: self,
             }),
+            verdict => Ok(verdict),
+        }
+    }
+
+    /// The policy of a session opened on `target`. A read-only session and the AI agent's
+    /// only read; otherwise it depends on whether a person is there to answer
+    /// ([`ConnectTarget::attended`]) and on whether the connection is production.
+    pub fn for_target(target: &ConnectTarget) -> Policy {
+        if target.read_only || target.agent {
+            return Policy::ReadOnly;
+        }
+        match (target.attended, target.config.production) {
+            (true, true) => Policy::Ask,
+            (true, false) => Policy::Free,
+            (false, true) => Policy::UnattendedProduction,
+            (false, false) => Policy::Unattended,
         }
     }
 }
@@ -198,11 +250,16 @@ impl OpClass {
 }
 
 /// The localized text of a refusal.
-pub(crate) fn refusal_text(op: &str, class: OpClass, read_only: bool) -> String {
-    let msg = if read_only {
-        Msg::MongoReadOnlyRefused
-    } else {
-        Msg::MongoWriteLater
+pub(crate) fn refusal_text(op: &str, class: OpClass, policy: Policy) -> String {
+    let msg = match (policy, class) {
+        (Policy::Unattended, OpClass::Admin) => Msg::MongoRefusedAdmin,
+        (Policy::UnattendedProduction, _) => Msg::MongoRefusedProduction,
+        (Policy::ReadsOnly, _) => Msg::MongoWriteLater,
+        // `Free` and `Ask` refuse nothing, and `Unattended` only administrative commands;
+        // the read-only text keeps this total.
+        (Policy::ReadOnly | Policy::Free | Policy::Ask | Policy::Unattended, _) => {
+            Msg::MongoReadOnlyRefused
+        }
     };
     trf(msg, &[("op", &op), ("class", &class.localized())])
 }
@@ -210,7 +267,10 @@ pub(crate) fn refusal_text(op: &str, class: OpClass, read_only: bool) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::connections::{ConnectionConfig, ConnectionParams};
+    use crate::db::types::DriverKind;
     use bson::doc;
+    use std::time::Duration;
 
     #[test]
     fn every_method_has_its_class() {
@@ -395,24 +455,104 @@ mod tests {
     }
 
     #[test]
-    fn policies_refuse_everything_but_reads() {
-        for policy in [Policy::ReadOnly, Policy::ReadsOnly] {
-            assert_eq!(policy.check("db.c.find", OpClass::Read), Ok(()));
-            for class in [OpClass::Write, OpClass::Destructive, OpClass::Admin] {
-                assert_eq!(
-                    policy.check("db.c.insertOne", class),
-                    Err(DbError::OpRefused {
-                        op: "db.c.insertOne".into(),
-                        class,
-                        read_only: policy == Policy::ReadOnly
-                    })
-                );
+    fn policies_follow_the_table() {
+        use OpClass::*;
+        use Verdict::{Ask as Q, Refuse as No, Run};
+        let classes = [Read, Write, Destructive, Admin];
+        for (policy, want) in [
+            (Policy::ReadOnly, [Run, No, No, No]),
+            (Policy::Free, [Run, Run, Run, Run]),
+            (Policy::Ask, [Run, Run, Q, Q]),
+            (Policy::Unattended, [Run, Run, Run, No]),
+            (Policy::UnattendedProduction, [Run, Run, No, No]),
+            (Policy::ReadsOnly, [Run, No, No, No]),
+        ] {
+            for (class, want) in classes.into_iter().zip(want) {
+                assert_eq!(policy.verdict(class), want, "{policy:?} {class:?}");
+                let checked = policy.check("db.c.op", class);
+                match want {
+                    No => assert_eq!(
+                        checked,
+                        Err(DbError::OpRefused {
+                            op: "db.c.op".into(),
+                            class,
+                            policy
+                        })
+                    ),
+                    verdict => assert_eq!(checked, Ok(verdict)),
+                }
             }
         }
-        let msg = Policy::ReadsOnly
-            .check("db.c.drop", OpClass::Destructive)
-            .unwrap_err()
-            .localized();
-        assert!(msg.contains("db.c.drop"), "{msg}");
+    }
+
+    #[test]
+    fn the_policy_of_a_target() {
+        // (read_only, agent, attended, production)
+        for (flags, want) in [
+            ((true, false, true, false), Policy::ReadOnly),
+            ((true, true, false, true), Policy::ReadOnly),
+            ((false, true, true, false), Policy::ReadOnly),
+            ((false, true, false, true), Policy::ReadOnly),
+            ((false, false, true, true), Policy::Ask),
+            ((false, false, true, false), Policy::Free),
+            ((false, false, false, true), Policy::UnattendedProduction),
+            ((false, false, false, false), Policy::Unattended),
+        ] {
+            let (read_only, agent, attended, production) = flags;
+            let target = ConnectTarget {
+                config: ConnectionConfig {
+                    id: "m".into(),
+                    name: "m".into(),
+                    kind: DriverKind::Mongodb,
+                    group: None,
+                    production,
+                    transactions: Default::default(),
+                    ai_notice_accepted: false,
+                    params: ConnectionParams::Sqlite {
+                        path: "unused".into(),
+                    },
+                },
+                database: None,
+                password: None,
+                timeout: Duration::from_secs(1),
+                via: None,
+                read_only,
+                agent,
+                attended,
+                mongo: Default::default(),
+            };
+            assert_eq!(Policy::for_target(&target), want, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn refusals_say_why() {
+        let text =
+            |policy: Policy, class| policy.check("db.c.dropIt", class).unwrap_err().localized();
+        let mut all = Vec::new();
+        for policy in [
+            Policy::ReadOnly,
+            Policy::Unattended,
+            Policy::UnattendedProduction,
+        ] {
+            all.push(text(policy, OpClass::Admin));
+        }
+        all.push(text(Policy::UnattendedProduction, OpClass::Destructive));
+        all.push(text(Policy::ReadsOnly, OpClass::Destructive));
+        for (i, msg) in all.iter().enumerate() {
+            assert!(msg.contains("db.c.dropIt"), "{msg}");
+            assert!(!all[i + 1..].contains(msg), "{all:?}");
+        }
+        assert_eq!(
+            all[1],
+            trf(Msg::MongoRefusedAdmin, &[("op", &"db.c.dropIt")])
+        );
+        let declined = DbError::OpDeclined {
+            op: "db.c.dropIt".into(),
+        };
+        assert_eq!(
+            declined.localized(),
+            trf(Msg::MongoOpDeclined, &[("op", &"db.c.dropIt")])
+        );
     }
 }
