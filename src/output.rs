@@ -356,10 +356,16 @@ pub fn summary_text(e: &HistoryEntry) -> String {
                 .as_deref()
                 .and_then(|m| m.lines().next())
                 .unwrap_or("");
-            trf(Msg::OutputError, &[("msg", &first)])
+            trf(Msg::OutputError, &[("msg", &without_js_prefix(first))])
         }
         RunStatus::Ok => outcome_text(e.kind, e.rows, e.partial),
     }
+}
+
+/// The text of an error without the `Error: ` JavaScript starts it with, for the places that
+/// put a prefix of the app's own before it.
+pub(crate) fn without_js_prefix(message: &str) -> &str {
+    message.strip_prefix("Error: ").unwrap_or(message)
 }
 
 /// Whether the first line of the stored error says that something the run wrote may have

@@ -16,6 +16,7 @@ use crate::db::types::Value;
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::tokenize;
+use crate::output::without_js_prefix;
 use crate::result::{
     cell_matches, cell_text_prefix, fit, flat_char, text_width, GridState, ResultSet, ResultTab,
     ResultTabs, CELL_READ_LIMIT,
@@ -441,7 +442,7 @@ fn draw_result(
     mut hits: Option<&mut HitMap>,
 ) {
     if let Some(err) = &rs.error {
-        let first = err.lines().next().unwrap_or("");
+        let first = without_js_prefix(err.lines().next().unwrap_or(""));
         buf.set_stringn(
             inner.x,
             inner.y,

@@ -15,6 +15,7 @@ use crate::db::mongo::convert::document_json;
 use crate::db::types::Value;
 use crate::export::{json_object, pretty_json, unique_keys};
 use crate::i18n::{tr, Msg};
+use crate::output::without_js_prefix;
 use crate::result::{GridOutcome, ResultSet};
 
 /// Columns the text moves per press of `←`/`→`, as a plan's raw text.
@@ -212,7 +213,11 @@ impl TextView {
         };
         for (i, line) in error.split('\n').enumerate().skip(at - rows_end) {
             let line = match i {
-                0 => Cow::Owned(format!("{}{line}", tr(Msg::ResultErrorPrefix))),
+                0 => Cow::Owned(format!(
+                    "{}{}",
+                    tr(Msg::ResultErrorPrefix),
+                    without_js_prefix(line)
+                )),
                 _ => Cow::Borrowed(line),
             };
             if !f(line) {

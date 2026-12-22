@@ -1525,3 +1525,25 @@ fn the_question_shown_hides_that_of_another_tab() {
     t.plain(KeyCode::Right);
     assert!(t.status_line().contains(&waiting), "{}", t.status_line());
 }
+
+/// JavaScript's own `Error: ` is not repeated after the app's.
+#[test]
+fn the_error_prefix_is_not_repeated() {
+    use databasetui::output::summary_text;
+    let docs = vec![doc! {"_id": 1}];
+    let mut t = app_on("mongo-flow-error-twice", docs.clone());
+    run(&mut t, "db.c.insertOne({_id: 1})");
+    let e = only_entry(&mut t);
+    let stored = e.error.clone().unwrap();
+    assert!(stored.starts_with("Error: E11000"), "{stored}");
+    let one = trf(Msg::OutputError, &[("msg", &"E11000")]);
+    assert!(summary_text(&e).starts_with(&one), "{}", summary_text(&e));
+    let want = format!("│{}E11000", tr(Msg::ResultErrorPrefix));
+    let s = t.screen();
+    assert!(s.contains(&want), "{s}");
+    // In the text view as well.
+    let mut t = app_on("mongo-flow-error-twice-text", docs);
+    run(&mut t, "{ print('a'); db.c.insertOne({_id: 1}) }");
+    let s = t.screen();
+    assert!(text_view(&t).is_some() && s.contains(&want), "{s}");
+}
