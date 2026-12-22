@@ -563,7 +563,7 @@ Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
 | 10. transações na sessão | concluída | `844b569`, `b25202b` |
 | 11. escrita sem interface | concluída | `4ff541f`, `d6615d9`, `b816de7` |
 | 12. o CLI | concluída | `7a74242` |
-| 13. o MCP |  | |
+| 13. o MCP | concluída | `34470fe`, `0599121`, `2f8a1e5`, `924b50c` |
 | 14. `mongo80-rs` e os testes de integração |  | |
 | 15. documentação e verificação final |  | |
 

@@ -555,7 +555,7 @@ Algoritmo de `run_script` com escrita: `reset_context`; `set_tx_mode(Manual)` de
 - Modify: `src/cli/{exec,render,help}.rs`, `CHANGELOG.md`, `docs/{en,pt-BR}/guides/cli.md`
 - Test: `render.rs`, `help.rs`, `exec.rs`
 
-- [ ] **Step 1: testes que falham:** `atomic_is_in_json_only_when_known` (no objeto de sucesso, depois de `rows_affected`, e dentro de `error`; ausente com `None`); `not_atomic_is_said_in_text` (linha "Note: not atomic: this server has no transactions, or an operation cannot run in one. If a script fails, what it wrote stays." em `table` e no stderr dos outros; no erro, "Some of what the script wrote before the error may have stayed."); a ajuda de `query` e a regra geral citam `--write` no MongoDB, `atomic` e o que fica sem transação, sem "always read-only".
+- [ ] **Step 1: testes que falham:** `atomic_is_in_json_only_when_known` (no objeto de sucesso, depois de `rows_affected`, e dentro de `error`; ausente com `None`); `not_atomic_is_said_in_text` (linha "Note: not atomic: this server has no transactions, or an operation cannot run in one. If a script fails, some of what it wrote may stay." em `table` e no stderr dos outros; no erro, "Some of what the script wrote before the error may have stayed."); a ajuda de `query` e a regra geral citam `--write` no MongoDB, `atomic` e o que fica sem transação, sem "always read-only".
 - [ ] **Step 2:** FAIL. **Step 3:** implementar; `exec.rs` aplica `access::refused`. O guia `cli.md` muda nos dois idiomas (regras, exemplo `--write` com MongoDB, `atomic`). **Step 4:** passam; `cargo test --test docs_links`.
 - [ ] **Step 5: Commit** `feat(cli): --write on MongoDB`
 
