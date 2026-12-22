@@ -257,7 +257,7 @@ impl Server {
                 let sql = sql.clone();
                 let ct = ct.clone();
                 self.sessions
-                    .with_read(
+                    .with_read_unless(
                         &target,
                         conn.database.as_deref(),
                         deadline,
@@ -278,6 +278,7 @@ impl Server {
                                 .await
                             })
                         },
+                        |outcome| outcome.cancel_pending,
                     )
                     .await
             }
@@ -348,7 +349,11 @@ impl ServerHandler for Server {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
+    use crate::db::testing::{
+        register_fake, register_fake_docs, FakeBehaviour, FakeDocs, FakeDocsServer, FakeExec,
+        FakeServer,
+    };
+    use crate::db::types::{DriverKind, Value};
     use crate::db::ConnectContext;
     use crate::i18n::{trf, with_locale, Locale, Msg};
     use crate::secrets::{MemorySecretStore, Secrets};
@@ -356,6 +361,7 @@ pub(super) mod tests {
     use bson::doc;
     use serde_json::json;
     use std::path::Path;
+    use tokio::sync::Notify;
 
     /// A server over a `connections.toml` with one MongoDB connection,
     /// `mongo`, to the fake document server at `host`.
@@ -496,6 +502,80 @@ pub(super) mod tests {
             .unwrap();
         c.close().await.unwrap();
         rows
+    }
+
+    /// A server with one PostgreSQL connection, `pg`, to a fake at `host` whose cancels wait
+    /// for `hold`; `select n` has more rows than the run reads ahead, so a limit cancels it.
+    fn sql_server(host: &str, hold: &Arc<Notify>) -> (tempfile::TempDir, Server, FakeServer) {
+        let rows = (0..2000).map(|n| vec![Value::Int(n)]).collect();
+        let columns = vec!["n".into()];
+        let fake = register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host)
+                .respond("select n", FakeExec::Rows { columns, rows })
+                .cancel_hold(Arc::clone(hold)),
+        );
+        let (dir, s) = server(host, false);
+        std::fs::write(
+            s.paths.config_dir.join("connections.toml"),
+            format!(
+                "[[connection]]\nid = \"p1\"\nname = \"pg\"\nkind = \"postgres\"\n\
+                 host = \"{host}\"\nport = 5432\nuser = \"u\"\npassword = \"none\"\n\
+                 database = \"app\"\n"
+            ),
+        )
+        .unwrap();
+        (dir, s, fake)
+    }
+
+    fn first_rows(sql: &str) -> Call {
+        Call::Query {
+            conn: conn("pg"),
+            sql: sql.into(),
+            limit: 3,
+        }
+    }
+
+    /// The cancel of a result cut at the limit is over before the kept session runs
+    /// anything else: a late one would stop that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_cancel_of_a_cut_result_is_waited_for() {
+        let hold = Arc::new(Notify::new());
+        let (_d, s, fake) = sql_server("fake://mcp-late-cancel", &hold);
+        let release = async {
+            // Longer than the call takes by itself, its history entry included.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            hold.notify_one();
+        };
+        let (v, ()) = tokio::join!(call(&s, first_rows("select n")), release);
+        let v = v.unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), 3, "{v}");
+        assert_eq!(fake.cancels(), 1, "the call ended before its cancel");
+        // Nothing to cancel, nothing to wait for; and the session is the same.
+        let v = call(&s, first_rows("select 1")).await.unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!((fake.cancels(), s.sessions.opened()), (1, 1));
+    }
+
+    /// One that never ends takes the session with it, and not the rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_that_hangs_costs_the_session() {
+        let hold = Arc::new(Notify::new());
+        let (_d, mut s, fake) = sql_server("fake://mcp-stuck-cancel", &hold);
+        s.timeout = Duration::from_millis(500);
+        let v = call(&s, first_rows("select n")).await.unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), 3, "{v}");
+        let v = call(&s, first_rows("select 1")).await.unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(
+            s.sessions.opened(),
+            2,
+            "the next call has a session of its own"
+        );
+        // The one given up on is not sent later either.
+        hold.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fake.cancels(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

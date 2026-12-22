@@ -293,6 +293,7 @@ pub struct FakeBehaviour {
     plans: HashMap<String, FakePlan>,
     release: Release,
     commit_error: Option<DbError>,
+    cancel_hold: Option<Arc<Notify>>,
 }
 
 impl FakeBehaviour {
@@ -318,6 +319,7 @@ impl FakeBehaviour {
             plans: HashMap::new(),
             release: Release::CancelThenDrain,
             commit_error: None,
+            cancel_hold: None,
         }
     }
 
@@ -468,6 +470,13 @@ impl FakeBehaviour {
     /// Every commit fails with `error` (the transaction stays as it was).
     pub fn commit_error(mut self, error: DbError) -> Self {
         self.commit_error = Some(error);
+        self
+    }
+
+    /// Every cancel reaches the server, and completes, only when the test
+    /// signals `hold` (`notify_one`: one cancel per signal).
+    pub fn cancel_hold(mut self, hold: Arc<Notify>) -> Self {
+        self.cancel_hold = Some(hold);
         self
     }
 }
@@ -924,11 +933,22 @@ impl Session for FakeSession {
     fn cancel_handle(&self) -> CancelHandle {
         let cancel = self.cancel.clone();
         let server = self.server.clone();
+        let hold = self.behaviour.cancel_hold.clone();
         CancelHandle::new(move || {
-            server.0.cancels.fetch_add(1, Ordering::SeqCst);
-            cancel.requested.store(true, Ordering::SeqCst);
-            cancel.notify.notify_waiters();
-            Box::pin(std::future::ready(Ok(())))
+            let (cancel, server) = (cancel.clone(), server.clone());
+            let deliver = move || {
+                server.0.cancels.fetch_add(1, Ordering::SeqCst);
+                cancel.requested.store(true, Ordering::SeqCst);
+                cancel.notify.notify_waiters();
+                Ok(())
+            };
+            match hold.clone() {
+                None => Box::pin(std::future::ready(deliver())),
+                Some(hold) => Box::pin(async move {
+                    hold.notified().await;
+                    deliver()
+                }),
+            }
         })
     }
 

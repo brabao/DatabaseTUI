@@ -104,6 +104,9 @@ pub struct CliError {
     /// The strongest kind of write a MongoDB script sent before it failed (`None` when it
     /// sent none, and for every other error).
     pub kind: Option<StatementKind>,
+    /// As [`QueryOutcome::cancel_pending`](super::run::QueryOutcome::cancel_pending), of a
+    /// statement that failed.
+    pub cancel_pending: bool,
 }
 
 impl CliError {
@@ -116,6 +119,7 @@ impl CliError {
             log: Vec::new(),
             atomic: None,
             kind: None,
+            cancel_pending: false,
         }
     }
 
@@ -140,6 +144,12 @@ impl CliError {
     /// The same error with the kind of what the script sent.
     pub fn with_kind(mut self, kind: Option<StatementKind>) -> Self {
         self.kind = kind;
+        self
+    }
+
+    /// The same error saying whether a cancel is still on its way.
+    pub(crate) fn with_cancel_pending(mut self, pending: bool) -> Self {
+        self.cancel_pending = pending;
         self
     }
 

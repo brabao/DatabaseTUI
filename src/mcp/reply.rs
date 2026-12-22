@@ -201,6 +201,7 @@ mod tests {
             implicit_commit: false,
             log: Vec::new(),
             atomic: None,
+            cancel_pending: false,
         }
     }
 

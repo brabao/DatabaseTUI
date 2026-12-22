@@ -52,6 +52,7 @@ pub(super) async fn run_script(
     let mut log = Log::default();
     let mut result = Err(no_statement());
     let mut held = Vec::new();
+    let mut cancel_pending = false;
     let begun = if write {
         begin_script(session, deadline, interrupt.as_mut()).await
     } else {
@@ -77,6 +78,7 @@ pub(super) async fn run_script(
                 if summary.is_ok() {
                     collect.release();
                 }
+                cancel_pending = collect.cancel_pending;
                 let last_lines = collect.held;
                 result = summary
                     .map(|summary| (collect.columns, collect.rows, collect.truncated, summary));
@@ -133,11 +135,13 @@ pub(super) async fn run_script(
             implicit_commit: false,
             log,
             atomic,
+            cancel_pending,
         }),
         Err(e) => {
             let e = say_what_stayed(e, &counts, &mut log);
             let sent = counts.kind.filter(|_| counts.started > 0);
-            Err(e.with_log(log).with_atomic(atomic).with_kind(sent))
+            let e = e.with_log(log).with_atomic(atomic).with_kind(sent);
+            Err(e.with_cancel_pending(cancel_pending))
         }
     }
 }

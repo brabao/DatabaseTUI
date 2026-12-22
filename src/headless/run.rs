@@ -64,6 +64,9 @@ pub struct QueryOutcome {
     /// Whether what a MongoDB script wrote was all or nothing: `false` when some of it ran
     /// outside a transaction. `None` when it wrote nothing, and for SQL.
     pub atomic: Option<bool>,
+    /// The cancel of the rest of a result cut at the limit did not complete: it could stop
+    /// whatever the session runs next, so the session is to be closed.
+    pub cancel_pending: bool,
 }
 
 /// What `describe` returned.
@@ -176,6 +179,7 @@ pub async fn execute_on(
         columns,
         rows,
         truncated,
+        cancel_pending,
         ..
     } = collect;
     if let Plan::Write { implicit_commit } = plan {
@@ -191,6 +195,7 @@ pub async fn execute_on(
                     implicit_commit,
                     log: Vec::new(),
                     atomic: None,
+                    cancel_pending,
                 })
             }
             Err(e) => {
@@ -199,6 +204,7 @@ pub async fn execute_on(
             }
         };
     }
+    let result = result.map_err(|e| e.with_cancel_pending(cancel_pending));
     result.map(|summary| QueryOutcome {
         columns,
         rows,
@@ -208,12 +214,15 @@ pub async fn execute_on(
         implicit_commit: false,
         log: Vec::new(),
         atomic: None,
+        cancel_pending,
     })
 }
 
 /// Runs one statement on `session`, its messages going to `collect`,
 /// until it ends, `deadline` passes or `interrupt` fires (then it is
 /// cancelled). A database error becomes a CLI error through `db_error`.
+/// The cancel of a result cut at the limit is waited for too, within
+/// [`STOP_GRACE`], the deadline and the interrupt ([`Collector::cancel_pending`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_one<I: Future<Output = ()>>(
     session: &mut dyn Session,
@@ -234,17 +243,20 @@ pub(super) async fn run_one<I: Future<Output = ()>>(
     let mut rx = Some(rx);
     let exec = session.execute(sql, tx);
     tokio::pin!(exec);
-    loop {
+    // The cancel of what is past the limit; one still there at the end is
+    // dropped, so it is not sent after this returns.
+    let mut cut = tokio::task::JoinSet::new();
+    let result = loop {
         tokio::select! {
             biased;
             // Without the receiver a statement busy sending rows goes on, and stops.
             _ = &mut interrupt => {
                 drop(rx.take());
-                break Err(stop(&cancel, exec.as_mut(), Stop::Interrupted).await);
+                return Err(stop(&cancel, exec.as_mut(), Stop::Interrupted).await);
             }
             _ = tokio::time::sleep_until(deadline) => {
                 drop(rx.take());
-                break Err(stop(&cancel, exec.as_mut(), Stop::Timeout).await);
+                return Err(stop(&cancel, exec.as_mut(), Stop::Timeout).await);
             }
             msg = async {
                 match rx.as_mut() {
@@ -261,7 +273,7 @@ pub(super) async fn run_one<I: Future<Output = ()>>(
                         // gone.
                         rx = None;
                         if cancel_on_limit {
-                            tokio::spawn(cancel.start());
+                            cut.spawn(cancel.start());
                         }
                     }
                 }
@@ -287,7 +299,17 @@ pub(super) async fn run_one<I: Future<Output = ()>>(
                 };
             },
         }
+    };
+    if !cut.is_empty() {
+        let grace = deadline.min(Instant::now() + STOP_GRACE);
+        collect.cancel_pending = tokio::select! {
+            biased;
+            _ = cut.join_next() => false,
+            _ = interrupt => true,
+            _ = tokio::time::sleep_until(grace) => true,
+        };
     }
+    result
 }
 
 /// What a run keeps of the messages one statement sends.
@@ -303,6 +325,9 @@ pub(super) struct Collector<'a> {
     pub(super) rows: Vec<Vec<Value>>,
     /// More rows existed than the limit.
     pub(super) truncated: bool,
+    /// The cancel of the rest of the result did not complete
+    /// ([`QueryOutcome::cancel_pending`]).
+    pub(super) cancel_pending: bool,
     /// The log of the whole script.
     log: &'a mut Log,
     /// The bytes of log this statement sent so far.
@@ -322,6 +347,7 @@ impl<'a> Collector<'a> {
             columns: Vec::new(),
             rows: Vec::new(),
             truncated: false,
+            cancel_pending: false,
             log,
             printed: 0,
             held: Vec::new(),
