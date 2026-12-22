@@ -562,7 +562,7 @@ async fn a_long_question_shows_what_matters() {
     let js = "db.pedidos.updateMany({}, {$set: {status: 'x'.repeat(181), statusCode: 7}})";
     let (asked, _) = answering(&mut e, js, &[false]).await;
     let start = r#"loja.pedidos.updateMany({}, {"$set":{"status":""#;
-    let shown = "x".repeat(200 - start.len());
+    let shown = "x".repeat("loja.pedidos".len() + 200 - start.len());
     assert_eq!(asked, [format!("{start}{shown}…")]);
 
     let js =
@@ -577,7 +577,16 @@ async fn a_long_question_shows_what_matters() {
     let (asked, _) = answering(&mut e, "db.adminCommand({fakeAdmin: 1})", &[false]).await;
     assert_eq!(asked, [r#"admin.adminCommand({"fakeAdmin":1})"#]);
 
-    // The name in the message is as short, and as harmless, as the one in the question.
+    // Names that differ only in the middle, in the question and in the message.
+    for n in ["0412", "0977"] {
+        let name = format!("analytics_prod_events_tenant_{n}_region_us_archive_2024");
+        let (asked, error) = answering(&mut e, &format!("db.{name}.drop()"), &[false]).await;
+        assert_eq!(asked, [format!("loja.{name}.drop()")]);
+        let op = format!("db.{name}.drop");
+        assert_eq!(error, Some(DbError::OpDeclined { op }));
+    }
+
+    // One that no server takes is as short, and as harmless, in both.
     let js = "db.getCollection('a\\u001b' + 'x'.repeat(5000)).drop()";
     let (asked, error) = answering(&mut e, js, &[false]).await;
     let Some(DbError::OpDeclined { op }) = error else {
@@ -587,7 +596,7 @@ async fn a_long_question_shows_what_matters() {
         op.starts_with(r"db.a\u001bxx") && op.ends_with("x.drop"),
         "{op}"
     );
-    assert!(op.chars().count() < 60, "{op}");
+    assert!(op.chars().count() < 300, "{op}");
     assert_eq!(asked, [format!("loja.{}()", &op["db.".len()..])]);
 }
 

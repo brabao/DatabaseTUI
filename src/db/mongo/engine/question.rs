@@ -7,11 +7,11 @@
 //! an interrupt is a cancel, whatever the answer was.
 //!
 //! What the question shows ([`detail`]) comes from the arguments as they were converted, which
-//! are what is sent, and never from the script. It is the start of the call, with a `…` when
-//! anything is missing, and is written into a [`Line`] that takes no more than it shows, so an
-//! argument of megabytes costs nothing. The arguments may hold anything and end on a terminal:
-//! control characters are escaped, and so are those nobody sees ([`is_unseen`]), or two
-//! different calls would look the same.
+//! are what is sent, and never from the script. It names what the call acts on in full, and then
+//! the start of the call, with a `…` when anything is missing. That is written into a [`Line`]
+//! that takes no more than it shows, so an argument of megabytes costs nothing. The arguments
+//! may hold anything and end on a terminal: control characters are escaped, and so are those
+//! nobody sees ([`is_unseen`]), or two different calls would look the same.
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
@@ -28,12 +28,12 @@ use crate::db::types::OpQuestion;
 use crate::db::DbError;
 use crate::i18n::{trf, Msg};
 
-/// The most characters of a call that a question shows.
+/// The most characters that a question shows of a call, after the names of what it acts on.
 const DETAIL_MAX: usize = 200;
 
-/// The most characters of a database's or a collection's name that a message shows, so that the
-/// method's name always fits, and so do the counts and a short item of a `bulkWrite`.
-const NAME_MAX: usize = 48;
+/// The most characters of a name that a message shows whole. A server takes at most 255 bytes for
+/// a database and its collection together.
+const NAME_MAX: usize = 255;
 
 impl Shared {
     /// Asks about the operation of `call` when its `verdict` is a question: `Ok` when it may
@@ -77,41 +77,43 @@ impl Shared {
 }
 
 /// What the question about `call` shows: the call as it is sent, with its arguments as relaxed
-/// Extended JSON (`loja.pedidos.deleteMany({})`), or its first [`DETAIL_MAX`] characters and
-/// `…`. A `bulkWrite` that does not fit says how many operations it has instead, and shows the
-/// first one it is asked about ([`write_bulk_summary`]).
+/// Extended JSON (`loja.pedidos.deleteMany({})`). After the names, which are whole, it has at
+/// most [`DETAIL_MAX`] characters, and then `…`. A `bulkWrite` that does not fit says how many
+/// operations it has instead, and shows the first one it is asked about
+/// ([`write_bulk_summary`]).
 fn detail(call: &Call<'_>) -> String {
     let mut line = Line::default();
     write_call(&mut line, call);
     if line.cut && call.method() == "bulkWrite" {
         let mut summary = Line::default();
         if write_bulk_summary(&mut summary, call) {
-            return summary.finish();
+            line = summary;
         }
     }
-    line.finish()
+    target(call) + &line.finish()
 }
 
-/// `loja.pedidos.deleteMany(`: where `call` goes and its method.
-fn write_target(line: &mut Line, call: &Call<'_>) {
-    let method = call.method();
-    let db = match method {
+/// `loja.pedidos`: what `call` acts on, which is never what is cut.
+fn target(call: &Call<'_>) -> String {
+    let db = match call.method() {
         "adminCommand" => "admin",
         _ => &call.db,
     };
-    // Already escaped, so not pushed as text of the user's.
-    line.push_shown(&shown_name(db));
-    if let Some(coll) = &call.coll {
-        line.push_shown(".");
-        line.push_shown(&shown_name(coll));
+    match &call.coll {
+        Some(coll) => format!("{}.{}", shown_name(db), shown_name(coll)),
+        None => shown_name(db),
     }
+}
+
+/// `.deleteMany(`
+fn write_method(line: &mut Line, call: &Call<'_>) {
     line.push_shown(".");
-    line.push_shown(method);
+    line.push_shown(call.method());
     line.push_shown("(");
 }
 
 fn write_call(line: &mut Line, call: &Call<'_>) {
-    write_target(line, call);
+    write_method(line, call);
     for (i, arg) in call.values.iter().enumerate() {
         if i > 0 {
             line.push_shown(", ");
@@ -148,7 +150,7 @@ fn write_bulk_summary(line: &mut Line, call: &Call<'_>) -> bool {
     let Some(item) = items.get(first) else {
         return false;
     };
-    write_target(line, call);
+    write_method(line, call);
     line.push_shown(&words);
     write_value(line, item);
     for arg in options {
@@ -296,35 +298,24 @@ fn write_text(line: &mut Line, text: &str) {
     line.push_json(&relaxed_json(&Bson::String(part)));
 }
 
-/// `name` of a database, collection or method as a message shows it: escaped, its backslashes
-/// doubled, and with its middle as `…` when it is longer than [`NAME_MAX`] characters (names
-/// that differ often do at the end).
+/// `name` of a database, collection or method as a message shows it: whole, escaped and with its
+/// backslashes doubled. One of more than [`NAME_MAX`] characters, which no server takes, loses
+/// its middle to a `…`.
 pub(super) fn shown_name(name: &str) -> String {
-    // As many whole characters of `chars`, escaped, as fit in `max`; whether all of them did.
-    fn fitting(chars: impl Iterator<Item = char>, max: usize) -> (Vec<String>, bool) {
-        let (mut out, mut len) = (Vec::new(), 0);
-        for c in chars {
-            let c = match c {
-                '\\' => r"\\".to_string(),
-                c => escape(c).unwrap_or_else(|| c.to_string()),
-            };
-            len += c.chars().count();
-            if len > max {
-                return (out, false);
-            }
-            out.push(c);
-        }
-        (out, true)
+    let written = |part: &str| -> String {
+        let one = |c| match c {
+            '\\' => r"\\".to_string(),
+            c => escape(c).unwrap_or_else(|| c.to_string()),
+        };
+        part.chars().map(one).collect()
+    };
+    if name.chars().nth(NAME_MAX).is_none() {
+        return written(name);
     }
-    let (whole, fits) = fitting(name.chars(), NAME_MAX);
-    if fits {
-        return whole.concat();
-    }
-    let half = (NAME_MAX - 1) / 2;
-    let (start, _) = fitting(name.chars(), half);
-    let (mut end, _) = fitting(name.chars().rev(), half);
-    end.reverse();
-    format!("{}…{}", start.concat(), end.concat())
+    let half = NAME_MAX / 2;
+    let start = name.char_indices().nth(half).map_or(0, |(i, _)| i);
+    let end = name.char_indices().nth_back(half - 1).map_or(0, |(i, _)| i);
+    format!("{}…{}", written(&name[..start]), written(&name[end..]))
 }
 
 /// How `c` is written when it must not be shown as it is: `\u001b`, or `\u{e0061}` past
@@ -392,13 +383,13 @@ mod tests {
     /// What `of` must show of `args`, from their whole text.
     fn cut_from_whole(args: &[Option<Bson>]) -> String {
         let args: Vec<String> = args.iter().flatten().map(relaxed_json).collect();
-        let whole: String = format!("loja.c.m({})", args.join(", "))
+        let whole: String = format!(".m({})", args.join(", "))
             .chars()
             .map(|c| escape(c).unwrap_or_else(|| c.to_string()))
             .collect();
         match whole.char_indices().nth(DETAIL_MAX) {
-            Some((end, _)) => format!("{}…", &whole[..end]),
-            None => whole,
+            Some((end, _)) => format!("loja.c{}…", &whole[..end]),
+            None => format!("loja.c{whole}"),
         }
     }
 
@@ -464,29 +455,41 @@ mod tests {
         }
     }
 
+    /// Names that differ only in the middle are told apart, and a long one takes no room from
+    /// what is done to it.
     #[test]
-    fn a_long_name_keeps_its_ends_and_the_method() {
-        let name = "é".repeat(NAME_MAX);
-        assert_eq!(shown_name(&name), name);
-        let long = |end: &str| format!("{}{end}", "x".repeat(1 << 20));
+    fn a_name_is_shown_whole() {
+        let tenant = |n: &str| format!("analytics_prod_events_tenant_{n}_region_us_archive_2024");
+        let args = [Some(doc! {"a": "x".repeat(300)}.into())];
+        let rest = |name: &str, text: String| text.strip_prefix(name).unwrap().to_string();
+        let short = rest("d.c", asked("d", Some("c"), "deleteMany", &args));
+        assert_eq!(short.chars().count(), DETAIL_MAX + 1);
+        // The longest name of a collection, in a database of one letter.
+        for name in [tenant("0412"), tenant("0977"), "é".repeat(253)] {
+            assert_eq!(shown_name(&name), name);
+            let text = asked("d", Some(&name), "deleteMany", &args);
+            assert_eq!(rest(&format!("d.{name}"), text), short);
+        }
+        // Escapes take no room either.
+        let name = "\u{e0061}".repeat(200);
+        assert_eq!(shown_name(&name), r"\u{e0061}".repeat(200));
+    }
+
+    /// No server takes such a name: only the work and the text must have an end.
+    #[test]
+    fn an_absurd_name_is_bounded() {
+        let long = |end: &str| format!("{}{end}", "\u{e0061}".repeat(1 << 20));
         let (a, b) = (shown_name(&long("_2025")), shown_name(&long("_2026")));
         assert_ne!(a, b);
-        assert_eq!(a.chars().count(), NAME_MAX - 1);
-        assert!(
-            a.starts_with("xx") && a.contains('…') && a.ends_with("_2025"),
-            "{a}"
-        );
-        // Nor do the escapes push the method out.
-        let hidden = "\u{e0061}".repeat(500);
-        for (db, coll) in [(long(""), long("")), (hidden.clone(), hidden)] {
-            let text = asked(
-                &db,
-                Some(&coll),
-                "findOneAndReplace",
-                &[Some(doc! {}.into())],
-            );
-            assert!(text.ends_with(".findOneAndReplace({})"), "{text}");
+        assert!(a.contains('…') && a.ends_with("_2025"), "{a}");
+        let name = long("");
+        let started = Instant::now();
+        for _ in 0..1000 {
+            let text = asked(&name, Some(&name), "drop", &[]);
+            assert!(text.ends_with(".drop()"), "{text}");
+            assert!(text.chars().count() < 5000);
         }
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     /// The text is the start of the whole one, wherever the cut falls.
@@ -589,7 +592,7 @@ mod tests {
             for arg in &args {
                 assert_eq!(
                     of(std::slice::from_ref(arg)).chars().count(),
-                    DETAIL_MAX + 1
+                    "loja.c".len() + DETAIL_MAX + 1
                 );
             }
         }
@@ -640,19 +643,26 @@ mod tests {
                 trf(Msg::MongoBulkAllAdmin, &[("n", &41)])
             )
         );
-        // Long names and large counts leave room for it.
+        // A long name and large counts leave room for it.
         let many = vec![Bson::Document(doc! {"deleteMany": {"filter": {}}}); 100_000];
-        let name = "n".repeat(300);
+        let name = "n".repeat(200);
         let args = [Some(Bson::Array(many))];
-        let text = asked(&name, Some(&name), "bulkWrite", &args);
-        assert!(text.contains(r#"{"deleteMany":{"filter":{}}}"#), "{text}");
+        let counts: [(&str, &dyn std::fmt::Display); 3] =
+            [("n", &100_000), ("k", &100_000), ("i", &0)];
+        assert_eq!(
+            asked("loja", Some(&name), "bulkWrite", &args),
+            format!(
+                r#"loja.{name}.bulkWrite({}{{"deleteMany":{{"filter":{{}}}}}})"#,
+                trf(Msg::MongoBulkDestructive, &counts)
+            )
+        );
         // The one shown is cut too.
         let update = doc! {"filter": {}, "update": {"$set": {"a": "x".repeat(300)}}};
         items[3] = doc! {"updateMany": update}.into();
         let text = bulk(OpClass::Destructive, items, None);
         let start = format!(r#"loja.pedidos.bulkWrite({}{{"updateMany":"#, words(3, 3));
         assert!(text.starts_with(&start) && text.ends_with("x…"), "{text}");
-        assert_eq!(text.chars().count(), DETAIL_MAX + 1);
+        assert_eq!(text.chars().count(), "loja.pedidos".len() + DETAIL_MAX + 1);
     }
 
     #[test]
