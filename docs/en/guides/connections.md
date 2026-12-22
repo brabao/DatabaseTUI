@@ -18,7 +18,7 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | Container | With origin `docker`: the container the connection follows; `Enter` picks another |
 | Name | The name shown in the tree and on the tabs |
 | Group | Optional: the folder the connection goes in, such as the company or client it is for; see below |
-| Type | `sqlite`, `postgres`, `mysql`, `mariadb` or `mongodb` (reads only for now; see the [MongoDB](mongodb.md) guide); changing it suggests the default port (5432, 3306 or 27017) unless you typed one |
+| Type | `sqlite`, `postgres`, `mysql`, `mariadb` or `mongodb` (see the [MongoDB](mongodb.md) guide); changing it suggests the default port (5432, 3306 or 27017) unless you typed one |
 | Path | SQLite only: the database file |
 | Host, Port, User | Where and as whom to connect |
 | Password | Typed masked (`•`). When editing, leave it empty to keep the saved password |
@@ -30,7 +30,7 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | SSH host, SSH user, SSH port, SSH key | With the tunnel on: an `ssh_config` alias or a host name, and optional overrides of what `~/.ssh/config` says |
 | SSH secrets | `keyring` (default), `ask` or `none`: where SSH passwords and key passphrases are kept |
 | Production | Marks the connection as production (see [Production connections](production-safety.md#production-connections)) |
-| Transactions | `default` (manual on production connections, autocommit otherwise), `auto` or `manual` |
+| Transactions | `default` (manual on production connections, autocommit otherwise), `auto` or `manual`; a MongoDB connection always starts in autocommit |
 
 ## Groups
 
@@ -159,13 +159,16 @@ server's `sql_mode` and time zone, as the official client does.
 
 ## Cancelling
 
-`F9` sends the database's own cancel on a short extra connection
-(`pg_cancel_backend` on PostgreSQL, `KILL QUERY` on MySQL and MariaDB), once per press;
-if the statement has not stopped after 5 seconds, press it again. databasetui waits for a cancel
-to finish before it starts anything else on that connection, so a late cancel never hits
-the next statement; if the extra connection does not answer in 5 seconds, it closes the
-tab's connection instead (the next run reconnects). A failed cancel request is shown in
-the status bar and the query goes on.
+`F9` sends the database's own cancel on a short extra connection (`pg_cancel_backend` on
+PostgreSQL, `KILL QUERY` on MySQL and MariaDB) or, on MongoDB, asks the server to kill the
+operation (`killOp`), once per press; if the statement has not stopped after 5 seconds,
+press it again. databasetui waits for a cancel to finish before it starts anything else on
+that connection, so a late cancel never hits the next statement; if the extra connection
+does not answer in 5 seconds, it closes the tab's connection instead (the next run
+reconnects). A failed cancel request is shown in the status bar and the query goes on.
+
+On MongoDB, what the script wrote before the cancel stays, and the message says how many
+write operations that is (see [Writing](mongodb.md#writing)).
 
 A new run in a tab whose result still has rows to fetch first cancels that result on the
 server. Inside a PostgreSQL transaction, where a cancel would abort the whole transaction,

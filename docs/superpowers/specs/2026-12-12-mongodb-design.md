@@ -2,7 +2,7 @@
 
 Data: 2026-12-12
 Status: aprovado (2026-12-12); etapa 1 implementada; etapa 2a implementada (2026-12-13); etapa 2b
-implementada (2026-12-20); etapa 2c implementada (2026-12-21)
+implementada (2026-12-20); etapa 2c implementada (2026-12-21); etapa 3 implementada (2026-12-22)
 Base: v0.12.0 (`89cb511`).
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§5.2, 7.3, 7.4).
 Specs relacionados: M4 (`2026-11-30-m4-bancos-de-rede-design.md`), MCP
@@ -508,6 +508,25 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
   foi escrito fica, porque sem transação o Mongo não desfaz (§7.11); o resultado diz
   quantas operações de escrita completaram antes do cancelamento.
 
+(Emenda 3, 2026-12-22, decisões 8, 9, 10 e 25 do plano da etapa 3:
+- o valor final que é a **resposta de uma escrita** vai para o log, não para a grade, marcado
+  por um `WeakSet` do prelúdio, porque é um recibo e não dados. Escalares (`true` de `drop`, o
+  nome de `createIndex`) não podem ser marcados e viram a linha `result`; `findOneAnd*`
+  devolve um documento, que vai para a grade. Custo: duas apresentações, uma para CRUD e outra
+  para DDL;
+- **`rows_affected`** é a soma de inseridos, modificados, upserts e apagados (`findOneAnd*`: 1
+  quando devolve documento), para o resumo e o histórico dizerem um número só. DDL e
+  `runCommand` administrativo não contam documentos (`None`). Custo: um `findOneAndUpdate` com
+  upsert e `returnDocument: "before"` conta 0;
+- um **erro no meio de um statement que já escreveu** ganha uma última linha no log ("operações
+  de escrita completadas antes do erro: N"), e o cancelamento um erro próprio
+  (`DbError::CancelledAfterWrites`), porque o worker descarta o log depois de um cancelamento.
+  Os dois também dizem quando uma operação ficou sem resposta e pode ter sido aplicada. Custo:
+  uma variante a mais, que todo `== Cancelled` precisa conhecer (`is_cancelled()`);
+- um **statement que falha com log abre a visão em texto**, no fim, que termina com o erro,
+  como num shell: o painel só mostrava o erro, e a linha do que ficou gravado ninguém via.
+  Custo: uma janela a mais depois de um script que imprimiu e falhou.)
+
 ### 7.6 Resultado: grade e texto
 
 - **Colunas:** as chaves de primeiro nível, na ordem em que aparecem, a partir dos
@@ -658,6 +677,16 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
   `Modal::ConfirmDestructive` com o texto da operação e responde com
   `SessionCommand::ConfirmOpAnswer { run_id, allow }`. Cancelar ou fechar a aba
   responde `false`. Esse protocolo é a peça nova do worker e entra na etapa 3.
+  (Emenda 3, 2026-12-22, decisão 19 do plano da etapa 3: o modal é próprio,
+  `Modal::ConfirmOp`, e a pergunta leva um número, que a resposta repete, para um `sim`
+  atrasado nunca valer para a pergunta seguinte. A confirmação é `y`, nunca `Enter`, e só
+  depois de 400 ms sem nenhuma tecla e de 1 s desde o último `y`, onde quer que ele tenha
+  caído: o modal abre sozinho, no meio da digitação, ao contrário do `ConfirmDestructive`, que
+  responde à tecla de rodar do próprio usuário, e uma tecla segurada se repete como tecla nova.
+  Um prazo fixo desde a abertura não basta, porque quem continua digitando passa por ele. O
+  precedente é o `Modal::SshHostKey`. Custo: um gesto diferente entre as duas confirmações de
+  produção, e quem aperta `y` cedo demais espera um segundo. Cancelar ou fechar a aba cancela
+  o script, em vez de responder `false`: ele termina como cancelado, não como recusado.)
 - O filtro "vazio" é checado depois da conversão para BSON e é literal: filtro ausente
   ou documento sem chaves. Um filtro com chaves que casa tudo
   (`{_id: {$exists: true}}`) não conta, como o `DELETE ... WHERE 1=1` também não conta
@@ -669,6 +698,27 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
   `bulkWrite`, e um teste roda scripts adversariais (o método guardado numa variável,
   chamado por `apply`/`call`, por índice `db["c"]`, dentro de um loop, por
   `getSiblingDB`) e confirma que nenhum chega ao servidor numa sessão somente leitura.
+
+(Emenda 3, 2026-12-22, decisões 3, 6, 22, 23 e 24 do plano da etapa 3:
+- **`bulkWrite` roda item a item**, porque o `bulk_write` do driver exige servidor 8.0;
+  `insertOne` seguidos viram um `insertMany`. Ele é validado inteiro antes do primeiro envio e
+  tem uma pergunta só, com quantos itens são destrutivos. Custo: lento em lotes grandes de
+  updates, com uma ida ao servidor por item;
+- **a ordem numa escrita é recusa, validação dos argumentos, pergunta, envio**: uma sessão
+  somente leitura responde sempre a recusa, e ninguém confirma uma chamada malformada. Custo:
+  um `deleteMany()` sem filtro é erro de argumento, não uma pergunta (mais seguro);
+- **escrever em `admin`, `config`, `local` ou numa coleção `system.*` é `Admin`**, qualquer que
+  seja o método: apagar um documento de `admin.system.users` apaga um usuário, o que a tabela
+  acima já trata como administrativo quando é um comando. Custo: quem guarda dados comuns em
+  `admin` não os escreve pelo CLI nem pelo MCP;
+- **`undefined` num filtro de escrita é erro de argumento**; em qualquer outro lugar vira
+  `null`, como no mongosh. Até a 2c a chave sumia, e `deleteMany({_id: doc.typo})` viraria
+  `deleteMany({})`; `null` num filtro também seria perigoso, porque casa com todo documento sem
+  o campo. Custo: um filtro que dependia da chave sumir precisa ser montado sem ela;
+- **a chamada é validada por inteiro** antes da pergunta e do envio, inclusive o que o driver só
+  confere na hora (tipos das opções, update sem `$`, substituição com `$`, `insertMany([])`,
+  `w: 0`), por `client::validate(&WriteOp)`, para a pergunta nunca ser sobre algo que não
+  rodaria. Custo: as opções são lidas duas vezes.)
 
 ### 7.9 Cancelamento
 
@@ -752,6 +802,36 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
 Na 2c tudo isso é somente leitura: `--write`, `--allow-production` e `execute` não mudam
 nada no Mongo, e a recusa da barreira sai com o código `read_only`.)
 
+(Emenda 3, 2026-12-22, decisões 13, 14, 15, 16, 21 e 26 do plano da etapa 3:
+- **o que não roda em transação faz commit do que veio antes e roda fora**: DDL, `drop*`,
+  `renameCollection`, `$out`/`$merge` e coleções time-series e capped, que o servidor recusa em
+  transação. A resposta diz `atomic: false`. O precedente é o commit implícito de DDL no MySQL,
+  e recusar o script tornaria `drop` impossível pelo CLI. Um cursor aberto na transação que
+  terminou não lê mais, e a mensagem manda usar `toArray()` antes. Custo: um script que mistura
+  inserts e um `drop` perde o tudo ou nada, e diz isso;
+- **as leituras vão na mesma transação** quando o servidor deixa, para o script ver o que
+  escreveu; as outras (`runCommand` de leitura, `estimatedDocumentCount`, `getIndexes`,
+  listagens, stats, `aggregate` de database, estágios como `$collStats` e `$unionWith`) vão
+  fora, sem commit, e podem não ver o que ainda não foi confirmado. A transação lê sempre do
+  primário. Custo: ela dura o script inteiro, e o servidor a aborta aos 60 s
+  (`transactionLifetimeLimitSeconds`);
+- **`atomic` só aparece quando o script tentou escrever**, no sucesso e no erro: `true` quando
+  tudo rodou na transação (num erro, nada ficou), `false` quando algo rodou fora (num erro, algo
+  pode ter ficado). SQL não ganha o campo, porque lá a promessa é sempre a mesma. Custo: quem
+  consome precisa tratar a ausência;
+- **um commit sem resposta** (`UnknownTransactionCommitResult`, ou o prazo, o Ctrl+C ou o
+  cancelamento no meio dele) tem mensagem própria, "pode ter sido aplicado", e sai sem `atomic`,
+  porque ninguém sabe. Não há repetição automática do script. Custo: o chamador confere e
+  repete. Um `w` que o servidor não consegue cumprir também termina assim;
+- **`aggregate(pipeline, opções)` passa a ler as opções**, por lista fechada; antes as ignorava
+  em silêncio. Vale em toda sessão. Custo: um script com opção desconhecida, que rodava, passa
+  a dar erro;
+- **qualquer falha dentro da transação a encerra de vez**, mesmo capturada pelo script: a de uma
+  escrita, de uma leitura, de um lote de cursor ou da consulta que decide onde a escrita roda. O
+  servidor não garante isso (ele recusa alguns comandos antes de entrar na transação, e o commit
+  seguinte daria certo com metade do script; medido). Uma falha fora dela não encerra nada.
+  Custo: um script que captura de propósito uma leitura que falha perde o que escreveu.)
+
 ### 7.11 Transações (etapa 4)
 
 - Só em replica set ou cluster shardado (`hello` informa). Em standalone,
@@ -761,6 +841,23 @@ nada no Mongo, e a recusa da barreira sai com o código `read_only`.)
   na primeira operação; F7 e F8 fazem `commitTransaction` e `abortTransaction`;
   `TxState` vem de um tracker próprio (o `db::tx::Tracker` é de SQL).
 - O agente de IA no modo Livre só fica disponível em conexões com transação.
+
+(Emenda 3, 2026-12-22, decisões 20 e 27 do plano da etapa 3. A transação em si já existe desde a
+etapa 3, para o CLI e o MCP: `db::mongo::tx::TxControl`, por trás de
+`Session::set_tx_mode(Manual)`. A etapa 4 leva isso à TUI, onde
+`ConnectionConfig::initial_tx_mode` responde `Auto` no Mongo até lá.
+- **O `abort` com uma operação interrompida também roda `killSessions`**: o driver só passa a
+  transação a "em andamento" quando a primeira operação termina, e antes disso o
+  `abort_transaction` e o `Drop` não mandam nada; ela ficaria aberta, com travas, até os 60 s do
+  servidor (medido). Custo: um comando a mais no cancelamento;
+- **o rollback também impede que uma primeira operação atrasada reabra a transação**: cancelada
+  ainda na rede, ela chega depois do `killSessions` e a abre de novo (medido). O rollback abre
+  uma transação mais nova na mesma sessão, com uma leitura que falha no planejamento (`hint` de
+  um índice que não existe), e o servidor passa a recusar a antiga. Limite de 1 s, duas
+  tentativas. Custo: até cerca de 2 s a mais num rollback depois de uma interrupção. Continuam
+  descobertos um servidor que não responde nas duas tentativas, uma falha de rede na leitura,
+  quem escreve sem poder ler a coleção e uma transação que só usou o banco inteiro; a transação
+  reaberta nunca é confirmada, só segura as travas até o servidor encerrá-la.)
 
 ### 7.12 Explain (etapa 4)
 
@@ -909,7 +1006,8 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
     resolveria para a 3.11.0 (Rust 1.94.1) (§7.2).
 24. **Na etapa 2a a TUI recusa toda operação que não é `Read`**, com a mensagem de que a
     escrita chega numa versão futura; a barreira já classifica tudo e nada vai ao servidor
-    (§7.8). Assim nada pela metade entra na 2a.
+    (§7.8). Assim nada pela metade entra na 2a. (Emenda 3, 2026-12-22: vale até a etapa 3, que
+    põe em vigor a tabela de §7.8.)
 25. **Sem `verify-ca` no Mongo**: o driver sem OpenSSL não deixa de conferir o nome do host;
     `verify-ca` no TOML conecta como `verify-full` (§7.1).
 26. **Limites do motor constantes na 2a**; `[mongodb]` no `config.toml` entra na 2b com o
@@ -935,6 +1033,16 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
     deixa de depender dele.)
 33. **Um PR só no fim de todas as etapas**, por pedido do mantenedor; as etapas continuam
     sendo cortes de revisão, com commits que passam sozinhos no CI (§5).
+34. **Uma escrita é recusada, validada, perguntada e enviada, nesta ordem**, com o mesmo BSON, e
+    `bulkWrite` vai item a item depois de validado inteiro (§7.8).
+35. **`y`, nunca `Enter`, confirma uma operação em produção**, e só depois de um silêncio no
+    teclado (§7.8).
+36. **A resposta de uma escrita é texto, e o que ficou gravado é sempre dito**, num erro ou num
+    cancelamento (§7.5).
+37. **Uma falha na transação do script a encerra de vez**, e o que ela não aceita faz commit do
+    que veio antes e roda fora, com `atomic: false` (§7.10).
+38. **O rollback fecha a transação também no servidor**, com `killSessions` e uma transação mais
+    nova, quando uma operação ficou sem resposta (§7.11).
 
 As demais decisões do plano da 2a (teclas, mensagens, formato do erro de método
 inexistente, certificados de teste, regras de divisão de statements) estão na seção
@@ -965,3 +1073,9 @@ o script do CLI e do MCP (divisão, cursores do meio, contexto novo, o campo `lo
 teto, a posição dos erros, §7.10), o sinônimo `script`, o nome inteiro da coleção no
 `describe`, o `[mongodb]` lido sem a UI, o Extended JSON só nos formatos JSON (§7.6) e o
 `preserve_order` do `serde_json` (decisão 32).
+
+Resolvido no plano da etapa 3 (`docs/superpowers/plans/2026-12-22-mongodb-etapa-3.md`): o
+caminho de uma escrita e o `bulkWrite` (§7.8), a pergunta no meio do script e quando a sua
+resposta vale (§7.8), onde aparecem a resposta e o que ficou gravado (§7.5), o que roda dentro e
+fora da transação do CLI e do MCP, o campo `atomic` e o commit sem resposta (§7.10), e como um
+rollback fecha uma transação interrompida (§7.11).

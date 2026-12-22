@@ -106,11 +106,11 @@ seleciona tudo o que já foi carregado, e `Ctrl+Space` as colunas inteiras da se
 várias células selecionadas, a barra de status mostra soma, média, mínimo, máximo e
 quantidade (veja [Resultados](../guides/results.md#totais-da-seleção)).
 
-`t` mostra o resultado como texto: o que o statement imprimiu e depois cada linha
-carregada como JSON indentado (documentos do MongoDB em Extended JSON relaxado). As teclas
-de movimento rolam o texto (`Home`/`End` e `←`/`→` para os lados), rolar além do fim
-carrega mais linhas como na grade, e `y` copia o texto inteiro; `t` de novo volta para a
-grade. Um statement do MongoDB que só imprime já abre em texto.
+`t` mostra o resultado como texto: o que o statement imprimiu e depois cada linha carregada
+como JSON indentado (documentos do MongoDB em Extended JSON relaxado). As teclas de
+movimento rolam o texto (`Home`/`End` e `←`/`→` para os lados), rolar além do fim carrega
+mais linhas como na grade, e `y` copia o texto inteiro; `t` de novo volta para a grade. Um
+statement que só imprime, ou que falha depois de imprimir algo, já abre em texto.
 
 Com o teclado vim, a grade também tem modos visuais, mostrados na barra de status:
 

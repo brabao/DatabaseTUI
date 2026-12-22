@@ -104,11 +104,11 @@ everything loaded so far, and `Ctrl+Space` the whole columns of the selection. W
 several cells selected, the status bar shows their sum, average, minimum, maximum and
 count (see [Results](../guides/results.md#selection-totals)).
 
-`t` shows the result as text: what the statement printed, then each loaded row as
-indented JSON (MongoDB documents in relaxed Extended JSON). The movement keys scroll it
-(`Home`/`End` and `←`/`→` sideways), scrolling past the end loads more rows like the
-grid does, and `y` copies the whole text; `t` again goes back to the grid. A MongoDB
-statement that only prints opens in text.
+`t` shows the result as text: what the statement printed, then each loaded row as indented
+JSON (MongoDB documents in relaxed Extended JSON). The movement keys scroll it (`Home`/`End`
+and `←`/`→` sideways), scrolling past the end loads more rows like the grid does, and `y`
+copies the whole text; `t` again goes back to the grid. A statement that only prints, or
+fails after printing something, opens in text.
 
 With the vim keymap the grid also has visual modes, shown on the status bar:
 

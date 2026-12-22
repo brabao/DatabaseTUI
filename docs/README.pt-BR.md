@@ -25,9 +25,9 @@ Também disponível em: [English](../README.md).
 ### TUI: uma IDE SQL no terminal
 
 PostgreSQL, MySQL, MariaDB e SQLite — com agente de IA, autocomplete, planos EXPLAIN, túneis
-SSH e modo vim. MongoDB também, por enquanto só leitura, ainda sem agente nem EXPLAIN. Um
-editor SQL com abas, cercado por um painel de Arquivos, um painel de Bancos (a árvore de
-conexões), um painel de Saída (o histórico de execução) e uma grade de Resultado paginada. [Visão geral](pt-BR/overview.md)
+SSH e modo vim. MongoDB também, ainda sem agente nem EXPLAIN. Um editor SQL com abas,
+cercado por um painel de Arquivos, um painel de Bancos (a árvore de conexões), um painel de
+Saída (o histórico de execução) e uma grade de Resultado paginada. [Visão geral](pt-BR/overview.md)
 
 ![A IDE SQL: uma consulta no editor, o autocomplete de nomes de tabela e o plano de um EXPLAIN ANALYZE](media/overview.gif)
 
@@ -59,9 +59,10 @@ claude mcp add databasetui -- databasetui mcp
 
 Uma conexão MongoDB fala JavaScript no estilo do mongosh: `db.orders.find({status: "paid"})`
 no editor, os documentos na grade ou em texto Extended JSON, os campos e índices de cada
-coleção na árvore de Bancos, e os mesmos scripts pela linha de comando e pelo MCP. Por
-enquanto só lê: toda operação que mudaria o banco é recusada antes de ser enviada. MongoDB
-6.0 ou mais novo, com `mongodb+srv://` e túneis SSH.
+coleção na árvore de Bancos, e os mesmos scripts pela linha de comando e pelo MCP. Também
+escreve: em produção a TUI pergunta antes de uma operação que apaga ou esvazia algo, e a
+linha de comando e o MCP só escrevem quando você permite. MongoDB 6.0 ou mais novo, com
+`mongodb+srv://` e túneis SSH.
 [MongoDB](pt-BR/guides/mongodb.md)
 
 ![Uma conexão MongoDB: os campos e índices de uma coleção na árvore, um find completado e rodado na grade, os documentos em texto e uma contagem pela linha de comando](media/mongodb.gif)
@@ -71,7 +72,7 @@ enquanto só lê: toda operação que mudaria o banco é recusada antes de ser e
 - **Editor:** abas e consoles, executar o statement sob o cursor ou a seleção, parâmetros na query (`${id}`, `:name`, `$1`, `?`) pedidos ao executar uma query colada do código, executar só a subquery ou o CTE sob o cursor, buscar e substituir, uma paleta de comandos. [Editor](pt-BR/guides/editor.md)
 - **Resultados:** uma aba de resultado por statement, seleção de intervalo, copiar em oito formatos e exportar. [Resultados](pt-BR/guides/results.md)
 - **Conexões:** SQLite, PostgreSQL 13+, MySQL 8.0+ e MariaDB 10.6+, com TLS e cancelamento de verdade no servidor. [Conexões](pt-BR/guides/connections.md)
-- **MongoDB:** MongoDB 6.0+ com scripts no estilo do mongosh, documentos na grade ou em texto Extended JSON, só leitura por enquanto. [MongoDB](pt-BR/guides/mongodb.md)
+- **MongoDB:** MongoDB 6.0+ com scripts no estilo do mongosh, documentos na grade ou em texto Extended JSON, e escritas que, se destrutivas, perguntam antes em produção. [MongoDB](pt-BR/guides/mongodb.md)
 - **Túneis SSH:** alcançar um banco por um bastion ou uma cadeia deles. [Túneis SSH](pt-BR/guides/ssh-tunnels.md)
 - **Containers Docker:** escolha um container PostgreSQL, MySQL, MariaDB ou MongoDB e a conexão vem preenchida; a porta publicada é lida de novo a cada conexão. [Containers Docker](pt-BR/guides/connections.md#containers-docker)
 - **Transações:** modo autocommit ou manual por aba, com teclas de commit e rollback. [Transações](pt-BR/guides/transactions.md)

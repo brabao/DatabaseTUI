@@ -15,13 +15,14 @@ nenhuma outra aba sobrar. Uma execução nova substitui todas as abas de resulta
 editor; as abas de resultado não são salvas na sessão.
 
 `t` no painel Result (ou o botão `¶` Texto na borda de cima) alterna uma aba de resultado
-entre a grade e uma visão de texto: o que o statement imprimiu e depois cada linha
-carregada como JSON indentado (documentos do MongoDB em Extended JSON relaxado). Para um
-statement que falhou, a visão de texto mostra o que ele imprimiu, seguido do erro. Rolar
-além do fim carrega mais linhas, como na grade, e `y` copia o texto inteiro; `t` de novo
-volta para a grade. Um statement do MongoDB que só imprime já abre em texto. As ações
-próprias da grade (busca, seleção, Copiar como, Ver valor, os modos visuais do vim) só
-dizem qual tecla volta para a grade, e mostrar o texto encerra um modo visual.
+entre a grade e uma visão de texto: o que o statement imprimiu e depois cada linha carregada
+como JSON indentado (documentos do MongoDB em Extended JSON relaxado). Um statement que
+imprimiu algo e depois falhou já abre em texto, no final: o que ele imprimiu, seguido do
+erro. Rolar além do fim carrega mais linhas, como na grade, e `y` copia o texto inteiro; `t`
+de novo volta para a grade. Um statement do MongoDB que só imprime, ou cujo valor é a
+resposta de uma escrita, já abre em texto. As ações próprias da grade (busca, seleção,
+Copiar como, Ver valor, os modos visuais do vim) só dizem qual tecla volta para a grade, e
+mostrar o texto encerra um modo visual.
 
 ## Totais da seleção
 

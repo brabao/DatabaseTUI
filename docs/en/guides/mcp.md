@@ -85,9 +85,10 @@ read, writes to `admin`, `config`, `local` or a `system.*` collection) are refus
 `rejected` on any connection. No question is ever asked. A refusal stops the script there.
 
 On a replica set or a sharded cluster an `execute` script runs in one transaction,
-committed at its end: an error, a timeout or a cancel undoes what it wrote. A standalone
-server has no transactions, and some operations cannot run in one (see
-[Writing to MongoDB](cli.md#writing-to-mongodb)): what was written outside the
+committed at its end: an error (even one the script catches), a timeout or a cancel undoes
+what it wrote. A standalone server has no transactions, and some operations cannot run in
+one (see [Writing to MongoDB](cli.md#writing-to-mongodb), also for what changes in a
+transaction): what was written outside the
 transaction, or committed before such an operation, stays. The answer of a script that
 sent a write says which in `atomic`, and so does its error: `true` means every write was in
 the transaction (in an error, nothing stayed), `false` that not all were (in an error,

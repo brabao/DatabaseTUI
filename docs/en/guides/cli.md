@@ -106,7 +106,24 @@ transaction lasts (60 seconds unless configured otherwise). Some things run with
 - writes to capped and time-series collections.
 
 What the script wrote before one of these is committed first, so a script that mixes them
-with inserts is no longer all or nothing. A script that tried to write says which in
+with inserts is no longer all or nothing. In the transaction:
+
+- Any operation that fails ends it for good, even when the script catches the error: what
+  comes after fails too, and nothing it wrote stays. To go on after a duplicate key, look
+  for the document first. An error in an argument, or in an operation outside the
+  transaction (a `dropIndex` of an index that is not there), ends nothing.
+- `estimatedDocumentCount`, `getIndexes`, `stats`, `runCommand`, `db.aggregate` and stages
+  such as `$unionWith` or `$collStats` read outside it, and may not see what the script has
+  just written.
+- A cursor does not go on past a commit in the middle: before a `drop`, read it whole with
+  `toArray()`.
+- A `writeConcern` on an operation fails; the one in the connection's options is used for
+  the commit. One the server cannot meet (`w=3` on a set of two) ends as a commit without an
+  answer, below.
+- `readConcernLevel=linearizable` or `available` in the connection's options makes every
+  write script fail, since transactions do not take them.
+
+A script that tried to write says which in
 `atomic`:
 
 ```json

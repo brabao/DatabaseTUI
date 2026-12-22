@@ -11,7 +11,9 @@ Cada aba roda em modo **autocommit** (o padrão) ou **manual**. O campo Transaç
 conexão define o modo inicial (`padrão` é manual em conexões de produção e autocommit nas
 outras), e "Alternar autocommit/manual" na paleta de comandos (`Ctrl+P`; não tem atalho)
 troca o da aba atual. Voltar para autocommit com uma transação aberta pede commit ou
-rollback antes.
+rollback antes. As abas do MongoDB por enquanto rodam sempre em autocommit: `F7`, `F8` e esse
+comando não têm o que fazer nelas (a linha de comando e o MCP, sim, rodam um script do MongoDB
+numa transação, veja [Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb)).
 
 - No modo manual a transação abre sozinha: PostgreSQL e SQLite recebem um `BEGIN` antes
   do primeiro statement de uma execução quando não há transação aberta, e MySQL e MariaDB

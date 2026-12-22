@@ -84,20 +84,20 @@ databasetui query    -c vendas "select id, total
     docs: 'guides/cli',
     title: { en: 'Read-only by default', 'pt-br': 'Só leitura por padrão' },
     body: {
-      en: 'Without a flag the CLI only reads, and the session itself is read-only, so the database refuses writes too. `--write` allows them; production connections also need `--allow-production`.',
+      en: 'Without a flag the CLI only reads: a SQL session is itself read-only, so the database refuses writes too, and a MongoDB write is refused before it is sent. `--write` allows them; production connections also need `--allow-production`.',
       'pt-br':
-        'Sem flag, a CLI só lê, e a própria sessão é somente leitura, então o banco também recusa escritas. `--write` as permite; conexões de produção também pedem `--allow-production`.',
+        'Sem flag, a CLI só lê: a própria sessão SQL é somente leitura, então o banco também recusa escritas, e uma escrita no MongoDB é recusada antes de ser enviada. `--write` as permite; conexões de produção também pedem `--allow-production`.',
     },
     points: {
       en: [
         '`DROP`, `TRUNCATE` and `DELETE`/`UPDATE` without `WHERE` are always refused on production',
-        'One statement per call, in its own transaction: committed on success, rolled back on an error, a timeout or `Ctrl+C`',
+        'One SQL statement per call (on MongoDB, one script), in its own transaction where the server has them: committed on success, rolled back on an error, a timeout or `Ctrl+C`',
         'Errors come as JSON with a code and a hint, so an agent always reads valid JSON',
         'Exit codes for scripts: `0` success, `3` refused by the rules, `4` timed out',
       ],
       'pt-br': [
         '`DROP`, `TRUNCATE` e `DELETE`/`UPDATE` sem `WHERE` são sempre recusados em produção',
-        'Uma instrução por chamada, na sua própria transação: confirmada quando dá certo, desfeita num erro, num tempo esgotado ou no `Ctrl+C`',
+        'Uma instrução SQL por chamada (no MongoDB, um script), na sua própria transação quando o servidor as tem: confirmada quando dá certo, desfeita num erro, num tempo esgotado ou no `Ctrl+C`',
         'Os erros saem em JSON com um código e uma dica, então um agente sempre lê JSON válido',
         'Códigos de saída para scripts: `0` sucesso, `3` recusado pelas regras, `4` tempo esgotado',
       ],
@@ -379,14 +379,14 @@ claude mcp add databasetui -- \\
         'TLS from `disable` to `verify-full`, with a CA file of your own',
         'Passwords in the system keyring, asked for when needed, or none; never written to a file',
         '`Ctrl+T` in the form tests a connection without saving it',
-        '`F9` sends the database’s own cancel: `pg_cancel_backend` or `KILL QUERY`',
+        '`F9` sends the database’s own cancel: `pg_cancel_backend`, `KILL QUERY` or `killOp`',
       ],
       'pt-br': [
         'SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ e MongoDB 6.0+',
         'TLS de `disable` a `verify-full`, com um arquivo de CA seu',
         'Senhas no keyring do sistema, pedidas quando precisa ou nenhuma; nunca gravadas em arquivo',
         '`Ctrl+T` no formulário testa a conexão sem salvar',
-        '`F9` envia o cancelamento do próprio banco: `pg_cancel_backend` ou `KILL QUERY`',
+        '`F9` envia o cancelamento do próprio banco: `pg_cancel_backend`, `KILL QUERY` ou `killOp`',
       ],
     },
   },

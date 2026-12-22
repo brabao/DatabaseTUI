@@ -30,7 +30,7 @@ export const strings = {
     switchTo: 'Ler em português',
     tagline: 'A complete SQL IDE for your terminal.',
     subtagline:
-      'PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH tunnels and vim mode. MongoDB too, read-only for now, with no agent or EXPLAIN yet.',
+      'PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH tunnels and vim mode. MongoDB too, with no agent or EXPLAIN yet.',
     readDocs: 'Read the documentation',
     license: 'Licensed under either of Apache License 2.0 or MIT license, at your option.',
     nav: 'Main',
@@ -43,7 +43,7 @@ export const strings = {
     switchTo: 'Read in English',
     tagline: 'Uma IDE SQL completa no seu terminal.',
     subtagline:
-      'PostgreSQL, MySQL, MariaDB e SQLite — com agente de IA, autocomplete, planos EXPLAIN, túneis SSH e modo vim. MongoDB também, por enquanto só leitura, ainda sem agente nem EXPLAIN.',
+      'PostgreSQL, MySQL, MariaDB e SQLite — com agente de IA, autocomplete, planos EXPLAIN, túneis SSH e modo vim. MongoDB também, ainda sem agente nem EXPLAIN.',
     readDocs: 'Ler a documentação',
     license: 'Licenciado sob Apache License 2.0 ou licença MIT, à sua escolha.',
     nav: 'Principal',

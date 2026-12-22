@@ -1,13 +1,12 @@
 ---
 title: MongoDB
-description: Connect to MongoDB, run mongosh-style scripts, read documents as a grid or as text, and query from the command line and MCP.
+description: Connect to MongoDB, run mongosh-style scripts, read documents as a grid or as text, write safely, and do the same from the command line and MCP.
 ---
 
 A MongoDB connection speaks the JavaScript of the MongoDB shell instead of SQL: you type
 `db.orders.find({status: "paid"})` as you would in mongosh, and the documents come back in
-the result grid. This page covers connecting, the editor, results, what is allowed to run,
-and the command line and MCP server. For now MongoDB only reads: every operation that would
-change the database is refused before it is sent. MongoDB 6.0 or newer.
+the result grid. This page covers connecting, the editor, results, writing, what is allowed
+to run, and the command line and MCP server. MongoDB 6.0 or newer.
 
 ![A MongoDB connection: a collection's fields and indexes in the tree, a find completed and run into the grid, the documents as text, and a count from the command line](../../media/mongodb.gif)
 
@@ -57,11 +56,15 @@ db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
   collections` (or `show tables`).
 - **Output:** `print` and `printjson` write above the result, and in the text view.
 - **Database:** `getCollection`, `getCollectionNames`, `getCollectionInfos`, `getSiblingDB`,
-  `getName`, `aggregate`, `stats`, `runCommand` and `adminCommand` (reads only).
-- **Collection:** `find`, `findOne`, `aggregate`, `countDocuments`,
+  `getName`, `aggregate`, `stats`, `createCollection`, `createView`, `dropDatabase`,
+  `runCommand` and `adminCommand`.
+- **Collection, reading:** `find`, `findOne`, `aggregate`, `countDocuments`,
   `estimatedDocumentCount`, `count`, `distinct`, `getIndexes`, `stats`, `getName` and
-  `getFullName`; the write methods (`insertOne`, `updateMany`, `drop`…) are there but
-  refused for now (see [Safety](#safety)).
+  `getFullName`.
+- **Collection, writing:** `insertOne`, `insertMany`, `updateOne`, `updateMany`,
+  `replaceOne`, `deleteOne`, `deleteMany`, `findOneAndUpdate`, `findOneAndReplace`,
+  `findOneAndDelete`, `bulkWrite`, `createIndex`, `createIndexes`, `dropIndex`,
+  `dropIndexes`, `drop` and `renameCollection` (see [Writing](#writing)).
 - **Cursors:** `sort`, `limit`, `skip`, `project`, `batchSize`, `hint`, `maxTimeMS`,
   `toArray`, `forEach`, `map`, `hasNext`, `next`, `count` and `pretty`.
 - **Values:** `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`, `NumberDecimal`, `UUID`,
@@ -69,11 +72,11 @@ db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
 
 The methods take the arguments of the
 [MongoDB manual](https://www.mongodb.com/docs/manual/reference/method/). Calling a name that
-is not a method gives an error with the list of the real ones. Autocomplete suggests
-collections, methods and databases (see [Autocomplete](autocomplete-snippets.md#mongodb)).
-`F9` cancels a running statement, a loop that never ends included: the engine stops, and the
-server stops the operation as the connection closes. A script that passes the memory or
-stack limit fails and the tab goes on (see [Settings](#settings)).
+is not a method gives an error with the list of the real ones. Autocomplete suggests collections,
+methods and databases (see [Autocomplete](autocomplete-snippets.md#mongodb)). `F9` cancels a
+running statement, a loop that never ends included: the engine stops, and databasetui asks
+the server to kill the operation (`killOp`). A script that passes the memory or stack limit
+fails and the tab goes on (see [Settings](#settings)).
 
 ## Results
 
@@ -82,13 +85,42 @@ column per top-level key, `_id` first, a key first seen in a later batch added a
 column. A document without a field shows that cell empty and dim, which is not `null`
 (`NULL`). Dates show in ISO 8601, UTC; an ObjectId as `ObjectId("…")`; nested documents and
 arrays as compact JSON, opened indented by the value viewer. Any other value is one `result`
-column, and a statement that only prints opens in text.
+column, and a statement that only prints opens in text. So do the reply of a write and a
+statement that fails after printing something, with the error at the end.
 
 `t` in the Result panel switches between the grid and the text view: what the statement
 printed, then each loaded document in relaxed Extended JSON, indented (see
 [Results](results.md)). Copying or exporting as JSON or JSON Lines writes the documents in
 relaxed Extended JSON (`{"$oid": …}`, `{"$date": …}`), in the order of their keys and
 without the fields they lack; the other formats write the grid's text.
+
+## Writing
+
+The write methods take what they take in mongosh and answer the same reply, shown as text;
+`findOneAnd…` returns the document, in the grid. The summary counts the documents written.
+
+```js
+db.orders.updateMany({status: "new", at: {$lt: ISODate("2026-01-01")}}, {$set: {status: "old"}})
+db.orders.createIndex({status: 1, at: -1})
+```
+
+In the TUI each operation is saved on its own, as in mongosh; there is no manual mode on
+MongoDB yet. The command line and MCP run the whole script in a transaction where the server
+has them (see [Command line and MCP](#command-line-and-mcp)).
+
+- **Cancelling and errors:** what was already written stays, and databasetui says how much:
+  `Cancelled. Write operations completed: 3; what they wrote stays.` When one was still
+  running, it may have been applied, and the message says that too. A failed statement says
+  the same in the line before its error.
+- **`bulkWrite`** checks all its items before it sends the first one, then sends them one by
+  one. In order, it stops at the first error, a failed write concern included. With
+  `{ordered: false}` it runs the others and reports only the first error, with how many
+  completed: `(operations completed: 2 of 4)`.
+- **`undefined` in the filter** of a write is an error, since it is most likely a mistyped
+  name, and as `null` it would match every document without the field.
+- **An unknown option** is an error that lists the ones the method takes; `w: 0` is refused,
+  as the server would not answer.
+- **16 MB** is the most the arguments of one call may add up to: split a large `insertMany`.
 
 ## Safety
 
@@ -97,16 +129,26 @@ Every call that reaches the server is classified before anything is sent:
 | Class | Examples |
 |---|---|
 | Read | `find`, `aggregate` without `$out`/`$merge`, `countDocuments`, `distinct`, `getIndexes`, `stats`, and `runCommand` of a read command (`ping`, `dbStats`, `collStats`, `listCollections`, `find`…) |
-| Write | `insertOne`, `insertMany`, `updateOne`, `replaceOne`, `deleteOne`, `updateMany` and `deleteMany` with a filter, `findOneAnd…`, `bulkWrite`, `aggregate` with `$out`/`$merge`, `createIndex`, `createCollection` |
-| Destructive | `drop`, `dropDatabase`, `dropIndex`, `renameCollection`, `deleteMany({})`, `updateMany({}, …)` |
-| Admin | any other `runCommand` or `adminCommand`: users, roles, server settings, `killOp` |
+| Write | `insertOne`, `insertMany`, `updateOne`, `replaceOne`, `deleteOne`, `updateMany` and `deleteMany` with a filter, `findOneAnd…`, `bulkWrite`, `aggregate` with `$out`/`$merge`, `createIndex`, `createCollection`, `createView` |
+| Destructive | `drop`, `dropDatabase`, `dropIndex`, `renameCollection`, `deleteMany({})`, `updateMany({}, …)`, a `bulkWrite` with one of the last two |
+| Administrative | any other `runCommand` or `adminCommand` (users, roles, server settings, `killOp`), and any write to `admin`, `config`, `local` or a `system.*` collection |
 
-In this version only reads run. Anything else is refused before it reaches the server, in
-the TUI, the command line and the MCP server, and the message says which operation and why.
-The refusal ends the statement even inside `try`/`catch`.
+What happens then depends on where it runs:
+
+| Class | TUI | TUI, production | `--write` | Production, `--write --allow-production` |
+|---|---|---|---|---|
+| Read | runs | runs | runs | runs |
+| Write | runs | runs | runs | runs |
+| Destructive | runs | asks | runs | refused |
+| Administrative | runs | asks | refused | refused |
+
+The command line and MCP only read without `--write`, and on production without
+`--allow-production` too. A refusal comes before the operation reaches the server, says
+which one and why, and ends the script even inside `try`/`catch`. How the TUI asks is in
+[Production safety](production-safety.md#mongodb).
 
 The full guarantee is still a database user that cannot write. For the connections you
-browse with databasetui, create one with the `read` role, in mongosh:
+only browse with databasetui, create one with the `read` role, in mongosh:
 
 ```js
 db.getSiblingDB("admin").createUser({
@@ -118,9 +160,9 @@ db.getSiblingDB("admin").createUser({
 
 ## Command line and MCP
 
-The [command line](cli.md) and the [MCP server](mcp.md) open MongoDB connections, and only
-read there: `--write`, `--allow-production` and the `execute` tool change nothing, and a
-script that writes ends in `read_only`.
+The [command line](cli.md) and the [MCP server](mcp.md) open MongoDB connections. They only
+read, and a script that writes ends in `read_only`, unless you allow writes with `--write`
+(in MCP, through the `execute` tool).
 
 ```sh
 databasetui query -c shop "
@@ -132,6 +174,9 @@ db.orders.find(paid).sort({at: -1}).limit(5)"
 - `query` takes a whole script: its statements run in order, and the result is the last
   one's. What `print` wrote comes back in a `log` array (above the grid in `table`, on
   stderr in the other text formats).
+- With `--write`, on a replica set or a sharded cluster, the script runs in one transaction:
+  all of it stays or nothing does, except what cannot run in one. `atomic` in the answer
+  says which. The rules are in [Writing to MongoDB](cli.md#writing-to-mongodb).
 - In MCP, the script goes in `script` or in `sql`; `list_connections` says
   `"language": "mongodb-shell"` for a MongoDB connection.
 - Each call starts with a fresh JavaScript context: a variable or a `use` does not carry
@@ -161,5 +206,5 @@ a field few documents have may be missing. The ranges are in the
 
 ## Limitations
 
-What MongoDB does not do yet (writing, transactions, explain, the AI agent, autocomplete of
-fields) is listed in [Known limitations](../reference/limitations.md#mongodb).
+What MongoDB does not do yet (manual transactions in the TUI, explain, the AI agent,
+autocomplete of fields) is listed in [Known limitations](../reference/limitations.md#mongodb).

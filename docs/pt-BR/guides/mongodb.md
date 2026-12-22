@@ -1,13 +1,12 @@
 ---
 title: MongoDB
-description: Conecte ao MongoDB, rode scripts no estilo do mongosh, leia documentos em grade ou em texto e consulte pela linha de comando e pelo MCP.
+description: Conecte ao MongoDB, rode scripts no estilo do mongosh, leia documentos em grade ou em texto, escreva com segurança e faça o mesmo pela linha de comando e pelo MCP.
 ---
 
 Uma conexão MongoDB fala o JavaScript do shell do MongoDB em vez de SQL: você digita
 `db.orders.find({status: "paid"})` como no mongosh, e os documentos voltam na grade de
-resultado. Esta página cobre como conectar, o editor, os resultados, o que pode rodar, e a
-linha de comando e o servidor MCP. Por enquanto o MongoDB só lê: toda operação que mudaria o
-banco é recusada antes de ser enviada. MongoDB 6.0 ou mais novo.
+resultado. Esta página cobre como conectar, o editor, os resultados, a escrita, o que pode
+rodar, e a linha de comando e o servidor MCP. MongoDB 6.0 ou mais novo.
 
 ![Uma conexão MongoDB: os campos e índices de uma coleção na árvore, um find completado e rodado na grade, os documentos em texto e uma contagem pela linha de comando](../../media/mongodb.gif)
 
@@ -57,22 +56,26 @@ db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
   collections` (ou `show tables`).
 - **Saída:** `print` e `printjson` escrevem acima do resultado, e na visão de texto.
 - **Database:** `getCollection`, `getCollectionNames`, `getCollectionInfos`, `getSiblingDB`,
-  `getName`, `aggregate`, `stats`, `runCommand` e `adminCommand` (só leitura).
-- **Coleção:** `find`, `findOne`, `aggregate`, `countDocuments`, `estimatedDocumentCount`,
-  `count`, `distinct`, `getIndexes`, `stats`, `getName` e `getFullName`; os métodos de
-  escrita (`insertOne`, `updateMany`, `drop`…) existem, mas são recusados por enquanto (veja
-  [Segurança](#segurança)).
+  `getName`, `aggregate`, `stats`, `createCollection`, `createView`, `dropDatabase`,
+  `runCommand` e `adminCommand`.
+- **Coleção, leitura:** `find`, `findOne`, `aggregate`, `countDocuments`,
+  `estimatedDocumentCount`, `count`, `distinct`, `getIndexes`, `stats`, `getName` e
+  `getFullName`.
+- **Coleção, escrita:** `insertOne`, `insertMany`, `updateOne`, `updateMany`, `replaceOne`,
+  `deleteOne`, `deleteMany`, `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete`,
+  `bulkWrite`, `createIndex`, `createIndexes`, `dropIndex`, `dropIndexes`, `drop` e
+  `renameCollection` (veja [Escrita](#escrita)).
 - **Cursores:** `sort`, `limit`, `skip`, `project`, `batchSize`, `hint`, `maxTimeMS`,
   `toArray`, `forEach`, `map`, `hasNext`, `next`, `count` e `pretty`.
 - **Valores:** `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`, `NumberDecimal`, `UUID`,
   `BinData`, `Timestamp`, `MinKey` e `MaxKey`.
 
-Os métodos recebem os argumentos do
-[manual do MongoDB](https://www.mongodb.com/docs/manual/reference/method/). Chamar um nome
-que não é método dá um erro com a lista dos que existem. O autocomplete sugere coleções,
-métodos e databases (veja [Autocomplete](autocomplete-snippets.md#mongodb)). `F9` cancela
-um statement em execução, inclusive um laço que nunca termina: o motor para, e o servidor
-para a operação quando a conexão fecha. Um script que passa do limite de memória ou de
+Os métodos recebem os argumentos do [manual do
+MongoDB](https://www.mongodb.com/docs/manual/reference/method/). Chamar um nome que não é
+método dá um erro com a lista dos que existem. O autocomplete sugere coleções, métodos e
+databases (veja [Autocomplete](autocomplete-snippets.md#mongodb)). `F9` cancela um statement
+em execução, inclusive um laço que nunca termina: o motor para, e o databasetui pede ao
+servidor que encerre a operação (`killOp`). Um script que passa do limite de memória ou de
 pilha falha e a aba continua (veja [Configurações](#configurações)).
 
 ## Resultados
@@ -83,13 +86,43 @@ primeira vez num lote seguinte entra como coluna nova. Um documento sem um campo
 célula vazia e apagada, o que não é `null` (`NULL`). Datas aparecem em ISO 8601, em UTC; um
 ObjectId como `ObjectId("…")`; documentos e arrays aninhados como JSON compacto, que o
 visualizador de valor abre indentado. Qualquer outro valor vira uma coluna `result`, e um
-statement que só imprime já abre em texto.
+statement que só imprime já abre em texto. Também abrem em texto a resposta de uma escrita e
+um statement que falha depois de imprimir algo, com o erro no final.
 
 `t` no painel Result alterna entre a grade e a visão de texto: o que o statement imprimiu e
 depois cada documento carregado em Extended JSON relaxado, indentado (veja
 [Resultados](results.md)). Copiar ou exportar como JSON ou JSON Lines escreve os documentos
 em Extended JSON relaxado (`{"$oid": …}`, `{"$date": …}`), na ordem das suas chaves e sem os
 campos que eles não têm; os outros formatos escrevem o texto da grade.
+
+## Escrita
+
+Os métodos de escrita recebem o que recebem no mongosh e dão a mesma resposta, mostrada em
+texto; `findOneAnd…` devolve o documento, na grade. O resumo conta os documentos gravados.
+
+```js
+db.orders.updateMany({status: "new", at: {$lt: ISODate("2026-01-01")}}, {$set: {status: "old"}})
+db.orders.createIndex({status: 1, at: -1})
+```
+
+Na TUI cada operação é salva por si só, como no mongosh; ainda não há modo manual no MongoDB.
+A linha de comando e o MCP rodam o script inteiro numa transação quando o servidor as tem
+(veja [Linha de comando e MCP](#linha-de-comando-e-mcp)).
+
+- **Cancelamento e erros:** o que já foi gravado fica, e o databasetui diz quanto:
+  `Cancelado. Operações de escrita completadas: 3; o que elas gravaram fica.` Se uma ainda
+  estava rodando, ela pode ter sido aplicada, e a mensagem também diz isso. Um statement que
+  falha diz o mesmo na linha antes do erro.
+- **`bulkWrite`** confere todos os itens antes de enviar o primeiro, e então os envia um a um.
+  Em ordem, ele para no primeiro erro, inclusive uma falha de write concern. Com
+  `{ordered: false}` ele roda os outros e informa só o primeiro erro, com quantos
+  completaram: `(operações completadas: 2 de 4)`.
+- **`undefined` no filtro** de uma escrita é erro, porque quase sempre é um nome digitado
+  errado, e como `null` ele casaria com todo documento sem o campo.
+- **Uma opção desconhecida** é um erro que lista as que o método aceita; `w: 0` é recusado,
+  porque o servidor não responderia.
+- **16 MB** é o máximo que os argumentos de uma chamada podem somar: divida um `insertMany`
+  grande.
 
 ## Segurança
 
@@ -98,16 +131,26 @@ Toda chamada que chega ao servidor é classificada antes de qualquer coisa ser e
 | Classe | Exemplos |
 |---|---|
 | Leitura | `find`, `aggregate` sem `$out`/`$merge`, `countDocuments`, `distinct`, `getIndexes`, `stats`, e `runCommand` de um comando de leitura (`ping`, `dbStats`, `collStats`, `listCollections`, `find`…) |
-| Escrita | `insertOne`, `insertMany`, `updateOne`, `replaceOne`, `deleteOne`, `updateMany` e `deleteMany` com filtro, `findOneAnd…`, `bulkWrite`, `aggregate` com `$out`/`$merge`, `createIndex`, `createCollection` |
-| Destrutiva | `drop`, `dropDatabase`, `dropIndex`, `renameCollection`, `deleteMany({})`, `updateMany({}, …)` |
-| Administrativa | qualquer outro `runCommand` ou `adminCommand`: usuários, papéis, configurações do servidor, `killOp` |
+| Escrita | `insertOne`, `insertMany`, `updateOne`, `replaceOne`, `deleteOne`, `updateMany` e `deleteMany` com filtro, `findOneAnd…`, `bulkWrite`, `aggregate` com `$out`/`$merge`, `createIndex`, `createCollection`, `createView` |
+| Destrutiva | `drop`, `dropDatabase`, `dropIndex`, `renameCollection`, `deleteMany({})`, `updateMany({}, …)`, um `bulkWrite` com uma das duas últimas |
+| Administrativa | qualquer outro `runCommand` ou `adminCommand` (usuários, papéis, configurações do servidor, `killOp`), e qualquer escrita em `admin`, `config`, `local` ou numa coleção `system.*` |
 
-Nesta versão só leituras rodam. O resto é recusado antes de chegar ao servidor, na TUI, na
-linha de comando e no servidor MCP, e a mensagem diz qual operação e por quê. A recusa
-encerra o statement mesmo dentro de `try`/`catch`.
+O que acontece então depende de onde ela roda:
+
+| Classe | TUI | TUI, produção | `--write` | Produção, `--write --allow-production` |
+|---|---|---|---|---|
+| Leitura | roda | roda | roda | roda |
+| Escrita | roda | roda | roda | roda |
+| Destrutiva | roda | pergunta | roda | recusada |
+| Administrativa | roda | pergunta | recusada | recusada |
+
+A linha de comando e o MCP só leem sem `--write`, e em produção também sem
+`--allow-production`. Uma recusa vem antes de a operação chegar ao servidor, diz qual e
+por quê, e encerra o script mesmo dentro de `try`/`catch`. Como a TUI pergunta
+está em [Segurança em produção](production-safety.md#mongodb).
 
 A garantia completa continua sendo um usuário do banco que não pode escrever. Para as
-conexões que você navega com o databasetui, crie um com o papel `read`, no mongosh:
+conexões que você só navega com o databasetui, crie um com o papel `read`, no mongosh:
 
 ```js
 db.getSiblingDB("admin").createUser({
@@ -119,9 +162,9 @@ db.getSiblingDB("admin").createUser({
 
 ## Linha de comando e MCP
 
-A [linha de comando](cli.md) e o [servidor MCP](mcp.md) abrem conexões MongoDB, e ali só
-leem: `--write`, `--allow-production` e a ferramenta `execute` não mudam nada, e um script
-que escreve termina em `read_only`.
+A [linha de comando](cli.md) e o [servidor MCP](mcp.md) abrem conexões MongoDB. Eles só leem,
+e um script que escreve termina em `read_only`, a não ser que você permita a escrita com
+`--write` (no MCP, pela ferramenta `execute`).
 
 ```sh
 databasetui query -c shop "
@@ -133,6 +176,9 @@ db.orders.find(paid).sort({at: -1}).limit(5)"
 - O `query` recebe um script inteiro: os statements rodam em ordem, e o resultado é o do
   último. O que o `print` escreveu volta num array `log` (acima da grade em `table`, no
   stderr nos outros formatos de texto).
+- Com `--write`, num replica set ou num cluster shardado, o script roda numa transação só: ou
+  tudo fica ou nada fica, menos o que não pode rodar numa. O `atomic` da resposta diz qual foi
+  o caso. As regras estão em [Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb).
 - No MCP, o script vai em `script` ou em `sql`; o `list_connections` diz
   `"language": "mongodb-shell"` para uma conexão MongoDB.
 - Cada chamada começa com um contexto JavaScript novo: uma variável ou um `use` não passa
@@ -162,5 +208,5 @@ campo que poucos documentos têm pode faltar. As faixas de valores estão na
 
 ## Limitações
 
-O que o MongoDB ainda não faz (escrita, transações, explain, o agente de IA, autocomplete
-de campos) está em [Limitações conhecidas](../reference/limitations.md#mongodb).
+O que o MongoDB ainda não faz (transações manuais na TUI, explain, o agente de IA,
+autocomplete de campos) está em [Limitações conhecidas](../reference/limitations.md#mongodb).

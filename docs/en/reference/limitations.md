@@ -72,9 +72,20 @@ Things databasetui does not do, or does differently from what you might expect, 
   the field `b` inside the document `a`, in the tree and in the collection's description.
 - Autocomplete suggests collections, methods and databases, but not yet the fields of a
   collection or the `$` operators inside filters and pipelines.
-- Operations that change the database are refused for now, and the command line and MCP
-  modes only read (see the [CLI](../guides/cli.md) and [MCP](../guides/mcp.md) guides);
-  writing comes in a future version.
+- In the TUI each operation is saved on its own: there is no manual mode, `F7` or `F8` on
+  MongoDB yet. The command line and MCP run a script in a transaction, whose limits are in
+  [Writing to MongoDB](../guides/cli.md#writing-to-mongodb).
+- A cancelled or failed script leaves what it had already written outside a transaction; the
+  message says how many write operations that is.
+- `insertOne` and `insertMany` do not put the `_id` they generate in the script's own object:
+  take it from the reply (`insertedId`, `insertedIds`).
+- The arguments of one call may add up to 16 MB, so a large `insertMany` or `bulkWrite` must
+  be split.
+- A `bulkWrite` with `{ordered: false}` reports only its first error.
+- `find` and `findOne` read only the filter and the projection: a third argument is ignored.
+  Use the cursor's methods (`limit`, `sort`, `hint`…).
+- A loop with an empty body and a `;` (`while (next());`) is a syntax error unless it is
+  inside a block or a function, because the `;` ends the statement: write `while (next()) {}`.
 - A script sent from the command line or MCP returns only its last statement's result;
   what an earlier statement found is not shown (print it to see it in the `log`).
 - `describe` (and MCP's `describe_table`) takes a collection name with a dot whole: `a.b`
@@ -84,7 +95,7 @@ Things databasetui does not do, or does differently from what you might expect, 
   `list_tables`, and `describe` does not describe them.
 - The `log` of an MCP reply stops at 16 KB (its first lines, then a line saying it was
   cut); the command line keeps up to 1 MB.
-- There is no explain, no transaction mode and no AI agent on MongoDB connections yet, and
+- There is no explain and no AI agent on MongoDB connections yet, and
   Format SQL leaves a MongoDB script as it is (see the [MongoDB guide](../guides/mongodb.md)).
 
 ## Autocomplete

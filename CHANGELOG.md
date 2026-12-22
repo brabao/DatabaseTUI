@@ -9,44 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- MongoDB connections (preview): MongoDB in the connection form, with a field that fills
-  it from a pasted `mongodb://` or `mongodb+srv://` URI (the password goes to the keyring
-  or is asked, never to `connections.toml`), TLS with the system's certificates, SSH
-  tunnels that still check the server's certificate by its name, and Docker containers.
-  The editor runs mongosh-style JavaScript in an embedded engine: `db.<collection>.find()`,
-  `aggregate`, `countDocuments`, `distinct`, `use`, `show dbs`, `show collections`,
-  variables and loops, with documents in the result grid. It also writes: inserts,
-  updates, replacements and deletes, `bulkWrite`, `findOneAnd*`, indexes, collections and
-  views, `$out` and `$merge`. The reply is shown as text, the summary and the history count
-  the documents written, and a statement that fails or is cancelled says how many write
-  operations had completed, since what they wrote stays. On a production connection, the
-  script stops before each destructive or administrative operation and asks: `y` runs it,
-  `n` or `Esc` ends the script there. The Databases tree lists databases and collections
-  (`n` on one opens a console in that database), with each collection's fields (inferred
-  from a sample of its documents) and its indexes (unique, TTL and partial marked).
-  Autocomplete suggests collections, methods and databases. MongoDB 6.0 or newer. A guide
-  in English and Portuguese.
-- `[mongodb]` in `config.toml`: how many documents are sampled per collection
-  (`sample_size`) and the memory and stack a tab's JavaScript may use (`memory_limit_mb`,
-  `stack_limit_kb`).
-- A text view of the result (`t` in the Result panel, or its Text button): the rows as
-  JSON, after what the statement printed; MongoDB documents in Extended JSON.
-- MongoDB results exported or copied as JSON or JSON Lines are written in relaxed Extended
-  JSON (`$oid`, `$date`, …), in the order of each document's keys.
-- The command line opens MongoDB connections, read-only unless `--write`: `query` runs a
-  mongosh-style script (several statements; the last one's result; what `print` wrote in `log`),
-  `tables`, `schemas` and `describe` list databases, collections and their fields, and
-  `--url` accepts `mongodb://` and `mongodb+srv://`. `config.toml`'s `[mongodb]` applies.
-- `query --write` writes to MongoDB, with `--allow-production` on production, where
-  destructive operations stay refused; administrative ones are always refused. On a replica
-  set or sharded cluster the script runs in one transaction; the output says
-  `atomic: false` when something ran outside it (a standalone server, DDL, `drop`, `$out`,
-  `$merge`, capped or time-series collections), so what a failed script wrote may stay.
-- The MCP server opens MongoDB connections: `query` and `execute` take a mongosh-style
-  script as `script` or `sql`, each call in a fresh context, with what `print` wrote in
-  `log`; `list_connections` says each connection's `language`. `query` only reads. With
-  `--write` (and `--allow-production` on production), `execute` writes, under the rules of
-  `query --write` on the command line, and answers with `atomic` as it does.
+- MongoDB connections (preview), for MongoDB 6.0 or newer:
+  - **Connecting:** MongoDB in the connection form, with a field that fills it from a pasted
+    `mongodb://` or `mongodb+srv://` URI (the password goes to the keyring or is asked,
+    never to `connections.toml`), TLS with the system's certificates, SSH tunnels that still
+    check the server's certificate by its name, and Docker containers.
+  - **Editor:** a tab runs mongosh-style JavaScript in an embedded engine: queries,
+    aggregations, `use`, `show dbs`, `show collections`, variables and loops, with documents
+    in the result grid. Autocomplete suggests collections, methods and databases.
+  - **Writing:** inserts, updates, replacements and deletes, `bulkWrite`, `findOneAnd*`,
+    indexes, collections and views, `$out` and `$merge`. The reply opens as text, and the
+    summary and the history count the documents written. Each operation is saved on its own:
+    a script that fails or is cancelled says how many write operations had completed, since
+    what they wrote stays.
+  - **Production:** the script stops before each destructive or administrative operation and
+    asks. `y` runs it; `n` or `Esc` ends the script there. MongoDB tabs always start in
+    autocommit.
+  - **Databases tree:** databases and collections, with each collection's fields (inferred
+    from a sample of its documents) and indexes (unique, TTL and partial marked).
+  - **Command line:** `query` runs a whole script and returns the last statement's result,
+    with what `print` wrote in `log`; `schemas`, `tables` and `describe` list databases,
+    collections and their fields; `--url` takes `mongodb://` and `mongodb+srv://`.
+  - **MCP server:** `query` and `execute` take a script as `script` or `sql`, each call in a
+    fresh context, and `list_connections` says each connection's `language`.
+  - **Writing from the command line and MCP:** read-only unless `--write` (and
+    `--allow-production` on production, where destructive operations stay refused);
+    administrative operations are always refused. On a replica set or a sharded cluster the
+    script runs in one transaction. `atomic` in the answer is `false` when something ran
+    outside it (a standalone server, indexes, `drop`, `$out`, `$merge`, capped or
+    time-series collections), so what a failed script wrote may stay.
+  - **Settings:** `[mongodb]` in `config.toml` sets how many documents are sampled per
+    collection (`sample_size`) and the memory and stack a script may use
+    (`memory_limit_mb`, `stack_limit_kb`).
+  - A guide in English and Portuguese.
+- A text view of the result (`t` in the Result panel, or its Text button): the rows as JSON,
+  after what the statement printed. MongoDB documents show, copy and export as relaxed
+  Extended JSON (`$oid`, `$date`, …), in the order of their keys. A MongoDB statement that
+  fails after printing something opens in it, with the error at the end.
 
 ### Changed
 
@@ -55,17 +54,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - JSON from the command line (`--format json`) and from the MCP server keeps each row's keys
   in column order, and the other objects' keys in the order they are built, instead of
   sorting them alphabetically.
-- Internal: the core no longer assumes every connection speaks SQL (`lang`, engine
-  capabilities, absent fields and late columns in results), preparing MongoDB support. No
-  visible change.
-
-### Fixed
-
-- A MongoDB URI with an unencoded `/`, `?` or `@` in the user or password is refused, so no
-  part of the password is ever saved as a host or a database; a `mongodb+srv://` URI with a
-  port is refused instead of losing the port without a word.
-- A MongoDB connection marked as production did not connect: it asked for manual
-  transaction mode, which MongoDB does not have yet. It now starts in autocommit.
 
 ## [0.16.0] - 2026-12-17
 

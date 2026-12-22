@@ -107,8 +107,24 @@ Algumas coisas rodam sem transação:
 - escritas em coleções capped e time-series.
 
 O que o script escreveu antes de uma dessas é confirmado primeiro, então um script que as
-mistura com inserções deixa de ser tudo ou nada. Um script que tentou escrever diz qual foi
-o caso em `atomic`:
+mistura com inserções deixa de ser tudo ou nada. Na transação:
+
+- Qualquer operação que falha a encerra de vez, mesmo que o script capture o erro: o que vem
+  depois falha também, e nada do que ela escreveu fica. Para seguir depois de uma chave
+  duplicada, procure o documento antes. Um erro num argumento, ou numa operação fora da
+  transação (um `dropIndex` de um índice que não existe), não encerra nada.
+- `estimatedDocumentCount`, `getIndexes`, `stats`, `runCommand`, `db.aggregate` e estágios
+  como `$unionWith` ou `$collStats` leem fora dela, e podem não ver o que o script acabou de
+  escrever.
+- Um cursor não continua depois de um commit no meio: antes de um `drop`, leia-o inteiro com
+  `toArray()`.
+- Um `writeConcern` numa operação falha; o das opções da conexão é usado no commit. Um que o
+  servidor não consegue cumprir (`w=3` num set de dois) termina como um commit sem resposta,
+  abaixo.
+- `readConcernLevel=linearizable` ou `available` nas opções da conexão faz todo script de
+  escrita falhar, porque transações não os aceitam.
+
+Um script que tentou escrever diz qual foi o caso em `atomic`:
 
 ```json
 {

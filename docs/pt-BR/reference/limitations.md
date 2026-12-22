@@ -73,9 +73,20 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   campo `b` dentro do documento `a`, na árvore e na descrição da coleção.
 - O autocomplete sugere coleções, métodos e databases, mas ainda não os campos de uma
   coleção nem os operadores `$` dentro de filtros e pipelines.
-- Operações que mudam o banco são recusadas por enquanto, e os modos de linha de comando e
-  MCP só leem (veja os guias da [CLI](../guides/cli.md) e do [MCP](../guides/mcp.md)); a
-  escrita chega numa versão futura.
+- Na TUI cada operação é salva por si só: ainda não há modo manual, `F7` nem `F8` no MongoDB.
+  A linha de comando e o MCP rodam um script numa transação, cujos limites estão em
+  [Escrevendo no MongoDB](../guides/cli.md#escrevendo-no-mongodb).
+- Um script cancelado ou que falhou deixa o que já tinha escrito fora de uma transação; a
+  mensagem diz quantas operações de escrita foram.
+- `insertOne` e `insertMany` não põem o `_id` que geram no objeto do script: pegue-o na
+  resposta (`insertedId`, `insertedIds`).
+- Os argumentos de uma chamada podem somar até 16 MB, então um `insertMany` ou `bulkWrite`
+  grande precisa ser dividido.
+- Um `bulkWrite` com `{ordered: false}` informa só o primeiro erro.
+- `find` e `findOne` leem só o filtro e a projeção: um terceiro argumento é ignorado. Use os
+  métodos do cursor (`limit`, `sort`, `hint`…).
+- Um laço de corpo vazio com `;` (`while (next());`) é erro de sintaxe fora de um bloco ou de
+  uma função, porque o `;` termina o statement: escreva `while (next()) {}`.
 - Um script enviado pela linha de comando ou pelo MCP devolve só o resultado do último
   statement; o que um statement anterior achou não aparece (imprima para ver no `log`).
 - O `describe` (e o `describe_table` do MCP) recebe inteiro um nome de coleção com ponto:
@@ -85,7 +96,7 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   `list_tables`, e o `describe` não as descreve.
 - O `log` de uma resposta do MCP para em 16 KB (as primeiras linhas, e depois uma linha
   dizendo que foi cortado); a linha de comando guarda até 1 MB.
-- Ainda não há explain, modo de transação nem agente de IA em conexões MongoDB, e o Formatar
+- Ainda não há explain nem agente de IA em conexões MongoDB, e o Formatar
   SQL deixa um script do MongoDB como está (veja o [guia do MongoDB](../guides/mongodb.md)).
 
 ## Autocomplete

@@ -16,8 +16,8 @@ section numbers below refer to it.
 | `lang` | The language of a connection (`Language::Sql(Dialect)` or `Language::MongoShell`, picked with `Language::for_kind`): the single entry point for the text functions that depend on it (`tokenize`, `tokenize_from`, `split_statements`, `statement_at`, `classify`) and the neutral `TokenKind` and `LexState` the editor highlights with. For SQL it delegates to `sql`, for MongoDB to `mongo` |
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the SQL-only features (formatter input, `EXPLAIN`, parameters, the subquery under the cursor, production rules; callers get the dialect with `Language::sql_dialect()`), the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
 | `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let`/`class` rewrite (`mongo::split`), the statement starts an editor tab keeps across edits (`mongo::starts`), the shell commands `use`, `show` and `it` (`mongo::shell`), the method lists of the shell's objects and its global functions, one source for the "not a method" error and autocomplete (`mongo::methods`), the context and the candidates of autocomplete (`mongo::complete`) and the connection URI (`mongo::uri`: a pasted URI into form fields, the string the driver parses, without credentials or TLS options, and the masked drawing of a URI or of its options). See [MongoDB (stage 2a)](#mongodb-stage-2a) and [MongoDB (stage 2b)](#mongodb-stage-2b) |
-| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `structure` for the fields inferred from sampled documents and the conversion of indexes, `backend` for the server operations the shell needs, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
-| `headless` | The core of the command line and the MCP server, without UI: errors and exit codes (`CliError`, `ErrorCode`), the access rules (`headless::access`), connection targets and `--url` (`headless::target`), passwords (`headless::password`), and running statements and MongoDB scripts (`headless::run`). Its front ends are `cli` (the `databasetui` commands) and `mcp` (the MCP server); see [MongoDB (stage 2c)](#mongodb-stage-2c) |
+| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `structure` for the fields inferred from sampled documents and the conversion of indexes, `backend` for the server operations the shell needs, `writes` for the ones that change the server, their options and their counts, `tx` for which operations run in a transaction, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
+| `headless` | The core of the command line and the MCP server, without UI: errors and exit codes (`CliError`, `ErrorCode`), the access rules (`headless::access`), connection targets and `--url` (`headless::target`), passwords (`headless::password`), and running statements (`headless::run`) and MongoDB scripts (`headless::script`). Its front ends are `cli` (the `databasetui` commands) and `mcp` (the MCP server); see [MongoDB (stage 2c)](#mongodb-stage-2c) and [MongoDB (stage 3)](#mongodb-stage-3) |
 | `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the key and notice) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets; `ssh::tunnel::socks`, the SOCKS5 front of a lease for the MongoDB driver), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
@@ -288,19 +288,19 @@ future channels are in [RELEASING.md](RELEASING.md).
   `AppEvent`s (terminal input from a dedicated input thread, worker events, history
   updates, ticks), updates the `App` and draws. It never performs database or network
   I/O and never blocks on a worker.
-- Each session (an editor tab bound to a connection) is a tokio task, the session
-  worker in `db::worker`, started by `spawn_session(SessionSpec)`. It receives
-  `SessionCommand`s (`Execute`, `Explain`, `FetchMore`, `Cancel`, `ConfirmAbortTx`,
-  `LoadMetadata`, `Commit`, `Rollback`, `SetTxMode`, `UseDatabase`, `Close`) and
-  reports `SessionEvent`s (`Connected` / `ConnectFailed`, then per statement
-  `Started`, `Columns`, `Rows` (with `MoreColumns` for keys that appear late and `Log` for
-  what a MongoDB statement printed), and `Done` or `Failed` (an explain emits `Plan` instead of `Columns` and `Rows`); `Metadata` and `TxDone`
-  answers; `TxState`, `DatabaseChanged` and `Draining` as the session changes;
-  `Disconnected` when the connection is lost). A second task watches the worker and
-  reports `WorkerDied` if it panics. The full event protocol (paging by 500 rows,
-  which statement waits for `FetchMore`, what a cancelled or superseded statement
-  reports, how a pending result is released, why a cancel is awaited before the next
-  statement) is documented at the top of [`src/db/worker.rs`](../src/db/worker.rs).
+- Each session (an editor tab bound to a connection) is a tokio task, the session worker in
+  `db::worker`, started by `spawn_session(SessionSpec)`. It receives `SessionCommand`s
+  (`Execute`, `Explain`, `FetchMore`, `Cancel`, `ConfirmAbortTx`, `LoadMetadata`, `Commit`,
+  `Rollback`, `SetTxMode`, `UseDatabase`, `ConfirmOpAnswer`, `Close`) and reports
+  `SessionEvent`s (`Connected` / `ConnectFailed`, then per statement `Started`, `Columns`,
+  `Rows` (with `MoreColumns` for keys that appear late, and for a MongoDB statement `Log`
+  for what it printed and `ConfirmOp` for an operation that waits for a yes), and `Done` or `Failed` (an explain emits `Plan` instead of `Columns` and `Rows`); `Metadata` and
+  `TxDone` answers; `TxState`, `DatabaseChanged` and `Draining` as the session changes;
+  `Disconnected` when the connection is lost). A second task watches the worker and reports
+  `WorkerDied` if it panics. The full event protocol (paging by 500 rows, which statement
+  waits for `FetchMore`, what a cancelled or superseded statement reports, how a pending
+  result is released, why a cancel is awaited before the next statement) is documented at
+  the top of [`src/db/worker.rs`](../src/db/worker.rs).
 - Every tab owns its own physical connection, so transactions and session variables
   never leak between tabs. The Databases tree uses separate workers for metadata,
   keyed by `MetaKey` (connection, database): one per connection for MySQL, MariaDB,
@@ -786,9 +786,9 @@ lives under `src/ssh/`.
 ## MongoDB (stage 2a)
 
 A MongoDB connection (`DriverKind::Mongodb`) speaks the JavaScript of the MongoDB shell
-(`Language::MongoShell`) instead of SQL. Stage 2a connects and reads: every operation that is
-not a read is refused before anything leaves the process. The text side is `mongo` (pure);
-the rest is `db::mongo`.
+(`Language::MongoShell`) instead of SQL. The text side is `mongo` (pure); the rest is
+`db::mongo`. This section is what stage 2a built, connecting and reading; writing is in
+[MongoDB (stage 3)](#mongodb-stage-3).
 
 - **One engine thread per session.** `db::mongo::engine::Engine` is an OS thread whose
   stack is the configured JavaScript stack plus 7 MiB. It owns the QuickJS-ng runtime and
@@ -809,23 +809,22 @@ the rest is `db::mongo`.
   which would block a tokio worker.
 - **Prelude and barrier.** `engine/prelude.js` builds `db`, collections and cursors
   (`Proxy`s that answer an unknown method with the list of the real ones) and the BSON
-  constructors over one frozen host object, `__dbtui`, of plain Rust functions. User code can
-  tamper with everything the prelude defines, so no check lives there. The barrier is in
+  constructors over one frozen host object, `__dbtui`, of plain Rust functions. User code
+  can tamper with everything the prelude defines, so no check lives there. The barrier is in
   the Rust host functions (`engine::shell`): the arguments become BSON once, the operation
   is classified from that BSON (`db::mongo::barrier`: `Read`, `Write`, `Destructive`,
   `Admin`; failing closed, `runCommand` by its first key), the session's `Policy` decides
-  (`ReadsOnly` in the TUI, `ReadOnly` for a read-only session) and only then is the same
-  BSON sent. A refusal (`DbError::OpRefused`) is kept by the engine and thrown as an
-  `InternalError`, which QuickJS-ng makes uncatchable; every host function first rethrows a
-  kept error, and a kept error wins over the statement's value. QuickJS-ng still drops that
-  error in a few paths (a `Promise` executor, the resumption of an async generator, the job
-  of a thenable), so the guarantee is: no I/O after a refusal, and the statement's result is
-  the refusal; plain JavaScript may run until the next interrupt check or allocation. From
-  the second time the interrupt handler stops the statement, the engine alternates the heap
-  limit between 1 byte and normal, so cancelling and refusing still end the statement on
-  those paths. The backend has no write method at all, and the state of every cursor
-  (filter, options, buffered documents) lives in a Rust table indexed by id: changing the
-  JavaScript object never changes what was classified.
+  (see [MongoDB (stage 3)](#mongodb-stage-3)) and only then is the same BSON sent. A refusal
+  (`DbError::OpRefused`) is kept by the engine and thrown as an `InternalError`, which
+  QuickJS-ng makes uncatchable; every host function first rethrows a kept error, and a kept
+  error wins over the statement's value. QuickJS-ng still drops that error in a few paths (a
+  `Promise` executor, the resumption of an async generator, the job of a thenable), so the
+  guarantee is: no I/O after a refusal, and the statement's result is the refusal; plain
+  JavaScript may run until the next interrupt check or allocation. From the second time the
+  interrupt handler stops the statement, the engine alternates the heap limit between 1 byte
+  and normal, so cancelling and refusing still end the statement on those paths. The state
+  of every cursor (filter, options, buffered documents) lives in a Rust table indexed by id:
+  changing the JavaScript object never changes what was classified.
 - **BSON in JavaScript** (`engine::convert`). Int32 and Double are numbers, Int64 is
   `NumberLong`, dates are `Date`, regular expressions `RegExp`; the other types are objects
   of the prelude's prototypes branded by an own `__bson` property. Any own property
@@ -879,17 +878,17 @@ the rest is `db::mongo`.
   the local end.
 - **`MongoBackend` and the fake document server.** The engine and the session do all I/O
   through the `db::mongo::backend::MongoBackend` trait (cursors for `find` and `aggregate`,
-  the counts, `distinct`, the listings, `runCommand` once the barrier said `Read`, and
-  `kill_ops`; no write method). `db::mongo::client`
-  implements it over the official driver's `Client`; `db::testing` has a fake document
-  server (`FakeDocs`, `register_fake_docs`) that runs the engine, the barrier and cancelling
-  without Docker, and `tests/net_mongo.rs` runs against MongoDB 6.0 and 8.0.
+  the counts, `distinct`, the listings, `runCommand` once the barrier said `Read`, `write`
+  for everything else, the transaction's begin, commit and abort, and `kill_ops`).
+  `db::mongo::client` implements it over the official driver's `Client`; `db::testing` has a
+  fake document server (`FakeDocs`, `register_fake_docs`) that runs the engine, the barrier
+  and cancelling without Docker, and `tests/net_mongo.rs` runs against MongoDB 6.0 and 8.0.
 
 ## MongoDB (stage 2b)
 
 Stage 2b browses: the Databases tree and `describe_table` show each collection's fields,
 inferred from a sample of its documents, and its indexes; the editor completes collections,
-methods and databases; `config.toml` gets a `[mongodb]` table. Nothing writes to the server.
+methods and databases; `config.toml` gets a `[mongodb]` table.
 
 - **The sample** (`db::mongo::session`). A collection's fields come from an `aggregate` with
   a single `$sample` stage of `sample_size` documents, opened through the same
@@ -997,18 +996,18 @@ methods and databases; `config.toml` gets a `[mongodb]` table. Nothing writes to
 
 ## MongoDB (stage 2c)
 
-Stage 2c opens MongoDB connections from the command line and the MCP server, read-only, and
-writes Extended JSON wherever results leave as JSON. Nothing writes to the server.
+Stage 2c opens MongoDB connections from the command line and the MCP server, and writes
+Extended JSON wherever results leave as JSON.
 
 - **Access** (`headless::access::decide_in`). SQL goes to `decide` as before; a MongoDB
-  script is always `Plan::ReadOnly`, whatever `--write`, `--allow-production` or the
-  `execute` tool say, or `Rejected` when `mongo::split_statements` finds no statement. The
-  session opens with `read_only = true`, so the barrier's `Policy::ReadOnly` refuses every
-  write, destructive or admin operation before any I/O, with the same rule and text as the
-  TUI. `CliError::from_db` gives `DbError::OpRefused` the code `read_only` and the hint that
-  writing arrives in a later version. One rule (the barrier) decides what writes; the CLI
-  never reads the script.
-- **Scripts** (`headless::run::execute_on` → `run_script`). The script is split with
+  script is `Rejected` when `mongo::split_statements` finds no statement, `Plan::Write` when
+  the flags allow writing on that connection (`--write`, and `--allow-production` too on
+  production) and `Plan::ReadOnly` otherwise. Nothing here reads the script: the plan only
+  chooses the session's `Policy`, and the barrier refuses in the middle of the script.
+  `CliError::from_db` turns that `DbError::OpRefused` into the code: `read_only`,
+  `destructive` or `rejected` (administrative), and `headless::access::refused` makes a
+  `read_only` that only lacks `--allow-production` a `production`.
+- **Scripts** (`headless::run::execute_on` → `headless::script::run_script`). The script is split with
   `mongo::split_statements` and each range runs with `session.execute` on the same session,
   in order. A statement before the last keeps its log and drops its result at the first
   `Columns` or `Rows` (it runs on a channel of capacity 1 whose receiver is then dropped:
@@ -1049,3 +1048,81 @@ writes Extended JSON wherever results leave as JSON. Nothing writes to the serve
 - **`serde_json` keeps insertion order** (`preserve_order`, its `indexmap` already in the
   tree): documents leave in the server's key order and SQL rows in column order. `Map`
   equality still ignores order.
+
+## MongoDB (stage 3)
+
+Stage 3 writes to MongoDB, from the TUI, the command line and the MCP server.
+
+- **Policies** (`db::mongo::barrier`). `class_at` classifies an operation by its method, its
+  arguments and where it goes: any write to `admin`, `config`, `local` or a `system.*`
+  collection is `Admin`, an `$out` or `$merge` judged by its target. `Policy::for_target`
+  chooses, when the session opens, what each class gets from `Policy::check`:
+
+  | Policy | Session | Write | Destructive | Admin |
+  |---|---|---|---|---|
+  | `ReadOnly` | the CLI and MCP without permission to write, metadata, exports, the AI agent | refuse | refuse | refuse |
+  | `Free` | a TUI tab | run | run | run |
+  | `Ask` | a TUI tab on production | run | ask | ask |
+  | `Unattended` | the CLI and MCP with `--write` | run | run | refuse |
+  | `UnattendedProduction` | the same on production, with `--allow-production` | run | refuse | refuse |
+
+- **The write path** (`db::mongo::engine::writes`, `bulk`, `ddl`). An operation that is not
+  a read goes from `Shared::call` to `Shared::write`, in a fixed order: the refusal, the check
+  of the whole call, the question, the I/O. The converted BSON becomes a
+  `db::mongo::writes::WriteOp`, and that value is what is shown, sent and counted: no
+  JavaScript runs between the question and the sending. `writes::options_of` is the closed
+  list of options per operation, so an option nobody reads is an error instead of a silent
+  difference. `bulkWrite` is checked whole and then sent as one `WriteOp` per item
+  (consecutive `insertOne`s as one `insertMany`), because the driver's own bulk needs a newer
+  server. `MongoBackend::write` is the only way to change the server; `run_command` runs only
+  what the barrier judged. The reply is a document the prelude marks (`shell.reply`): a
+  statement that ends with it prints it to the log, so it opens as text.
+- **The question.** `Verdict::Ask` sends an `OpQuestion` (`engine::question`) to the session
+  and blocks the engine's thread until the answer, raced against the interrupter. The session
+  passes it on as `SinkMsg::Confirm`, the worker as `SessionEvent::ConfirmOp`, and the answer
+  returns as `SessionCommand::ConfirmOpAnswer` with the run and the question it is for: an
+  answer to another one is ignored. Only a yes runs the operation. A no, a dropped question
+  and a channel nobody reads all end the script with `DbError::OpDeclined`, uncatchable like a
+  refusal; a cancel wins over any answer. The text comes from the converted arguments, never
+  from the script, with control and invisible characters escaped. The worker leaves the wait
+  out of `elapsed`.
+- **The dialog** (`ui::modal::confirm_op`, `App::sync_op_question`). It opens by itself, maybe
+  under the user's fingers, only for the active tab and with no other dialog open. `Enter`
+  does nothing. `y`, `n` and the mouse count after `CONFIRM_OP_GRACE` (400 ms) with no key
+  since the dialog came into view, and every key it ignores starts that silence again. `y`
+  also needs `CONFIRM_OP_Y_GRACE` (1 s) since the last `y` the app received anywhere, since a
+  key held down repeats as new presses. `Esc` declines and `F9` cancels at any time. On a
+  terminal too small to draw it, it keeps the keys from the editor and takes no yes.
+- **Transactions** (`db::mongo::tx::TxControl`). A tab runs in autocommit
+  (`ConnectionConfig::initial_tx_mode` says so for every MongoDB connection); only
+  `headless::script` asks for the manual mode. There, the first operation a transaction takes
+  opens one. A write it does not take (`WriteOp::in_tx`: DDL, `$out`, `$merge`;
+  `takes_tx_writes`: capped and time-series collections, looked up once each) commits what
+  came before and runs outside; a read it does not take (`reads_in_tx`) runs outside and
+  commits nothing. Any failure of an operation in it ends it for good, whether the script
+  catches the error or not: the server ends it after most errors but not all, and a script
+  that goes on must not keep half of what it wrote. A cursor opened in a transaction that
+  ended fails and says to use `toArray()`.
+- **Closing a transaction** (`db::mongo::client`, `undo` and `outdate`). The driver takes a
+  transaction for started once its first operation ends, so an operation dropped halfway
+  leaves one the driver would not abort. The backend marks the transaction while an operation
+  runs; one found marked is closed with `killSessions`. The first operation may arrive even
+  after that and open it again, so a newer transaction in the same session makes the server
+  refuse it. The documentation of `outdate` lists when it cannot; the server then ends the
+  transaction by itself, in about a minute, and never commits it.
+- **Counts** (`Session::write_counts`, `WriteCounts`). `TxControl` counts each write as it
+  sends it: started, done, outside the transaction, kept, and whether a commit has no known
+  outcome. The log is outside the engine, so it survives one the watchdog gave up. The session
+  makes the summary from it (the strongest kind, the documents written),
+  `DbError::CancelledAfterWrites`, and the last log line of a statement that failed.
+- **The headless script** (`headless::script::run_script`). With `Plan::Write` it puts the
+  session in manual mode (a standalone server answers `Unsupported`, and the script runs
+  without a transaction), runs the statements, commits, and after any failure waits up to
+  `STOP_GRACE` (5 s) for the rollback: dropping the session would leave the locks to the
+  server's own limit. The deadline and `Ctrl+C` cover the commit. The counts are read after
+  the rollback and give `atomic`: absent when nothing was sent or a commit is unknown, else
+  whether everything ran in the transaction or, for a failed script, nothing stayed.
+- **Runs that were stopped or replaced** (`app::exec::statement_event`). A run the tab no
+  longer follows may still have written. When it ends, its history entry gets the final
+  status and counts, and the status bar says what it did (`The stopped statement had
+  completed: …`); it never touches the results of the run that replaced it.

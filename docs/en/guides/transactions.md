@@ -11,7 +11,9 @@ Each tab runs in **autocommit** (the default) or **manual** mode. The connection
 Transactions field sets the starting mode (`default` is manual on production connections
 and autocommit otherwise), and "Toggle autocommit/manual" in the command palette
 (`Ctrl+P`; it has no shortcut) switches the current tab. Going back to autocommit with a
-transaction open asks to commit or roll it back first.
+transaction open asks to commit or roll it back first. MongoDB tabs always run in autocommit
+for now: `F7`, `F8` and this command have nothing to do there (the command line and MCP do
+run a MongoDB script in a transaction, see [Writing to MongoDB](cli.md#writing-to-mongodb)).
 
 - In manual mode a transaction opens by itself: PostgreSQL and SQLite get a `BEGIN`
   before the first statement of a run when none is open, and MySQL and MariaDB run with

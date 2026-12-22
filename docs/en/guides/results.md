@@ -16,12 +16,13 @@ editor tab; result tabs are not saved in the session.
 
 `t` in the Result panel (or the `¶` Text button on its top border) switches a result tab
 between the grid and a text view: what the statement printed, then each loaded row as
-indented JSON (MongoDB documents in relaxed Extended JSON). For a statement that failed,
-the text view shows what it printed, followed by its error. Scrolling past the end loads
-more rows, as in the grid, and `y` copies the whole text; `t` again goes back to the grid.
-A MongoDB statement that only prints opens in text. The grid's own actions (search,
-selection, Copy as, View value, the vim visual modes) only say which key goes back to the
-grid, and showing the text ends a visual mode.
+indented JSON (MongoDB documents in relaxed Extended JSON). A statement that printed
+something and then failed opens in text, at its end: what it printed, followed by its error.
+Scrolling past the end loads more rows, as in the grid, and `y` copies the whole text; `t`
+again goes back to the grid. A MongoDB statement that only prints, or whose value is the
+reply of a write, opens in text. The grid's own actions (search, selection, Copy as, View
+value, the vim visual modes) only say which key goes back to the grid, and showing the text
+ends a visual mode.
 
 ## Selection totals
 

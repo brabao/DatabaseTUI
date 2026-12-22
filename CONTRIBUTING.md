@@ -210,7 +210,12 @@ A driver that does not speak SQL (MongoDB, `src/db/mongo/`) also brings its own
 classification for the editor and the worker, with its pure text functions in a module of
 its own, like `src/mongo/`) and its own `TextFlavor` in `src/result_text.rs` (how its rows
 read in the text view of a result). The `match`es on `Language` show where the SQL-only
-features (formatter, `EXPLAIN`, parameters, completion) must answer for it.
+features (formatter, `EXPLAIN`, parameters, completion) must answer for it. The rules that
+read a statement before it runs do not work for a script, so such a driver judges each
+operation as it is about to be sent (`src/db/mongo/barrier.rs`): it refuses what a read-only
+session may not do, asks through `SinkMsg::Confirm` on production, and reports what it wrote
+in `Session::write_counts`, which the command line and the MCP server use for `atomic`. See
+[ARCHITECTURE](docs/ARCHITECTURE.md#mongodb-stage-3).
 
 ## The MongoDB driver version
 
