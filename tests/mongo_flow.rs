@@ -39,9 +39,14 @@ pub fn app() -> TestApp {
 /// Like [`app`], with `mongo` on the fake server `fake://{name}`, whose
 /// collection `test.c` holds `docs`.
 fn app_on(name: &str, docs: Vec<Document>) -> TestApp {
+    app_with(TOML, name, docs)
+}
+
+/// Like [`app_on`], with the saved connection written as `toml`.
+fn app_with(toml: &str, name: &str, docs: Vec<Document>) -> TestApp {
     let host = format!("fake://{name}");
     register_fake_docs(FakeDocs::new(&host).collection("test", "c", docs));
-    let mut t = TestApp::with_connections_toml(&TOML.replace("fake://mongo-flow", &host));
+    let mut t = TestApp::with_connections_toml(&toml.replace("fake://mongo-flow", &host));
     t.plain(KeyCode::F(6));
     t.plain(KeyCode::Enter);
     // The database step: `Enter` before the list loads takes the default.
@@ -174,6 +179,15 @@ fn run(t: &mut TestApp, script: &str) {
     t.pump_until("the statement", TIMEOUT, |a| {
         a.tabs().active().running.is_none()
     });
+}
+
+#[test]
+fn a_production_connection_connects_and_queries() {
+    let toml = format!("{TOML}production = true\n");
+    let mut t = app_with(&toml, "mongo-flow-production", vec![doc! {"_id": 1}]);
+    run(&mut t, "db.c.find()");
+    assert_eq!(TestApp::result_rows(&t.app), 1, "{}", t.screen());
+    assert!(t.screen().contains("_id"), "{}", t.screen());
 }
 
 #[test]

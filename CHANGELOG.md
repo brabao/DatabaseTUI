@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A MongoDB URI with an unencoded `/`, `?` or `@` in the user or password is refused, so no
   part of the password is ever saved as a host or a database; a `mongodb+srv://` URI with a
   port is refused instead of losing the port without a word.
+- A MongoDB connection marked as production did not connect: it asked for manual
+  transaction mode, which MongoDB does not have yet. It now starts in autocommit.
 
 ## [0.16.0] - 2026-12-17
 

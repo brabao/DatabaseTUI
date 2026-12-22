@@ -3,7 +3,7 @@
 Registro do andamento das etapas do spec `docs/superpowers/specs/2026-12-12-mongodb-design.md`,
 para quem continua o trabalho (uma sessão nova ou um contribuidor). Cada etapa é executada
 com `superpowers:subagent-driven-development`: um implementador e uma revisão por tarefa, e
-uma revisão da branch inteira no fim da etapa. Branch: `claude/gallant-goldberg-9rz6zm`.
+uma revisão da branch inteira no fim da etapa. Branch: `claude/elegant-wozniak-bfuwz7`.
 Entrega: um PR só no fim de todas as etapas (spec §5, decisão 33); nenhum PR é aberto sem
 perguntar ao mantenedor.
 
@@ -544,6 +544,31 @@ produção, transação em replica set e `atomic: false` em standalone) e a conf
 operações destrutivas na TUI (etapa 3); explain, transações da TUI e o agente de IA sobre
 conexões Mongo (etapa 4). Sem etapa: resultados intermediários de um script, a chave de
 documento com ponto (`"a.b"`) e o `describe` de coleções `system.*`.
+
+## Etapa 3 — escrita: em andamento
+
+Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
+
+| Task | Estado | Commits |
+|---|---|---|
+| 1. itens de abertura e a conexão de produção | concluída | |
+| 2. `WriteOp` e o driver |  | |
+| 3. o servidor falso escreve |  | |
+| 4. políticas e recusas |  | |
+| 5. escrita de documentos no motor |  | |
+| 6. `bulkWrite`, DDL, `$out`/`$merge` e `runCommand` |  | |
+| 7. a sessão escreve |  | |
+| 8. a pergunta, do motor ao worker |  | |
+| 9. a confirmação na TUI |  | |
+| 10. transações na sessão |  | |
+| 11. escrita sem interface |  | |
+| 12. o CLI |  | |
+| 13. o MCP |  | |
+| 14. `mongo80-rs` e os testes de integração |  | |
+| 15. documentação e verificação final |  | |
+
+Sobre as mensagens de `UriError`: elas são traduzidas, mas o CLI e o MCP rodam em inglês, e
+por isso saem em inglês lá. Nenhuma mudança de código.
 
 ## Fork do driver
 

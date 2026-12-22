@@ -320,8 +320,10 @@ respondem para todos os tipos.
   (keyring ou perguntar) e nunca é gravada no TOML. Opções de URI desconhecidas ficam
   em `options`; as de credencial (`authMechanismProperties` com segredos) são recusadas
   com uma mensagem.
-- `srv = true` faz a busca SRV/TXT do DNS (feature `dns-resolver` do driver) e
-  ignora a porta.
+- `srv = true` faz a busca SRV/TXT do DNS (feature `dns-resolver` do driver); os
+  registros SRV dão as portas, e o campo `port` do registro não é usado. (Emenda 2c:
+  uma URI `mongodb+srv://` com porta é **recusada**, no formulário e no `--url`, em vez de
+  perder a porta sem aviso.)
 - **Túnel SSH, com TLS de ponta a ponta.** O túnel de hoje entrega um socket Unix
   (`TunnelLease::endpoint`), e o MySQL roda TLS por cima dele com o nome do host
   (`tls_sni_servername`). O driver do Mongo não faz isso: num endereço Unix ele nunca
