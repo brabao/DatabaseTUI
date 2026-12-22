@@ -24,7 +24,9 @@
 //! an operation dropped halfway may have started it on the server, which would keep it and its
 //! locks for a minute. So each operation marks the transaction while it runs, and leaves it
 //! marked when the server did not answer; one found marked is closed with `killSessions` too,
-//! and stays there, marked, until that succeeds.
+//! and stays there, marked, until that succeeds. The operation may even reach the server after
+//! that, and would start the transaction then: a newer one in the same session, which reads
+//! nothing and is aborted, makes the server refuse it ([`DriverBackend::outdate`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -85,6 +87,8 @@ struct OpenTx {
     session: ClientSession,
     /// Tells it from the backend's other transactions, for its cursors.
     number: u64,
+    /// The collection of its first operation, once sent; none for one on the whole database.
+    first: Option<Ns>,
     /// An operation (or the commit) is running, or ended without the server's answer: when
     /// nobody holds the lock, it is the latter.
     interrupted: bool,
@@ -97,9 +101,12 @@ impl OpenTx {
     }
 }
 
-/// The open transaction in `slot`, for one more operation: marked as interrupted until
-/// [`OpenTx::leave`].
-async fn enter_tx(slot: &Mutex<Option<OpenTx>>) -> Result<MappedMutexGuard<'_, OpenTx>, DbError> {
+/// The open transaction in `slot`, for one more operation, on `ns`: marked as interrupted
+/// until [`OpenTx::leave`].
+async fn enter_tx<'a>(
+    slot: &'a Mutex<Option<OpenTx>>,
+    ns: Option<Ns>,
+) -> Result<MappedMutexGuard<'a, OpenTx>, DbError> {
     let Ok(mut tx) = MutexGuard::try_map(slot.lock().await, Option::as_mut) else {
         return Err(bad_option("no transaction is open".to_owned()));
     };
@@ -107,7 +114,27 @@ async fn enter_tx(slot: &Mutex<Option<OpenTx>>) -> Result<MappedMutexGuard<'_, O
         return Err(interrupted());
     }
     tx.interrupted = true;
+    if tx.first.is_none() {
+        tx.first = ns;
+    }
     Ok(tx)
+}
+
+/// Collection `coll` of `db`.
+fn ns_of(db: &str, coll: &str) -> Ns {
+    Ns {
+        db: db.to_owned(),
+        coll: coll.to_owned(),
+    }
+}
+
+/// Starts a transaction in `session`.
+async fn start_tx(session: &mut ClientSession) -> Result<(), Error> {
+    // The driver refuses any other read preference in a transaction, the URI's too.
+    session
+        .start_transaction()
+        .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+        .await
 }
 
 /// A connected official driver (see the module documentation).
@@ -432,7 +459,8 @@ impl DriverBackend {
         let Some(tx) = slot.as_mut() else {
             return Ok(());
         };
-        if std::mem::replace(&mut tx.interrupted, true) {
+        let interrupted = std::mem::replace(&mut tx.interrupted, true);
+        if interrupted {
             // First: the operation that got no answer may still be running, and the abort
             // would wait for it.
             let kill = doc! {"killSessions": [tx.session.id().clone()]};
@@ -440,8 +468,28 @@ impl DriverBackend {
             admin.run_command(kill).await.map_err(|e| self.err(e))?;
         }
         let _ = tx.session.abort_transaction().await;
+        if interrupted {
+            self.outdate(tx).await;
+        }
         *slot = None;
         Ok(())
+    }
+
+    /// Makes the server refuse what may still arrive of `tx`, which is over: a session takes
+    /// nothing of a transaction older than its last one. That one reads from the collection
+    /// `tx` began with, which the user could already use. Where it fails (no permission to
+    /// read there) an operation that arrives late still opens `tx`, until the server ends it.
+    async fn outdate(&self, tx: &mut OpenTx) {
+        let Some(ns) = &tx.first else {
+            return;
+        };
+        let session = &mut tx.session;
+        if start_tx(session).await.is_ok() {
+            let coll = self.collection(ns);
+            let nothing = coll.find_one(doc! {"_id": Bson::Null});
+            let _ = nothing.session(&mut *session).await;
+            let _ = session.abort_transaction().await;
+        }
     }
 
     /// The documents of a command that answers with a cursor (`listCollections`,
@@ -980,7 +1028,11 @@ impl MongoBackend for DriverBackend {
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError> {
         if tx {
-            let mut open = enter_tx(&self.tx).await?;
+            let ns = match req {
+                CursorRequest::Find { db, coll, .. } => Some(ns_of(db, coll)),
+                CursorRequest::Aggregate { db, coll, .. } => coll.as_ref().map(|c| ns_of(db, c)),
+            };
+            let mut open = enter_tx(&self.tx, ns).await?;
             let cursor = self.open_in_tx(req, comment, &mut open.session).await;
             open.leave(cursor.as_ref().err());
             return Ok(Box::new(TxCursor {
@@ -1040,10 +1092,11 @@ impl MongoBackend for DriverBackend {
         options.skip = skip;
         options.limit = limit;
         options.comment = Some(Bson::String(comment.to_owned()));
-        let coll = self.client.database(db).collection::<Document>(coll);
+        let ns = ns_of(db, coll);
+        let coll = self.collection(&ns);
         let count = coll.count_documents(filter).with_options(options);
         if tx {
-            let mut open = enter_tx(&self.tx).await?;
+            let mut open = enter_tx(&self.tx, Some(ns)).await?;
             let counted = count.session(&mut open.session).await;
             let counted = counted.map_err(|e| self.err(e));
             open.leave(counted.as_ref().err());
@@ -1076,10 +1129,11 @@ impl MongoBackend for DriverBackend {
     ) -> Result<Vec<Bson>, DbError> {
         let mut options = DistinctOptions::default();
         options.comment = Some(Bson::String(comment.to_owned()));
-        let coll = self.client.database(db).collection::<Document>(coll);
+        let ns = ns_of(db, coll);
+        let coll = self.collection(&ns);
         let distinct = coll.distinct(key, filter).with_options(options);
         if tx {
-            let mut open = enter_tx(&self.tx).await?;
+            let mut open = enter_tx(&self.tx, Some(ns)).await?;
             let values = distinct.session(&mut open.session).await;
             let values = values.map_err(|e| self.err(e));
             open.leave(values.as_ref().err());
@@ -1115,7 +1169,7 @@ impl MongoBackend for DriverBackend {
             // It would run outside, and stay after a rollback.
             return Err(bad_option(format!("{} takes no transaction", op.name())).into());
         }
-        let mut open = enter_tx(&self.tx).await?;
+        let mut open = enter_tx(&self.tx, op.documents_of().cloned()).await?;
         let reply = self.send(op, Some(&mut open.session), comment).await;
         open.leave(reply.as_ref().err().map(|e| &e.error));
         reply
@@ -1155,15 +1209,11 @@ impl MongoBackend for DriverBackend {
         let mut slot = self.tx.lock().await;
         self.undo(&mut slot).await?;
         let mut session = self.client.start_session().await.map_err(|e| self.err(e))?;
-        // The driver refuses any other read preference in a transaction, the URI's too.
-        session
-            .start_transaction()
-            .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
-            .await
-            .map_err(|e| self.err(e))?;
+        start_tx(&mut session).await.map_err(|e| self.err(e))?;
         *slot = Some(OpenTx {
             session,
             number: self.begun.fetch_add(1, Ordering::Relaxed) + 1,
+            first: None,
             interrupted: false,
         });
         Ok(())
@@ -1289,7 +1339,7 @@ impl DocStream for TxCursor {
             }
         }
         // Nothing opens a transaction while a statement reads: it is still the same one.
-        let mut open = enter_tx(&self.tx).await?;
+        let mut open = enter_tx(&self.tx, None).await?;
         let mut out = Vec::new();
         let read = async {
             while out.len() < max && self.cursor.advance(&mut open.session).await? {

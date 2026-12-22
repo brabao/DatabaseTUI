@@ -249,11 +249,16 @@ pub fn mongo_url(t: &Target, port: u16, options: &str) -> String {
 }
 
 /// A port that leads to a server until a client sends a given word: from there on, that
-/// connection never gets another byte. Only for a connection with `directConnection=true`, or
+/// connection never gets another byte; it may also hold back what the client sent
+/// ([`LostAnswer::late`]). Only for a connection with `directConnection=true`, or
 /// the driver goes on to the address the replica set gives.
 pub struct LostAnswer {
     /// The port, on this machine.
     pub port: u16,
+    /// Whether the word went by.
+    seen: Arc<AtomicBool>,
+    /// Whether what holds the word waits here.
+    held: Arc<AtomicBool>,
     /// Whether the server answered and the answer was lost.
     lost: Arc<AtomicBool>,
 }
@@ -262,11 +267,24 @@ impl LostAnswer {
     /// One before `t`, for what holds `word`; `delivered` is whether that reaches the server,
     /// so that only its answer is lost. It lasts until the process ends.
     pub fn start(t: &Target, word: &'static str, delivered: bool) -> LostAnswer {
+        LostAnswer::new(t, word, delivered, false)
+    }
+
+    /// One before `t` where what holds `word` waits until [`LostAnswer::let_go`], even if the
+    /// client hangs up meanwhile: a slow network.
+    pub fn late(t: &Target, word: &'static str) -> LostAnswer {
+        LostAnswer::new(t, word, true, true)
+    }
+
+    fn new(t: &Target, word: &'static str, delivered: bool, late: bool) -> LostAnswer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = ("127.0.0.1", t.port);
         let lost = Arc::new(AtomicBool::new(false));
         let any_lost = lost.clone();
+        let seen = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(AtomicBool::new(late));
+        let (any_seen, any_held) = (seen.clone(), held.clone());
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let server = TcpStream::connect(server).unwrap();
@@ -274,10 +292,15 @@ impl LostAnswer {
                 let cut = Arc::new(AtomicBool::new(false));
                 let (from, to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
                 let (cutting, any_lost) = (cut.clone(), any_lost.clone());
+                let (seen, held) = (any_seen.clone(), any_held.clone());
                 std::thread::spawn(move || {
                     copy(from, to, |bytes| {
                         if bytes.windows(word.len()).any(|w| w == word.as_bytes()) {
                             cutting.store(true, Ordering::SeqCst);
+                            seen.store(true, Ordering::SeqCst);
+                            while held.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
                         }
                         delivered || !cutting.load(Ordering::SeqCst)
                     })
@@ -291,7 +314,22 @@ impl LostAnswer {
                 });
             }
         });
-        LostAnswer { port, lost }
+        LostAnswer {
+            port,
+            seen,
+            held,
+            lost,
+        }
+    }
+
+    /// Whether the client sent the word.
+    pub fn has_seen_one(&self) -> bool {
+        self.seen.load(Ordering::SeqCst)
+    }
+
+    /// Lets what [`LostAnswer::late`] holds go on to the server.
+    pub fn let_go(&self) {
+        self.held.store(false, Ordering::SeqCst);
     }
 
     /// Whether an answer was lost: what it answered has run.
@@ -301,7 +339,7 @@ impl LostAnswer {
 }
 
 /// Copies what `from` sends to `to`, but what `passes` refuses, until either closes; then
-/// closes both.
+/// tells `to` that nothing else comes, so that it still gets what was copied.
 fn copy(mut from: TcpStream, mut to: TcpStream, passes: impl Fn(&[u8]) -> bool) {
     let mut buffer = [0; 64 * 1024];
     while let Ok(n @ 1..) = from.read(&mut buffer) {
@@ -309,6 +347,6 @@ fn copy(mut from: TcpStream, mut to: TcpStream, passes: impl Fn(&[u8]) -> bool) 
             break;
         }
     }
-    let _ = from.shutdown(Shutdown::Both);
-    let _ = to.shutdown(Shutdown::Both);
+    let _ = from.shutdown(Shutdown::Read);
+    let _ = to.shutdown(Shutdown::Write);
 }

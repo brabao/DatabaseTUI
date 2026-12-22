@@ -1870,6 +1870,45 @@ async fn cancelling_the_first_operation_leaves_no_transaction() {
     assert!(docs(&t, name).await[0].contains_key("k"));
 }
 
+/// The same with an operation still on its way when the rollback ends, for a slow network: it
+/// must not open the transaction then, for nobody would end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_operation_that_arrives_after_the_rollback_does_nothing() {
+    let Some(t) = replica_set() else { return };
+    let scratch = Scratch::new(&t, "tx_late");
+    let name = scratch.name();
+    seed(&t, DB, name, vec![doc! {"_id": 1}]).await;
+    let write = format!("db.{name}.updateOne({{_id: 1}}, {{$set: {{k: 1}}}})");
+    for call in [
+        "updateOne({_id: 1}, {$set: {late: 'sent late'}})",
+        "find({late: {$ne: 'sent late'}}).toArray()",
+        "aggregate([{$match: {late: {$ne: 'sent late'}}}]).toArray()",
+        "countDocuments({late: {$ne: 'sent late'}})",
+        "distinct('_id', {late: {$ne: 'sent late'}})",
+    ] {
+        let network = LostAnswer::late(&t, "sent late");
+        let cfg = with(
+            with_options(&t, "directConnection=true"),
+            |_, port, _, _| *port = network.port,
+        );
+        let mut s = open_with(&cfg, None, &ctx(), false).await;
+        s.set_tx_mode(TxMode::Manual).await.unwrap();
+        let sent = || async { network.has_seen_one() };
+        let js = format!("db.{name}.{call}");
+        let e = cancel_when(&mut s, &js, wait_for("the operation", sent)).await;
+        assert_eq!(e, DbError::Cancelled, "{js}");
+        s.rollback().await.unwrap();
+        network.let_go();
+        let answered = || async { network.has_lost_one() };
+        wait_for("the late answer", answered).await;
+        assert_no_transaction_left(&t, name).await;
+        assert!(!docs(&t, name).await[0].contains_key("late"), "{js}");
+        // The session goes on, with the same document.
+        run(&mut s, &write).await.unwrap();
+        s.commit().await.unwrap();
+    }
+}
+
 /// The server refuses writes to them in a transaction: they run outside, and what came before
 /// is committed.
 #[tokio::test(flavor = "multi_thread")]
