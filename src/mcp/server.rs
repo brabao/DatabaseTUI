@@ -612,7 +612,8 @@ mod tests {
             assert_eq!(v["error"]["atomic"], json!(replica_set), "{v}");
             assert_eq!(srv.docs("loja", "c").len(), usize::from(!replica_set));
             let h = history(&s).await;
-            assert_eq!((h[0].1.as_str(), h[0].2.as_str()), ("error", "mcp"));
+            let want = ("insert".to_owned(), "error".to_owned(), "mcp".to_owned());
+            assert_eq!(h, [want]);
         }
     }
 

@@ -460,14 +460,14 @@ pub(crate) fn history_entry(
             None,
         ),
         Err(e) => (
-            classify(sql, lang),
+            e.kind.unwrap_or_else(|| classify(sql, lang)),
             match e.code {
                 ErrorCode::Timeout | ErrorCode::Interrupted => RunStatus::Cancelled,
                 _ => RunStatus::Error,
             },
             None,
             false,
-            Some(e.message.clone()),
+            Some(history_error(e)),
         ),
     };
     NewEntry {
@@ -489,6 +489,17 @@ pub(crate) fn history_entry(
     }
 }
 
+/// The error text the history keeps: the message, its first line (the one the Output panel
+/// shows) saying so when what a script wrote may have stayed.
+fn history_error(e: &CliError) -> String {
+    let mut text = e.message.clone();
+    if e.may_have_stayed() {
+        let end = text.find('\n').unwrap_or(text.len());
+        text.insert_str(end, i18n::tr(i18n::Msg::HistoryMayHaveStayed));
+    }
+    text
+}
+
 /// Appends `entry` to the TUI's history file.
 pub(crate) async fn record(paths: &AppPaths, entry: NewEntry) -> anyhow::Result<()> {
     let path: &Path = &paths.data_dir.join("history.sqlite");
@@ -504,6 +515,76 @@ mod tests {
     use crate::config::connections::{MongoParams, TlsMode, TxDefault};
     use crate::db::testing::{fake_mongo_config, register_fake_docs, FakeDocs};
     use crate::secrets::MemorySecretStore;
+
+    /// The history of a failed MongoDB script: the kind of what it sent, and on the first
+    /// line, the one the Output panel shows, that something may have stayed.
+    #[test]
+    fn history_says_what_a_failed_script_may_have_left() {
+        use crate::db::types::StatementKind::{Insert, Select};
+        let note = i18n::tr(i18n::Msg::HistoryMayHaveStayed);
+        let target = mongo_target("fake://cli-history", false);
+        let entry = |e: CliError| {
+            let script = "db.c.insertOne({})";
+            let failed = Err(e);
+            history_entry(
+                &target,
+                None,
+                script,
+                Timestamp::now(),
+                Duration::ZERO,
+                &failed,
+                RunSource::Cli,
+            )
+        };
+        let error = |code, kind, atomic| {
+            CliError::new(code, "first\nsecond")
+                .with_kind(kind)
+                .with_atomic(atomic)
+        };
+        let noted = format!("first{note}\nsecond");
+        for (code, kind, atomic, stored_kind, stored) in [
+            // Something ran outside a transaction.
+            (
+                ErrorCode::Database,
+                Some(Insert),
+                Some(false),
+                Insert,
+                noted.as_str(),
+            ),
+            // A commit without an answer.
+            (
+                ErrorCode::Database,
+                Some(Insert),
+                None,
+                Insert,
+                noted.as_str(),
+            ),
+            (
+                ErrorCode::Timeout,
+                Some(Insert),
+                Some(false),
+                Insert,
+                noted.as_str(),
+            ),
+            // All undone.
+            (
+                ErrorCode::Database,
+                Some(Insert),
+                Some(true),
+                Insert,
+                "first\nsecond",
+            ),
+            // Nothing was sent.
+            (ErrorCode::ReadOnly, None, None, Select, "first\nsecond"),
+        ] {
+            let got = entry(error(code, kind, atomic));
+            assert_eq!(
+                (got.kind, got.error.as_deref()),
+                (stored_kind, Some(stored)),
+                "{code:?} {kind:?} {atomic:?}"
+            );
+        }
+    }
 
     fn conn(name: &str, group: Option<&str>) -> ConnectionConfig {
         ConnectionConfig {

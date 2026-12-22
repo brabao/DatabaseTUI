@@ -2,6 +2,7 @@
 //! message and an optional hint saying what to do.
 
 use crate::db::mongo::barrier::{OpClass, Policy};
+use crate::db::types::StatementKind;
 use crate::db::DbError;
 
 /// The hint of a write without `--write`.
@@ -100,6 +101,9 @@ pub struct CliError {
     /// `false`, some of it may have. `None` when it wrote nothing, when nobody knows, and for
     /// every other error.
     pub atomic: Option<bool>,
+    /// The strongest kind of write a MongoDB script sent before it failed (`None` when it
+    /// sent none, and for every other error).
+    pub kind: Option<StatementKind>,
 }
 
 impl CliError {
@@ -111,6 +115,7 @@ impl CliError {
             hint: None,
             log: Vec::new(),
             atomic: None,
+            kind: None,
         }
     }
 
@@ -130,6 +135,18 @@ impl CliError {
     pub fn with_atomic(mut self, atomic: Option<bool>) -> Self {
         self.atomic = atomic;
         self
+    }
+
+    /// The same error with the kind of what the script sent.
+    pub fn with_kind(mut self, kind: Option<StatementKind>) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// Whether a script failed leaving some of what it wrote on the server, or maybe so: it
+    /// sent a write, and not all of them are known to be undone.
+    pub fn may_have_stayed(&self) -> bool {
+        self.kind.is_some() && self.atomic != Some(true)
     }
 
     /// A database-layer error.

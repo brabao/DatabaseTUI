@@ -15,7 +15,7 @@ use sqlx::{ConnectOptions, Connection, Row, SqliteConnection};
 use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::StatementKind;
 use crate::fuzzy::fold;
-use crate::i18n::{tr, trf, Msg};
+use crate::i18n::{text, tr, trf, Locale, Msg};
 use crate::ui::input_line::{InputOutcome, LineInput};
 
 /// Maximum number of history entries kept on disk and in memory.
@@ -342,6 +342,11 @@ pub fn outcome_text(kind: StatementKind, rows: Option<u64>, partial: bool) -> St
 /// One-line, localized summary of what an execution did.
 pub fn summary_text(e: &HistoryEntry) -> String {
     match e.status {
+        RunStatus::Cancelled if says_may_have_stayed(e) => format!(
+            "{}{}",
+            tr(Msg::OutputCancelled),
+            tr(Msg::HistoryMayHaveStayed)
+        ),
         RunStatus::Cancelled => tr(Msg::OutputCancelled).to_string(),
         // A notice has no outcome: its text is the entry.
         RunStatus::Warning => String::new(),
@@ -355,6 +360,17 @@ pub fn summary_text(e: &HistoryEntry) -> String {
         }
         RunStatus::Ok => outcome_text(e.kind, e.rows, e.partial),
     }
+}
+
+/// Whether the first line of the stored error says that something the run wrote may have
+/// stayed, in whichever language the run that stored it spoke.
+fn says_may_have_stayed(e: &HistoryEntry) -> bool {
+    let first = e.error.as_deref().and_then(|m| m.lines().next());
+    first.is_some_and(|line| {
+        [Locale::En, Locale::PtBr]
+            .into_iter()
+            .any(|l| line.ends_with(text(l, Msg::HistoryMayHaveStayed)))
+    })
 }
 
 /// Creates `path` owner-only (0600) if missing and tightens an existing file.
@@ -1210,6 +1226,22 @@ mod tests {
         );
         e.status = RunStatus::Cancelled;
         assert_eq!(summary_text(&e), tr(Msg::OutputCancelled));
+        e.error = Some("Interrupted.".into());
+        assert_eq!(summary_text(&e), tr(Msg::OutputCancelled));
+        // The note the command line or the MCP server stored, in whichever language, is
+        // shown in the reader's.
+        for stored in [Locale::En, Locale::PtBr] {
+            let note = crate::i18n::text(stored, Msg::HistoryMayHaveStayed);
+            e.error = Some(format!("Interrupted.{note}\nmore"));
+            assert_eq!(
+                summary_text(&e),
+                format!(
+                    "{}{}",
+                    tr(Msg::OutputCancelled),
+                    tr(Msg::HistoryMayHaveStayed)
+                )
+            );
+        }
     }
 
     fn hist_tab(tab: &str, conn: &str, sql: &str) -> HistoryEntry {

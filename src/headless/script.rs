@@ -129,7 +129,8 @@ pub(super) async fn run_script(
         }),
         Err(e) => {
             let e = say_what_stayed(e, &counts, &mut log);
-            Err(e.with_log(log).with_atomic(atomic))
+            let sent = counts.kind.filter(|_| counts.started > 0);
+            Err(e.with_log(log).with_atomic(atomic).with_kind(sent))
         }
     }
 }
@@ -1076,6 +1077,26 @@ mod tests {
             let said = e.message.matches(tr(Msg::MongoCommitUnknown)).count();
             assert_eq!(said, 1, "{script}: {e:?}");
             assert_eq!(e.atomic, None, "{script}");
+        }
+    }
+
+    /// The kind of what the script sent goes with its error, for the history.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_an_error_has_the_kind_of_what_was_sent() {
+        let host = "fake://run-error-kind";
+        register_fake_docs(FakeDocs::new(host).replica_set());
+        for (script, kind) in [
+            ("db.c.insertOne({}); nope()", Some(StatementKind::Insert)),
+            (
+                "db.c.deleteOne({}); db.c.drop(); nope()",
+                Some(StatementKind::Ddl),
+            ),
+            // Nothing was sent.
+            ("db.c.find(); nope()", None),
+            ("db.adminCommand({shutdown: 1})", None),
+        ] {
+            let e = mongo_write(host, script).await.unwrap_err();
+            assert_eq!(e.kind, kind, "{script}: {e:?}");
         }
     }
 
