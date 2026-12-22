@@ -82,7 +82,8 @@
 //! A statement may stop at an operation that a person has to confirm first
 //! ([`SinkMsg::Confirm`]: a destructive or administrative operation of a
 //! MongoDB script, on a production connection, or one of the AI agent's that
-//! would run outside its transaction). The worker keeps the question and emits [`SessionEvent::ConfirmOp`]; the statement goes on once
+//! would run outside its transaction). The worker keeps the question and
+//! emits [`SessionEvent::ConfirmOp`]; the statement goes on once
 //! [`SessionCommand::ConfirmOpAnswer`] answers it, with a yes or a no. A
 //! statement asks one question at a time, and any number of them. The time
 //! it waits is not in its `elapsed`.
@@ -629,7 +630,7 @@ pub enum SessionEvent {
         op: String,
         /// What the operation does.
         class: OpClass,
-        /// The call as it will be sent, cut to a line.
+        /// The call as it will be sent ([`OpQuestion::detail`]).
         detail: String,
         /// Whether it runs outside the transaction ([`OpQuestion::leaves_tx`]).
         leaves_tx: bool,

@@ -383,16 +383,18 @@ async fn in_autocommit_the_agent_asks_about_every_write() {
 /// The commit that the operation needs first may fail, or get no answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_yes_runs_nothing_when_the_commit_before_it_fails() {
-    for (host, docs, state) in [
+    for (host, docs, state, why) in [
         (
             "fake://agent-commit-refused",
             FakeDocs::new("fake://agent-commit-refused").fail_commit(1, query("no commit")),
             TxState::Failed,
+            trf(Msg::MongoTxFailed, &[("error", &"no commit")]),
         ),
         (
             "fake://agent-commit-lost",
             FakeDocs::new("fake://agent-commit-lost").lose_commit(1),
             TxState::Unknown,
+            tr(Msg::MongoCommitUnknown).to_string(),
         ),
     ] {
         let (server, mut s) = agent(host, docs, false).await;
@@ -401,10 +403,56 @@ async fn a_yes_runs_nothing_when_the_commit_before_it_fails() {
         let js = "db.log.bulkWrite([{insertOne: {document: {_id: 1}}}, \
                   {deleteOne: {filter: {_id: 1}}}], {ordered: false})";
         let (questions, ended) = run_as(&mut s, &server, js, || true).await;
-        assert_eq!((questions.len(), ended.is_err()), (1, true));
+        assert_eq!(questions.len(), 1);
+        assert_eq!(thrown(ended), why);
         assert_eq!(s.tx_state(), state);
         let open = ["begin", "insertOne test.c", "commit"];
         assert_eq!(sent(&server), open);
+    }
+}
+
+/// Nobody approves what they do not see: where a pipeline writes comes before what is cut, for
+/// the agent and for a tab on production, which is asked about the server's own collections.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_question_shows_where_it_writes() {
+    for (host, free, out, want) in [
+        ("fake://agent-long", true, "'customers'", "test.customers"),
+        (
+            "fake://agent-long-tab",
+            false,
+            "{db: 'admin', coll: 'customers'}",
+            "admin.customers",
+        ),
+    ] {
+        register_fake_docs(FakeDocs::new(host).replica_set());
+        let mut cfg = fake_mongo_config(host);
+        cfg.production = !free;
+        let ctx = ctx(true);
+        let mut s = if free {
+            open_agent_session(&cfg, None, &ctx, TIMEOUT, false).await
+        } else {
+            open_session(&cfg, None, &ctx, TIMEOUT, false).await
+        }
+        .unwrap();
+        s.set_tx_mode(TxMode::Manual).await.unwrap();
+        let js = format!(
+            "db.c.aggregate([{{$match: {{note: {{$ne: 'x'.repeat(400)}}}}}}, {{$out: {out}}}])"
+        );
+        let (tx, mut rx) = channel(1);
+        let person = async {
+            let mut details = Vec::new();
+            while let Some(msg) = rx.recv().await {
+                if let SinkMsg::Confirm(q) = msg {
+                    q.answer(false);
+                    details.push(q.detail.clone());
+                }
+            }
+            details
+        };
+        let (_, details) = tokio::join!(s.execute(&js, tx), person);
+        let start = format!("$out → {want}: test.c.aggregate([");
+        let shown = |d: &String| d.starts_with(&start) && d.contains("$ne");
+        assert!(details.len() == 1 && shown(&details[0]), "{details:?}");
     }
 }
 

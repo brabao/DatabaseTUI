@@ -1139,6 +1139,30 @@ fn a_common_connection_never_asks() {
     assert_eq!(outcome(&mut t), (RunStatus::Ok, None));
 }
 
+/// Where a long pipeline writes is on the screen with the question, and its end is not lost.
+#[test]
+fn a_long_confirmation_shows_where_it_writes() {
+    let (mut t, _server) = production("mongo-flow-ask-long");
+    let name = "n".repeat(200);
+    t.type_str(&format!(
+        "db.c.aggregate([{{$match: {{a: 'x'.repeat(400)}}}}, \
+         {{$merge: {{into: {{db: 'admin', coll: '{name}'}}, whenMatched: 'replace'}}}}])"
+    ));
+    t.plain(KeyCode::F(5));
+    t.pump_until("the question", TIMEOUT, |a| asked(a).is_some());
+    let detail = asked(&t.app).unwrap().to_string();
+    let start =
+        format!("$merge → admin.{name} {{\"whenMatched\":\"replace\"}}: test.c.aggregate([");
+    assert!(detail.starts_with(&start), "{detail}");
+    let screen = t.screen_sized(80, 24);
+    assert!(screen.contains("$merge → admin.nnn"), "{screen}");
+    assert!(screen.contains(tr(Msg::MongoConfirmOp)), "{screen}");
+    assert!(!screen.contains('▼'), "all of it fits: {screen}");
+    answer(&mut t, 'n');
+    until_idle(&mut t);
+    assert_eq!(outcome(&mut t), declined("db.c.aggregate"));
+}
+
 #[test]
 fn confirm_op_snapshot() {
     let english = english_run(ENGLISH_RUN);

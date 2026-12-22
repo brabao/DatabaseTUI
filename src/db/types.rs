@@ -273,7 +273,8 @@ pub struct OpQuestion {
     pub op: String,
     /// What the operation does.
     pub class: OpClass,
-    /// The call as it will be sent, cut to a line: `shop.c.deleteMany({})`.
+    /// The call as it will be sent: `shop.c.deleteMany({})`. The long values
+    /// of a long one are cut, and what decides its effect is not.
     pub detail: String,
     /// Whether the operation runs outside the session's transaction, where
     /// no rollback undoes it. Only found out in the AI agent's session,

@@ -1065,11 +1065,15 @@ pub enum Msg {
     MongoQuestionWaiting,
     /// Status: the active tab's script waits for the answer to its question.
     MongoWaiting,
-    /// The question about a long `bulkWrite`: its operations (`{n}`), the destructive ones
-    /// (`{k}`) and the position of the first of these (`{i}`), which follows.
+    /// The question about a long `bulkWrite` with nothing destructive: its operations (`{n}`),
+    /// how many there are of each kind (`{kinds}`: `insertOne: 2, updateOne: 1`); the first one
+    /// follows.
+    MongoBulkOperations,
+    /// The question about a long `bulkWrite`: its operations (`{n}`, `{kinds}`), the destructive
+    /// ones (`{k}`) and the position of the first of these (`{i}`), which follows.
     MongoBulkDestructive,
     /// The question about a long `bulkWrite` on something of the server's own: its operations
-    /// (`{n}`); the first one follows.
+    /// (`{n}`, `{kinds}`); the first one follows.
     MongoBulkAllAdmin,
     /// Operation class: write.
     MongoClassWrite,
@@ -3270,17 +3274,19 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::MongoWaiting) => "Waiting for confirmation",
         (Locale::PtBr, Msg::MongoWaiting) => "Esperando confirmação",
+        (Locale::En, Msg::MongoBulkOperations) => "{n} operations ({kinds}); first is [0]: ",
+        (Locale::PtBr, Msg::MongoBulkOperations) => "{n} operações ({kinds}); a primeira é [0]: ",
         (Locale::En, Msg::MongoBulkDestructive) => {
-            "{n} operations, {k} destructive; first is [{i}]: "
+            "{n} operations ({kinds}), {k} destructive; first is [{i}]: "
         }
         (Locale::PtBr, Msg::MongoBulkDestructive) => {
-            "{n} operações, {k} destrutivas; a primeira é [{i}]: "
+            "{n} operações ({kinds}), {k} destrutivas; a primeira é [{i}]: "
         }
         (Locale::En, Msg::MongoBulkAllAdmin) => {
-            "{n} operations, all administrative; first is [0]: "
+            "{n} operations ({kinds}), all administrative; first is [0]: "
         }
         (Locale::PtBr, Msg::MongoBulkAllAdmin) => {
-            "{n} operações, todas administrativas; a primeira é [0]: "
+            "{n} operações ({kinds}), todas administrativas; a primeira é [0]: "
         }
         (Locale::En, Msg::MongoClassWrite) => "write",
         (Locale::PtBr, Msg::MongoClassWrite) => "escrita",

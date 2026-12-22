@@ -564,18 +564,23 @@ async fn the_question_shows_what_is_sent() {
 async fn a_long_question_shows_what_matters() {
     register_fake_docs(FakeDocs::new("fake://ask-long"));
     let mut e = asking_engine("fake://ask-long");
-    // A key that is the start of an earlier or a later one does not replace it.
+    // What comes after a long value is still there.
     let js = "db.pedidos.updateMany({}, {$set: {status: 'x'.repeat(181), statusCode: 7}})";
     let (asked, _) = answering(&mut e, js, &[false]).await;
-    let start = r#"loja.pedidos.updateMany({}, {"$set":{"status":""#;
-    let shown = "x".repeat("loja.pedidos".len() + 200 - start.len());
-    assert_eq!(asked, [format!("{start}{shown}…")]);
+    let start = r#"loja.pedidos.updateMany({}, {"$set":{"status":"xxx"#;
+    let shown = |q: &String| q.starts_with(start) && q.ends_with(r#"xxx…","statusCode":7}})"#);
+    assert!(asked.len() == 1 && shown(&asked[0]), "{asked:?}");
 
     let js =
         "let items = []; for (let i = 0; i < 40; i++) items.push({insertOne: {document: {i}}});
               items.push({deleteMany: {filter: {}}}); db.pedidos.bulkWrite(items)";
     let (asked, _) = answering(&mut e, js, &[false]).await;
-    let args: [(&str, &dyn std::fmt::Display); 3] = [("n", &41), ("k", &1), ("i", &40)];
+    let args: [(&str, &dyn std::fmt::Display); 4] = [
+        ("n", &41),
+        ("kinds", &"deleteMany: 1, insertOne: 40"),
+        ("k", &1),
+        ("i", &40),
+    ];
     let words = trf(Msg::MongoBulkDestructive, &args);
     let item = r#"{"deleteMany":{"filter":{}}}"#;
     assert_eq!(asked, [format!("loja.pedidos.bulkWrite({words}{item})")]);
