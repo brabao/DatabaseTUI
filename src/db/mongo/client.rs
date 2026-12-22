@@ -28,6 +28,12 @@
 //! after that, and would start the transaction then: a newer one in the same session makes the
 //! server refuse it ([`DriverBackend::outdate`], which says when it cannot). The later
 //! operations cannot start one.
+//!
+//! The check of a transaction ([`MongoBackend::check_tx`]) is a read that somebody stops
+//! waiting for, and that must not cost the transaction. Dropping it would: the driver closes
+//! the connection it was on, the server then stops the read, and an operation that is stopped
+//! ends its transaction. So it runs in a task of its own, which holds the transaction until the
+//! server answers; only an abort and the end of the backend stop it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -50,9 +56,11 @@ use mongodb::{Client, ClientSession, Collection, Cursor, SessionCursor};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OnceCell};
+use tokio::task::AbortHandle;
 
 use super::backend::{
     CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
+    DEFAULT_TX_LIFETIME,
 };
 use super::tx::interrupted;
 use super::writes::{
@@ -79,6 +87,17 @@ const AUTHENTICATION_FAILED: i32 = 18;
 
 /// MongoDB's `NamespaceNotFound` error code.
 const NAMESPACE_NOT_FOUND: i32 = 26;
+
+/// MongoDB's `NoSuchTransaction` error code: what any operation of a transaction gets, the
+/// commit included, once the server ended it.
+const NO_SUCH_TRANSACTION: i32 = 251;
+
+/// MongoDB's `TransactionExceededLifetimeLimitSeconds` error code: what the operation that is
+/// running gets when the server ends its transaction.
+const TRANSACTION_EXCEEDED_LIFETIME: i32 = 290;
+
+/// The server parameter with the seconds a transaction may stay open.
+const LIFETIME_PARAMETER: &str = "transactionLifetimeLimitSeconds";
 
 /// The index the read of [`DriverBackend::outdate`] asks for, which no collection has.
 const NO_INDEX: &str = "dbtui: no index";
@@ -108,7 +127,8 @@ impl OpenTx {
     /// The operation [`enter_tx`] let in ended, with `error` if it failed.
     fn leave(&mut self, error: Option<&DbError>) {
         self.started |= error.is_none();
-        self.interrupted = error.is_some_and(|e| !matches!(e, DbError::Query { .. }));
+        let answered = |e| matches!(e, &DbError::Query { .. } | &DbError::TxExpired(_));
+        self.interrupted = error.is_some_and(|e| !answered(e));
     }
 }
 
@@ -148,6 +168,22 @@ async fn start_tx(session: &mut ClientSession) -> Result<(), Error> {
         .await
 }
 
+/// The task of a check, which ends with this.
+struct Check(AbortHandle);
+
+impl Check {
+    /// Stops it; whether it was still running.
+    fn stop(self) -> bool {
+        !self.0.is_finished()
+    }
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// A connected official driver (see the module documentation).
 pub(crate) struct DriverBackend {
     client: Client,
@@ -159,6 +195,8 @@ pub(crate) struct DriverBackend {
     tx: TxSlot,
     /// How many transactions were opened.
     begun: AtomicU64,
+    /// The last check of the open transaction.
+    check: std::sync::Mutex<Option<Check>>,
     /// What the server's `hello` said of transactions, once asked.
     tx_support: OnceCell<TxSupport>,
     /// The SOCKS5 front the driver reaches the server through over an SSH tunnel. It closes
@@ -229,6 +267,7 @@ impl DriverBackend {
             secret,
             tx: TxSlot::default(),
             begun: AtomicU64::new(0),
+            check: std::sync::Mutex::default(),
             tx_support: OnceCell::new(),
             _front: front,
         })
@@ -237,6 +276,11 @@ impl DriverBackend {
     /// A failed operation as [`DbError`].
     fn err(&self, e: Error) -> DbError {
         op_error(&e, &self.secret)
+    }
+
+    /// A failed operation of the transaction as [`DbError`].
+    fn tx_err(&self, e: &Error) -> DbError {
+        tx_error(e, &self.secret)
     }
 
     /// The collection `ns`.
@@ -319,7 +363,7 @@ impl DriverBackend {
                 }
             }
         }
-        .map_err(|e| self.err(e))
+        .map_err(|e| self.tx_err(&e))
     }
 
     /// Sends a write, in the transaction `session` is in when it is one of its operations
@@ -330,6 +374,8 @@ impl DriverBackend {
         session: Option<&mut ClientSession>,
         comment: &str,
     ) -> Result<WriteReply, WriteError> {
+        let in_tx = session.is_some();
+        let failed = |e: &Error| write_error(e, in_tx, &self.secret);
         match tagged(op, comment)? {
             WriteOp::InsertOne { ns, doc, options } => {
                 let options = insert_one_options(&options)?;
@@ -346,7 +392,7 @@ impl DriverBackend {
                 let insert = coll.insert_many(&docs).with_options(options);
                 let inserted = in_session!(insert, session)
                     .await
-                    .map_err(|e| insert_many_error(&e, docs.len(), ordered, &self.secret))?;
+                    .map_err(|e| insert_many_error(&e, docs.len(), ordered, in_tx, &self.secret))?;
                 let mut ids: Vec<(usize, Bson)> = inserted.inserted_ids.into_iter().collect();
                 ids.sort_unstable_by_key(|(index, _)| *index);
                 Ok(WriteReply::InsertedMany(
@@ -439,12 +485,8 @@ impl DriverBackend {
                 let mut cursor = self
                     .aggregate(&db, coll.as_deref(), pipeline, options)
                     .await
-                    .map_err(|e| write_error(&e, &self.secret))?;
-                while cursor
-                    .advance()
-                    .await
-                    .map_err(|e| write_error(&e, &self.secret))?
-                {}
+                    .map_err(|e| failed(&e))?;
+                while cursor.advance().await.map_err(|e| failed(&e))? {}
                 Ok(WriteReply::Ran)
             }
             WriteOp::Drop { ns } => {
@@ -466,7 +508,7 @@ impl DriverBackend {
                 .await
                 .map(WriteReply::Command),
         }
-        .map_err(|e| write_error(&e, &self.secret))
+        .map_err(|e| failed(&e))
     }
 
     /// Undoes the transaction in `slot`, which is empty afterwards; failing, or dropped
@@ -498,6 +540,11 @@ impl DriverBackend {
         }
         *slot = None;
         Ok(())
+    }
+
+    /// The last check of the transaction.
+    fn last_check(&self) -> std::sync::MutexGuard<'_, Option<Check>> {
+        self.check.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Ends on the server what the session of `tx` runs, and its transaction.
@@ -604,6 +651,17 @@ fn collection_takes_tx_writes(info: &Document) -> bool {
     !capped && !time_series
 }
 
+/// How long a transaction may stay open, from the server's reply to `getParameter`.
+fn lifetime_of(reply: &Document) -> Option<Duration> {
+    let seconds = match reply.get(LIFETIME_PARAMETER)? {
+        Bson::Int32(n) => u64::try_from(*n).ok()?,
+        Bson::Int64(n) => u64::try_from(*n).ok()?,
+        Bson::Double(n) if *n >= 1.0 => *n as u64,
+        _ => return None,
+    };
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
 /// Whether the server may have committed a transaction whose commit failed with `e`. One that
 /// only missed its write concern is committed, though the replica set may still undo it.
 fn may_have_committed(e: &Error) -> bool {
@@ -677,10 +735,31 @@ fn op_error(e: &Error, secret: &Option<Secret>) -> DbError {
     }
 }
 
-/// A failed write as [`WriteError`]: one whose write concern failed was applied.
-fn write_error(e: &Error, secret: &Option<Secret>) -> WriteError {
+/// A failed operation of a transaction as [`DbError`]: [`DbError::TxExpired`] when the server
+/// no longer has the transaction.
+fn tx_error(e: &Error, secret: &Option<Secret>) -> DbError {
+    let over = matches!(e.kind.as_ref(), ErrorKind::Command(c)
+        if [NO_SUCH_TRANSACTION, TRANSACTION_EXCEEDED_LIFETIME].contains(&c.code));
+    match op_error(e, secret) {
+        DbError::Query { message, .. } if over => DbError::TxExpired(message),
+        other => other,
+    }
+}
+
+/// [`tx_error`] for an operation of a transaction (`in_tx`), else [`op_error`].
+fn error_of(e: &Error, in_tx: bool, secret: &Option<Secret>) -> DbError {
+    if in_tx {
+        tx_error(e, secret)
+    } else {
+        op_error(e, secret)
+    }
+}
+
+/// A failed write, of a transaction or not (`in_tx`), as [`WriteError`]: one whose write concern
+/// failed was applied.
+fn write_error(e: &Error, in_tx: bool, secret: &Option<Secret>) -> WriteError {
     WriteError {
-        error: op_error(e, secret),
+        error: error_of(e, in_tx, secret),
         applied: matches!(
             e.kind.as_ref(),
             ErrorKind::Write(WriteFailure::WriteConcernError(_))
@@ -691,11 +770,13 @@ fn write_error(e: &Error, secret: &Option<Secret>) -> WriteError {
 }
 
 /// A failed `insertMany` of `total` documents as [`WriteError`]: an ordered one stops at its
-/// first error, an unordered one skips the documents that failed.
+/// first error, an unordered one skips the documents that failed. `in_tx` is as in
+/// [`write_error`].
 fn insert_many_error(
     e: &Error,
     total: usize,
     ordered: bool,
+    in_tx: bool,
     secret: &Option<Secret>,
 ) -> WriteError {
     let inserted = match e.kind.as_ref() {
@@ -706,7 +787,7 @@ fn insert_many_error(
         _ => 0,
     };
     WriteError {
-        error: op_error(e, secret),
+        error: error_of(e, in_tx, secret),
         applied: inserted > 0,
         // Not after a batch that went.
         refused: false,
@@ -1165,7 +1246,7 @@ impl MongoBackend for DriverBackend {
         if tx {
             let mut open = enter_tx(&self.tx, Some(ns)).await?;
             let counted = count.session(&mut open.session).await;
-            let counted = counted.map_err(|e| self.err(e));
+            let counted = counted.map_err(|e| self.tx_err(&e));
             open.leave(counted.as_ref().err());
             counted
         } else {
@@ -1202,7 +1283,7 @@ impl MongoBackend for DriverBackend {
         if tx {
             let mut open = enter_tx(&self.tx, Some(ns)).await?;
             let values = distinct.session(&mut open.session).await;
-            let values = values.map_err(|e| self.err(e));
+            let values = values.map_err(|e| self.tx_err(&e));
             open.leave(values.as_ref().err());
             values
         } else {
@@ -1272,6 +1353,37 @@ impl MongoBackend for DriverBackend {
         Ok(info.is_none_or(|info| collection_takes_tx_writes(&info)))
     }
 
+    async fn tx_lifetime(&self) -> Duration {
+        let ask = doc! {"getParameter": 1, LIFETIME_PARAMETER: 1};
+        // A user who is no administrator may not ask, and a cluster does not know.
+        let reply = self.run_command("admin", ask).await.ok();
+        reply
+            .as_ref()
+            .and_then(lifetime_of)
+            .unwrap_or(DEFAULT_TX_LIFETIME)
+    }
+
+    async fn check_tx(&self, ns: &Ns, comment: &str) -> Result<(), DbError> {
+        // Whoever holds it is the check before this one.
+        let Ok(mut slot) = self.tx.clone().try_lock_owned() else {
+            return Ok(());
+        };
+        let coll = self.collection(ns);
+        let comment = comment.to_owned();
+        let secret = self.secret.clone();
+        let read = tokio::spawn(async move {
+            let Some(tx) = slot.as_mut().filter(|tx| !tx.interrupted) else {
+                return Ok(());
+            };
+            let read = coll.find_one(doc! {}).projection(doc! {"_id": 1});
+            let read = read.comment(comment).session(&mut tx.session).await;
+            read.map(drop).map_err(|e| tx_error(&e, &secret))
+        });
+        *self.last_check() = Some(Check(read.abort_handle()));
+        // One that was stopped says nothing.
+        read.await.unwrap_or(Ok(()))
+    }
+
     async fn begin_tx(&self) -> Result<(), DbError> {
         let mut slot = self.tx.lock().await;
         self.undo(&mut slot).await?;
@@ -1307,13 +1419,20 @@ impl MongoBackend for DriverBackend {
             Err(e) if may_have_committed(&e) => Err(CommitError::Unknown),
             Err(e) => {
                 *slot = None;
-                Err(CommitError::Refused(self.err(e)))
+                Err(CommitError::Refused(self.tx_err(&e)))
             }
         }
     }
 
     async fn abort_tx(&self) -> Result<(), DbError> {
-        self.undo(&mut *self.tx.lock().await).await
+        let check = self.last_check().take();
+        let cut = check.is_some_and(Check::stop);
+        let mut slot = self.tx.lock().await;
+        if let Some(tx) = slot.as_mut() {
+            // The server may still be running it, like any operation without an answer.
+            tx.interrupted |= cut;
+        }
+        self.undo(&mut slot).await
     }
 
     /// Finds the operations whose command (or, for a `getMore`, whose cursor's command)
@@ -1416,7 +1535,7 @@ impl DocStream for TxCursor {
             Ok::<_, Error>(())
         }
         .await
-        .map_err(|e| op_error(&e, &self.secret));
+        .map_err(|e| tx_error(&e, &self.secret));
         open.leave(read.as_ref().err());
         read.map(|()| out)
     }
@@ -1932,18 +2051,18 @@ mod tests {
 
         let refused = WriteFailure::WriteError(driver_error(duplicate.clone()));
         assert_eq!(
-            write_error(&ErrorKind::Write(refused).into(), &None),
+            write_error(&ErrorKind::Write(refused).into(), false, &None),
             failed("E11000 duplicate key", false, 0)
         );
         let applied = WriteFailure::WriteConcernError(driver_error(timeout.clone()));
         assert_eq!(
-            write_error(&ErrorKind::Write(applied).into(), &None),
+            write_error(&ErrorKind::Write(applied).into(), false, &None),
             failed(&not_met, true, 0)
         );
 
         let many = |value: Document, ordered: bool| {
             let e = Error::from(ErrorKind::InsertMany(driver_error(value)));
-            insert_many_error(&e, 10, ordered, &None)
+            insert_many_error(&e, 10, ordered, false, &None)
         };
         assert_eq!(
             many(doc! {"writeErrors": [duplicate.clone()]}, true),
@@ -1967,11 +2086,11 @@ mod tests {
             unsent.kind.as_ref(),
             ErrorKind::InvalidArgument { .. }
         ));
-        assert!(write_error(&unsent, &None).refused);
+        assert!(write_error(&unsent, false, &None).refused);
         // Any other failure is what it is elsewhere, with nothing known to be written.
         let lost = Error::from(ErrorKind::Shutdown);
         assert_eq!(
-            insert_many_error(&lost, 10, true, &None),
+            insert_many_error(&lost, 10, true, false, &None),
             WriteError::from(op_error(&lost, &None))
         );
     }
@@ -2023,11 +2142,52 @@ mod tests {
     }
 
     #[test]
+    fn a_transaction_the_server_ended_is_told_apart() {
+        let command = |code: i32| {
+            let error = doc! {"code": code, "errmsg": "hunter22 is over"};
+            Error::from(ErrorKind::Command(driver_error(error)))
+        };
+        let secret = Some(Secret::new("hunter22".to_owned()));
+        for code in [NO_SUCH_TRANSACTION, TRANSACTION_EXCEEDED_LIFETIME] {
+            let e = command(code);
+            let DbError::TxExpired(message) = tx_error(&e, &secret) else {
+                panic!("{code}: {:?}", tx_error(&e, &secret));
+            };
+            assert!(message.ends_with(" is over") && !message.contains("hunter22"));
+            for failed in [
+                write_error(&e, true, &None),
+                insert_many_error(&e, 2, true, true, &None),
+            ] {
+                assert!(matches!(failed.error, DbError::TxExpired(_)), "{code}");
+                assert!(!failed.applied && !failed.refused);
+            }
+            // Outside a transaction it is an error like any other.
+            query_message(Err::<(), _>(write_error(&e, false, &None).error));
+        }
+        // An error of the operation, which ends the transaction too.
+        query_message(Err::<(), _>(tx_error(&command(UNAUTHORIZED), &None)));
+    }
+
+    #[test]
+    fn the_server_says_how_long_a_transaction_lasts() {
+        let lifetime = |value: Bson| lifetime_of(&doc! {LIFETIME_PARAMETER: value, "ok": 1.0});
+        for value in [Bson::Int32(90), Bson::Int64(90), Bson::Double(90.0)] {
+            assert_eq!(lifetime(value), Some(Duration::from_secs(90)));
+        }
+        for value in [Bson::Int32(0), Bson::Int32(-1), Bson::Null] {
+            assert_eq!(lifetime(value), None);
+        }
+        assert_eq!(lifetime_of(&doc! {"ok": 1.0}), None);
+    }
+
+    #[test]
     fn a_write_error_does_not_show_the_password() {
         let secret = Some(Secret::new("hunter22".to_owned()));
         let e = doc! {"writeErrors": [{"index": 1, "code": 1, "errmsg": "no hunter22"}]};
         let e = Error::from(ErrorKind::InsertMany(driver_error(e)));
-        let message = query_message(Err::<(), _>(insert_many_error(&e, 2, true, &secret).error));
+        let message = query_message(Err::<(), _>(
+            insert_many_error(&e, 2, true, false, &secret).error,
+        ));
         assert!(!message.contains("hunter22"), "{message}");
     }
 
@@ -2057,7 +2217,7 @@ mod tests {
         let failed =
             doc! {"ns": "shop.orders", "writeConcernError": {"code": 64, "errmsg": "late"}};
         assert_eq!(
-            write_error(&dropped(Ok(failed)).unwrap_err(), &None),
+            write_error(&dropped(Ok(failed)).unwrap_err(), false, &None),
             WriteError {
                 error: DbError::Query {
                     message: trf(Msg::MongoWriteConcernFailed, &[("error", &"late")]),

@@ -115,7 +115,8 @@ fn start(rt: &Runtime, t: &Target) -> (SessionHandle, Events, ServerVersion) {
         version,
         has_database_level,
         database,
-        manual_tx: true,
+        manual_tx: Some(true),
+        tx_limit: None,
     } = &ev[0]
     else {
         panic!("{}: {ev:?}", t.name);

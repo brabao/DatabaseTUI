@@ -1112,6 +1112,10 @@ pub enum Msg {
     /// MongoDB, as the `{error}` of [`Msg::MongoTxFailed`] and [`Msg::MongoTxUndone`]: an
     /// operation was cancelled halfway.
     MongoTxInterrupted,
+    /// MongoDB: the server ended the open transaction by itself.
+    MongoTxExpired,
+    /// MongoDB: the open transaction, looked at between two statements, had failed.
+    MongoTxCheckFailed,
     /// MongoDB shell: a shell method (`{name}`) called on something that is not `{kind}`.
     MongoNotBound,
     /// MongoDB shell: argument `{n}` of `{op}` is not a document.
@@ -3318,6 +3322,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoTxUndone) => "A transação foi desfeita: {error}",
         (Locale::En, Msg::MongoTxInterrupted) => "an operation in it was interrupted",
         (Locale::PtBr, Msg::MongoTxInterrupted) => "uma operação dela foi interrompida",
+        (Locale::En, Msg::MongoTxExpired) => {
+            "The server ended the transaction (by default it does after 60 seconds): nothing in it was saved."
+        }
+        (Locale::PtBr, Msg::MongoTxExpired) => {
+            "O servidor encerrou a transação (por padrão, depois de 60 segundos): nada dela foi salvo."
+        }
+        (Locale::En, Msg::MongoTxCheckFailed) => {
+            "The transaction failed and was undone: nothing in it was saved."
+        }
+        (Locale::PtBr, Msg::MongoTxCheckFailed) => {
+            "A transação falhou e foi desfeita: nada dela foi salvo."
+        }
         (Locale::En, Msg::MongoNotBound) => "'{name}' must be called on {kind}.",
         (Locale::PtBr, Msg::MongoNotBound) => "'{name}' precisa ser chamado em {kind}.",
         (Locale::En, Msg::MongoArgDocument) => "{op}: argument {n} must be a document.",

@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -636,6 +636,16 @@ impl Session for Tunneled {
         let res = self.inner.manual_tx().await;
         lost_through(res, &self.lease).await
     }
+    fn tx_limit(&self) -> Option<Duration> {
+        self.inner.tx_limit()
+    }
+    fn tx_check_at(&self) -> Option<Instant> {
+        self.inner.tx_check_at()
+    }
+    async fn check_tx(&mut self) -> Result<(), DbError> {
+        let res = self.inner.check_tx().await;
+        lost_through(res, &self.lease).await
+    }
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
         let res = self.inner.set_tx_mode(mode).await;
         lost_through(res, &self.lease).await
@@ -1030,6 +1040,29 @@ mod tests {
         assert!(s.execute(js, tx).await.is_ok());
         // Without the forward: still the answer of before the statement.
         assert_eq!(release.now(), Release::DrainOnly);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunneled_session_checks_its_transaction() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-check";
+        let lifetime = Duration::from_secs(30);
+        let docs = FakeDocs::new(host).replica_set().tx_lifetime(lifetime);
+        let server = register_fake_docs(docs);
+        let mut target = target(fake_mongo_config(host));
+        target.attended = true;
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        // Without the forwards: the trait's defaults, which have nothing to check.
+        assert_eq!(s.manual_tx().await, Ok(true));
+        assert_eq!(s.tx_limit(), Some(lifetime));
+        s.set_tx_mode(TxMode::Manual).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(s.execute("db.c.insertOne({_id: 1})", tx).await.is_ok());
+        assert!(s.tx_check_at().is_some());
+        server.expire_tx();
+        assert!(matches!(s.check_tx().await, Err(DbError::TxExpired(_))));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use databasetui::db::tx::Tracker;
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{ConnectContext, DbError, Release, Session};
-use databasetui::i18n::Msg;
+use databasetui::i18n::{tr, trf, Msg};
 use databasetui::plan::{self, Plan, RawPlan};
 use databasetui::secrets::{MemorySecretStore, Secrets};
 use databasetui::ssh::{ConnectStage, HopLabel, SshEnv, Tunnels};
@@ -1571,7 +1571,8 @@ fn transaction_state_and_commands_are_reported() {
                 version: ServerVersion::new(Product::Postgres, "16.4".into()),
                 has_database_level: true,
                 database: Some("app".into()),
-                manual_tx: true,
+                manual_tx: Some(true),
+                tx_limit: None,
             },
             SessionEvent::TxState {
                 state: TxState::Idle,
@@ -2767,14 +2768,16 @@ fn open_spec(rt: &Runtime, spec: SessionSpec) -> (SessionHandle, Events, Vec<Ses
     (h, rx, evs)
 }
 
-/// What a session on a MongoDB server reports once open.
-fn mongo_opened(manual_tx: bool, mode: TxMode) -> [SessionEvent; 2] {
+/// What a session on a MongoDB server reports once open; `manual_tx` as in
+/// [`SessionEvent::Connected`].
+fn mongo_opened(manual_tx: Option<bool>, mode: TxMode) -> [SessionEvent; 2] {
     [
         SessionEvent::Connected {
             version: ServerVersion::new(Product::Mongodb, "8.0.4".into()),
             has_database_level: false,
             database: Some("test".into()),
             manual_tx,
+            tx_limit: (manual_tx == Some(true)).then_some(Duration::from_secs(60)),
         },
         tx_state(TxState::Idle, mode),
     ]
@@ -2792,7 +2795,7 @@ fn mongo_manual(rt: &Runtime, host: &str) -> (FakeDocsServer, SessionHandle, Eve
         .collection("test", "big", big);
     let server = register_fake_docs(docs);
     let (h, rx, evs) = open_spec(rt, mongo_tab(host, TxMode::Manual));
-    assert_eq!(evs, mongo_opened(true, TxMode::Manual));
+    assert_eq!(evs, mongo_opened(Some(true), TxMode::Manual));
     (server, h, rx)
 }
 
@@ -2846,7 +2849,7 @@ fn a_tab_on_a_standalone_opens_in_autocommit() {
     let host = "fake://worker-mongo-standalone";
     let server = register_fake_docs(FakeDocs::new(host));
     let (h, rx, evs) = open_spec(&rt, mongo_tab(host, TxMode::Manual));
-    assert_eq!(evs, mongo_opened(false, TxMode::Auto));
+    assert_eq!(evs, mongo_opened(Some(false), TxMode::Auto));
     // It writes at once.
     exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
     let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
@@ -2875,7 +2878,7 @@ fn a_tab_on_a_replica_set_opens_in_the_mode_asked_for() {
     register_fake_docs(FakeDocs::new(host).replica_set());
     for mode in [TxMode::Auto, TxMode::Manual] {
         let (_h, _rx, evs) = open_spec(&rt, mongo_tab(host, mode));
-        assert_eq!(evs, mongo_opened(true, mode));
+        assert_eq!(evs, mongo_opened(Some(true), mode));
     }
 }
 
@@ -2903,7 +2906,7 @@ fn a_tab_opens_without_the_answer_about_transactions_only_in_autocommit() {
     };
     register_fake_docs(FakeDocs::new(host).fail_tx_support(unknown.clone()));
     let (h, rx, evs) = open_spec(&rt, mongo_tab(host, TxMode::Auto));
-    assert_eq!(evs, mongo_opened(false, TxMode::Auto));
+    assert_eq!(evs, mongo_opened(None, TxMode::Auto));
     exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
     let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
     assert!(is_done(evs.last().unwrap(), 1), "{evs:?}");
@@ -2930,8 +2933,21 @@ fn the_question_about_transactions_has_the_connect_timeout() {
         ..mongo_tab(host, mode)
     };
     let short = Duration::from_millis(200);
-    let (_h, _rx, evs) = open_spec(&rt, held(TxMode::Auto, short));
-    assert_eq!(evs, mongo_opened(false, TxMode::Auto));
+    let (h, rx, evs) = open_spec(&rt, held(TxMode::Auto, short));
+    assert_eq!(evs, mongo_opened(None, TxMode::Auto));
+    // It is asked again when somebody wants the manual mode, no longer than that, and the
+    // session goes on.
+    h.send(SessionCommand::SetTxMode(TxMode::Manual));
+    exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    let refused = SessionEvent::TxDone {
+        op: TxOp::SetMode,
+        result: Err(DbError::Timeout),
+    };
+    assert_eq!(evs[0], refused);
+    assert!(is_done(evs.last().unwrap(), 1), "{evs:?}");
+    let state = |e: &SessionEvent| matches!(e, SessionEvent::TxState { .. });
+    assert!(!evs.iter().any(state), "{evs:?}");
     let failed = open_fails(&rt, held(TxMode::Manual, short));
     assert_eq!(failed, DbError::Timeout);
     // A cancel gives it up at once.
@@ -2967,7 +2983,7 @@ fn the_agent_never_falls_back_to_autocommit() {
         assert_eq!(wait_stopped(&rx), [failed]);
         // The one that only reads opens on either, and has no manual mode.
         let (_h, _rx, evs) = open_spec(&rt, mongo_agent(host, true));
-        assert_eq!(evs, mongo_opened(false, TxMode::Auto));
+        assert_eq!(evs, mongo_opened(Some(false), TxMode::Auto));
     }
     assert!(servers.iter().all(|s| s.ops().is_empty()));
 }
@@ -3242,4 +3258,260 @@ fn a_mongo_cancel_drops_the_waiting_run_and_not_the_commit() {
     };
     assert!(evs.iter().any(cancelled), "{evs:?}");
     assert!(!server.ops().contains(&"insertOne test.c".into()));
+}
+
+// ---------------------------------------------------------------------------
+// A transaction the server ends by itself.
+
+/// How long the servers below say that a transaction may stay open. A check comes a second
+/// after that.
+const LIFETIME: Duration = Duration::from_millis(50);
+
+/// Longer than a check takes to come and to be given up.
+const CHECKED: Duration = Duration::from_secs(6);
+
+/// The server of `docs`, a replica set with [`LIFETIME`], and a tab on it with an insert in an
+/// open transaction.
+fn mongo_open_tx(rt: &Runtime, docs: FakeDocs) -> (FakeDocsServer, SessionHandle, Events) {
+    let docs = docs.replica_set().tx_lifetime(LIFETIME);
+    let host = docs.host().to_owned();
+    let server = register_fake_docs(docs);
+    let (h, rx, evs) = open_spec(rt, mongo_tab(&host, TxMode::Manual));
+    let limit =
+        matches!(evs[0], SessionEvent::Connected { tx_limit: Some(l), .. } if l == LIFETIME);
+    assert!(limit, "{evs:?}");
+    exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert_eq!(evs.last(), Some(&tx_state(TxState::Open, TxMode::Manual)));
+    (server, h, rx)
+}
+
+/// Waits until the server got a check.
+fn wait_check(server: &FakeDocsServer) {
+    let deadline = Instant::now() + CHECKED;
+    while !server.ops().contains(&"check test.c".into()) {
+        assert!(Instant::now() < deadline, "{:?}", server.ops());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The error with the text of `msg`.
+fn mongo_error(msg: Msg) -> DbError {
+    DbError::Query {
+        message: tr(msg).into(),
+        position: None,
+    }
+}
+
+fn committed(result: Result<(), DbError>) -> SessionEvent {
+    SessionEvent::TxDone {
+        op: TxOp::Commit,
+        result,
+    }
+}
+
+#[test]
+fn an_expired_transaction_is_noticed_while_idle() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-expired";
+    let (server, h, rx) = mongo_open_tx(&rt, FakeDocs::new(host));
+    server.expire_tx();
+    // Nobody sends anything.
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CHECKED);
+    let notice = SessionEvent::TxNotice(Msg::MongoTxExpired);
+    assert_eq!(evs, [notice, IDLE_MANUAL]);
+    // A commit that comes now is not a success, and says so once.
+    for result in [Err(mongo_error(Msg::MongoTxExpired)), Ok(())] {
+        h.send(SessionCommand::Commit);
+        assert_eq!(collect_until(&rx, is_commit, TIMEOUT), [committed(result)]);
+    }
+    assert!(server.docs("test", "c").is_empty());
+    // The next transaction is as good as any.
+    exec(&h, 2, &["db.c.insertOne({_id: 2})"]);
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, is_commit, TIMEOUT);
+    assert_eq!(evs.last(), Some(&committed(Ok(()))), "{evs:?}");
+    assert_eq!(server.docs("test", "c"), [bson::doc! {"_id": 2}]);
+}
+
+#[test]
+fn a_longer_lifetime_keeps_the_transaction() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-alive";
+    let (server, h, rx) = mongo_open_tx(&rt, FakeDocs::new(host));
+    wait_check(&server);
+    assert_quiet(&rx);
+    // One is enough for a while.
+    std::thread::sleep(LIFETIME + Duration::from_secs(1));
+    let checks = server
+        .ops()
+        .iter()
+        .filter(|op| *op == "check test.c")
+        .count();
+    assert_eq!(checks, 1);
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, is_commit, TIMEOUT);
+    assert_eq!(evs, [committed(Ok(()))]);
+    assert_eq!(server.docs("test", "c"), [bson::doc! {"_id": 1}]);
+}
+
+/// Neither a session without a transaction nor one whose transaction failed asks anything.
+#[test]
+fn only_an_open_transaction_is_checked() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-unchecked";
+    let docs = FakeDocs::new(host).collection("test", "c", vec![bson::doc! {"_id": 0}]);
+    let (server, h, rx) = mongo_open_tx(&rt, docs);
+    exec(&h, 2, &["db.c.insertOne({_id: 0})"]);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    let failed = tx_state(TxState::Failed, TxMode::Manual);
+    assert!(evs.contains(&failed), "{evs:?}");
+    let checked = || server.ops().contains(&"check test.c".into());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!checked());
+    h.send(SessionCommand::Rollback);
+    collect_until(&rx, |e| *e == IDLE_MANUAL, TIMEOUT);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!checked());
+    assert_quiet(&rx);
+}
+
+#[test]
+fn a_transaction_that_fails_in_the_check_is_undone() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-check-fails";
+    let denied = DbError::Query {
+        message: "not authorized".into(),
+        position: None,
+    };
+    let (server, h, rx) = mongo_open_tx(&rt, FakeDocs::new(host).fail_tx_checks(denied));
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CHECKED);
+    let notice = SessionEvent::TxNotice(Msg::MongoTxCheckFailed);
+    assert_eq!(evs, [notice, IDLE_MANUAL]);
+    assert_eq!(server.ops().last().unwrap(), "abort");
+    h.send(SessionCommand::Commit);
+    let why = trf(Msg::MongoTxUndone, &[("error", &"not authorized")]);
+    let undone = DbError::Query {
+        message: why,
+        position: None,
+    };
+    let evs = collect_until(&rx, is_commit, TIMEOUT);
+    assert_eq!(evs, [committed(Err(undone))]);
+}
+
+/// When the undoing fails too, nobody is told that it worked: the tab shows a failed
+/// transaction, which the commit ends.
+#[test]
+fn a_check_that_cannot_undo_leaves_a_failed_transaction() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-check-stays";
+    let error = |message: &str| DbError::Query {
+        message: message.into(),
+        position: None,
+    };
+    let docs = FakeDocs::new(host)
+        .fail_tx_checks(error("not authorized"))
+        .fail_abort(error("busy"));
+    let (_server, h, rx) = mongo_open_tx(&rt, docs);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CHECKED);
+    assert_eq!(evs, [tx_state(TxState::Failed, TxMode::Manual)]);
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, |e| *e == IDLE_MANUAL, TIMEOUT);
+    assert!(
+        matches!(
+            &evs[0],
+            SessionEvent::TxDone {
+                op: TxOp::Commit,
+                result: Err(_)
+            }
+        ),
+        "{evs:?}"
+    );
+}
+
+/// The commit comes while the check runs, or after it was given up without an answer.
+#[test]
+fn a_commit_during_the_check_says_nothing_was_saved() {
+    let rt = Runtime::new().unwrap();
+    for (host, answers) in [
+        ("fake://worker-mongo-check-commit", true),
+        ("fake://worker-mongo-check-commit-late", false),
+    ] {
+        let (server, h, rx) = mongo_open_tx(&rt, FakeDocs::new(host).hold_tx_checks());
+        wait_check(&server);
+        h.send(SessionCommand::Commit);
+        server.expire_tx();
+        if answers {
+            server.answer_tx_checks();
+        }
+        let evs = collect_until(&rx, is_commit, CHECKED);
+        let expired = committed(Err(mongo_error(Msg::MongoTxExpired)));
+        assert_eq!(evs.last(), Some(&expired), "{evs:?}");
+        assert!(server.docs("test", "c").is_empty());
+        let notice = evs.contains(&SessionEvent::TxNotice(Msg::MongoTxExpired));
+        assert_eq!(notice, answers, "{evs:?}");
+    }
+}
+
+/// A check given up without an answer is a read that changed nothing: the transaction is still
+/// open, and the commit saves it.
+#[test]
+fn a_check_given_up_costs_nothing() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-check-late";
+    let (server, h, rx) = mongo_open_tx(&rt, FakeDocs::new(host).hold_tx_checks());
+    wait_check(&server);
+    std::thread::sleep(Duration::from_millis(2300));
+    server.answer_tx_checks();
+    assert_quiet(&rx);
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, is_commit, TIMEOUT);
+    assert_eq!(evs, [committed(Ok(()))]);
+    assert_eq!(server.docs("test", "c"), [bson::doc! {"_id": 1}]);
+}
+
+#[test]
+fn a_stuck_check_does_not_hold_the_session() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-check-stuck";
+    let (server, h, rx) = mongo_open_tx(&rt, FakeDocs::new(host).hold_tx_checks());
+    wait_check(&server);
+    let at = Instant::now();
+    h.send(SessionCommand::Close);
+    let left = rx.recv_timeout(Duration::from_secs(4));
+    assert_eq!(left, Err(RecvTimeoutError::Disconnected));
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+}
+
+#[test]
+fn a_lost_connection_in_the_check_is_a_disconnect() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-check-lost";
+    let error = DbError::ConnectionLost("gone".into());
+    let docs = FakeDocs::new(host).fail_tx_checks(error.clone());
+    let (_server, _h, rx) = mongo_open_tx(&rt, docs);
+    let evs = collect_until(&rx, |e| !is_end(e, 1), CHECKED);
+    let lost = SessionEvent::Disconnected {
+        error,
+        tx_lost: true,
+    };
+    assert_eq!(evs, [lost]);
+    let left = rx.recv_timeout(TIMEOUT);
+    assert_eq!(left, Err(RecvTimeoutError::Disconnected));
+}
+
+/// A page that waits keeps the session, and the check waits for it.
+#[test]
+fn a_waiting_page_puts_the_check_off() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-check-page";
+    let big = (0..1200).map(|i| bson::doc! {"_id": i}).collect();
+    let docs = FakeDocs::new(host).collection("test", "big", big);
+    let (server, h, rx) = mongo_open_tx(&rt, docs);
+    exec(&h, 2, &["db.big.find()"]);
+    collect_rows(&rx, 2, PAGE_SIZE);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!server.ops().contains(&"check test.c".into()));
+    h.send(SessionCommand::Cancel);
+    wait_check(&server);
 }

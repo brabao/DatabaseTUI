@@ -28,24 +28,43 @@
 //! in it to keep. The next commit, which may already be on its way, then says so instead of
 //! succeeding. A transaction with the work of earlier statements waits for the caller.
 //!
+//! The server ends a transaction by itself some time after it opens, and says so only to
+//! whoever asks. With [`OpensOn::Write`], where one waits for a person, [`TxControl::check_at`]
+//! says when to ask and [`TxControl::check`] does it: a read that is no operation of the
+//! transaction, so one that gets no answer ends nothing. Whatever finds that the server ended
+//! it says [`Msg::MongoTxExpired`]; with [`OpensOn::AnyOperation`], what the server said.
+//!
 //! It counts the writes as it sends them, in the session's [`WriteLog`].
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bson::{Bson, Document};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use super::backend::{CommitError, CursorRequest, DocStream, MongoBackend, TxSupport};
+use super::backend::{
+    CommitError, CursorRequest, DocStream, MongoBackend, TxSupport, DEFAULT_TX_LIFETIME,
+};
 use super::barrier::is_reserved;
 use super::client::validate_read;
 use super::writes::{Ns, WriteError, WriteLog, WriteOp, WriteReply};
 use crate::db::types::{StatementKind, TxState};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
+
+/// How long after the end of a transaction's lifetime the first check comes: the server looks
+/// for the old ones from time to time.
+const CHECK_GRACE: Duration = Duration::from_secs(1);
+
+/// The time between two checks.
+const CHECK_EVERY: Duration = Duration::from_secs(10);
+
+/// How long a check waits for its answer.
+const CHECK_LIMIT: Duration = Duration::from_secs(2);
 
 /// Which operation opens the transaction in manual mode, of those a transaction takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +101,18 @@ struct State {
     in_flight: bool,
     /// What the running statement found when it began.
     found: Found,
-    /// Why [`TxControl::undo`] undid the last transaction, for the next commit.
-    undone: Option<DbError>,
+    /// What the next commit says of the last transaction, which is closed: why
+    /// [`TxControl::undo`] undid it, once, or that nobody knows whether it was committed, every
+    /// time.
+    undone: Option<End>,
+    /// When the open transaction was opened.
+    opened: Option<Instant>,
+    /// When the last check of the open transaction ended.
+    checked: Option<Instant>,
+    /// The collection of the last write in the open transaction.
+    last: Option<Ns>,
+    /// How long the server keeps a transaction open, once asked.
+    lifetime: Option<Duration>,
     /// The writes completed in the open transaction.
     completed: u64,
     /// What [`MongoBackend::takes_tx_writes`] answered.
@@ -131,6 +160,9 @@ impl State {
         self.in_flight = false;
         self.found = Found::Nothing;
         self.completed = 0;
+        self.opened = None;
+        self.checked = None;
+        self.last = None;
     }
 
     /// Ends the transaction, unless it already had: the first reason counts.
@@ -174,6 +206,67 @@ impl TxControl {
     /// Turns manual mode on or off. An open transaction stays open.
     pub fn set_manual(&self, manual: bool) {
         self.lock().manual = manual;
+    }
+
+    /// How long the server keeps a transaction open, for [`TxControl::check_at`].
+    pub fn set_lifetime(&self, lifetime: Duration) {
+        self.lock().lifetime = Some(lifetime);
+    }
+
+    /// What [`TxControl::set_lifetime`] set.
+    pub fn lifetime(&self) -> Option<Duration> {
+        self.lock().lifetime
+    }
+
+    /// When to call [`TxControl::check`]: a little after the server may have ended the open
+    /// transaction, then some time after each check. `None` without one, when it is already
+    /// over or nobody knows what became of its commit, and always with
+    /// [`OpensOn::AnyOperation`].
+    pub fn check_at(&self) -> Option<Instant> {
+        let state = self.lock();
+        if self.opens_on == OpensOn::AnyOperation || !state.open || state.ended().is_some() {
+            return None;
+        }
+        let lifetime = state.lifetime.unwrap_or(DEFAULT_TX_LIFETIME);
+        match state.checked {
+            Some(checked) => checked.checked_add(CHECK_EVERY),
+            // One that never ends needs no check.
+            None => state
+                .opened?
+                .checked_add(lifetime)?
+                .checked_add(CHECK_GRACE),
+        }
+    }
+
+    /// Asks the server whether the open transaction is still there, when there is one to check
+    /// ([`TxControl::check_at`]). Without an answer in two seconds nothing changes.
+    ///
+    /// An error is why it is over, [`DbError::TxExpired`] when the server ended it by itself:
+    /// it was undone as by [`TxControl::undo`], or is still open, over, if that failed. A lost
+    /// connection undoes nothing.
+    pub async fn check(&self, comment: &str) -> Result<(), DbError> {
+        if self.check_at().is_none() {
+            return Ok(());
+        }
+        let last = self.lock().last.clone();
+        let answer = match &last {
+            // Not through `inside`: dropping it ends nothing.
+            Some(ns) => {
+                let asked = self.backend.check_tx(ns, comment);
+                let answer = tokio::time::timeout(CHECK_LIMIT, asked).await;
+                answer.unwrap_or(Ok(()))
+            }
+            None => Ok(()),
+        };
+        self.lock().checked = Some(Instant::now());
+        match answer {
+            Ok(()) => Ok(()),
+            Err(lost @ DbError::ConnectionLost(_)) => Err(lost),
+            Err(why) => match self.undo(why.clone()).await {
+                Err(lost @ DbError::ConnectionLost(_)) => Err(lost),
+                _ => Err(why),
+            },
+        }
     }
 
     /// Whether there is a transaction for the caller to commit or roll back, one that failed
@@ -359,12 +452,20 @@ impl TxControl {
     /// one was undone by [`TxControl::undo`]. One that failed is undone, and the error says why.
     /// When nobody knows whether it was committed, the error is [`Msg::MongoCommitUnknown`] and
     /// it is still open, for [`TxControl::rollback`] to close what may be left of it on the
-    /// server.
+    /// server. Closed or not, every later commit says the same until a statement begins: none
+    /// of them would know.
     pub async fn commit(&self) -> Result<(), DbError> {
         self.leftover_undone().await;
         if !self.is_open() {
-            let undone = self.lock().undone.take();
-            return undone.map_or(Ok(()), |why| Err(because(Msg::MongoTxUndone, &why)));
+            let mut state = self.lock();
+            return match state.undone.take() {
+                None => Ok(()),
+                Some(End::Failed(why)) => Err(because(Msg::MongoTxUndone, &why)),
+                Some(End::CommitUnknown) => {
+                    state.undone = Some(End::CommitUnknown);
+                    Err(commit_unknown())
+                }
+            };
         }
         let ended = self.lock().ended();
         let end = match ended {
@@ -393,15 +494,19 @@ impl TxControl {
         // What stands if it fails, or if nobody waits for it.
         self.lock().end(End::Failed(interrupted()));
         self.backend.abort_tx().await?;
-        self.lock().close();
+        let mut state = self.lock();
+        if matches!(state.over, Some(End::CommitUnknown)) {
+            state.undone = Some(End::CommitUnknown);
+        }
+        state.close();
         Ok(())
     }
 
     /// Undoes the open transaction because of `why`, which nobody asked for: the next
     /// [`TxControl::commit`] without a transaction fails with it, unless a statement begins
-    /// before. That commit says nothing of a transaction that was not there, nor of one whose own
-    /// commit got no answer, which may have been applied. When this fails the transaction is
-    /// still open, over, as in [`TxControl::rollback`].
+    /// before. That commit says nothing of a transaction that was not there, and of one whose own
+    /// commit got no answer, which may have been applied, it says that. When this fails the
+    /// transaction is still open, over, as in [`TxControl::rollback`].
     pub async fn undo(&self, why: DbError) -> Result<(), DbError> {
         let known = {
             let mut state = self.lock();
@@ -413,7 +518,7 @@ impl TxControl {
         };
         self.rollback().await?;
         if known {
-            self.lock().undone = Some(why);
+            self.lock().undone = Some(End::Failed(why));
         }
         Ok(())
     }
@@ -425,6 +530,7 @@ impl TxControl {
         let was = std::mem::take(&mut *state);
         let open = was.is_open();
         state.leftover = was.leftover;
+        state.lifetime = was.lifetime;
         // Without a runtime the next `begin_tx` undoes it.
         let Some(runtime) = Handle::try_current().ok().filter(|_| open) else {
             return;
@@ -474,14 +580,28 @@ impl TxControl {
             }
             state.in_flight = true;
         }
-        let answer = op.await;
+        let answer = op.await.map_err(|e| self.own(e));
         self.lock().in_flight = false;
         if let Err(e) = &answer {
             if self.is_active() {
                 self.lock().end(End::Failed(e.clone()));
             }
         }
-        answer
+        answer.map_err(shown)
+    }
+
+    /// The error of an operation of the transaction as this keeps it: a caller that ends its own
+    /// transactions gets the server's text, whatever it says.
+    fn own(&self, e: DbError) -> DbError {
+        match e {
+            DbError::TxExpired(message) if self.opens_on == OpensOn::AnyOperation => {
+                DbError::Query {
+                    message,
+                    position: None,
+                }
+            }
+            e => e,
+        }
     }
 
     /// Whether a read goes in the transaction, which is then open. `in_tx` is whether the
@@ -506,6 +626,7 @@ impl TxControl {
         if let Some(ns) = op.documents_of().filter(|_| op.in_tx()) {
             if self.takes_writes(ns, comment).await? {
                 self.join().await?;
+                self.lock().last = Some(ns.clone());
                 return Ok(true);
             }
         }
@@ -525,7 +646,9 @@ impl TxControl {
         let open = self.lock().open;
         if !open {
             self.inside(self.backend.begin_tx()).await?;
-            self.lock().open = true;
+            let mut state = self.lock();
+            state.open = true;
+            state.opened = Some(Instant::now());
         }
         Ok(())
     }
@@ -557,7 +680,7 @@ impl TxControl {
             Err(CommitError::Unknown) => Err(End::CommitUnknown),
             Err(CommitError::Refused(why)) => {
                 self.writes.not_committed();
-                let end = End::Failed(why);
+                let end = End::Failed(self.own(why));
                 state.over = Some(end.clone());
                 Err(end)
             }
@@ -598,7 +721,7 @@ impl DocStream for TxStream {
             self.tx.inside(batch).await
         } else {
             // Its transaction ended, and there is no other to end.
-            batch.await
+            batch.await.map_err(|e| shown(self.tx.own(e)))
         }
     }
 }
@@ -620,9 +743,23 @@ pub(crate) fn interrupted() -> DbError {
     }
 }
 
-/// `msg`, which says what became of the transaction, with `why`.
+/// `e` as a statement or a commit fails with it: nobody else is told apart a transaction that
+/// the server ended ([`DbError::TxExpired`]).
+fn shown(e: DbError) -> DbError {
+    match e {
+        DbError::TxExpired(_) => DbError::Query {
+            message: tr(Msg::MongoTxExpired).to_owned(),
+            position: None,
+        },
+        e => e,
+    }
+}
+
+/// `msg`, which says what became of the transaction, with `why`; only the latter when the
+/// server ended it, which says both.
 fn because(msg: Msg, why: &DbError) -> DbError {
     let error = match why {
+        DbError::TxExpired(_) => return shown(why.clone()),
         DbError::Query { message, .. } => message.clone(),
         other => other.localized(),
     };

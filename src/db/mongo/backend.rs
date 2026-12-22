@@ -5,6 +5,8 @@
 //! one way to change the server through it, [`MongoBackend::run_command`] apart, which runs
 //! whatever it is given: the barrier judges both before any backend call.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use bson::{Bson, Document};
 
@@ -88,6 +90,9 @@ pub enum TxSupport {
     Sharded,
 }
 
+/// How long a server keeps a transaction open when nobody told it otherwise.
+pub const DEFAULT_TX_LIFETIME: Duration = Duration::from_secs(60);
+
 /// Why a commit failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommitError {
@@ -109,6 +114,10 @@ pub enum CommitError {
 /// commands (an unknown stage, for one) before it looks at the transaction, which goes on
 /// without them and would still commit. So the caller ends it itself after any failure, which
 /// is what [`TxControl`](super::tx::TxControl) does.
+///
+/// The server also ends one by itself, some time after it opened
+/// ([`tx_lifetime`](MongoBackend::tx_lifetime)): what comes next in it, the commit included,
+/// fails with [`DbError::TxExpired`].
 ///
 /// An operation whose future is dropped before its end leaves the transaction interrupted:
 /// nothing more runs in it, [`commit_tx`](MongoBackend::commit_tx) tries to undo it and fails,
@@ -178,6 +187,16 @@ pub trait MongoBackend: Send + Sync {
     /// Whether the server takes writes to this collection in a transaction (not time-series
     /// nor capped). One the user may not look up counts as one it does.
     async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError>;
+    /// How long the server lets a transaction stay open; [`DEFAULT_TX_LIFETIME`] when it does
+    /// not say, as to a user who does not administer it.
+    async fn tx_lifetime(&self) -> Duration;
+    /// Whether the open transaction is still there, by reading one document of `ns` in it;
+    /// `Ok` without one. An error ends it, as that of any other operation.
+    ///
+    /// Unlike the others, one whose future is dropped before its end changes nothing: the
+    /// transaction goes on, and what comes next in it waits for the read to end, a commit
+    /// included. [`abort_tx`](MongoBackend::abort_tx) does not wait.
+    async fn check_tx(&self, ns: &Ns, comment: &str) -> Result<(), DbError>;
     /// Opens a transaction, which reads from the primary whatever the connection prefers.
     async fn begin_tx(&self) -> Result<(), DbError>;
     /// Commits the open transaction; `Ok` without one. After an error,

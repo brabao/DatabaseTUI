@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bson::oid::ObjectId;
@@ -14,6 +16,7 @@ use crate::config::connections::{
 };
 use crate::db::mongo::backend::{
     CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
+    DEFAULT_TX_LIFETIME,
 };
 use crate::db::mongo::tx::{interrupted, names_in_tx, reads_in_tx};
 use crate::db::mongo::writes::{
@@ -141,6 +144,9 @@ enum CommitFault {
 /// looks at the transaction ([`FakeDocs::reject_aggregate`]) nor a failed batch
 /// ([`FakeDocs::fail_batch`]): the others still run, and the commit keeps them. One dropped halfway leaves it as
 /// [`MongoBackend`] says. A commit after somebody else wrote is unsupported.
+///
+/// No transaction ends for its age, whatever [`FakeDocs::tx_lifetime`] says, but when
+/// [`FakeDocsServer::expire_tx`] does it.
 #[derive(Clone)]
 pub struct FakeDocs {
     host: String,
@@ -165,6 +171,9 @@ pub struct FakeDocs {
     hold_tx_support: bool,
     tx_support_failure: Option<DbError>,
     hold_abort: bool,
+    tx_lifetime: Duration,
+    hold_tx_checks: bool,
+    tx_check_failure: Option<DbError>,
     /// The error every `aggregate` cursor of a `(database, collection)` opens with.
     aggregate_failures: Vec<(String, String, DbError)>,
     /// The error `list_indexes` fails with per `(database, collection)`.
@@ -197,10 +206,18 @@ impl FakeDocs {
             hold_tx_support: false,
             tx_support_failure: None,
             hold_abort: false,
+            tx_lifetime: DEFAULT_TX_LIFETIME,
+            hold_tx_checks: false,
+            tx_check_failure: None,
             aggregate_failures: Vec::new(),
             list_indexes_failures: Vec::new(),
             oversample: false,
         }
+    }
+
+    /// The host it answers at.
+    pub fn host(&self) -> &str {
+        &self.host
     }
 
     /// The version `server_version` reports.
@@ -360,6 +377,25 @@ impl FakeDocs {
         self
     }
 
+    /// How long the server says that a transaction stays open.
+    pub fn tx_lifetime(mut self, lifetime: Duration) -> Self {
+        self.tx_lifetime = lifetime;
+        self
+    }
+
+    /// Makes every `check_tx` of an open transaction wait for
+    /// [`FakeDocsServer::answer_tx_checks`].
+    pub fn hold_tx_checks(mut self) -> Self {
+        self.hold_tx_checks = true;
+        self
+    }
+
+    /// Makes every `check_tx` of an open transaction fail with `error`.
+    pub fn fail_tx_checks(mut self, error: DbError) -> Self {
+        self.tx_check_failure = Some(error);
+        self
+    }
+
     /// What `list_indexes` answers for `db.coll`; without a call it answers the `_id_` index
     /// alone.
     pub fn indexes(mut self, db: &str, coll: &str, docs: Vec<Document>) -> Self {
@@ -457,6 +493,10 @@ struct DocsState {
     spec: FakeDocs,
     data: Mutex<DocsData>,
     log: Mutex<DocsLog>,
+    /// Calls to [`FakeDocsServer::expire_tx`].
+    expiries: Arc<AtomicU64>,
+    /// [`FakeDocsServer::answer_tx_checks`] was called.
+    checks_answered: AtomicBool,
 }
 
 impl DocsState {
@@ -505,13 +545,26 @@ impl FakeDocsServer {
     /// `insertMany`, `updateOne`, `updateMany`, `replaceOne`, `deleteOne`, `deleteMany`,
     /// `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete`, `drop`), `out db.coll`
     /// (the target of a `$out`) and `command db name`. A transaction leaves `begin`, `commit`
-    /// and `abort`; an operation refused because it already ended leaves nothing.
+    /// and `abort`; an operation refused because it already ended leaves nothing, but a
+    /// `check_tx` always leaves `check db.coll`.
     pub fn ops(&self) -> Vec<String> {
         lock(&self.0.log).ops.clone()
     }
 
+    /// Ends the transactions open now, as the server does by itself with the ones it finds too
+    /// old: what comes next in them is a [`DbError::TxExpired`].
+    pub fn expire_tx(&self) {
+        self.0.expiries.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Lets the checks [`FakeDocs::hold_tx_checks`] holds, and the later ones, answer.
+    pub fn answer_tx_checks(&self) {
+        self.0.checks_answered.store(true, Ordering::SeqCst);
+    }
+
     /// What the server was asked to decide what runs in a transaction, in order: `hello` (once
-    /// per backend), and `listCollections db.coll` for the type of a collection. Kept apart
+    /// per backend), `listCollections db.coll` for the type of a collection, and `getParameter`
+    /// for the time a transaction may stay open. Kept apart
     /// from [`FakeDocsServer::ops`].
     pub fn tx_lookups(&self) -> Vec<String> {
         lock(&self.0.log).tx_lookups.clone()
@@ -557,6 +610,8 @@ pub fn register_fake_docs(docs: FakeDocs) -> FakeDocsServer {
         data: Mutex::new(docs.data.clone()),
         spec: docs,
         log: Mutex::default(),
+        expiries: Arc::default(),
+        checks_answered: AtomicBool::new(false),
     });
     lock(docs_registry()).insert(state.spec.host.clone(), state.clone());
     FakeDocsServer(state)
@@ -838,6 +893,16 @@ struct FakeTx {
     spared: bool,
     /// An operation was sent and nobody waited for its end.
     interrupted: bool,
+    /// [`DocsState::expiries`], and how many there were when it opened.
+    expiries: (Arc<AtomicU64>, u64),
+}
+
+impl FakeTx {
+    /// Whether the server ended it by itself.
+    fn expired(&self) -> bool {
+        let (expiries, before) = &self.expiries;
+        expiries.load(Ordering::SeqCst) != *before
+    }
 }
 
 #[derive(Default)]
@@ -859,6 +924,11 @@ impl TxSlot {
         match &mut self.open {
             None => Err(fake_query("fake: no transaction is open")),
             Some(tx) if tx.interrupted => Err(interrupted()),
+            Some(tx) if tx.expired() => {
+                let message =
+                    "Given transaction number does not match any in-progress transactions.";
+                Err(DbError::TxExpired(message.to_owned()))
+            }
             Some(tx) if tx.aborted => Err(tx_aborted()),
             Some(tx) => Ok(tx),
         }
@@ -1267,6 +1337,30 @@ impl MongoBackend for FakeDocsBackend {
             .is_none_or(|c| c.cap().is_none()))
     }
 
+    async fn tx_lifetime(&self) -> Duration {
+        lock(&self.state.log).tx_lookups.push("getParameter".into());
+        self.state.spec.tx_lifetime
+    }
+
+    async fn check_tx(&self, ns: &Ns, comment: &str) -> Result<(), DbError> {
+        if lock(&self.tx).open.is_none() {
+            return Ok(());
+        }
+        let check = format!("check {}.{}", ns.db, ns.coll);
+        self.state.record(check, comment);
+        let answered = &self.state.checks_answered;
+        while self.state.spec.hold_tx_checks && !answered.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut slot = lock(&self.tx);
+        let tx = slot.usable()?;
+        if let Some(error) = &self.state.spec.tx_check_failure {
+            tx.aborted = true;
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
     async fn begin_tx(&self) -> Result<(), DbError> {
         if self.state.spec.tx_support == TxSupport::None {
             return Err(fake_query("fake: a standalone server has no transactions"));
@@ -1291,6 +1385,10 @@ impl MongoBackend for FakeDocsBackend {
             started: false,
             spared: false,
             interrupted: false,
+            expiries: (
+                self.state.expiries.clone(),
+                self.state.expiries.load(Ordering::SeqCst),
+            ),
         });
         Ok(())
     }
@@ -1362,7 +1460,7 @@ impl MongoBackend for FakeDocsBackend {
         lock(&self.state.log).killed.push(comment.to_owned());
         if let Some(op) = &self.state.spec.kill_ops_after {
             while !lock(&self.state.log).ops.contains(op) {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
         if let Some(e) = &self.state.spec.kill_ops_error {

@@ -181,6 +181,7 @@ impl CliError {
             DbError::Query { .. }
             | DbError::Unsupported(_)
             | DbError::Refused(_)
+            | DbError::TxExpired(_)
             | DbError::CancelFailed(_)
             | DbError::CancelTimeout => ErrorCode::Database,
         };

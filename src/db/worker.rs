@@ -21,9 +21,11 @@
 //! for a person to commit it, so it is a `ConnectFailed` with the reason.
 //!
 //! The question has the connect timeout, after which it failed. A session
-//! that asked for autocommit does not need the answer, and opens without the
-//! manual mode; one that asked for manual is a `ConnectFailed`, since not
-//! knowing is not a no. A lost connection is one for both.
+//! that asked for autocommit does not need the answer, and opens anyway
+//! (`manual_tx: None`, which is not a no): `SetTxMode(Manual)` asks again,
+//! for as long, and its `TxDone` has the error of a question that fails.
+//! One that asked for manual is a `ConnectFailed`. A lost connection is one
+//! for both.
 //!
 //! Connecting can be given up: a `Cancel` or `Close` received meanwhile (or
 //! every handle dropped) abandons the attempt at once and reports
@@ -237,10 +239,25 @@
 //! metadata lookups without disturbing an open transaction (a failing
 //! lookup does not abort it).
 //!
+//! # A transaction the server ends
+//!
+//! MongoDB ends a transaction by itself some time after it opened (`Connected`
+//! has the limit), and tells nobody. So, when no command waits, the worker
+//! asks at the time the session says ([`Session::tx_check_at`],
+//! [`Session::check_tx`]), and a pending result puts that off. When the
+//! transaction is over, the session has undone it:
+//!
+//! 1. `TxNotice(Msg::MongoTxExpired)`, or `TxNotice(Msg::MongoTxCheckFailed)`
+//!    for any other reason, which is left out when the undoing failed.
+//! 2. `TxState`: `Idle`, or `Failed` when the undoing failed.
+//!
+//! The commands that arrive during a check wait for it, a short time. A
+//! `Commit` then answers with the reason too, not with a success.
+//!
 //! # Losing the session
 //!
 //! Any session call failing with [`DbError::ConnectionLost`] reports its own
-//! outcome (`Failed`, `Metadata` or `TxDone`) and then
+//! outcome (`Failed`, `Metadata` or `TxDone`; a check has none) and then
 //! `Disconnected { error, tx_lost }`, where `tx_lost` says a transaction was
 //! open (or might have been); the worker stops. If the worker panics, a
 //! watcher task reports [`SessionEvent::WorkerDied`]. In both cases runs not
@@ -460,8 +477,13 @@ pub enum SessionEvent {
         has_database_level: bool,
         /// The database the session is in, for engines that report one.
         database: Option<String>,
-        /// Whether the session has the manual mode ([`Session::manual_tx`]).
-        manual_tx: bool,
+        /// Whether the session has the manual mode ([`Session::manual_tx`]). `None` when
+        /// nobody knows: the question failed or took too long, in a session that opened in
+        /// autocommit and did not need the answer. [`SessionCommand::SetTxMode`] asks again.
+        manual_tx: Option<bool>,
+        /// How long the server lets a transaction stay open, if it ends one by itself
+        /// ([`Session::tx_limit`]).
+        tx_limit: Option<Duration>,
     },
     /// The connection could not be opened; the worker has stopped.
     ConnectFailed(DbError),
@@ -905,6 +927,13 @@ fn language_of(product: Product) -> Language {
     }
 }
 
+/// Asks `session` whether it has the manual mode; a server that does not answer within
+/// `timeout` is an error.
+async fn ask_manual_tx(session: &mut dyn Session, timeout: Duration) -> Result<bool, DbError> {
+    let asked = tokio::time::timeout(timeout, session.manual_tx()).await;
+    asked.unwrap_or(Err(DbError::Timeout))
+}
+
 async fn run_worker(
     open: impl FnOnce() -> OpenFuture,
     start: Start,
@@ -918,15 +947,14 @@ async fn run_worker(
     } = start;
     let connect = async move {
         let mut session = open().await?;
-        let asked = tokio::time::timeout(timeout, session.manual_tx()).await;
-        let manual_tx = match asked.unwrap_or(Err(DbError::Timeout)) {
-            // Autocommit does without the answer.
-            Err(e) if mode == TxMode::Auto && !matches!(e, DbError::ConnectionLost(_)) => false,
-            answer => answer?,
+        let manual_tx = match ask_manual_tx(session.as_mut(), timeout).await {
+            // Autocommit does without the answer, which stays unknown.
+            Err(e) if mode == TxMode::Auto && !matches!(e, DbError::ConnectionLost(_)) => None,
+            answer => Some(answer?),
         };
         // What the agent writes waits for a person: without the manual mode its
         // session fails, and says why.
-        let mode = if manual_tx || agent {
+        let mode = if manual_tx == Some(true) || agent {
             mode
         } else {
             TxMode::Auto
@@ -952,6 +980,7 @@ async fn run_worker(
         has_database_level: session.has_database_level(),
         database: known.database.clone(),
         manual_tx,
+        tx_limit: session.tx_limit(),
     });
     out.emit(SessionEvent::TxState {
         state: known.tx,
@@ -959,7 +988,7 @@ async fn run_worker(
     });
     let lang = language_of(session.server_version().product);
     let inbox = Inbox { early, rx: cmds };
-    Worker::new(&out, lang, inbox, known)
+    Worker::new(&out, lang, inbox, known, timeout)
         .serve(session.as_mut())
         .await;
 }
@@ -1247,10 +1276,12 @@ struct Worker<'a> {
     mode: TxMode,
     /// What the UI was last told.
     known: Known,
+    /// How long the question about the manual mode may take ([`ask_manual_tx`]).
+    timeout: Duration,
 }
 
 impl<'a> Worker<'a> {
-    fn new(out: &'a Emitter, lang: Language, cmds: Inbox, known: Known) -> Self {
+    fn new(out: &'a Emitter, lang: Language, cmds: Inbox, known: Known, timeout: Duration) -> Self {
         Worker {
             out,
             lang,
@@ -1258,6 +1289,7 @@ impl<'a> Worker<'a> {
             queue: VecDeque::new(),
             mode: known.mode,
             known,
+            timeout,
         }
     }
 
@@ -1285,7 +1317,18 @@ impl<'a> Worker<'a> {
                 }
                 continue;
             }
-            let Some(cmd) = self.cmds.recv().await else {
+            let check_at = session.tx_check_at().map(tokio::time::Instant::from_std);
+            let cmd = tokio::select! {
+                biased;
+                cmd = self.cmds.recv() => cmd,
+                () = sleep_until(check_at) => {
+                    if let Err(e) = self.check_tx(session).await {
+                        return self.lose(session, e);
+                    }
+                    continue;
+                }
+            };
+            let Some(cmd) = cmd else {
                 return;
             };
             let cmd = match run_request(cmd, 0) {
@@ -1303,6 +1346,23 @@ impl<'a> Worker<'a> {
                 Err(_) => {}
             }
         }
+    }
+
+    /// Asks whether the open transaction is still there and reports it when it is not (see the
+    /// module docs); `Err` when the connection was lost.
+    async fn check_tx(&mut self, session: &mut dyn Session) -> Result<(), DbError> {
+        let notice = match session.check_tx().await {
+            Ok(()) => None,
+            Err(e @ DbError::ConnectionLost(_)) => return Err(e),
+            Err(DbError::TxExpired(_)) => Some(Msg::MongoTxExpired),
+            // Says that it was undone.
+            Err(_) => (session.tx_state() == TxState::Idle).then_some(Msg::MongoTxCheckFailed),
+        };
+        if let Some(msg) = notice {
+            self.out.emit(SessionEvent::TxNotice(msg));
+        }
+        self.report_state(session, None);
+        Ok(())
     }
 
     /// Reports the session as gone.
@@ -1336,7 +1396,16 @@ impl<'a> Worker<'a> {
             TxCommand::Commit => (TxOp::Commit, session.commit().await),
             TxCommand::Rollback => (TxOp::Rollback, session.rollback().await),
             TxCommand::SetMode(m) => {
-                let r = session.set_tx_mode(m).await;
+                // The session asks too, but not for a limited time; what it asked already it
+                // knows, and it says why there is none.
+                let asked = match m {
+                    TxMode::Manual => ask_manual_tx(session, self.timeout).await.map(drop),
+                    TxMode::Auto => Ok(()),
+                };
+                let r = match asked {
+                    Ok(()) => session.set_tx_mode(m).await,
+                    Err(e) => Err(e),
+                };
                 if r.is_ok() {
                     self.mode = m;
                 }
@@ -2756,6 +2825,7 @@ mod tests {
                     rx: crx,
                 },
                 known,
+                Duration::from_secs(10),
             )
             .serve(&mut fake)
             .await;

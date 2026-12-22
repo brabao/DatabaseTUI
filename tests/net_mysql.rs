@@ -141,7 +141,8 @@ fn start_with(rt: &Runtime, cfg: ConnectionConfig) -> (SessionHandle, Events, Se
         version,
         has_database_level,
         database,
-        manual_tx: true,
+        manual_tx: Some(true),
+        tx_limit: None,
     } = &ev[0]
     else {
         panic!("{name}: {ev:?}");

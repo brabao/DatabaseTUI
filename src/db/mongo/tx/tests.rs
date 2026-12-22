@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bson::doc;
 
@@ -392,6 +392,13 @@ async fn a_commit_without_an_answer_says_so() {
     assert_eq!(s.commit().await, Err(commit_unknown()));
     assert_eq!(s.tx_state(), TxState::Idle);
     assert_eq!(sent(&server)[2..], ["commit", "abort"]);
+    // Nor does one ever say that it was saved, until something else runs.
+    for _ in 0..2 {
+        assert_eq!(s.commit().await, Err(commit_unknown()));
+    }
+    run(&mut s, "1").await.1.unwrap();
+    assert_eq!(s.commit().await, Ok(()));
+    assert_eq!(sent(&server).len(), 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1212,7 +1219,8 @@ async fn undoing_keeps_the_reason_only_of_what_it_undid() {
         options: Document::new(),
     };
     let write = || tx.write(insert(), StatementKind::Insert, "c");
-    // Nobody knows whether it was committed: it is closed, and not said to be undone.
+    // Nobody knows whether it was committed: it is closed, and never said to be saved nor
+    // undone.
     write().await.unwrap();
     assert_eq!(
         tx.send_commit().await.unwrap_err().error(),
@@ -1220,7 +1228,9 @@ async fn undoing_keeps_the_reason_only_of_what_it_undid() {
     );
     assert_eq!(tx.undo(query("why")).await, Ok(()));
     assert_eq!(tx.state(), TxState::Idle);
-    assert_eq!(tx.commit().await, Ok(()));
+    for _ in 0..2 {
+        assert_eq!(tx.commit().await, Err(commit_unknown()));
+    }
     // An open one.
     write().await.unwrap();
     assert_eq!(tx.undo(query("why")).await, Ok(()));
@@ -1297,4 +1307,187 @@ async fn a_cursor_of_an_ended_transaction_ends_nothing() {
     assert_eq!(lines[0], tr(Msg::MongoCursorTxEnded));
     s.commit().await.unwrap();
     assert_eq!(server.docs("test", "c").len(), 2);
+}
+
+/// The error of whatever finds that the server ended the transaction by itself.
+fn expired() -> DbError {
+    query(tr(Msg::MongoTxExpired))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_commit_says_so() {
+    let host = "fake://tx-tab-expired";
+    let (server, mut s) = tab(host, FakeDocs::new(host)).await;
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    server.expire_tx();
+    assert_eq!(s.commit().await, Err(expired()));
+    assert_eq!(s.tx_state(), TxState::Idle);
+    let counts = s.write_counts();
+    assert_eq!((counts.kept, counts.commit_unknown), (0, false));
+    assert_eq!(s.commit().await, Ok(()), "said once");
+    // One the statement makes by itself, before a write from outside.
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    server.expire_tx();
+    let (_, ended) = run(&mut s, "db.old.drop()").await;
+    assert!(message(ended).contains(tr(Msg::MongoTxExpired)));
+    assert_eq!(s.tx_state(), TxState::Failed);
+    assert_eq!(s.commit().await, Err(expired()));
+    assert!(server.docs("test", "c").is_empty());
+    assert!(!sent(&server).contains(&"drop test.old".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_in_an_expired_transaction_says_so() {
+    let host = "fake://tx-tab-expired-in";
+    let text = tr(Msg::MongoTxExpired);
+    for js in [
+        "db.c.insertOne({_id: 2})",
+        "db.c.find()",
+        "db.c.find().toArray()",
+        "db.c.countDocuments()",
+        "db.c.distinct('_id')",
+        "db.c.bulkWrite([{insertOne: {document: {_id: 2}}}])",
+        "try { db.c.insertOne({_id: 2}) } catch (e) { print(e.message) }",
+    ] {
+        let (server, mut s) = tab(host, FakeDocs::new(host)).await;
+        run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+        server.expire_tx();
+        let (lines, ended) = run(&mut s, js).await;
+        assert!(message(ended).contains(text), "{js}");
+        assert!(lines.iter().all(|l| l == text), "{js}: {lines:?}");
+        // It had the work of an earlier statement, so it waits for the caller.
+        assert_eq!(s.tx_state(), TxState::Failed, "{js}");
+        let (_, ended) = run(&mut s, "db.c.findOne()").await;
+        assert!(message(ended).contains(text), "{js}");
+        assert_eq!(s.commit().await, Err(expired()), "{js}");
+        assert_eq!(s.tx_state(), TxState::Idle, "{js}");
+        assert!(server.docs("test", "c").is_empty(), "{js}");
+    }
+    // Nor does a cursor of the statement that opened it.
+    let docs = (0..100).map(|i| doc! {"_id": i}).collect();
+    let fake = FakeDocs::new(host).collection("test", "many", docs);
+    let (server, mut s) = tab(host, fake).await;
+    let js = "db.c.insertOne({_id: 1}); var q = db.many.find().batchSize(10); q.next(); 1";
+    run(&mut s, js).await.1.unwrap();
+    server.expire_tx();
+    let (_, ended) = run(&mut s, "while (q.hasNext()) q.next()").await;
+    assert!(message(ended).contains(text));
+}
+
+/// The CLI and the MCP server show what the server said, and never check.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unattended_session_keeps_the_text_of_the_server() {
+    let host = "fake://tx-cli-expired";
+    let fake = FakeDocs::new(host).replica_set();
+    let (server, mut s) = manual(host, fake.tx_lifetime(Duration::ZERO)).await;
+    let said = "Given transaction number does not match any in-progress transactions.";
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    assert_eq!((s.tx_state(), s.tx_check_at()), (TxState::Open, None));
+    server.expire_tx();
+    assert_eq!(s.check_tx().await, Ok(()));
+    let (_, ended) = run(&mut s, "db.c.insertOne({_id: 2})").await;
+    assert!(message(ended).contains(said));
+    assert_eq!(s.commit().await, Err(undone(said)));
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    server.expire_tx();
+    assert_eq!(s.commit().await, Err(undone(said)));
+    assert!(!sent(&server).contains(&"check test.c".into()));
+    // Nor asks how long a transaction lasts.
+    assert!(!server.tx_lookups().contains(&"getParameter".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_is_checked_after_its_lifetime_and_then_every_ten_seconds() {
+    let host = "fake://tx-tab-check-at";
+    let lifetime = Duration::from_secs(100);
+    let fake = FakeDocs::new(host).tx_lifetime(lifetime).lose_commit(1);
+    let (server, mut s) = tab(host, fake).await;
+    assert_eq!(s.tx_limit(), None, "nobody asked");
+    assert_eq!(s.manual_tx().await, Ok(true));
+    assert_eq!(s.tx_limit(), Some(lifetime));
+    let between = |at: Option<Instant>, from: Instant, after: Duration| {
+        at.is_some_and(|at| at >= from + after && at <= Instant::now() + after)
+    };
+    // A read opens nothing.
+    run(&mut s, "db.c.find()").await.1.unwrap();
+    assert_eq!(s.tx_check_at(), None);
+    let from = Instant::now();
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    let opened = s.tx_check_at();
+    let first = lifetime + Duration::from_secs(1);
+    assert!(between(opened, from, first), "{opened:?}");
+    // From its opening, whatever ran since.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    run(&mut s, "db.d.insertOne({_id: 1})").await.1.unwrap();
+    assert_eq!(s.tx_check_at(), opened);
+    let from = Instant::now();
+    assert_eq!(s.check_tx().await, Ok(()));
+    let next = s.tx_check_at();
+    assert!(between(next, from, Duration::from_secs(10)), "{next:?}");
+    // The collection of the last write.
+    assert_eq!(sent(&server).last().unwrap(), "check test.d");
+    // A commit without an answer: only its own rollback would find out.
+    assert_eq!(s.commit().await, Err(commit_unknown()));
+    assert_eq!((s.tx_state(), s.tx_check_at()), (TxState::Unknown, None));
+    assert_eq!(s.check_tx().await, Ok(()));
+    assert_eq!(s.tx_state(), TxState::Unknown);
+    s.rollback().await.unwrap();
+    assert_eq!(s.tx_check_at(), None);
+    // The next one starts from its own opening; one that failed is not checked.
+    let from = Instant::now();
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    assert!(between(s.tx_check_at(), from, first));
+    assert!(run(&mut s, "db.c.insertOne({_id: 1})").await.1.is_err());
+    assert_eq!((s.tx_state(), s.tx_check_at()), (TxState::Failed, None));
+}
+
+/// A server that does not say how long a transaction lasts is taken for one with the default.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_answer_the_lifetime_is_the_default() {
+    let host = "fake://tx-tab-default";
+    let (_server, mut s) = tab(host, FakeDocs::new(host)).await;
+    let from = Instant::now();
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    let at = s.tx_check_at().expect("it is open");
+    assert!(at >= from + Duration::from_secs(61));
+}
+
+/// Every check waits for an answer for two seconds, and one given up is asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_without_an_answer_changes_nothing() {
+    let host = "fake://tx-tab-check-held";
+    let (server, mut s) = tab(host, FakeDocs::new(host).hold_tx_checks()).await;
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    let from = Instant::now();
+    assert_eq!(s.check_tx().await, Ok(()));
+    let took = from.elapsed();
+    let limit = Duration::from_secs(2);
+    assert!(took >= limit && took < limit * 2, "{took:?}");
+    assert_eq!(s.tx_state(), TxState::Open);
+    assert!(s.tx_check_at().is_some_and(|at| at >= from + limit * 6));
+    server.answer_tx_checks();
+    // What runs next is in the same transaction.
+    run(&mut s, "db.c.insertOne({_id: 2})").await.1.unwrap();
+    assert_eq!(s.check_tx().await, Ok(()));
+    s.commit().await.unwrap();
+    assert_eq!(server.docs("test", "c").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_fails_undoes_the_transaction() {
+    let host = "fake://tx-tab-check";
+    let (server, mut s) = tab(host, FakeDocs::new(host)).await;
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    server.expire_tx();
+    let ended = s.check_tx().await;
+    assert!(matches!(ended, Err(DbError::TxExpired(_))), "{ended:?}");
+    assert_eq!((s.tx_state(), s.tx_check_at()), (TxState::Idle, None));
+    assert_eq!(s.commit().await, Err(expired()));
+    assert_eq!(s.commit().await, Ok(()), "said once");
+    // A statement that begins forgets it.
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    server.expire_tx();
+    assert!(s.check_tx().await.is_err());
+    run(&mut s, "1").await.1.unwrap();
+    assert_eq!(s.commit().await, Ok(()));
 }

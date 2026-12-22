@@ -45,7 +45,9 @@
 //! in, is [`TxState::Failed`] until then. So with one open a pending result is released
 //! without a cancel ([`Release::DrainOnly`]), even when its own statement opened it
 //! ([`Session::release_handle`]). The session's own operations (the listings and the sample)
-//! are never in it.
+//! are never in it, but for the read that asks whether it is still there
+//! ([`Session::check_tx`]): the server ends one by itself after a time ([`Session::tx_limit`]),
+//! and a tab or the agent may leave it open for longer.
 //!
 //! **Questions.** On a production connection somebody attends, the engine asks before a
 //! destructive or administrative operation and waits for the answer. While a statement runs
@@ -74,7 +76,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bson::{doc, Bson, Document};
@@ -571,6 +573,9 @@ impl Session for MongoSession {
         true
     }
 
+    /// Without a transaction open, the policy of a read outside one: nobody can tell from the
+    /// text of a script that it opens one. [`Session::release_handle`] is the one asked at the
+    /// release, when it is known.
     fn release_policy(&self, sql: &str) -> Release {
         self.release_handle(sql).now()
     }
@@ -602,7 +607,23 @@ impl Session for MongoSession {
     }
 
     async fn manual_tx(&mut self) -> Result<bool, DbError> {
-        Ok(self.no_manual_tx().await?.is_none())
+        let has = self.no_manual_tx().await?.is_none();
+        if has && self.tx.lifetime().is_none() {
+            self.tx.set_lifetime(self.backend.tx_lifetime().await);
+        }
+        Ok(has)
+    }
+
+    fn tx_limit(&self) -> Option<Duration> {
+        self.tx.lifetime()
+    }
+
+    fn tx_check_at(&self) -> Option<Instant> {
+        self.tx.check_at()
+    }
+
+    async fn check_tx(&mut self) -> Result<(), DbError> {
+        self.tx.check(&self.comment()).await
     }
 
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
@@ -1196,6 +1217,14 @@ mod tests {
 
         async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError> {
             self.inner.takes_tx_writes(ns, comment).await
+        }
+
+        async fn tx_lifetime(&self) -> Duration {
+            self.inner.tx_lifetime().await
+        }
+
+        async fn check_tx(&self, ns: &Ns, comment: &str) -> Result<(), DbError> {
+            self.inner.check_tx(ns, comment).await
         }
 
         async fn begin_tx(&self) -> Result<(), DbError> {

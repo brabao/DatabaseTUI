@@ -16,7 +16,7 @@ pub mod worker;
 pub use caps::Caps;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
@@ -92,6 +92,12 @@ pub enum DbError {
     /// current transaction state); holds the reason.
     #[error("refused: {0:?}")]
     Refused(crate::i18n::Msg),
+    /// The server no longer has the open transaction, which it ends by
+    /// itself some time after it opens (MongoDB); holds its message. Only
+    /// what looks after the transaction gets it ([`Session::check_tx`]): a
+    /// statement or a commit fails with [`DbError::Query`].
+    #[error("the server ended the transaction: {0}")]
+    TxExpired(String),
     /// The SSH tunnel could not be set up (boxed: it would make every
     /// `DbError` several times larger).
     #[error("ssh: {0}")]
@@ -154,6 +160,7 @@ impl DbError {
             DbError::ConnectionLost(m) => trf(Msg::ConnectionLost, &[("msg", m)]),
             DbError::Unsupported(m) => trf(Msg::Unsupported, &[("msg", m)]),
             DbError::Refused(m) => tr(*m).to_string(),
+            DbError::TxExpired(_) => tr(Msg::MongoTxExpired).to_string(),
             DbError::CancelFailed(m) => trf(Msg::CancelFailed, &[("msg", m)]),
             DbError::CancelTimeout => tr(Msg::CancelTimeout).to_string(),
             DbError::Ssh(e) => e.localized(),
@@ -507,8 +514,35 @@ pub trait Session: Send {
     /// [`Session::set_tx_mode`] refuses [`TxMode::Manual`] with the reason. The
     /// SQL engines all have it, and say so in a read-only session too, which
     /// takes no manual mode either.
+    ///
+    /// An error says that nobody knows, which is not a no: the session may
+    /// be asked again.
     async fn manual_tx(&mut self) -> Result<bool, DbError> {
         Ok(true)
+    }
+    /// How long the server lets a transaction stay open before it ends it by
+    /// itself; `None` when it does not (the SQL engines), or before
+    /// [`Session::manual_tx`] said that the session has the manual mode.
+    fn tx_limit(&self) -> Option<Duration> {
+        None
+    }
+    /// When to call [`Session::check_tx`], if nothing else runs until then:
+    /// from then on the server may have ended the open transaction by itself.
+    /// `None` when there is nothing to check.
+    fn tx_check_at(&self) -> Option<Instant> {
+        None
+    }
+    /// Asks the server whether the open transaction is still there, for a
+    /// short time: without an answer, everything stays as it was. It moves
+    /// [`Session::tx_check_at`] on.
+    ///
+    /// An error is why the transaction is over: [`DbError::TxExpired`] when
+    /// the server had ended it. The session has undone it then, and the next
+    /// [`Session::commit`] fails with the reason, unless a statement runs
+    /// before. If the undoing fails, [`Session::tx_state`] is still
+    /// [`TxState::Failed`].
+    async fn check_tx(&mut self) -> Result<(), DbError> {
+        Ok(())
     }
     /// Switches between autocommit and manual transactions.
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError>;
