@@ -361,7 +361,7 @@ Mensagem: `MongoUnknownOption` "{op}: unknown option {name} (it takes: {list})" 
 ### Task 6: `bulkWrite`, DDL, `$out`/`$merge` e `runCommand`
 
 **Files:**
-- Modify: `src/db/mongo/engine/{writes,shell,mod}.rs`, `src/db/mongo/writes.rs`, `src/i18n.rs`
+- Modify: `src/db/mongo/engine/{writes,shell,mod}.rs`, `src/db/mongo/{writes,backend,client,session}.rs`, `src/db/testing/docs.rs` (`FakeDocsServer::commands() -> Vec<(String, Document)>`, os comandos como chegaram, sem `comment`; `create` com outras opções), `src/i18n.rs`
 
 **Interfaces:**
 - Consumes: Task 5. Produces: `aggregate(pipeline, opções)` lê as opções da tabela da Task 2, em leituras (`CursorRequest::Aggregate` ganha `options: Document`; `batchSize`, `hint` e `maxTimeMS` vão para os campos que já existem) e em `$out`/`$merge`; todos os métodos de escrita de `src/mongo/methods.rs` rodam; `Shared::refuse` some.
