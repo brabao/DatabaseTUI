@@ -89,6 +89,9 @@ Um `explain` com medidas de um `find` que falha responde `ok: 1`, com `execution
    falha, então "drenar" não lê o resto da coleção. Motivo: `CancelThenDrain` interromperia uma
    operação, e isso encerra a transação que o F7 quer confirmar. Custo: soltar uma página espera o
    lote em voo.
+   **Mudou na execução (Task 2):** só com uma transação aberta; sem nenhuma, vale `CancelThenDrain`
+   também em modo manual. Motivo: cancelar uma leitura fora de transação não perde nada, e esperar
+   por ela levava 2,45 s em vez de 8,6 ms. O lote em voo pode ser de até 100 documentos.
 4. **O app pergunta à sessão se ela tem modo manual** (`Session::manual_tx`), e
    `SessionEvent::Connected` leva a resposta. Sem suporte, a sessão da aba abre em autocommit em vez
    de falhar; **a do agente falha** (nunca cai para autocommit: o modo Livre promete que só a pessoa

@@ -652,7 +652,7 @@ decididas:
 | Task | Estado | Commits |
 |---|---|---|
 | 1. a transação da TUI na sessão | concluída | `aea740a`, `68cbb57`, `31241ab` |
-| 2. o worker e o modo manual | pendente | |
+| 2. o worker e o modo manual | concluída | `a98372a`, `7cbe77a` |
 | 3. a transação que o servidor encerra | pendente | |
 | 4. modo manual na TUI | pendente | |
 | 5. o comando `explain` | pendente | |
