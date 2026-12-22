@@ -127,10 +127,17 @@ pub fn class_at(op: Op<'_>, db: &str, colls: &[&str]) -> OpClass {
 /// Whether `db.coll` belongs to the server: anything in `admin`, `config` or `local`, and the
 /// collection `system` or one under `system.` anywhere. Database names are compared without
 /// case: the server takes no two that differ only by it.
+///
+/// A database name that is empty or has a dot is reserved too. No database can have it, but a
+/// command that takes a whole namespace (`renameCollection`) gets it joined to the
+/// collection's, and the server splits that at the first dot: `admin.system` and `users` are
+/// `admin` and `system.users`.
 fn is_reserved(db: &str, coll: &str) -> bool {
-    ["admin", "config", "local"]
-        .iter()
-        .any(|name| db.eq_ignore_ascii_case(name))
+    db.is_empty()
+        || db.contains('.')
+        || ["admin", "config", "local"]
+            .iter()
+            .any(|name| db.eq_ignore_ascii_case(name))
         || coll == "system"
         || coll.starts_with("system.")
 }
@@ -400,6 +407,18 @@ mod tests {
             );
             assert_eq!(class_at(Find, "shop", &[coll]), OpClass::Read);
         }
+        // The server splits a namespace at its first dot, wherever the script put it.
+        for (db, coll) in [
+            ("admin.system", "users"),
+            ("shop.system", "x"),
+            ("config.x", "y"),
+            ("", "admin.x"),
+        ] {
+            for op in [RenameCollection, DeleteOne, Drop, DropDatabase] {
+                assert_eq!(class_at(op, db, &[coll]), OpClass::Admin, "{db} {op:?}");
+            }
+            assert_eq!(class_at(Find, db, &[coll]), OpClass::Read);
+        }
         for coll in ["systems", "a.system.b", "System.x", "administration"] {
             assert_eq!(class_at(DeleteOne, "shop", &[coll]), OpClass::Write);
         }
@@ -429,6 +448,9 @@ mod tests {
             doc! {"$merge": "system.x"},
             doc! {"$merge": {"into": "system.x"}},
             doc! {"$merge": {"into": {"db": "config", "coll": "x"}}},
+            doc! {"$out": {"db": "admin.system", "coll": "users"}},
+            doc! {"$merge": {"into": {"db": "shop.system", "coll": "x"}}},
+            doc! {"$merge": {"into": {"db": "", "coll": "x"}}},
             // Unreadable targets.
             doc! {"$out": 1},
             doc! {"$out": {"db": 1, "coll": "x"}},
@@ -444,6 +466,7 @@ mod tests {
             (class("shop"), class("admin")),
             (OpClass::Write, OpClass::Admin)
         );
+        assert_eq!(class("admin.system"), OpClass::Admin);
         let read = [doc! {"$match": {}}];
         assert_eq!(
             class_at(Op::Aggregate(&read), "admin", &["a"]),

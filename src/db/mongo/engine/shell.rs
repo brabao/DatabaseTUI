@@ -3,14 +3,13 @@
 //! every cursor method. The prelude wraps them into `db`, collections and cursors.
 //!
 //! **The barrier.** [`Shared::call`] converts the arguments to BSON once, classifies the
-//! operation from that BSON and where it goes ([`class_at`]) and asks the [`Policy`] before any I/O; a refusal
-//! is kept and thrown as an uncatchable exception (see the engine's module documentation):
-//! whatever JavaScript does, no I/O follows it and it is the statement's result. The I/O
-//! then uses the same BSON:
-//! a getter that answers differently on a second read never gets one. The operation's name
-//! comes from JavaScript but only picks which [`Op`] to build: an unknown name, or a
-//! collection method without a collection, is administrative and never runs; and
-//! `runCommand` reaches the server only when
+//! operation from that BSON and where it goes ([`class_at`]) and asks the [`Policy`] before
+//! any I/O; a refusal is kept and thrown as an uncatchable exception (see the engine's module
+//! documentation): whatever JavaScript does, no I/O follows it and it is the statement's
+//! result. The I/O then uses the same BSON: a getter that answers differently on a second
+//! read never gets one. The operation's name comes from JavaScript but only picks which
+//! [`Op`] to build: an unknown name, or a collection method without a collection, is
+//! administrative and never runs; and `runCommand` reaches the server only when
 //! [`command_class`](crate::db::mongo::barrier::command_class) said `Read`, with the
 //! session's operation comment in place of any the user gave.
 //!
@@ -19,9 +18,9 @@
 //! question ([`Verdict::Ask`]), the I/O. So a session that may not write always answers its
 //! refusal, and nobody confirms a malformed call. An `undefined` inside the arguments is sent
 //! as `null`, as in mongosh, except in the filter of a write, where it is an error: most
-//! likely a mistyped name, and `null` matches every document without the field. The writes with no path yet (`bulkWrite`,
-//! indexes, collections, `$out`/`$merge` and administrative commands) are refused whatever
-//! the policy.
+//! likely a mistyped name, and `null` matches every document without the field. The writes
+//! with no path yet (`bulkWrite`, indexes, collections, `$out`/`$merge` and administrative
+//! commands) are refused whatever the policy.
 //!
 //! **Cursors.** `find` and `aggregate` only classify: their request goes to a table here and
 //! JavaScript gets a cursor object made by the prelude around its id, which closes the

@@ -410,6 +410,15 @@ async fn writes_to_the_server_s_collections_are_administrative() {
     let server = register_fake_docs(FakeDocs::new("fake://write-system"));
     let e = engine_on("fake://write-system", Policy::Unattended);
     for (js, op) in [
+        // The server splits a namespace at its first dot.
+        (
+            "db.getSiblingDB('admin.system').users.renameCollection('x')",
+            "db.users.renameCollection",
+        ),
+        (
+            "__dbtui.call('deleteOne', 'admin.system', 'users', [{}])",
+            "db.users.deleteOne",
+        ),
         ("db.getSiblingDB('admin').x.insertOne({})", "db.x.insertOne"),
         (
             "db.getSiblingDB('config').x.updateOne({}, {$set: {a: 1}})",
