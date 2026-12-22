@@ -41,8 +41,9 @@
 //! commits it by itself. In the session of an editor tab or of the AI agent the first write opens
 //! it, and a statement that fails, a cancel included, undoes the transaction it opened; in any
 //! other the first operation does, and only the caller ends it ([`OpensOn`]). One that something
-//! failed in, or an operation cancelled halfway, is [`TxState::Failed`] until then. The session's
-//! own operations (the listings and the sample) are never in it.
+//! failed in, a cancelled operation included, or that a cancelled statement of a tab or of the
+//! agent wrote in, is [`TxState::Failed`] until then. The session's own operations (the listings
+//! and the sample) are never in it.
 //!
 //! **Questions.** On a production connection somebody attends, the engine asks before a
 //! destructive or administrative operation and waits for the answer. While a statement runs
@@ -576,9 +577,10 @@ impl Session for MongoSession {
     }
 
     /// Fails when anything in the transaction failed, caught by the script or not, and undoes
-    /// it; or once, without a transaction, when the last statement undid its own. A commit whose outcome is not known, dropped midway included, says so in
-    /// [`Session::write_counts`]; the transaction is still open then, for a rollback to close
-    /// what may be left of it on the server.
+    /// it; or once, without a transaction, when the last statement undid its own. A commit whose
+    /// outcome is not known, dropped midway included, says so in [`Session::write_counts`]; the
+    /// transaction is still open then, for a rollback to close what may be left of it on the
+    /// server.
     async fn commit(&mut self) -> Result<(), DbError> {
         let committed = self.tx.commit().await;
         self.settle();

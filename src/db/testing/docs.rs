@@ -153,7 +153,7 @@ pub struct FakeDocs {
     begin_failure: Option<DbError>,
     abort_failure: Option<DbError>,
     lookup_failures: Vec<(String, String, DbError)>,
-    hold_tx_lookups: bool,
+    held_lookups: Vec<(String, String)>,
     rejections: Vec<(String, String, DbError)>,
     batch_faults: Vec<(String, usize, DbError)>,
     hold_reads: bool,
@@ -187,7 +187,7 @@ impl FakeDocs {
             begin_failure: None,
             abort_failure: None,
             lookup_failures: Vec::new(),
-            hold_tx_lookups: false,
+            held_lookups: Vec::new(),
             rejections: Vec::new(),
             batch_faults: Vec::new(),
             hold_reads: false,
@@ -280,9 +280,9 @@ impl FakeDocs {
         self
     }
 
-    /// Makes every `takes_tx_writes` stay pending forever.
-    pub fn hold_tx_lookups(mut self) -> Self {
-        self.hold_tx_lookups = true;
+    /// Makes `takes_tx_writes` on `db.coll` stay pending forever.
+    pub fn hold_tx_lookup(mut self, db: &str, coll: &str) -> Self {
+        self.held_lookups.push((db.to_owned(), coll.to_owned()));
         self
     }
 
@@ -1254,7 +1254,8 @@ impl MongoBackend for FakeDocsBackend {
     async fn takes_tx_writes(&self, ns: &Ns, _comment: &str) -> Result<bool, DbError> {
         let lookup = format!("listCollections {}.{}", ns.db, ns.coll);
         lock(&self.state.log).tx_lookups.push(lookup);
-        if self.state.spec.hold_tx_lookups {
+        let mut held = self.state.spec.held_lookups.iter();
+        if held.any(|(db, coll)| (db, coll) == (&ns.db, &ns.coll)) {
             std::future::pending::<()>().await;
         }
         if let Some(error) = failure(&self.state.spec.lookup_failures, &ns.db, &ns.coll) {

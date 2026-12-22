@@ -98,8 +98,8 @@ enum Found {
     /// None: one that is open now was opened by the statement.
     #[default]
     Nothing,
-    /// One with the work of earlier statements.
-    Work,
+    /// One with the work of earlier statements, `completed` writes ([`State::completed`]).
+    Work { completed: u64 },
     /// One that had already ended.
     Over,
 }
@@ -201,7 +201,9 @@ impl TxControl {
         state.undone = None;
         state.found = match state.ended() {
             Some(_) => Found::Over,
-            None if state.open => Found::Work,
+            None if state.open => Found::Work {
+                completed: state.completed,
+            },
             None => Found::Nothing,
         };
     }
@@ -212,6 +214,9 @@ impl TxControl {
     /// - When the statement failed and the transaction is one it opened, the transaction is
     ///   undone ([`TxControl::undo`]): nothing of another statement goes with it. If that fails
     ///   too, it is still open, over.
+    /// - When a statement that wrote in the transaction of earlier ones was cancelled, the
+    ///   transaction is over, wherever the cancel found it: nobody knows how much of the
+    ///   statement is there. Any other failure outside the transaction leaves it open.
     /// - A statement that ended well although it ended the transaction, whose error it caught,
     ///   failed: nothing it wrote there stays.
     ///
@@ -223,20 +228,26 @@ impl TxControl {
         {
             return result;
         }
-        let (open, found, ended) = {
+        let (open, found, ended, completed) = {
             let state = self.lock();
-            (state.is_open(), state.found, state.ended())
+            let ended = state.ended();
+            (state.is_open(), state.found, ended, state.completed)
         };
         if !open || found == Found::Over {
             return result;
         }
+        let half_done = |e: &DbError| match found {
+            Found::Work { completed: earlier } => e.is_cancelled() && completed > earlier,
+            Found::Nothing | Found::Over => false,
+        };
         let why = match (ended, &result) {
             (Some(End::CommitUnknown), _) => return result.and(Err(commit_unknown())),
             (Some(End::Failed(why)), _) => why,
-            (None, Err(e)) if found == Found::Nothing => e.clone(),
+            (None, Err(e)) if found == Found::Nothing || half_done(e) => e.clone(),
             // What failed was not in the transaction, which goes on.
             (None, _) => return result,
         };
+        self.lock().end(End::Failed(why.clone()));
         let undone = found == Found::Nothing && self.undo(why.clone()).await.is_ok();
         let msg = if undone {
             Msg::MongoTxUndone
@@ -386,13 +397,24 @@ impl TxControl {
         Ok(())
     }
 
-    /// Undoes the transaction because of `why`, which nobody asked for: the next
+    /// Undoes the open transaction because of `why`, which nobody asked for: the next
     /// [`TxControl::commit`] without a transaction fails with it, unless a statement begins
-    /// before. When it fails the transaction is still open, over, as in [`TxControl::rollback`].
+    /// before. That commit says nothing of a transaction that was not there, nor of one whose own
+    /// commit got no answer, which may have been applied. When this fails the transaction is
+    /// still open, over, as in [`TxControl::rollback`].
     pub async fn undo(&self, why: DbError) -> Result<(), DbError> {
-        self.lock().end(End::Failed(why.clone()));
+        let known = {
+            let mut state = self.lock();
+            if !state.is_open() {
+                return Ok(());
+            }
+            state.end(End::Failed(why.clone()));
+            !matches!(state.over, Some(End::CommitUnknown))
+        };
         self.rollback().await?;
-        self.lock().undone = Some(why);
+        if known {
+            self.lock().undone = Some(why);
+        }
         Ok(())
     }
 
@@ -442,9 +464,16 @@ impl TxControl {
     }
 
     /// Runs something in the transaction, or that places something there: an error ends it, and
-    /// so does dropping this future before its end, after which nothing here runs.
+    /// so does dropping this future before its end, after which nothing here runs. The mark that
+    /// one leaves is kept: this does not take it for its own.
     async fn inside<T>(&self, op: impl Future<Output = Result<T, DbError>>) -> Result<T, DbError> {
-        self.lock().in_flight = true;
+        {
+            let mut state = self.lock();
+            if state.in_flight {
+                state.end(End::Failed(interrupted()));
+            }
+            state.in_flight = true;
+        }
         let answer = op.await;
         self.lock().in_flight = false;
         if let Err(e) = &answer {
@@ -1809,29 +1838,152 @@ mod tests {
         }
     }
 
-    /// The write was never sent, but a commit already on its way is about it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_cancel_before_the_first_write_is_sent_is_a_failure_too() {
-        let host = "fake://tx-tab-lookup";
-        let (server, mut s) = tab(host, FakeDocs::new(host).hold_tx_lookups()).await;
+    /// Runs `js`, cancelled once `server` was asked `lookups` things about transactions; how it
+    /// ended.
+    async fn cancelled_in_lookup(
+        s: &mut Box<dyn Session>,
+        server: &FakeDocsServer,
+        lookups: usize,
+        js: &str,
+    ) -> Result<ExecSummary, DbError> {
         let handle = s.cancel_handle();
-        let seen = server.clone();
+        let server = server.clone();
         let cancel = tokio::spawn(async move {
             for _ in 0..1000 {
-                if seen.tx_lookups().len() >= 2 {
+                if server.tx_lookups().len() >= lookups {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             handle.cancel().await.unwrap();
         });
-        let (_, ended) = run(&mut s, "db.c.insertOne({_id: 1})").await;
+        let (_, ended) = run(s, js).await;
         cancel.await.unwrap();
+        ended
+    }
+
+    /// The write was never sent, but a commit already on its way is about it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_before_the_first_write_is_sent_is_a_failure_too() {
+        let host = "fake://tx-tab-lookup";
+        let (server, mut s) = tab(host, FakeDocs::new(host).hold_tx_lookup("test", "c")).await;
+        let ended = cancelled_in_lookup(&mut s, &server, 2, "db.c.insertOne({_id: 1})").await;
         assert_eq!(ended, Err(DbError::Cancelled));
         assert_eq!(s.tx_state(), TxState::Idle);
         let interrupted = undone(tr(Msg::MongoTxInterrupted));
         assert_eq!(s.commit().await, Err(interrupted));
         assert!(sent(&server).is_empty());
+    }
+
+    /// `distinct` asks the server something before it looks at the transaction: that does not
+    /// make a dropped operation forgotten.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_operation_is_not_forgotten() {
+        for (host, cluster) in [
+            ("fake://tx-tab-forget-rs", false),
+            ("fake://tx-tab-forget-sh", true),
+        ] {
+            let fake = FakeDocs::new(host).hold_tx_lookup("test", "held");
+            let fake = if cluster {
+                fake.sharded()
+            } else {
+                fake.replica_set()
+            };
+            let server = register_fake_docs(fake);
+            let mut s = connect_as(host, false, true).await;
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+            let ended = cancelled_in_lookup(&mut s, &server, 3, "db.held.insertOne({})").await;
+            assert_eq!(ended, Err(DbError::Cancelled));
+            assert_eq!(s.tx_state(), TxState::Failed);
+            // On a cluster it runs outside, and may answer.
+            let (_, ended) = run(&mut s, "db.c.distinct('_id')").await;
+            assert_eq!(ended.is_ok(), cluster, "{ended:?}");
+            assert_eq!(s.tx_state(), TxState::Failed, "{host}");
+            let interrupted = undone(tr(Msg::MongoTxInterrupted));
+            assert_eq!(s.commit().await, Err(interrupted), "{host}");
+            assert!(server.docs("test", "c").is_empty(), "{host}");
+        }
+    }
+
+    /// With earlier work, a cancelled statement that wrote in the transaction ends it wherever
+    /// the cancel found it: nobody knows how much of the statement is there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_between_operations_ends_what_the_statement_wrote_in() {
+        let host = "fake://tx-tab-loop";
+        let (server, mut s) = tab(host, FakeDocs::new(host)).await;
+        run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+        // The count runs outside, and says that the insert ended.
+        let js = "db.c.insertOne({_id: 3}); db.c.estimatedDocumentCount(); while (true) {}";
+        assert_eq!(cancelled(&mut s, &server, 4, js).await, DbError::Cancelled);
+        assert_eq!(s.tx_state(), TxState::Failed);
+        assert_eq!(s.commit().await, Err(undone(tr(Msg::RunCancelled))));
+        assert_eq!(s.tx_state(), TxState::Idle);
+        assert!(server.docs("test", "c").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_of_what_wrote_nothing_leaves_the_transaction() {
+        let host = "fake://tx-tab-loop-alone";
+        let (server, mut s) = tab(host, FakeDocs::new(host)).await;
+        run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+        let read = "db.c.find().toArray(); db.c.estimatedDocumentCount(); while (true) {}";
+        for (ops, js) in [(2, "while (true) {}"), (4, read)] {
+            let error = cancelled(&mut s, &server, ops, js).await;
+            assert_eq!(error, DbError::Cancelled, "{js}");
+            assert_eq!(s.tx_state(), TxState::Open, "{js}");
+        }
+        s.commit().await.unwrap();
+        assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_error_of_the_script_leaves_the_transaction() {
+        let host = "fake://tx-tab-throw";
+        let (server, mut s) = tab(host, FakeDocs::new(host)).await;
+        run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+        let (_, ended) = run(&mut s, "db.c.insertOne({_id: 2}); throw new Error('x')").await;
+        assert!(ended.is_err());
+        assert_eq!(s.tx_state(), TxState::Open);
+        s.commit().await.unwrap();
+        assert_eq!(server.docs("test", "c").len(), 2);
+    }
+
+    /// The next commit is only about a transaction that was there and is known to be undone.
+    #[tokio::test]
+    async fn undoing_keeps_the_reason_only_of_what_it_undid() {
+        let host = "fake://tx-undo";
+        let server = register_fake_docs(FakeDocs::new(host).replica_set().lose_commit(1));
+        let backend = fake_docs_backend(host).unwrap();
+        let tx = TxControl::new(backend, WriteLog::default(), OpensOn::Write);
+        tx.set_manual(true);
+        // Nothing was open.
+        assert_eq!(tx.undo(query("why")).await, Ok(()));
+        assert_eq!(tx.commit().await, Ok(()));
+        assert!(sent(&server).is_empty());
+        let insert = || WriteOp::InsertOne {
+            ns: Ns {
+                db: "test".into(),
+                coll: "c".into(),
+            },
+            doc: doc! {"_id": 1},
+            options: Document::new(),
+        };
+        let write = || tx.write(insert(), StatementKind::Insert, "c");
+        // Nobody knows whether it was committed: it is closed, and not said to be undone.
+        write().await.unwrap();
+        assert_eq!(
+            tx.send_commit().await.unwrap_err().error(),
+            commit_unknown()
+        );
+        assert_eq!(tx.undo(query("why")).await, Ok(()));
+        assert_eq!(tx.state(), TxState::Idle);
+        assert_eq!(tx.commit().await, Ok(()));
+        // An open one.
+        write().await.unwrap();
+        assert_eq!(tx.undo(query("why")).await, Ok(()));
+        assert_eq!(tx.commit().await, Err(undone("why")));
+        assert_eq!(tx.commit().await, Ok(()));
     }
 
     #[tokio::test(flavor = "multi_thread")]
