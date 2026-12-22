@@ -333,6 +333,9 @@ pub struct App {
     /// The time mouse events happen at, when a test sets one (otherwise
     /// the clock decides what a double click is).
     mouse_clock: Option<Instant>,
+    /// The time of the confirmations' silence set by tests; `None` is the
+    /// clock.
+    op_clock: Option<Instant>,
     /// The button under the pointer, while there is one (see
     /// [`App::pointer_moved`]).
     hover: Option<mouse::Hover>,
@@ -557,6 +560,7 @@ impl App {
             hits: crate::ui::hit::HitMap::default(),
             mouse: mouse::MouseState::default(),
             mouse_clock: None,
+            op_clock: None,
             hover: None,
             spin: (0, None),
             tabs_shown: None,
@@ -975,6 +979,21 @@ impl App {
         self.mouse_clock
     }
 
+    /// Makes the keys and clicks on the confirmation of an operation
+    /// ([`Modal::ConfirmOp`]) happen at `at` instead of now, so tests let
+    /// time pass without waiting; `None` goes back to the clock.
+    #[doc(hidden)]
+    pub fn set_op_clock(&mut self, at: Option<Instant>) {
+        self.op_clock = at;
+    }
+
+    /// Now, for the silence of a [`Modal::ConfirmOp`] (see
+    /// [`App::set_op_clock`]).
+    #[doc(hidden)]
+    pub fn op_now(&self) -> Instant {
+        self.op_clock.unwrap_or_else(Instant::now)
+    }
+
     /// Ends the input guard of the SSH dialog shown now (tests).
     #[doc(hidden)]
     pub fn expire_ssh_input_guard(&mut self) {
@@ -996,8 +1015,10 @@ impl App {
             }
             Event::Paste(text) => {
                 self.status = None;
+                let now = self.op_now();
                 if let Some(m) = self.modal.as_mut() {
                     m.paste(&text);
+                    m.restart_silence(now);
                 } else if self.focus == Focus::Editor {
                     let tab = self.tabs.active_mut();
                     let tab_id = tab.id;
@@ -1063,6 +1084,7 @@ impl App {
                 return Control::Continue;
             }
         }
+        let now = self.op_now();
         if let Some(m) = self.modal.as_mut() {
             self.nav_keys.reset();
             if matches!(m, Modal::Help { .. })
@@ -1071,7 +1093,7 @@ impl App {
             {
                 return self.on_modal_outcome(crate::ui::modal::ModalOutcome::Close);
             }
-            let outcome = m.handle_key(k, self.store.connections.len());
+            let outcome = m.handle_key_at(k, self.store.connections.len(), now);
             if let Modal::Help { scroll, vim } = m {
                 *scroll = (*scroll).min(crate::ui::modal::help_max_scroll(
                     self.area,

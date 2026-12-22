@@ -717,15 +717,23 @@ impl App {
                 // Every press here counts, so that the next one of a double
                 // click is swallowed if this one closes the dialog.
                 self.mouse.from_modal = true;
-                if let Some(
+                let op_now = self.op_now();
+                let silent = self.modal.as_ref().is_some_and(|m| m.is_silent(op_now));
+                let confirm_op =
+                    matches!(self.modal, Some(crate::ui::modal::Modal::ConfirmOp { .. }));
+                if confirm_op && target.is_none() {
+                    // Clicking away from the question is a no. While it is
+                    // silent the click was meant for what it covers.
+                    if !silent {
+                        self.answer_op_question(false);
+                    }
+                } else if let Some(
                     t @ (Target::ModalButton(_) | Target::ModalClose | Target::ModalField(_)),
                 ) = target
                 {
-                    // A press on a dialog that opened just now was meant for
-                    // what was there before: no click, even if released later.
-                    let early = matches!(t, Target::ModalButton(_))
-                        && self.modal.as_ref().is_some_and(|m| m.in_grace());
-                    if !early {
+                    // Nor does a press on its buttons count while it is
+                    // silent, even if released later.
+                    if !(silent && matches!(t, Target::ModalButton(_))) {
                         self.mouse.press = Some(Press { target: t, count });
                     }
                 } else if let Some(Target::ModalItem(i)) = target {

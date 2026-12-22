@@ -243,6 +243,8 @@ impl App {
         self.sync_ssh_prompts();
         let area = f.area();
         self.area = area;
+        // Nor is one answered while there is no room to draw it.
+        self.sync_op_question();
         let r = compute(area, &self.vis, &self.sizes);
         // The mouse targets of this frame, back to front.
         let mut hits = std::mem::take(&mut self.hits);

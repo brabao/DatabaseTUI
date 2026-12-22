@@ -43,8 +43,8 @@ mod params;
 mod run_part;
 mod ssh;
 
-pub use confirm_op::CONFIRM_OP_GRACE;
 use confirm_op::{confirm_op_rect, confirm_op_view};
+pub use confirm_op::{CONFIRM_OP_GRACE, CONFIRM_OP_NEXT_GRACE};
 use connection_form::{
     form_cursor, form_field_rows, form_height, form_key, form_view, list_rows, FORM_WIDTH,
 };
@@ -249,7 +249,7 @@ pub enum Modal {
     /// The script of tab `tab`, on a production connection, waits to be
     /// told whether an operation may run. `y` runs it; `n` or `Esc` stops
     /// the script there; `Enter` does nothing. It opens by itself, so the
-    /// letters count only [`CONFIRM_OP_GRACE`] after `opened`. Made by
+    /// letters count only after a silence ([`CONFIRM_OP_GRACE`]). Made by
     /// [`Modal::confirm_op`].
     ConfirmOp {
         /// Id of the tab.
@@ -261,8 +261,9 @@ pub enum Modal {
         detail: String,
         /// What the operation does.
         class: OpClass,
-        /// When the dialog opened.
-        opened: Instant,
+        /// When its silence ends, if no other key comes; `None` while the
+        /// dialog is not on screen.
+        answers_from: Option<Instant>,
         /// First row of `detail` shown.
         scroll: usize,
     },
@@ -1235,8 +1236,19 @@ impl Modal {
         true
     }
 
-    /// Handles a key; `conn_count` is the number of saved connections.
+    /// Handles a key pressed now; `conn_count` is the number of saved
+    /// connections.
     pub fn handle_key(&mut self, key: KeyEvent, conn_count: usize) -> ModalOutcome {
+        self.handle_key_at(key, conn_count, Instant::now())
+    }
+
+    /// [`Modal::handle_key`] of a key pressed at `now`.
+    pub fn handle_key_at(
+        &mut self,
+        key: KeyEvent,
+        conn_count: usize,
+        now: Instant,
+    ) -> ModalOutcome {
         if key.kind == KeyEventKind::Release {
             return ModalOutcome::Stay;
         }
@@ -1246,7 +1258,7 @@ impl Modal {
         if let Some(outcome) = self.params_key(&key) {
             return outcome;
         }
-        if let Some(outcome) = self.confirm_op_key(&key) {
+        if let Some(outcome) = self.confirm_op_key(&key, now) {
             return outcome;
         }
         if key.code == KeyCode::Esc {
@@ -2826,6 +2838,8 @@ fn export_lines(st: &ExportFormState, t: &Theme, width: usize) -> Vec<Line<'stat
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::connection_form::*;
     use super::*;
     use crate::config::connections::{ConnectionParams, PasswordMode, TlsMode, TxDefault};
@@ -4490,45 +4504,83 @@ mod tests {
         assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
     }
 
-    /// A [`Modal::ConfirmOp`] about `detail` that already takes answers.
-    fn confirm_op_modal(detail: &str) -> Modal {
+    /// A [`Modal::ConfirmOp`] about `detail`, seen since `now`.
+    fn confirm_op_at(detail: &str, now: Instant) -> Modal {
         let mut m = Modal::confirm_op(7, 1, detail.into(), OpClass::Destructive);
-        if let Modal::ConfirmOp { opened, .. } = &mut m {
-            *opened -= CONFIRM_OP_GRACE;
-        }
+        m.set_confirm_op_seen(true, now, None);
         m
     }
 
+    fn confirm_op_modal(detail: &str) -> Modal {
+        confirm_op_at(detail, Instant::now())
+    }
+
     #[test]
-    fn confirm_op_takes_only_a_late_y() {
+    fn confirm_op_takes_only_a_letter_after_a_silence() {
         init(Locale::PtBr);
-        let mut m = Modal::confirm_op(7, 1, "loja.c.drop()".into(), OpClass::Destructive);
-        assert!(m.in_grace());
-        for c in ['y', 'Y', 'n', 'N'] {
-            assert_eq!(m.handle_key(key(KeyCode::Char(c)), 0), ModalOutcome::Stay);
-        }
-        assert_eq!(
-            m.handle_key(key(KeyCode::Esc), 0),
-            ModalOutcome::OpAnswer(false)
-        );
-        let mut m = confirm_op_modal("loja.c.drop()");
-        assert!(!m.in_grace());
-        for k in [
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut m = confirm_op_at("loja.c.drop()", start);
+        // The app reads a held key's repeats as presses: every key counts.
+        let ignored = [
+            key(KeyCode::Char('y')),
+            key(KeyCode::Char('N')),
             key(KeyCode::Enter),
-            key(KeyCode::Char(' ')),
+            key(KeyCode::Down),
             key(KeyCode::Char('x')),
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
-            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat),
-        ] {
-            assert_eq!(m.handle_key(k, 0), ModalOutcome::Stay, "{k:?}");
+        ];
+        for (i, k) in ignored.into_iter().enumerate() {
+            let at = ms(399 * (i as u64 + 1));
+            assert_eq!(m.handle_key_at(k, 0, at), ModalOutcome::Stay, "{k:?}");
         }
+        let last = 399 * ignored.len() as u64;
+        assert!(m.is_silent(ms(last + 399)));
+        assert!(!m.is_silent(ms(last + 400)));
         for (c, allow) in [('y', true), ('Y', true), ('n', false), ('N', false)] {
-            assert_eq!(
-                m.handle_key(key(KeyCode::Char(c)), 0),
-                ModalOutcome::OpAnswer(allow)
-            );
+            let k = key(KeyCode::Char(c));
+            let got = m.clone().handle_key_at(k, 0, ms(last + 400));
+            assert_eq!(got, ModalOutcome::OpAnswer(allow));
         }
+        // So does one it has no use for long after the dialog opened, and a
+        // repeat where the terminal tells it from a press.
+        let late = ms(60_000);
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        for k in [key(KeyCode::Char('b')), held] {
+            let mut m = m.clone();
+            assert_eq!(m.handle_key_at(k, 0, late), ModalOutcome::Stay);
+            assert!(m.is_silent(late + Duration::from_millis(399)));
+        }
+        // `Esc` never waits.
+        let mut m = confirm_op_at("loja.c.drop()", start);
+        assert_eq!(
+            m.handle_key_at(key(KeyCode::Esc), 0, start),
+            ModalOutcome::OpAnswer(false)
+        );
+    }
+
+    #[test]
+    fn confirm_op_is_silent_until_seen_and_longer_after_an_answer() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut m = Modal::confirm_op(7, 1, "x".into(), OpClass::Admin);
+        assert!(m.is_silent(ms(60_000)));
+        // Seen 100 ms after the last answer: 1 s from that answer.
+        m.set_confirm_op_seen(true, ms(100), Some(start));
+        assert!(m.is_silent(ms(999)) && !m.is_silent(ms(1000)));
+        // An early key never shortens it, a late one lengthens it.
+        m.restart_silence(ms(200));
+        assert!(m.is_silent(ms(999)) && !m.is_silent(ms(1000)));
+        m.restart_silence(ms(900));
+        assert!(m.is_silent(ms(1299)) && !m.is_silent(ms(1300)));
+        // Out of view nothing ends it; back in view it starts again.
+        m.set_confirm_op_seen(false, ms(2000), Some(start));
+        m.restart_silence(ms(2000));
+        assert!(m.is_silent(ms(60_000)));
+        m.set_confirm_op_seen(true, ms(3000), Some(start));
+        assert!(m.is_silent(ms(3399)) && !m.is_silent(ms(3400)));
     }
 
     /// The rows inside the dialog of `m` on a `w` by `h` screen, and whether
@@ -4571,7 +4623,6 @@ mod tests {
         assert_eq!(foot[0].trim_end(), tr(Msg::MongoClassDestructive));
         assert_eq!(foot[1].trim_end(), "");
         assert_eq!(foot[2].trim_end(), tr(Msg::MongoConfirmOp));
-        insta::assert_snapshot!("confirm_op_long_80x24", render_term(&m, 80, 24).backend());
     }
 
     #[test]

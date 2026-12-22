@@ -2,10 +2,13 @@
 //! administrative MongoDB operation on a production connection.
 //!
 //! It opens by itself, maybe while the user types in the editor, so a
-//! reflex must not confirm it: `Enter` does nothing, and `y` and `n` count
-//! only once it has been open for [`CONFIRM_OP_GRACE`]. What it asks about
-//! is shown whole: wrapped at the dialog's width wherever a row ends, and
-//! scrolled when the screen is too short for it.
+//! reflex must not confirm it: `Enter` does nothing, and `y`, `n` and the
+//! buttons count only after a silence, a time on screen with no key at all
+//! ([`CONFIRM_OP_GRACE`]). Every key the dialog has no use for starts the
+//! silence again, so neither the rest of a sentence nor a key held down (its
+//! repeats arrive as presses) is ever an answer. What it asks about is shown
+//! whole: wrapped at the dialog's width wherever a row ends, and scrolled
+//! when the screen is too short for it.
 
 use std::time::{Duration, Instant};
 
@@ -19,41 +22,77 @@ use crate::db::mongo::barrier::OpClass;
 use crate::i18n::{tr, Msg};
 use crate::ui::theme::Theme;
 
-/// How long a [`Modal::ConfirmOp`] that just opened ignores `y` and `n`:
-/// they may be keys the user was already typing somewhere else.
+/// The silence a [`Modal::ConfirmOp`] needs before `y`, `n` and its buttons
+/// count: how long no key came, since the dialog shows or since the last key
+/// it ignored. Before that they may be keys the user was already typing
+/// somewhere else.
 pub const CONFIRM_OP_GRACE: Duration = Duration::from_millis(400);
+
+/// The first silence of a question that follows an answered one, counted
+/// from that answer: a `y` still held down takes up to about a second to
+/// send its first repeat.
+pub const CONFIRM_OP_NEXT_GRACE: Duration = Duration::from_secs(1);
 
 /// The rows below the operation, always in view: its class, a blank line
 /// and the question.
 const FOOT_ROWS: u16 = 3;
 
 impl Modal {
-    /// The dialog about question `question` of tab `tab`, opened now.
+    /// The dialog about question `question` of tab `tab`. It takes no
+    /// answer until [`Modal::set_confirm_op_seen`] says it is on screen.
     pub fn confirm_op(tab: u64, question: u64, detail: String, class: OpClass) -> Modal {
         Modal::ConfirmOp {
             tab,
             question,
             detail,
             class,
-            opened: Instant::now(),
+            answers_from: None,
             scroll: 0,
         }
     }
 
-    /// Whether the dialog opened too recently to take a yes or a no from
-    /// its buttons and letters (see [`CONFIRM_OP_GRACE`]).
-    pub fn in_grace(&self) -> bool {
-        matches!(self, Modal::ConfirmOp { opened, .. } if opened.elapsed() < CONFIRM_OP_GRACE)
+    /// Tells a [`Modal::ConfirmOp`] whether it is on screen at `now`. Its
+    /// silence starts when it comes into view; `answered` is when the
+    /// question before it, of the same tab, was answered.
+    pub fn set_confirm_op_seen(&mut self, seen: bool, now: Instant, answered: Option<Instant>) {
+        if let Modal::ConfirmOp { answers_from, .. } = self {
+            if !seen {
+                *answers_from = None;
+            } else if answers_from.is_none() {
+                let shown = now + CONFIRM_OP_GRACE;
+                *answers_from =
+                    Some(answered.map_or(shown, |at| shown.max(at + CONFIRM_OP_NEXT_GRACE)));
+            }
+        }
     }
 
-    /// The keys of the [`Modal::ConfirmOp`]; `None` for other dialogs.
-    pub(super) fn confirm_op_key(&mut self, key: &KeyEvent) -> Option<ModalOutcome> {
-        // A key still held down from before is not an answer either.
+    /// Whether this is a [`Modal::ConfirmOp`] that takes no answer from its
+    /// letters and buttons at `now`: off screen, or its silence is not over.
+    pub fn is_silent(&self, now: Instant) -> bool {
+        matches!(self, Modal::ConfirmOp { answers_from, .. }
+            if answers_from.is_none_or(|at| now < at))
+    }
+
+    /// Input at `now` that is no answer to the [`Modal::ConfirmOp`]: its
+    /// silence starts again (a longer one still to go stays).
+    pub fn restart_silence(&mut self, now: Instant) {
+        if let Modal::ConfirmOp {
+            answers_from: Some(at),
+            ..
+        } = self
+        {
+            *at = (*at).max(now + CONFIRM_OP_GRACE);
+        }
+    }
+
+    /// A key pressed at `now` in the [`Modal::ConfirmOp`]; `None` for other
+    /// dialogs.
+    pub(super) fn confirm_op_key(&mut self, key: &KeyEvent, now: Instant) -> Option<ModalOutcome> {
         let answers = key.kind == KeyEventKind::Press
             && !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            && !self.in_grace();
+            && !self.is_silent(now);
         let Modal::ConfirmOp { scroll, .. } = self else {
             return None;
         };
@@ -69,6 +108,7 @@ impl Modal {
             KeyCode::End => usize::MAX,
             _ => *scroll,
         };
+        self.restart_silence(now);
         Some(ModalOutcome::Stay)
     }
 

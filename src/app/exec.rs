@@ -606,28 +606,30 @@ impl App {
     /// Shows the question of the active tab's script
     /// ([`Modal::ConfirmOp`](crate::ui::modal::Modal::ConfirmOp)) once no
     /// other dialog is open, and closes the dialog of a question that is
-    /// gone or is not the active tab's. Runs after every event.
+    /// gone or is not the active tab's. Runs after every event and before
+    /// every draw.
     ///
-    /// A dialog that was out of sight, put aside by an SSH question or on a
-    /// terminal too small to draw it, is opened anew: its grace period
-    /// starts when the user can see it.
+    /// On a terminal too small to draw it the dialog stays open, so that its
+    /// keys never reach the editor, and takes no yes. Its silence starts when
+    /// the user can see it: again after that, and after an SSH question that
+    /// had put it aside.
     pub(super) fn sync_op_question(&mut self) {
         use super::Modal::ConfirmOp;
         self.stashed_modal
             .take_if(|m| matches!(m, ConfirmOp { .. }));
+        let now = self.op_now();
         let seen = !compute(self.area, &self.vis, &self.sizes).too_small;
         let tab = self.tabs.active();
-        let asks = tab.question.as_ref().filter(|_| seen);
         if let Some(ConfirmOp {
             tab: of, question, ..
         }) = &self.modal
         {
-            if *of == tab.id && asks.is_some_and(|q| q.question == *question) {
-                return;
+            let asks = tab.question.as_ref().map(|q| q.question);
+            if *of != tab.id || asks != Some(*question) {
+                self.modal = None;
             }
-            self.modal = None;
         }
-        if let (Some(q), None) = (asks, &self.modal) {
+        if let (Some(q), None) = (&tab.question, &self.modal) {
             self.modal = Some(super::Modal::confirm_op(
                 tab.id,
                 q.question,
@@ -635,11 +637,15 @@ impl App {
                 q.class,
             ));
         }
+        if let Some(m) = self.modal.as_mut() {
+            m.set_confirm_op_seen(seen, now, tab.answered_at);
+        }
     }
 
     /// The [`Modal::ConfirmOp`](crate::ui::modal::Modal::ConfirmOp) open was
     /// answered: tells the script, unless that question is gone.
     pub(super) fn answer_op_question(&mut self, allow: bool) {
+        let now = self.op_now();
         let Some(super::Modal::ConfirmOp { tab, question, .. }) = self.modal.take() else {
             return;
         };
@@ -647,6 +653,7 @@ impl App {
             return;
         };
         let asked = tab.question.take_if(|q| q.question == question);
+        tab.answered_at = Some(now);
         if let (Some(q), Some(s)) = (asked, &tab.session) {
             s.send(SessionCommand::ConfirmOpAnswer {
                 run_id: q.run_id,
