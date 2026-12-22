@@ -26,7 +26,8 @@
 //! marked when the server did not answer; one found marked is closed with `killSessions` too,
 //! and stays there, marked, until that succeeds. The first operation may even reach the server
 //! after that, and would start the transaction then: a newer one in the same session makes the
-//! server refuse it ([`DriverBackend::outdate`]). The later operations cannot start one.
+//! server refuse it ([`DriverBackend::outdate`], which says when it cannot). The later
+//! operations cannot start one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -479,7 +480,8 @@ impl DriverBackend {
         if interrupted && !tx.started {
             // No answer in time: the operation arrived in between and the server runs it, or
             // the server is slow. Whatever runs is ended, and one more try is enough for the
-            // former; the latter is no reason to fail.
+            // former. After two the server is slow, which is no reason to fail: the operation
+            // may then still open the transaction, if it arrives later than all this.
             for _ in 0..2 {
                 if self.outdate(tx).await {
                     break;
@@ -501,17 +503,28 @@ impl DriverBackend {
 
     /// Makes the server refuse the first operation of `tx`, which is over, if it still
     /// arrives: a session takes nothing of a transaction older than its last one. `false` when
-    /// the server did not answer within [`OUTDATE_LIMIT`]: an operation of a session waits for
-    /// the one that runs in it.
+    /// it did not end within [`OUTDATE_LIMIT`]: an operation of a session waits for the one
+    /// that runs in it. `true` is only that it ended, well or not: another try would end the
+    /// same way.
     ///
     /// The newer transaction is a read of the first collection `tx` used, which the user could
-    /// already use. It asks for an index that does not exist, so it fails before it reads
-    /// anything, but after the server took its transaction for the last one. Without that, a
-    /// read of a view would go through its whole pipeline, whatever the filter; and a time
-    /// limit on the server could end it too early. (Of a collection that does not exist it
-    /// succeeds, with nothing.) Where it is refused before (no permission to read there), and
-    /// for a transaction that only used a whole database, an operation that arrives late still
-    /// opens `tx`, until the server ends it.
+    /// already use. It asks for an index that does not exist, so the server takes its
+    /// transaction for the last one and then refuses the read, before it reads anything. Without
+    /// that, a read of a view may go through its whole pipeline, even with no filter; and a
+    /// time limit on the server could end it too early. Two reads are not refused: that of a
+    /// collection that does not exist, which finds nothing, and that of a view that begins with
+    /// a `$sample` of a small part of its collection, which ignores the index and runs. Only
+    /// [`OUTDATE_LIMIT`] and the `killSessions` of [`DriverBackend::undo`] end the latter.
+    ///
+    /// The first operation still opens `tx`, if it arrives after the rollback, and holds its
+    /// locks until the server ends it (in about a minute), when:
+    ///
+    /// - `tx` only used a whole database: there is no collection to read;
+    /// - the user has no permission to read the collection: the read is refused too early;
+    /// - the read failed with a network error, and may not have reached the server;
+    /// - the read did not end in time, twice.
+    ///
+    /// It is never committed.
     async fn outdate(&self, tx: &mut OpenTx) -> bool {
         let Some(ns) = &tx.first else {
             return true;

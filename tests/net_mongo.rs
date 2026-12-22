@@ -2159,7 +2159,10 @@ async fn a_later_operation_that_arrives_after_the_rollback_does_nothing() {
 }
 
 /// What the rollback sends to have a late operation refused reads nothing, whatever the
-/// transaction began with: on a view, any read that runs goes through its whole pipeline.
+/// transaction began with: on this view, any read that runs goes through the whole pipeline. One
+/// that did would be given up after a second at the earliest (and the rollback would still
+/// end), so a rollback that takes less proves that it does not run. The slowest of a loaded
+/// machine may take that long too: one quick rollback among a few is enough.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_does_not_wait_for_a_slow_view() {
     let Some(t) = replica_set() else { return };
@@ -2167,26 +2170,33 @@ async fn a_rollback_does_not_wait_for_a_slow_view() {
     let name = scratch.name().to_owned();
     let view = scratch.also(format!("{name}_view")).to_owned();
     seed(&t, DB, &name, vec![doc! {"_id": 1}]).await;
-    // A hundred million documents, whose `_id` is only known at the end.
+    // A hundred million documents, of which the end leaves none: not even a read without a
+    // filter finds one before that.
     let count = || doc! {"$range": [0, 10_000]};
     let cmd = doc! {"create": &view, "viewOn": &name, "pipeline": [
         {"$set": {"i": count()}}, {"$unwind": "$i"},
         {"$set": {"j": count()}}, {"$unwind": "$j"},
-        {"$project": {"_id": {"$add": ["$i", "$j"]}}},
+        {"$project": {"_id": {"$add": ["$i", "$j"]}}}, {"$match": {"_id": -1}},
     ]};
     let client = client(&t);
     client.database(DB).run_command(cmd).await.unwrap();
     let mut s = open_manual(&t).await;
-    let js = format!("db.{view}.find({{_id: -1}}).toArray()");
+    let js = format!("db.{view}.find().toArray()");
     // The server says it runs on the collection of the view.
     let running =
         || async { dbtui_ops(&client, &view).await + dbtui_ops(&client, &name).await > 0 };
-    let e = cancel_when(&mut s, &js, wait_for("the read", running)).await;
-    assert_eq!(e, DbError::Cancelled);
-    let at = Instant::now();
-    s.rollback().await.unwrap();
-    let took = at.elapsed();
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        let e = cancel_when(&mut s, &js, wait_for("the read", running)).await;
+        assert_eq!(e, DbError::Cancelled);
+        let at = Instant::now();
+        s.rollback().await.unwrap();
+        took.push(at.elapsed());
+        if took.last() < Some(&Duration::from_secs(1)) {
+            break;
+        }
+    }
+    assert!(took.last() < Some(&Duration::from_secs(1)), "{took:?}");
     assert_no_transaction_left(&t, &name).await;
 }
 
