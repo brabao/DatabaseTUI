@@ -1866,8 +1866,10 @@ fn statement_event(
                 tab.results.fail(index, &sql, msg.clone(), Some(elapsed));
                 // What it printed, and what it wrote that stays, is shown as
                 // text, which ends with the error (as for `Done`, only
-                // MongoDB prints).
-                if let Some(t) = tab.results.current_mut().filter(|t| !t.rs.log.is_empty()) {
+                // MongoDB prints). So is an error that says what stays by
+                // itself: it is longer than a row, and text moves sideways.
+                let shown = tab.results.current_mut();
+                if let Some(t) = shown.filter(|t| wrote.is_some() || !t.rs.log.is_empty()) {
                     t.text = Some(TextView::at_end(TextFlavor::Documents));
                 }
                 status = Some(if cancelled {

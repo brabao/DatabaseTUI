@@ -1664,3 +1664,36 @@ fn the_history_of_a_shown_result_says_what_it_left() {
     let want = format!("CursorNotFound{}", tr(Msg::HistoryMayHaveStayed));
     assert_eq!(e.error.unwrap().lines().next(), Some(want.as_str()));
 }
+
+/// What `F9` left behind does not fit in 80 columns: it opens as text, which moves sideways.
+#[test]
+fn a_cancel_that_left_writes_can_be_read_whole() {
+    let name = "mongo-flow-cancel-text";
+    let server =
+        register_fake_docs(FakeDocs::new(&format!("fake://{name}")).hold_write("test", "c", 1));
+    let mut t = bound(&TOML.replace("mongo-flow", name));
+    t.type_str("db.c.insertOne({})");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the write", TIMEOUT, |_| {
+        server.ops().contains(&"insertOne test.c".to_owned())
+    });
+    t.plain(KeyCode::F(9));
+    t.pump_until("the cancelled run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    let msg = trf(Msg::MongoCancelledInFlight, &[("n", &0)]);
+    let end: String = msg.chars().skip(msg.chars().count() - 20).collect();
+    let panel = |t: &mut TestApp| {
+        let s = t.screen_sized(80, 24);
+        // The status line has it too.
+        s.lines().take(23).collect::<Vec<_>>().join("\n")
+    };
+    let s = panel(&mut t);
+    assert!(s.contains(&msg[..20]) && !s.contains(&end), "{s}");
+    t.plain(KeyCode::F(3));
+    for _ in 0..30 {
+        t.plain(KeyCode::Right);
+    }
+    let s = panel(&mut t);
+    assert!(s.contains(&end), "{s}");
+}
