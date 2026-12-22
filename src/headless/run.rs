@@ -245,6 +245,7 @@ async fn run_script(
     session.reset_context();
     let mut log = Log::default();
     let mut result = Err(no_statement());
+    let mut kept_line = None;
     let begun = if write {
         begin_script(session, deadline, interrupt.as_mut()).await
     } else {
@@ -267,9 +268,14 @@ async fn run_script(
                     |e| script_error(e, script, r.start),
                 )
                 .await;
+                if summary.is_ok() {
+                    collect.release();
+                }
+                let held = collect.kept_line;
                 result = summary
                     .map(|summary| (collect.columns, collect.rows, collect.truncated, summary));
                 if result.is_err() {
+                    kept_line = held;
                     break;
                 }
             }
@@ -291,6 +297,10 @@ async fn run_script(
     let counts = session.write_counts();
     session.reset_context();
     let atomic = atomic(&counts, result.is_ok());
+    if let Some(line) = kept_line.filter(|_| !stays(&counts)) {
+        // Nothing stayed: it was the script that printed it.
+        log.push(line);
+    }
     let mut log = log.into_lines();
     match result {
         Ok((columns, rows, truncated, last)) => Ok(QueryOutcome {
@@ -368,14 +378,20 @@ fn atomic(counts: &WriteCounts, succeeded: bool) -> Option<bool> {
     Some(counts.outside == 0 && (succeeded || counts.kept == 0))
 }
 
+/// Whether a script that wrote `counts` and failed left something on the
+/// server, or may have.
+fn stays(counts: &WriteCounts) -> bool {
+    counts.kept > 0 || counts.in_flight()
+}
+
 /// Says what a failed script left on the server: in the error of one that
 /// was stopped or whose commit has no known outcome, else in the last line
-/// of its log, even past the log's limit. The count is the script's: the
-/// line the session adds, if it got here, counts one statement, and gives
-/// way to it.
+/// of its log, even past the log's limit. The count is the script's, unlike
+/// that of the line the session adds, which counts one statement and is
+/// left out ([`Collector::kept_line`]).
 fn say_what_stayed(mut e: CliError, counts: &WriteCounts, log: &mut Vec<String>) -> CliError {
     let in_flight = counts.in_flight();
-    if counts.kept > 0 || in_flight {
+    if stays(counts) {
         let n = &[("n", &counts.kept as &dyn std::fmt::Display)];
         if matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted) {
             let msg = if in_flight {
@@ -385,9 +401,6 @@ fn say_what_stayed(mut e: CliError, counts: &WriteCounts, log: &mut Vec<String>)
             };
             e.message = format!("{} {}", e.message, trf(msg, n));
         } else {
-            if log.last().is_some_and(|line| is_kept_line(line)) {
-                log.pop();
-            }
             let msg = if in_flight {
                 Msg::MongoWritesKeptInFlight
             } else {
@@ -458,8 +471,15 @@ async fn run_one<I: Future<Output = ()>>(
     loop {
         tokio::select! {
             biased;
-            _ = &mut interrupt => break Err(stop(&cancel, exec.as_mut(), Stop::Interrupted).await),
-            _ = tokio::time::sleep_until(deadline) => break Err(stop(&cancel, exec.as_mut(), Stop::Timeout).await),
+            // Without the receiver a statement busy sending rows goes on, and stops.
+            _ = &mut interrupt => {
+                drop(rx.take());
+                break Err(stop(&cancel, exec.as_mut(), Stop::Interrupted).await);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                drop(rx.take());
+                break Err(stop(&cancel, exec.as_mut(), Stop::Timeout).await);
+            }
             msg = async {
                 match rx.as_mut() {
                     Some(r) => r.recv().await,
@@ -521,6 +541,10 @@ struct Collector<'a> {
     log: &'a mut Log,
     /// The bytes of log this statement sent so far.
     printed: usize,
+    /// The last line, when it reads as the one a session ends a failed
+    /// statement's log with: out of `log`, whose limit could cut it, until
+    /// the statement goes on ([`Collector::release`]) or fails.
+    kept_line: Option<String>,
 }
 
 impl<'a> Collector<'a> {
@@ -533,6 +557,15 @@ impl<'a> Collector<'a> {
             truncated: false,
             log,
             printed: 0,
+            kept_line: None,
+        }
+    }
+
+    /// Puts the line held back in the log: the script printed it.
+    fn release(&mut self) {
+        if let Some(line) = self.kept_line.take() {
+            self.printed += line.len();
+            self.log.push(line);
         }
     }
 
@@ -540,7 +573,9 @@ impl<'a> Collector<'a> {
     /// this message went past the limit, or it is the first one of a result
     /// nobody wants.
     fn take(&mut self, msg: SinkMsg) -> bool {
+        self.release();
         match msg {
+            SinkMsg::Log(line) if is_kept_line(&line) => self.kept_line = Some(line),
             SinkMsg::Log(line) => {
                 // A statement the engine cut by itself cuts the script's
                 // log there too, with one cut line.
@@ -577,14 +612,17 @@ impl<'a> Collector<'a> {
     }
 }
 
-/// Cancels the running statement and waits (a bounded time) for it to
-/// stop, so that a write can then be rolled back.
+/// Cancels the running statement and waits for it to stop and for the
+/// cancel to complete, both within [`STOP_GRACE`], so that a write can then
+/// be rolled back. They go on together: the statement may hold what the
+/// cancel waits for (the only connection of a pool). What has not completed
+/// by then is dropped, so no cancel is sent after this returns.
 async fn stop<F>(cancel: &crate::db::CancelHandle, exec: Pin<&mut F>, why: Stop) -> CliError
 where
     F: Future,
 {
-    let _ = cancel.cancel().await;
-    let _ = tokio::time::timeout(STOP_GRACE, exec).await;
+    let cancelled = cancel.start();
+    let _ = tokio::time::timeout(STOP_GRACE, async { tokio::join!(cancelled, exec) }).await;
     why.error()
 }
 
@@ -1474,6 +1512,31 @@ mod tests {
             assert_eq!(e.log.iter().filter(said).count(), 1, "{short}");
             assert_eq!(e.atomic, Some(false), "{short}");
         }
+        // The log has room for the start of the line only, and then for the count in it too.
+        for room in [10, kept(Msg::MongoWritesKept, 1).len() - 5] {
+            let script = format!(
+                "var r = db.a.insertOne({{}})\nprint('x'.repeat({}))\n\
+                 {{ db.a.insertOne({{}}); nope() }}",
+                LOG_LIMIT - room
+            );
+            let e = mongo_write(host, &script).await.unwrap_err();
+            let lines: Vec<&str> = e.log.iter().map(|l| l.trim_start_matches('x')).collect();
+            assert_eq!(
+                lines,
+                ["", &kept(Msg::MongoWritesKept, 2)],
+                "room for {room}"
+            );
+        }
+        // A script that prints such a line keeps it.
+        let line = kept(Msg::MongoWritesKept, 7);
+        for rest in ["", "; print('b')", "; nope()"] {
+            let script = format!("print({line:?}){rest}");
+            let log = match mongo_write(host, &script).await {
+                Ok(o) => o.log,
+                Err(e) => e.log,
+            };
+            assert_eq!(log.first(), Some(&line), "{rest}");
+        }
         // Nothing written, nothing said.
         let e = mongo_write(host, "print('a'); nope()").await.unwrap_err();
         assert_eq!((e.log, e.atomic), (vec!["a".into()], None));
@@ -1591,6 +1654,143 @@ mod tests {
         assert_eq!(srv.ops().last().unwrap(), "abort");
     }
 
+    /// The cancel request never answers: the rollback does not wait for it past the grace.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_cancel_without_an_answer_does_not_hold_the_rollback() {
+        for (code, seconds) in [(ErrorCode::Timeout, 1), (ErrorCode::Interrupted, 30)] {
+            let host = format!("fake://run-cancel-stuck-{seconds}");
+            let srv = register_fake_docs(
+                FakeDocs::new(&host)
+                    .replica_set()
+                    .hold_write("loja", "held", 1)
+                    .kill_ops_after("never"),
+            );
+            let interrupt = async {
+                if code == ErrorCode::Timeout {
+                    never().await;
+                }
+                once(&srv, "insertOne loja.held").await;
+            };
+            let script = "db.c.insertOne({_id: 1}); db.held.insertOne({})";
+            let run = mongo_write_until(&host, script, None, seconds, interrupt);
+            let e = tokio::time::timeout(STOP_GRACE * 3, run)
+                .await
+                .expect("the cancel is bounded")
+                .unwrap_err();
+            assert_eq!((e.code, e.atomic), (code, Some(true)));
+            assert!(srv.docs("loja", "c").is_empty());
+            assert_eq!(srv.ops().last().unwrap(), "abort");
+        }
+    }
+
+    /// The statement holds what the cancel request needs (a pool of one connection), so both
+    /// go on together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_cancel_waits_with_the_statement_not_for_it() {
+        let host = "fake://run-cancel-pool";
+        let srv = register_fake_docs(
+            FakeDocs::new(host)
+                .replica_set()
+                .collection("loja", "big", vec![doc! {"_id": 1}])
+                .hold_reads()
+                .kill_ops_after("close loja.big"),
+        );
+        let stopped = std::cell::Cell::new(Instant::now());
+        let interrupt = async {
+            once(&srv, "find loja.big").await;
+            stopped.set(Instant::now());
+        };
+        let script = "db.c.insertOne({_id: 1})\ndb.big.find()";
+        let run = mongo_write_until(host, script, None, 30, interrupt);
+        let e = tokio::time::timeout(STOP_GRACE * 3, run)
+            .await
+            .expect("the statement goes on")
+            .unwrap_err();
+        assert_eq!((e.code, e.atomic), (ErrorCode::Interrupted, Some(true)));
+        let took = stopped.get().elapsed();
+        assert!(took < STOP_GRACE / 2, "{took:?}");
+        assert_eq!(srv.killed().len(), 1);
+        assert_eq!(srv.ops().last().unwrap(), "abort");
+    }
+
+    /// Rows nobody takes any more do not keep a stopped statement, and its transaction, there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_statement_stopped_while_it_sends_ends_at_once() {
+        let host = "fake://run-stop-sending";
+        let big = (0..5000).map(|i| doc! {"_id": i}).collect();
+        let srv = register_fake_docs(
+            FakeDocs::new(host)
+                .replica_set()
+                .collection("loja", "big", big),
+        );
+        let stopped = std::cell::Cell::new(Instant::now());
+        // Looked at before each message is taken: by the second look the channel is full.
+        let interrupt = std::future::poll_fn(|_| {
+            if srv.batches("loja.big") < 5 {
+                return std::task::Poll::Pending;
+            }
+            stopped.set(Instant::now());
+            std::task::Poll::Ready(())
+        });
+        let script = "db.c.insertOne({_id: 1})\ndb.big.find()";
+        let e = mongo_write_until(host, script, None, 30, interrupt)
+            .await
+            .unwrap_err();
+        assert_eq!((e.code, e.atomic), (ErrorCode::Interrupted, Some(true)));
+        let took = stopped.get().elapsed();
+        assert!(took < STOP_GRACE / 2, "{took:?}");
+        assert_eq!(srv.ops().last().unwrap(), "abort");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_nothing_runs_without_knowing_whether_there_are_transactions() {
+        let host = "fake://run-hello-fails";
+        let why = server_error("no hello");
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set().fail_tx_support(why));
+        let e = mongo_write(host, "print('a')\ndb.c.insertOne({})")
+            .await
+            .unwrap_err();
+        assert_eq!((e.code, e.atomic), (ErrorCode::Database, None));
+        assert_eq!(e.message, "no hello");
+        assert!(e.log.is_empty(), "{:?}", e.log);
+        assert!(srv.ops().is_empty(), "{:?}", srv.ops());
+        // The deadline and Ctrl+C hold there too.
+        for (code, seconds) in [(ErrorCode::Timeout, 1), (ErrorCode::Interrupted, 30)] {
+            let host = format!("fake://run-hello-held-{seconds}");
+            let srv = register_fake_docs(FakeDocs::new(&host).replica_set().hold_tx_support());
+            let interrupt = async {
+                if code == ErrorCode::Timeout {
+                    never().await;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            };
+            let run = mongo_write_until(&host, "db.c.insertOne({})", None, seconds, interrupt);
+            let e = tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("the deadline holds")
+                .unwrap_err();
+            assert_eq!((e.code, e.atomic), (code, None));
+            assert!(srv.ops().is_empty(), "{:?}", srv.ops());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_rollback_without_an_answer_is_given_up() {
+        let host = "fake://run-abort-held";
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set().hold_abort());
+        let started = Instant::now();
+        let run = mongo_write(host, "db.c.insertOne({_id: 1})\nnope()");
+        let e = tokio::time::timeout(STOP_GRACE * 3, run)
+            .await
+            .expect("the rollback is bounded")
+            .unwrap_err();
+        let took = started.elapsed();
+        assert!(took >= STOP_GRACE && took < STOP_GRACE * 2, "{took:?}");
+        assert_eq!((e.code, e.atomic), (ErrorCode::Database, Some(true)));
+        assert!(e.message.contains("nope"), "{e:?}");
+        assert!(srv.docs("loja", "c").is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn mongo_commit_failures_are_errors() {
         // A refusal: nothing stayed.
@@ -1629,6 +1829,8 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(e.atomic, Some(false));
+        let kept = trf(Msg::MongoWritesKept, &[("n", &2)]);
+        assert_eq!(e.log.last(), Some(&kept), "the first insert and the drop");
         assert_eq!(srv.docs("loja", "c"), [doc! {"_id": 1}]);
     }
 

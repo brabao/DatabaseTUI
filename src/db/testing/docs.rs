@@ -159,6 +159,11 @@ pub struct FakeDocs {
     deny_list_databases: bool,
     /// What `kill_ops` fails with, if anything.
     kill_ops_error: Option<DbError>,
+    /// The operation `kill_ops` waits for before it answers, if any.
+    kill_ops_after: Option<String>,
+    hold_tx_support: bool,
+    tx_support_failure: Option<DbError>,
+    hold_abort: bool,
     /// The error every `aggregate` cursor of a `(database, collection)` opens with.
     aggregate_failures: Vec<(String, String, DbError)>,
     /// The error `list_indexes` fails with per `(database, collection)`.
@@ -186,6 +191,10 @@ impl FakeDocs {
             hold_reads: false,
             deny_list_databases: false,
             kill_ops_error: None,
+            kill_ops_after: None,
+            hold_tx_support: false,
+            tx_support_failure: None,
+            hold_abort: false,
             aggregate_failures: Vec::new(),
             list_indexes_failures: Vec::new(),
             oversample: false,
@@ -314,6 +323,31 @@ impl FakeDocs {
     /// Makes `kill_ops` fail with `error` (it still records the comment).
     pub fn fail_kill_ops(mut self, error: DbError) -> Self {
         self.kill_ops_error = Some(error);
+        self
+    }
+
+    /// Makes `kill_ops` answer only once `op` is in [`FakeDocsServer::ops`], as when the only
+    /// connection is busy until then. With an operation that never comes, it never answers.
+    pub fn kill_ops_after(mut self, op: &str) -> Self {
+        self.kill_ops_after = Some(op.to_owned());
+        self
+    }
+
+    /// Makes `tx_support` stay pending forever.
+    pub fn hold_tx_support(mut self) -> Self {
+        self.hold_tx_support = true;
+        self
+    }
+
+    /// Makes `tx_support` fail with `error`.
+    pub fn fail_tx_support(mut self, error: DbError) -> Self {
+        self.tx_support_failure = Some(error);
+        self
+    }
+
+    /// Makes every `abort_tx` of an open transaction stay pending forever, leaving it open.
+    pub fn hold_abort(mut self) -> Self {
+        self.hold_abort = true;
         self
     }
 
@@ -1188,6 +1222,12 @@ impl MongoBackend for FakeDocsBackend {
     }
 
     async fn tx_support(&self) -> Result<TxSupport, DbError> {
+        if self.state.spec.hold_tx_support {
+            std::future::pending::<()>().await;
+        }
+        if let Some(error) = &self.state.spec.tx_support_failure {
+            return Err(error.clone());
+        }
         Ok(*self.support.get_or_init(|| {
             lock(&self.state.log).tx_lookups.push("hello".into());
             self.state.spec.tx_support
@@ -1290,12 +1330,20 @@ impl MongoBackend for FakeDocsBackend {
         if let Some(error) = self.state.spec.abort_failure.as_ref().filter(|_| nth == 1) {
             return Err(error.clone());
         }
+        if self.state.spec.hold_abort {
+            std::future::pending::<()>().await;
+        }
         self.abort();
         Ok(())
     }
 
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
         lock(&self.state.log).killed.push(comment.to_owned());
+        if let Some(op) = &self.state.spec.kill_ops_after {
+            while !lock(&self.state.log).ops.contains(op) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
         if let Some(e) = &self.state.spec.kill_ops_error {
             return Err(e.clone());
         }
