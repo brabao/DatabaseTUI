@@ -775,6 +775,25 @@ fn non_last_returning_write_records_rows_affected() {
     assert_eq!(summary_text(insert), inserted);
 }
 
+/// `F9` on the page of a write that returns rows: SQLite had made the
+/// change, and the status says so instead of `Run cancelled`.
+#[test]
+fn stopping_the_page_of_a_returning_write_says_it_completed() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("insert into n select x + 5000 from n returning x;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        a.tabs().active().page_pending()
+    });
+    t.plain(KeyCode::F(9));
+    let inserted = trf(Msg::OutputInserted, &[("n", &1200)]);
+    let said = trf(Msg::StoppedRunDone, &[("summary", &inserted)]);
+    t.pump_until("the status of the write", TIMEOUT, |a| status_is(a, &said));
+    assert_eq!(TestApp::result_rows(&t.app), 500);
+    wait_summary(&mut t, &inserted);
+}
+
 #[test]
 fn error_after_first_page_updates_entry() {
     let mut t = TestApp::new();

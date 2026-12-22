@@ -1109,6 +1109,9 @@ pub enum Msg {
     MongoWritesKeptInFlight,
     /// A statement stopped or replaced by a new run had already run to its end: `{summary}`.
     StoppedRunDone,
+    /// A statement that a new run replaced was cancelled after it had written: `{msg}` says
+    /// what stays.
+    ReplacedRunCancelled,
     /// MongoDB cancel: after `{n}` write operations had run.
     MongoCancelledAfterWrites,
     /// MongoDB cancel: after `{n}` write operations had run, with one more unanswered.
@@ -3303,6 +3306,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoWritesKeptInFlight) => {
             "Operações de escrita completadas antes do erro: {n}. Mais uma ficou sem resposta e pode ter sido aplicada. O que foi gravado fica."
         }
+        (Locale::En, Msg::ReplacedRunCancelled) => "Previous statement: {msg}",
+        (Locale::PtBr, Msg::ReplacedRunCancelled) => "Statement anterior: {msg}",
         (Locale::En, Msg::StoppedRunDone) => "The stopped statement had completed: {summary}",
         (Locale::PtBr, Msg::StoppedRunDone) => "A execução interrompida já tinha terminado: {summary}",
         (Locale::En, Msg::MongoCancelledAfterWrites) => {

@@ -415,6 +415,7 @@ impl App {
             });
         }
         tab.running = Some(run_id);
+        tab.last_run = run_id;
         // A drain goes on: the new run waits behind it.
         tab.confirmed_run = confirmed;
         tab.run_params = params;
@@ -1406,7 +1407,8 @@ fn replaced_runs(tab: &mut EditorTab, run_id: u64) -> Vec<NewEntry> {
 ///
 /// The end of a superseded run (stopped with `F9`, or replaced by a new run)
 /// changes nothing on screen, except the status when the statement wrote:
-/// what it wrote stays, whatever the user was told when it was stopped.
+/// what it wrote stays, whatever the user was told when it was stopped. When
+/// a newer run took its place, the text says it is about the previous one.
 fn statement_event(
     tab: &mut EditorTab,
     ev: SessionEvent,
@@ -1751,6 +1753,13 @@ fn statement_event(
                     )
                 });
             } else if wrote.is_some() {
+                // A newer run is what the tab shows: the text must not read
+                // as its outcome.
+                let msg = if tab.last_run > run_id {
+                    trf(Msg::ReplacedRunCancelled, &[("msg", &msg)])
+                } else {
+                    msg
+                };
                 status = Some((msg, MessageLevel::Warning));
             }
             // A failure always ends the run: nothing is superseded.

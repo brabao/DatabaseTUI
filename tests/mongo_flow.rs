@@ -279,24 +279,65 @@ fn stopping_the_page_of_a_statement_that_wrote_says_so() {
     );
 }
 
-/// A new run that replaces the page does not hide it either.
+/// A new run that replaces the page does not hide it either. The session
+/// was waiting to send more rows, so its statement ends well.
 #[test]
 fn replacing_the_page_of_a_statement_that_wrote_says_so() {
     let (mut t, _) = first_page("mongo-flow-replace-page", WRITE_THEN_FIND);
+    // Past the batch it may still be reading when the page shows.
+    t.pump_for(std::time::Duration::from_millis(100));
     t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
     t.plain(KeyCode::Delete);
     t.type_str("db.c.countDocuments()");
     t.plain(KeyCode::F(5));
-    write_said(&mut t);
     t.pump_until("the new run", TIMEOUT, |a| {
         a.tabs().active().running.is_none()
     });
+    let inserted = trf(Msg::OutputInserted, &[("n", &1)]);
+    let said = trf(Msg::StoppedRunDone, &[("summary", &inserted)]);
+    assert_eq!(status(&t).as_deref(), Some(said.as_str()));
     assert_eq!(TestApp::result_rows(&t.app), 1);
     let e = first_entry(&mut t, StatementKind::Insert);
     assert_eq!(
         (e.status, e.rows, e.partial),
         (RunStatus::Ok, Some(1), false)
     );
+}
+
+/// What a replaced statement wrote stays in the status after the new run
+/// ends: it must not read as the new run's.
+#[test]
+fn a_replaced_write_is_named_as_the_previous_statement() {
+    let server = register_fake_docs(
+        FakeDocs::new("fake://mongo-flow-replace-write").hold_write("test", "c", 2),
+    );
+    let mut t = bound(&TOML.replace("mongo-flow", "mongo-flow-replace-write"));
+    t.type_str("for (let i = 0; i < 3; i++) db.c.insertOne({_id: i})");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the second write", TIMEOUT, |_| {
+        let ops = server.ops();
+        ops.iter().filter(|op| *op == "insertOne test.c").count() == 2
+    });
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Delete);
+    t.type_str("db.d.insertMany([{_id: 1}, {_id: 2}])");
+    t.plain(KeyCode::F(5));
+    t.pump_until("both entries", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.output().entries.len() == 2
+    });
+    let cancelled = trf(Msg::MongoCancelledInFlight, &[("n", &1)]);
+    let said = trf(Msg::ReplacedRunCancelled, &[("msg", &cancelled)]);
+    assert_eq!(status(&t).as_deref(), Some(said.as_str()));
+    // The new run is what it would be alone.
+    let rs = TestApp::result(&t.app).expect("the reply keeps its tab");
+    assert_eq!(rs.error, None);
+    assert_eq!(rs.summary.as_ref().unwrap().rows_affected, Some(2));
+    assert!(t.screen().contains("insertedIds"), "{}", t.screen());
+    assert_eq!(server.docs("test", "d").len(), 2);
+    let entries = &t.app.output().entries;
+    let of = |i: usize| (entries[i].status, entries[i].kind, entries[i].rows);
+    assert_eq!(of(0), (RunStatus::Ok, StatementKind::Insert, Some(2)));
+    assert_eq!(of(1), (RunStatus::Cancelled, StatementKind::Insert, None));
 }
 
 /// Stopping or replacing the page of a statement that only read says what

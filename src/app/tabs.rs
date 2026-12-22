@@ -355,6 +355,9 @@ pub struct EditorTab {
     pub results: ResultTabs,
     /// Id of the run whose events update `results`.
     pub running: Option<u64>,
+    /// Id of the last run sent (0: none yet), kept once it ends: a run with
+    /// a lower one was replaced, or had ended.
+    pub last_run: u64,
     /// History bookkeeping of the current run.
     pub pending: Option<PendingRun>,
     /// Superseded runs whose final events may still arrive (kept for the
@@ -444,6 +447,7 @@ impl EditorTab {
             connecting_hop: None,
             results: ResultTabs::default(),
             running: None,
+            last_run: 0,
             pending: None,
             stale: Vec::new(),
             fetching: false,
