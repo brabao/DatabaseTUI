@@ -12,20 +12,31 @@
 //! [`DbError::Connect`]; afterwards a lost server (I/O, a cleared pool, no server to select)
 //! is [`DbError::ConnectionLost`] and a failed command [`DbError::Query`]. Messages go
 //! through [`redact`] with the password.
+//!
+//! Writes: `tagged` refuses an option the operation does not take and sets the session's
+//! comment; one function per driver type (`update_options` and the rest) turns the user's
+//! options into the driver's, by hand where the driver's own `Deserialize` would skip one.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bson::{doc, Bson, Document};
-use mongodb::error::{Error, ErrorKind};
+use mongodb::error::{Error, ErrorKind, WriteConcernError, WriteFailure};
 use mongodb::options::{
-    AggregateOptions, ClientOptions, CountOptions, DistinctOptions, EstimatedDocumentCountOptions,
-    FindOptions, Hint, ListDatabasesOptions, RunCursorCommandOptions,
+    AggregateOptions, ClientOptions, CountOptions, DeleteOptions, DistinctOptions,
+    EstimatedDocumentCountOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions,
+    FindOneAndUpdateOptions, FindOptions, Hint, InsertManyOptions, InsertOneOptions,
+    ListDatabasesOptions, ReplaceOptions, ReturnDocument, RunCursorCommandOptions,
+    UpdateModifications, UpdateOptions, WriteConcern,
 };
-use mongodb::{Client, Cursor};
+use mongodb::results::UpdateResult;
+use mongodb::{Client, Collection, Cursor};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
 
 use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend};
+use super::writes::{options_of, Change, Ns, UpdateSpec, WriteOp, WriteReply};
 use crate::db::net::redact;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -44,6 +55,9 @@ const UNAUTHORIZED: i32 = 13;
 
 /// MongoDB's `AuthenticationFailed` error code.
 const AUTHENTICATION_FAILED: i32 = 18;
+
+/// MongoDB's `NamespaceNotFound` error code.
+const NAMESPACE_NOT_FOUND: i32 = 26;
 
 /// A connected official driver (see the module documentation).
 pub(crate) struct DriverBackend {
@@ -127,6 +141,32 @@ impl DriverBackend {
         op_error(&e, &self.secret)
     }
 
+    /// The collection `ns`.
+    fn collection(&self, ns: &Ns) -> Collection<Document> {
+        self.client.database(&ns.db).collection(&ns.coll)
+    }
+
+    /// Opens the cursor of an aggregate on `coll`, or on the database without one.
+    async fn aggregate(
+        &self,
+        db: &str,
+        coll: Option<&str>,
+        pipeline: Vec<Document>,
+        options: AggregateOptions,
+    ) -> Result<Cursor<Document>, Error> {
+        let database = self.client.database(db);
+        match coll {
+            Some(coll) => {
+                database
+                    .collection::<Document>(coll)
+                    .aggregate(pipeline)
+                    .with_options(options)
+                    .await
+            }
+            None => database.aggregate(pipeline).with_options(options).await,
+        }
+    }
+
     /// The documents of a command that answers with a cursor (`listCollections`,
     /// `listIndexes`); `cmd` holds `comment`, which the `getMore`s carry too.
     async fn cursor_command(
@@ -152,11 +192,47 @@ impl DriverBackend {
     }
 }
 
-/// The text of a driver error: the server's own message for a command, else the kind's.
+/// The text of a driver error: the server's own message for a command or a write, saying so
+/// when the write was applied and only its write concern failed; else the kind's.
 pub(crate) fn describe(e: &Error) -> String {
     match e.kind.as_ref() {
         ErrorKind::Command(c) if !c.message.is_empty() => c.message.clone(),
+        ErrorKind::Write(WriteFailure::WriteError(w)) => w.message.clone(),
+        ErrorKind::Write(WriteFailure::WriteConcernError(c)) => concern_failed(c),
+        ErrorKind::InsertMany(failed) => {
+            let first = failed.write_errors.iter().flatten().next();
+            match (first, &failed.write_concern_error) {
+                (Some(w), _) => w.message.clone(),
+                (None, Some(c)) => concern_failed(c),
+                (None, None) => e.kind.to_string(),
+            }
+        }
         kind => kind.to_string(),
+    }
+}
+
+/// The text of a write that was applied without meeting its write concern.
+fn concern_failed(c: &WriteConcernError) -> String {
+    trf(Msg::MongoWriteConcernFailed, &[("error", &c.message)])
+}
+
+/// The text of a failed `insertMany` of `total` documents, with how many were inserted: an
+/// ordered one stops at its first error, an unordered one skips the documents that failed.
+fn describe_insert_many(e: &Error, total: usize, ordered: bool) -> String {
+    let error = describe(e);
+    let ErrorKind::InsertMany(failed) = e.kind.as_ref() else {
+        return error;
+    };
+    match failed.write_errors.as_deref() {
+        Some(errors @ [first, ..]) => {
+            let n = if ordered {
+                first.index
+            } else {
+                total.saturating_sub(errors.len())
+            };
+            trf(Msg::MongoInsertManyFailed, &[("error", &error), ("n", &n)])
+        }
+        _ => error,
     }
 }
 
@@ -181,7 +257,12 @@ fn connect_error(e: &Error, secret: &Option<Secret>) -> DbError {
 
 /// A failed operation on a connected client as [`DbError`].
 fn op_error(e: &Error, secret: &Option<Secret>) -> DbError {
-    let message = redact(&describe(e), secret.as_ref());
+    op_error_saying(e, &describe(e), secret)
+}
+
+/// [`op_error`] with `text` as its message.
+fn op_error_saying(e: &Error, text: &str, secret: &Option<Secret>) -> DbError {
+    let message = redact(text, secret.as_ref());
     match e.kind.as_ref() {
         ErrorKind::Io(_)
         | ErrorKind::ConnectionPoolCleared { .. }
@@ -213,6 +294,168 @@ fn hint(value: Option<&Bson>) -> Result<Option<Hint>, DbError> {
 /// A `maxTimeMS` as the driver takes it.
 fn max_time(ms: Option<u64>) -> Option<Duration> {
     ms.map(Duration::from_millis)
+}
+
+/// A write refused for its options, before anything is sent.
+fn bad_option(message: String) -> DbError {
+    DbError::Query {
+        message,
+        position: None,
+    }
+}
+
+/// `op` as it is sent: with `comment` as its comment, in place of the user's if there is one.
+/// Refuses an option `op` does not take, which the driver would ignore in silence.
+fn tagged(mut op: WriteOp, comment: &str) -> Result<WriteOp, DbError> {
+    let accepted = options_of(&op);
+    let mut names = op.options().into_iter().flat_map(Document::keys);
+    if let Some(unknown) = names.find(|name| !accepted.contains(&name.as_str())) {
+        return Err(bad_option(format!("unknown option: {unknown}")));
+    }
+    match &mut op {
+        WriteOp::InsertOne { options, .. }
+        | WriteOp::InsertMany { options, .. }
+        | WriteOp::Update { options, .. }
+        | WriteOp::Replace { options, .. }
+        | WriteOp::Delete { options, .. }
+        | WriteOp::FindAndModify { options, .. }
+        | WriteOp::Aggregate { options, .. }
+        | WriteOp::Command { cmd: options, .. } => {
+            options.insert("comment", comment);
+        }
+        // It holds no document: `write` builds the command.
+        WriteOp::Drop { .. } => {}
+    }
+    Ok(op)
+}
+
+/// `options` read as `T`; an option of another type is a [`DbError::Query`] with the
+/// message of `bson`.
+fn read_options<T: DeserializeOwned>(options: &Document) -> Result<T, DbError> {
+    bson::deserialize_from_document(options.clone()).map_err(|e| bad_option(e.to_string()))
+}
+
+/// The options the driver's own types skip without a word: `InsertManyOptions` its
+/// `writeConcern`, and `FindOneAnd*Options` the ones under a name of the server or the shell.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SkippedOptions {
+    write_concern: Option<WriteConcern>,
+    #[serde(rename = "maxTimeMS")]
+    max_time_ms: Option<u64>,
+    return_new_document: Option<bool>,
+}
+
+impl SkippedOptions {
+    /// Which document a `findOneAnd*` returns, given its `returnDocument`:
+    /// `returnNewDocument` is another way to say it, so the two may not disagree.
+    fn return_document(
+        &self,
+        named: Option<ReturnDocument>,
+    ) -> Result<Option<ReturnDocument>, DbError> {
+        match (self.return_new_document, named) {
+            (None, named) => Ok(named),
+            (Some(true), None | Some(ReturnDocument::After)) => Ok(Some(ReturnDocument::After)),
+            (Some(false), None | Some(ReturnDocument::Before)) => Ok(Some(ReturnDocument::Before)),
+            (Some(_), Some(_)) => Err(bad_option(
+                "returnDocument and returnNewDocument disagree".to_owned(),
+            )),
+        }
+    }
+}
+
+/// The options of `insertOne` as the driver takes them.
+fn insert_one_options(options: &Document) -> Result<InsertOneOptions, DbError> {
+    read_options(options)
+}
+
+/// The options of `insertMany` as the driver takes them.
+fn insert_many_options(options: &Document) -> Result<InsertManyOptions, DbError> {
+    let mut out: InsertManyOptions = read_options(options)?;
+    out.write_concern = read_options::<SkippedOptions>(options)?.write_concern;
+    Ok(out)
+}
+
+/// The options of `updateOne` and `updateMany` as the driver takes them.
+fn update_options(options: &Document) -> Result<UpdateOptions, DbError> {
+    read_options(options)
+}
+
+/// The options of `replaceOne` as the driver takes them.
+fn replace_options(options: &Document) -> Result<ReplaceOptions, DbError> {
+    read_options(options)
+}
+
+/// The options of `deleteOne` and `deleteMany` as the driver takes them.
+fn delete_options(options: &Document) -> Result<DeleteOptions, DbError> {
+    read_options(options)
+}
+
+/// The options of `findOneAndUpdate` as the driver takes them.
+fn find_one_and_update_options(options: &Document) -> Result<FindOneAndUpdateOptions, DbError> {
+    let mut out: FindOneAndUpdateOptions = read_options(options)?;
+    let skipped: SkippedOptions = read_options(options)?;
+    out.max_time = max_time(skipped.max_time_ms);
+    out.return_document = skipped.return_document(out.return_document)?;
+    Ok(out)
+}
+
+/// The options of `findOneAndReplace` as the driver takes them.
+fn find_one_and_replace_options(options: &Document) -> Result<FindOneAndReplaceOptions, DbError> {
+    let mut out: FindOneAndReplaceOptions = read_options(options)?;
+    let skipped: SkippedOptions = read_options(options)?;
+    out.max_time = max_time(skipped.max_time_ms);
+    out.return_document = skipped.return_document(out.return_document)?;
+    Ok(out)
+}
+
+/// The options of `findOneAndDelete` as the driver takes them.
+fn find_one_and_delete_options(options: &Document) -> Result<FindOneAndDeleteOptions, DbError> {
+    let mut out: FindOneAndDeleteOptions = read_options(options)?;
+    out.max_time = max_time(read_options::<SkippedOptions>(options)?.max_time_ms);
+    Ok(out)
+}
+
+/// The options of `aggregate` as the driver takes them.
+fn aggregate_options(options: &Document) -> Result<AggregateOptions, DbError> {
+    read_options(options)
+}
+
+/// The driver's answer to an update or a replacement.
+fn updated(r: UpdateResult) -> WriteReply {
+    WriteReply::Updated {
+        matched: r.matched_count,
+        modified: r.modified_count,
+        upserted_id: r.upserted_id,
+    }
+}
+
+/// Whether the collection of a `drop` existed, from the server's answer. For one that does
+/// not exist, 6.0 fails with `NamespaceNotFound` and 8.0 leaves `ns` out of the reply. A write concern that failed is an error, as the driver makes it for other writes.
+fn dropped(answer: Result<Document, Error>) -> Result<bool, Error> {
+    let reply = match answer {
+        Ok(reply) => reply,
+        Err(e) => {
+            return match e.kind.as_ref() {
+                ErrorKind::Command(c) if c.code == NAMESPACE_NOT_FOUND => Ok(false),
+                _ => Err(e),
+            }
+        }
+    };
+    if let Ok(concern) = reply.get_document("writeConcernError") {
+        let concern = bson::deserialize_from_document(concern.clone())?;
+        return Err(ErrorKind::Write(WriteFailure::WriteConcernError(concern)).into());
+    }
+    Ok(reply.contains_key("ns"))
+}
+
+impl From<UpdateSpec> for UpdateModifications {
+    fn from(update: UpdateSpec) -> UpdateModifications {
+        match update {
+            UpdateSpec::Document(d) => UpdateModifications::Document(d),
+            UpdateSpec::Pipeline(p) => UpdateModifications::Pipeline(p),
+        }
+    }
 }
 
 #[async_trait]
@@ -283,22 +526,8 @@ impl MongoBackend for DriverBackend {
                 options.max_time = max_time(*max_time_ms);
                 options.hint = hint(index.as_ref())?;
                 options.comment = comment;
-                let database = self.client.database(db);
-                match coll {
-                    Some(coll) => {
-                        database
-                            .collection::<Document>(coll)
-                            .aggregate(pipeline.clone())
-                            .with_options(options)
-                            .await
-                    }
-                    None => {
-                        database
-                            .aggregate(pipeline.clone())
-                            .with_options(options)
-                            .await
-                    }
-                }
+                self.aggregate(db, coll.as_deref(), pipeline.clone(), options)
+                    .await
             }
         }
         .map_err(|e| self.err(e))?;
@@ -379,6 +608,137 @@ impl MongoBackend for DriverBackend {
             .map_err(|e| self.err(e))
     }
 
+    async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, DbError> {
+        match tagged(op, comment)? {
+            WriteOp::InsertOne { ns, doc, options } => {
+                let options = insert_one_options(&options)?;
+                self.collection(&ns)
+                    .insert_one(doc)
+                    .with_options(options)
+                    .await
+                    .map(|r| WriteReply::InsertedOne(r.inserted_id))
+            }
+            WriteOp::InsertMany { ns, docs, options } => {
+                let options = insert_many_options(&options)?;
+                let ordered = options.ordered.unwrap_or(true);
+                let inserted = self
+                    .collection(&ns)
+                    .insert_many(&docs)
+                    .with_options(options)
+                    .await
+                    .map_err(|e| {
+                        let text = describe_insert_many(&e, docs.len(), ordered);
+                        op_error_saying(&e, &text, &self.secret)
+                    })?;
+                let mut ids: Vec<(usize, Bson)> = inserted.inserted_ids.into_iter().collect();
+                ids.sort_unstable_by_key(|(index, _)| *index);
+                Ok(WriteReply::InsertedMany(
+                    ids.into_iter().map(|(_, id)| id).collect(),
+                ))
+            }
+            WriteOp::Update {
+                ns,
+                filter,
+                update,
+                many,
+                options,
+            } => {
+                let options = update_options(&options)?;
+                let coll = self.collection(&ns);
+                let update = if many {
+                    coll.update_many(filter, update)
+                } else {
+                    coll.update_one(filter, update)
+                };
+                update.with_options(options).await.map(updated)
+            }
+            WriteOp::Replace {
+                ns,
+                filter,
+                replacement,
+                options,
+            } => {
+                let options = replace_options(&options)?;
+                self.collection(&ns)
+                    .replace_one(filter, replacement)
+                    .with_options(options)
+                    .await
+                    .map(updated)
+            }
+            WriteOp::Delete {
+                ns,
+                filter,
+                many,
+                options,
+            } => {
+                let options = delete_options(&options)?;
+                let coll = self.collection(&ns);
+                let delete = if many {
+                    coll.delete_many(filter)
+                } else {
+                    coll.delete_one(filter)
+                };
+                delete
+                    .with_options(options)
+                    .await
+                    .map(|r| WriteReply::Deleted(r.deleted_count))
+            }
+            WriteOp::FindAndModify {
+                ns,
+                filter,
+                change,
+                options,
+            } => {
+                let coll = self.collection(&ns);
+                match change {
+                    Change::Update(update) => {
+                        let options = find_one_and_update_options(&options)?;
+                        coll.find_one_and_update(filter, update)
+                            .with_options(options)
+                            .await
+                    }
+                    Change::Replace(replacement) => {
+                        let options = find_one_and_replace_options(&options)?;
+                        coll.find_one_and_replace(filter, replacement)
+                            .with_options(options)
+                            .await
+                    }
+                    Change::Delete => {
+                        let options = find_one_and_delete_options(&options)?;
+                        coll.find_one_and_delete(filter).with_options(options).await
+                    }
+                }
+                .map(WriteReply::Found)
+            }
+            WriteOp::Aggregate {
+                db,
+                coll,
+                pipeline,
+                options,
+            } => {
+                let options = aggregate_options(&options)?;
+                let mut cursor = self
+                    .aggregate(&db, coll.as_deref(), pipeline, options)
+                    .await
+                    .map_err(|e| self.err(e))?;
+                while cursor.advance().await.map_err(|e| self.err(e))? {}
+                Ok(WriteReply::Ran)
+            }
+            WriteOp::Drop { ns } => {
+                let cmd = doc! {"drop": ns.coll, "comment": comment};
+                dropped(self.client.database(&ns.db).run_command(cmd).await)
+                    .map(WriteReply::Dropped)
+            }
+            WriteOp::Command { db, cmd } => self
+                .client
+                .database(&db)
+                .run_command(cmd)
+                .await
+                .map(WriteReply::Command),
+        }
+        .map_err(|e| self.err(e))
+    }
+
     /// Finds the operations whose command (or, for a `getMore`, whose cursor's command)
     /// carries `comment` with `$currentOp` on `admin`, then `killOp`s each. Without
     /// `allUsers` the server lists only the user's own operations, which the user may kill
@@ -445,5 +805,454 @@ impl DocStream for DriverCursor {
             );
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Debug;
+
+    use bson::oid::ObjectId;
+    use bson::{bson, DateTime};
+    use mongodb::options::CollationStrength;
+
+    use super::*;
+
+    fn ns() -> Ns {
+        Ns {
+            db: "shop".into(),
+            coll: "orders".into(),
+        }
+    }
+
+    fn insert_one() -> WriteOp {
+        WriteOp::InsertOne {
+            ns: ns(),
+            doc: doc! {"a": 1},
+            options: doc! {},
+        }
+    }
+
+    fn insert_many() -> WriteOp {
+        WriteOp::InsertMany {
+            ns: ns(),
+            docs: vec![doc! {"a": 1}],
+            options: doc! {},
+        }
+    }
+
+    fn update(options: Document) -> WriteOp {
+        WriteOp::Update {
+            ns: ns(),
+            filter: doc! {},
+            update: UpdateSpec::Document(doc! {"$set": {"a": 1}}),
+            many: false,
+            options,
+        }
+    }
+
+    fn replace() -> WriteOp {
+        WriteOp::Replace {
+            ns: ns(),
+            filter: doc! {},
+            replacement: doc! {"a": 1},
+            options: doc! {},
+        }
+    }
+
+    fn delete() -> WriteOp {
+        WriteOp::Delete {
+            ns: ns(),
+            filter: doc! {},
+            many: false,
+            options: doc! {},
+        }
+    }
+
+    fn find_and_modify(change: Change) -> WriteOp {
+        WriteOp::FindAndModify {
+            ns: ns(),
+            filter: doc! {},
+            change,
+            options: doc! {},
+        }
+    }
+
+    fn aggregate() -> WriteOp {
+        WriteOp::Aggregate {
+            db: "shop".into(),
+            coll: Some("orders".into()),
+            pipeline: vec![doc! {"$out": "copy"}],
+            options: doc! {},
+        }
+    }
+
+    /// A document whose values must not change type on the way to the driver.
+    fn typed_values() -> Document {
+        doc! {
+            "long": 1_i64,
+            "at": DateTime::from_millis(5),
+            "id": ObjectId::from_bytes([7; 12]),
+            "price": "1.50".parse::<bson::Decimal128>().unwrap(),
+        }
+    }
+
+    /// One accepted option: its name, a value that is not the default, and whether the
+    /// driver's options hold that value.
+    type Accepted<T> = (&'static str, Bson, fn(&T) -> bool);
+
+    /// The [`Accepted`] entry of an option, the same for every driver type that has it.
+    macro_rules! accepted {
+        (allowDiskUse) => {
+            ("allowDiskUse", bson!(true), |o| {
+                o.allow_disk_use == Some(true)
+            })
+        };
+        (arrayFilters) => {
+            ("arrayFilters", bson!([typed_values()]), |o| {
+                o.array_filters == Some(vec![typed_values()])
+            })
+        };
+        (batchSize) => {
+            ("batchSize", bson!(7), |o| o.batch_size == Some(7))
+        };
+        (bypassDocumentValidation) => {
+            ("bypassDocumentValidation", bson!(true), |o| {
+                o.bypass_document_validation == Some(true)
+            })
+        };
+        (collation) => {
+            (
+                "collation",
+                bson!({"locale": "pt", "strength": 1, "numericOrdering": true}),
+                |o| {
+                    o.collation.as_ref().is_some_and(|c| {
+                        c.locale == "pt"
+                            && matches!(c.strength, Some(CollationStrength::Primary))
+                            && c.numeric_ordering == Some(true)
+                    })
+                },
+            )
+        };
+        (hint) => {
+            ("hint", bson!({"a": -1}), |o| {
+                o.hint == Some(Hint::Keys(doc! {"a": -1}))
+            })
+        };
+        (let) => {
+            ("let", Bson::Document(typed_values()), |o| {
+                o.let_vars == Some(typed_values())
+            })
+        };
+        (maxTimeMS) => {
+            ("maxTimeMS", bson!(5), |o| {
+                o.max_time == Some(Duration::from_millis(5))
+            })
+        };
+        (ordered) => {
+            ("ordered", bson!(false), |o| o.ordered == Some(false))
+        };
+        (projection) => {
+            ("projection", bson!({"a": 1}), |o| {
+                o.projection == Some(doc! {"a": 1})
+            })
+        };
+        (returnDocument) => {
+            ("returnDocument", bson!("after"), |o| {
+                matches!(o.return_document, Some(ReturnDocument::After))
+            })
+        };
+        (returnNewDocument) => {
+            ("returnNewDocument", bson!(true), |o| {
+                matches!(o.return_document, Some(ReturnDocument::After))
+            })
+        };
+        (sort) => {
+            ("sort", bson!({"a": -1}), |o| o.sort == Some(doc! {"a": -1}))
+        };
+        (upsert) => {
+            ("upsert", bson!(true), |o| o.upsert == Some(true))
+        };
+        (writeConcern) => {
+            (
+                "writeConcern",
+                bson!({"w": "majority", "wtimeout": 9, "j": true}),
+                |o| {
+                    let mut wanted = WriteConcern::majority();
+                    wanted.w_timeout = Some(Duration::from_millis(9));
+                    wanted.journal = Some(true);
+                    o.write_concern == Some(wanted)
+                },
+            )
+        };
+    }
+
+    /// Checks that `accepted` are the options of `op` (but `comment`), and that `build` hands
+    /// each to the driver, alone and with all the others.
+    fn check<T: Debug>(
+        op: &WriteOp,
+        build: fn(&Document) -> Result<T, DbError>,
+        accepted: &[Accepted<T>],
+    ) {
+        let names: Vec<&str> = accepted.iter().map(|(name, ..)| *name).collect();
+        let listed: Vec<&str> = options_of(op)
+            .iter()
+            .copied()
+            .filter(|name| *name != "comment")
+            .collect();
+        assert_eq!(names, listed, "{op:?}");
+        assert!(options_of(op).contains(&"comment"), "{op:?}");
+        assert!(options_of(op).is_sorted(), "{op:?}");
+
+        let none = build(&doc! {}).unwrap();
+        let all: Document = accepted
+            .iter()
+            .map(|(name, value, _)| ((*name).to_owned(), value.clone()))
+            .collect();
+        let all = build(&all).unwrap();
+        for (name, value, arrived) in accepted {
+            assert!(!arrived(&none), "{name} is set by default: {none:?}");
+            assert!(arrived(&all), "{name} among all: {all:?}");
+            let alone = build(&doc! {*name: value.clone()}).unwrap();
+            assert!(arrived(&alone), "{name} alone: {alone:?}");
+        }
+    }
+
+    #[test]
+    fn every_accepted_option_reaches_the_driver() {
+        check(
+            &insert_one(),
+            insert_one_options,
+            &[accepted!(bypassDocumentValidation), accepted!(writeConcern)],
+        );
+        check(
+            &insert_many(),
+            insert_many_options,
+            &[
+                accepted!(bypassDocumentValidation),
+                accepted!(ordered),
+                accepted!(writeConcern),
+            ],
+        );
+        check(
+            &update(doc! {}),
+            update_options,
+            &[
+                accepted!(arrayFilters),
+                accepted!(bypassDocumentValidation),
+                accepted!(collation),
+                accepted!(hint),
+                accepted!(let),
+                accepted!(upsert),
+                accepted!(writeConcern),
+            ],
+        );
+        check(
+            &replace(),
+            replace_options,
+            &[
+                accepted!(bypassDocumentValidation),
+                accepted!(collation),
+                accepted!(hint),
+                accepted!(let),
+                accepted!(upsert),
+                accepted!(writeConcern),
+            ],
+        );
+        check(
+            &delete(),
+            delete_options,
+            &[
+                accepted!(collation),
+                accepted!(hint),
+                accepted!(let),
+                accepted!(writeConcern),
+            ],
+        );
+        check(
+            &find_and_modify(Change::Update(UpdateSpec::Pipeline(vec![]))),
+            find_one_and_update_options,
+            &[
+                accepted!(arrayFilters),
+                accepted!(bypassDocumentValidation),
+                accepted!(collation),
+                accepted!(hint),
+                accepted!(let),
+                accepted!(maxTimeMS),
+                accepted!(projection),
+                accepted!(returnDocument),
+                accepted!(returnNewDocument),
+                accepted!(sort),
+                accepted!(upsert),
+                accepted!(writeConcern),
+            ],
+        );
+        check(
+            &find_and_modify(Change::Replace(doc! {})),
+            find_one_and_replace_options,
+            &[
+                accepted!(bypassDocumentValidation),
+                accepted!(collation),
+                accepted!(hint),
+                accepted!(let),
+                accepted!(maxTimeMS),
+                accepted!(projection),
+                accepted!(returnDocument),
+                accepted!(returnNewDocument),
+                accepted!(sort),
+                accepted!(upsert),
+                accepted!(writeConcern),
+            ],
+        );
+        check(
+            &find_and_modify(Change::Delete),
+            find_one_and_delete_options,
+            &[
+                accepted!(collation),
+                accepted!(hint),
+                accepted!(let),
+                accepted!(maxTimeMS),
+                accepted!(projection),
+                accepted!(sort),
+                accepted!(writeConcern),
+            ],
+        );
+        check(
+            &aggregate(),
+            aggregate_options,
+            &[
+                accepted!(allowDiskUse),
+                accepted!(batchSize),
+                accepted!(bypassDocumentValidation),
+                accepted!(collation),
+                accepted!(hint),
+                accepted!(let),
+                accepted!(maxTimeMS),
+                accepted!(writeConcern),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_hint_may_be_an_index_name() {
+        let options = update_options(&doc! {"hint": "a_1"}).unwrap();
+        assert_eq!(options.hint, Some(Hint::Name("a_1".into())));
+    }
+
+    #[test]
+    fn return_new_document_is_return_document() {
+        let returned = |options: Document| {
+            let update = find_one_and_update_options(&options).map(|o| o.return_document);
+            let replace = find_one_and_replace_options(&options).map(|o| o.return_document);
+            assert_eq!(format!("{update:?}"), format!("{replace:?}"));
+            update
+        };
+        assert!(matches!(
+            returned(doc! {"returnNewDocument": false}),
+            Ok(Some(ReturnDocument::Before))
+        ));
+        assert!(matches!(returned(doc! {}), Ok(None)));
+        // The two disagree: neither may be dropped in silence.
+        let both = doc! {"returnDocument": "before", "returnNewDocument": true};
+        assert!(matches!(returned(both), Err(DbError::Query { .. })));
+    }
+
+    /// The message of a [`DbError::Query`].
+    fn query_message<T: Debug>(res: Result<T, DbError>) -> String {
+        match res.unwrap_err() {
+            DbError::Query { message, .. } => message,
+            other => panic!("not a query error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_badly_typed_option_is_a_query_error() {
+        let message = query_message(update_options(&doc! {"upsert": 1}));
+        assert!(message.contains("expected a boolean"), "{message}");
+        // The ones the driver's own types would skip.
+        query_message(find_one_and_update_options(&doc! {"maxTimeMS": "5"}));
+        query_message(find_one_and_delete_options(&doc! {"maxTimeMS": -1}));
+        query_message(insert_many_options(&doc! {"writeConcern": 1}));
+        query_message(delete_options(&doc! {"hint": 1}));
+    }
+
+    #[test]
+    fn the_comment_is_always_the_session_s() {
+        for options in [doc! {}, doc! {"comment": "mine", "upsert": true}] {
+            let op = tagged(update(options), "dbtui:1").unwrap();
+            let options = update_options(op.options().unwrap()).unwrap();
+            assert_eq!(options.comment, Some(bson!("dbtui:1")));
+        }
+        let cmd = |cmd: Document| WriteOp::Command {
+            db: "shop".into(),
+            cmd,
+        };
+        assert_eq!(
+            tagged(cmd(doc! {"create": "a", "comment": "mine"}), "dbtui:1").unwrap(),
+            cmd(doc! {"create": "a", "comment": "dbtui:1"})
+        );
+    }
+
+    #[test]
+    fn an_unknown_option_is_a_query_error() {
+        let message = query_message(tagged(update(doc! {"upsret": true}), "dbtui:1"));
+        assert!(message.contains("upsret"), "{message}");
+    }
+
+    /// A driver error that holds `value`, read from the server's own form of it.
+    fn write_error<T: serde::de::DeserializeOwned>(value: Document) -> T {
+        bson::deserialize_from_document(value).unwrap()
+    }
+
+    #[test]
+    fn write_errors_say_what_happened() {
+        let duplicate = doc! {"index": 3, "code": 11000, "errmsg": "E11000 duplicate key"};
+        let timeout = doc! {"code": 64, "codeName": "WriteConcernTimeout", "errmsg": "timed out"};
+        let not_met = trf(Msg::MongoWriteConcernFailed, &[("error", &"timed out")]);
+        let inserted = |n: usize| {
+            trf(
+                Msg::MongoInsertManyFailed,
+                &[("error", &"E11000 duplicate key"), ("n", &n)],
+            )
+        };
+
+        let failed = WriteFailure::WriteError(write_error(duplicate.clone()));
+        assert_eq!(
+            describe(&ErrorKind::Write(failed).into()),
+            "E11000 duplicate key"
+        );
+        let failed = WriteFailure::WriteConcernError(write_error(timeout.clone()));
+        assert_eq!(describe(&ErrorKind::Write(failed).into()), not_met);
+
+        let many = |value: Document| Error::from(ErrorKind::InsertMany(write_error(value)));
+        let ordered = many(doc! {"writeErrors": [duplicate.clone()]});
+        assert_eq!(describe_insert_many(&ordered, 10, true), inserted(3));
+        let unordered = many(doc! {"writeErrors": [duplicate.clone(), duplicate.clone()]});
+        assert_eq!(describe_insert_many(&unordered, 10, false), inserted(8));
+        let concern = many(doc! {"writeConcernError": timeout.clone()});
+        assert_eq!(describe_insert_many(&concern, 10, true), not_met);
+        // Any other failure reads as it does elsewhere.
+        let other = Error::from(ErrorKind::Shutdown);
+        assert_eq!(describe_insert_many(&other, 10, true), describe(&other));
+    }
+
+    #[test]
+    fn a_drop_says_whether_the_collection_existed() {
+        let existed = doc! {"nIndexesWas": 1, "ns": "shop.orders", "ok": 1.0};
+        assert!(dropped(Ok(existed)).unwrap());
+        // For a collection that is not there 8.0 answers `ok`, without `ns`; 6.0 fails.
+        assert!(!dropped(Ok(doc! {"ok": 1.0})).unwrap());
+        let command = |code: i32| {
+            let error = doc! {"code": code, "errmsg": "ns not found"};
+            Error::from(ErrorKind::Command(write_error(error)))
+        };
+        assert!(!dropped(Err(command(NAMESPACE_NOT_FOUND))).unwrap());
+        assert!(dropped(Err(command(UNAUTHORIZED))).is_err());
+        let failed =
+            doc! {"ns": "shop.orders", "writeConcernError": {"code": 64, "errmsg": "late"}};
+        assert_eq!(
+            describe(&dropped(Ok(failed)).unwrap_err()),
+            trf(Msg::MongoWriteConcernFailed, &[("error", &"late")])
+        );
     }
 }

@@ -1,12 +1,14 @@
 //! The server operations the MongoDB shell API needs, behind a trait.
 //!
 //! The official driver implements [`MongoBackend`] in production; tests run the engine and the
-//! session against the fake document server of `db::testing`. Nothing here writes: writes
-//! arrive in stage 3, and the barrier refuses them before any backend call.
+//! session against the fake document server of `db::testing`. [`MongoBackend::write`] is the
+//! one way to change the server through it, [`MongoBackend::run_command`] apart, which runs
+//! whatever it is given: the barrier judges both before any backend call.
 
 use async_trait::async_trait;
 use bson::{Bson, Document};
 
+use super::writes::{WriteOp, WriteReply};
 use crate::db::DbError;
 
 /// What `find` sends; the cursor methods of the shell fill it before it opens.
@@ -72,7 +74,7 @@ pub struct DatabaseEntry {
 }
 
 /// The server operations the shell API needs. Every call carries `comment`, which the
-/// cancel looks for in `$currentOp`. No method writes: writes arrive in stage 3.
+/// cancel looks for in `$currentOp`.
 #[async_trait]
 pub trait MongoBackend: Send + Sync {
     /// The server version, e.g. `"8.0.4"`.
@@ -117,6 +119,9 @@ pub trait MongoBackend: Send + Sync {
     ) -> Result<Vec<Document>, DbError>;
     /// Runs a command; `cmd` already holds `comment` (the caller adds it when absent).
     async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError>;
+    /// Runs `op` with `comment` as its comment, whatever its options say. An option outside
+    /// [`options_of`](super::writes::options_of) is a [`DbError::Query`] and nothing is sent.
+    async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, DbError>;
     /// Kills the server operations whose comment is `comment`; how many there were. The
     /// server's refusal (no permission for `killOp`) is [`DbError::CancelFailed`] with
     /// [`Msg::MongoKillOpDenied`](crate::i18n::Msg::MongoKillOpDenied); any other failure

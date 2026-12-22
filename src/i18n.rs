@@ -1100,6 +1100,10 @@ pub enum Msg {
     MongoSrvWithSsh,
     /// MongoDB metadata: collection `{name}` is not in database `{db}`.
     MongoNoCollection,
+    /// MongoDB write: applied, but its write concern was not met (`{error}`).
+    MongoWriteConcernFailed,
+    /// MongoDB `insertMany`: failed (`{error}`) after `{n}` documents were inserted.
+    MongoInsertManyFailed,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -3236,6 +3240,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "collection '{name}' does not exist in database '{db}'"
         }
         (Locale::PtBr, Msg::MongoNoCollection) => "a coleção '{name}' não existe no banco '{db}'",
+        (Locale::En, Msg::MongoWriteConcernFailed) => {
+            "Written, but the write concern failed: {error}"
+        }
+        (Locale::PtBr, Msg::MongoWriteConcernFailed) => {
+            "Gravado, mas o write concern falhou: {error}"
+        }
+        (Locale::En, Msg::MongoInsertManyFailed) => "{error} (documents inserted: {n})",
+        (Locale::PtBr, Msg::MongoInsertManyFailed) => "{error} (documentos inseridos: {n})",
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
         (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",
