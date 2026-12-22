@@ -565,7 +565,7 @@ Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
 | 12. o CLI | concluída | `7a74242` |
 | 13. o MCP | concluída | `34470fe`, `0599121`, `2f8a1e5`, `924b50c` |
 | 14. `mongo80-rs` e os testes de integração | concluída | `a47f26f`, `3b83863`, `1f8f589`, `156d837` |
-| 15. documentação e verificação final |  | |
+| 15. documentação e verificação final | concluída | `65f0fb6`, `7d91b65`, `d63d13c`, `bf14253`, `e3888c3` |
 
 Sobre as mensagens de `UriError`: elas são traduzidas, mas o CLI e o MCP rodam em inglês, e
 por isso saem em inglês lá. Nenhuma mudança de código.
