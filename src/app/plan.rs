@@ -29,7 +29,8 @@ impl App {
     /// Asks before an EXPLAIN ANALYZE of `statements` (lexed with
     /// `dialect`) on connection `cfg` when some of them write: an ANALYZE
     /// really runs them ([`Modal::ConfirmAnalyze`]); true when it asks. Never
-    /// on SQLite, which runs nothing.
+    /// on SQLite, which runs nothing, nor on ClickHouse, whose session
+    /// refuses the ANALYZE of a write (nothing there undoes it).
     pub(super) fn ask_analyze(
         &mut self,
         cfg: &ConnectionConfig,
@@ -38,6 +39,10 @@ impl App {
     ) -> bool {
         // SQLite has no ANALYZE: it answers the estimate and runs nothing.
         if cfg.kind == DriverKind::Sqlite {
+            return false;
+        }
+        // ClickHouse cannot undo a write: the session refuses it.
+        if !cfg.kind.manual_transactions() {
             return false;
         }
         let items = analyze_items(statements, dialect);

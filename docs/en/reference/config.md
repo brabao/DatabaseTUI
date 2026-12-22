@@ -63,7 +63,8 @@ How the SQL formatter lays text out (`Ctrl+Alt+L` / `Alt+Shift+F`; see [Format S
 
 Which placeholder formats ask for a value when a statement runs (see
 [Query parameters](../guides/editor.md#query-parameters)). The formats are `"${}"`, `"#{}"`,
-`":name"`, `"$1"` and `"?"`. `#{}` never applies to MySQL and MariaDB, nor `?` to PostgreSQL.
+`":name"`, `"$1"` and `"?"`. `#{}` never applies to MySQL and MariaDB, nor `?` to PostgreSQL
+and ClickHouse.
 
 | Key | Type | Default | Values | Meaning |
 |---|---|---|---|---|
@@ -72,6 +73,7 @@ Which placeholder formats ask for a value when a statement runs (see
 | `mysql` | list of strings | `formats` | formats | MySQL's formats, in place of `formats` |
 | `mariadb` | list of strings | `formats` | formats | MariaDB's formats, in place of `formats` |
 | `sqlite` | list of strings | `formats` | formats | SQLite's formats, in place of `formats` |
+| `clickhouse` | list of strings | `formats` | formats | ClickHouse's formats, in place of `formats`; `?` never applies to it, its conditional operator (`a ? b : c`) |
 
 ## `[execution]`
 
@@ -201,6 +203,7 @@ postgres = ["${}", ":name", "$1"]
 mysql = ["${}", ":name", "?"]
 mariadb = ["${}", ":name", "?"]
 sqlite = ["${}", ":name", "?"]
+clickhouse = ["${}", ":name", "$1"]
 
 [execution]
 inside_statement = "ask"
@@ -251,7 +254,7 @@ body = """
 SELECT ${2:*}
 FROM ${1:table}
 WHERE $0;"""
-dialects = ["postgres", "mysql"] # optional: postgres, mysql, sqlite (mariadb uses mysql)
+dialects = ["postgres", "mysql"] # optional: postgres, mysql, sqlite, clickhouse (mariadb uses mysql)
 ```
 
 In a body, `$N`, `${N}` and `${N:default}` are fields (the default may hold other fields), `$0`
@@ -304,7 +307,7 @@ database = "app"
 project = "shop"            # the Compose project (label com.docker.compose.project)
 service = "db"              # the Compose service (label com.docker.compose.service)
 # container = "legacy-mysql"  # outside Compose: the container's name, instead of project and service
-# container_port = 5432     # the database's port inside the container; default 5432 or 3306
+# container_port = 5432     # the database's port inside the container; default 5432, 3306 or 8123
 ```
 
 A connection with both `[connection.ssh]` and `[connection.docker]` uses the tunnel and

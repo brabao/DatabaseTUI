@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- ClickHouse, over its HTTP interface (port 8123), as a fifth engine: `clickhouse` connections
+  in the form and in `connections.toml`, `clickhouse://` for the CLI's `--url`, Docker detection
+  of ClickHouse containers (`CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_DB`), TLS on
+  HTTPS endpoints, the app's SSH tunnels (their socket), and the SQL dialect in the editor,
+  its lexer rules, completion words and quoting measured on servers 23.8 to 25.3. Rows stream
+  as `JSONCompact` and show by their column types; a statement with a `FORMAT` clause of its
+  own keeps it and streams as one text column. `Ctrl+E` shows `EXPLAIN json = 1, header = 1,
+  indexes = 1` as a tree, with the indexes that pruned parts and granules; `Alt+E` asks for
+  `EXPLAIN ANALYZE` in JSON where the server has it (reads only) and otherwise answers the
+  estimated plan with a note. Cancelling is `KILL QUERY WHERE query_id = …` on a request of
+  its own. ClickHouse has no transactions: its connections always start in autocommit, and the
+  form offers no `manual` default. A `USE` you run changes the database of the requests that
+  follow. `[parameters] clickhouse` sets its placeholder formats (the common ones; `?` never
+  applies there, being its conditional operator).
+
 ## [0.16.0] - 2026-12-17
 
 ### Added

@@ -26,6 +26,7 @@ points into your statement, not into the `EXPLAIN …` text databasetui sent.
 | MySQL before 8.0.16 | `EXPLAIN FORMAT=JSON`: the raw text only | the same, with a note |
 | MariaDB 10.6+ | `EXPLAIN FORMAT=JSON` | `ANALYZE FORMAT=JSON` |
 | SQLite | `EXPLAIN QUERY PLAN` | the estimated plan, with a note (SQLite does not measure) |
+| ClickHouse 23.8+ | `EXPLAIN json = 1, header = 1, indexes = 1` | `EXPLAIN ANALYZE …` in JSON where the server has it; elsewhere the estimated plan, with a note |
 
 ## `EXPLAIN ANALYZE` always rolls back
 
@@ -36,8 +37,10 @@ every outcome: success, error and `F9`. That holds for a plain `SELECT` too, bec
 `SELECT`, a dialog says the statement will really run and be undone; on a production
 connection it is the production dialog. A plain `Ctrl+E` never asks, because it runs
 nothing. The exception is **MySQL and MariaDB non-transactional tables (MyISAM, MEMORY)**:
-writes to them cannot be rolled back, and the dialog says so. Open transactions are left
-as they were; only the savepoint `dbtui_explain` comes and goes.
+writes to them cannot be rolled back, and the dialog says so. On ClickHouse, which has no
+transactions, `Alt+E` on anything that is not a read-only `SELECT` is refused, and a server
+without `EXPLAIN ANALYZE` in JSON answers the estimated plan with a note. Open transactions are
+left as they were; only the savepoint `dbtui_explain` comes and goes.
 
 **The Plan tab** shows the operations as a tree with the object, cost, rows (estimated, and
 real with `Alt+E`), loops, time and each node's share. The title tells `estimated`,

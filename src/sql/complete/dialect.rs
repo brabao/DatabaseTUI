@@ -9,8 +9,9 @@ use crate::sql::Dialect;
 mod words;
 
 use self::words::{
-    GENERIC_FUNCTIONS, GENERIC_KEYWORDS, MYSQL_FUNCTIONS, MYSQL_KEYWORDS, MYSQL_RESERVED,
-    PG_FUNCTIONS, PG_KEYWORDS, PG_RESERVED, SQLITE_FUNCTIONS, SQLITE_KEYWORDS, SQLITE_RESERVED,
+    CLICKHOUSE_FUNCTIONS, CLICKHOUSE_KEYWORDS, CLICKHOUSE_RESERVED, GENERIC_FUNCTIONS,
+    GENERIC_KEYWORDS, MYSQL_FUNCTIONS, MYSQL_KEYWORDS, MYSQL_RESERVED, PG_FUNCTIONS, PG_KEYWORDS,
+    PG_RESERVED, SQLITE_FUNCTIONS, SQLITE_KEYWORDS, SQLITE_RESERVED,
 };
 
 /// Longer than any reserved word.
@@ -18,8 +19,9 @@ const MAX_RESERVED_LEN: usize = 32;
 
 /// Whether `word` is reserved in dialect `d`, without case: PostgreSQL's
 /// reserved key words, MySQL's (and MariaDB's) reserved words, SQLite's
-/// keywords; for [`Dialect::Generic`], those of PostgreSQL or MySQL. A
-/// reserved word needs quotes to be read as a name.
+/// keywords, the few ClickHouse takes as keywords where a name can stand;
+/// for [`Dialect::Generic`], those of PostgreSQL or MySQL. A reserved word
+/// needs quotes to be read as a name.
 pub fn is_reserved(word: &str, d: Dialect) -> bool {
     // Not reserved: skip the allocation.
     if word.len() > MAX_RESERVED_LEN {
@@ -31,6 +33,7 @@ pub fn is_reserved(word: &str, d: Dialect) -> bool {
         Dialect::Postgres => found(PG_RESERVED),
         Dialect::Mysql => found(MYSQL_RESERVED),
         Dialect::Sqlite => found(SQLITE_RESERVED),
+        Dialect::Clickhouse => found(CLICKHOUSE_RESERVED),
         Dialect::Generic => found(PG_RESERVED) || found(MYSQL_RESERVED),
     }
 }
@@ -44,6 +47,7 @@ pub fn keywords(d: Dialect) -> &'static [&'static str] {
         Dialect::Postgres => PG_KEYWORDS,
         Dialect::Mysql => MYSQL_KEYWORDS,
         Dialect::Sqlite => SQLITE_KEYWORDS,
+        Dialect::Clickhouse => CLICKHOUSE_KEYWORDS,
     }
 }
 
@@ -56,6 +60,7 @@ pub fn functions(d: Dialect) -> &'static [(&'static str, &'static str)] {
         Dialect::Postgres => PG_FUNCTIONS,
         Dialect::Mysql => MYSQL_FUNCTIONS,
         Dialect::Sqlite => SQLITE_FUNCTIONS,
+        Dialect::Clickhouse => CLICKHOUSE_FUNCTIONS,
     }
 }
 
@@ -63,9 +68,10 @@ pub fn functions(d: Dialect) -> &'static [(&'static str, &'static str)] {
 /// when it is empty, starts with a digit, is reserved in `d` (see
 /// [`is_reserved`]) or has a character outside `[a-z0-9_]`. Uppercase letters need quotes in
 /// [`Dialect::Postgres`] and [`Dialect::Generic`] (which fold unquoted
-/// names), not in [`Dialect::Mysql`] nor [`Dialect::Sqlite`].
+/// names), not in [`Dialect::Mysql`], [`Dialect::Sqlite`] nor
+/// [`Dialect::Clickhouse`].
 pub fn needs_quotes(name: &str, d: Dialect) -> bool {
-    let upper_ok = matches!(d, Dialect::Mysql | Dialect::Sqlite);
+    let upper_ok = matches!(d, Dialect::Mysql | Dialect::Sqlite | Dialect::Clickhouse);
     let plain = |b: u8| {
         b.is_ascii_lowercase()
             || b.is_ascii_digit()
@@ -81,14 +87,14 @@ pub fn needs_quotes(name: &str, d: Dialect) -> bool {
 
 /// `name` as written in dialect `d`: unchanged when it needs no quotes (see
 /// [`needs_quotes`]), else between `"` ([`Dialect::Postgres`],
-/// [`Dialect::Sqlite`], [`Dialect::Generic`]) or `` ` `` ([`Dialect::Mysql`]),
-/// with that quote doubled inside.
+/// [`Dialect::Sqlite`], [`Dialect::Generic`]) or `` ` `` ([`Dialect::Mysql`],
+/// [`Dialect::Clickhouse`]), with that quote doubled inside.
 pub fn quote_ident(name: &str, d: Dialect) -> Cow<'_, str> {
     if !needs_quotes(name, d) {
         return Cow::Borrowed(name);
     }
     let quote = match d {
-        Dialect::Mysql => '`',
+        Dialect::Mysql | Dialect::Clickhouse => '`',
         Dialect::Postgres | Dialect::Sqlite | Dialect::Generic => '"',
     };
     Cow::Owned(quote_with(name, quote))
@@ -137,18 +143,21 @@ mod tests {
         assert_eq!(quote_ident("Pedido", Dialect::Sqlite), "Pedido");
         assert_eq!(quote_ident("order", Dialect::Sqlite), "\"order\"");
         assert_eq!(quote_ident("Pedido", Dialect::Generic), "\"Pedido\"");
+
+        let ck = Dialect::Clickhouse;
+        assert_eq!(quote_ident("distinct", ck), "`distinct`");
+        // A name ClickHouse reads as one: no quotes, whatever the case.
+        assert_eq!(quote_ident("order", ck), "order");
+        assert_eq!(quote_ident("Pedido", ck), "Pedido");
+        assert_eq!(quote_ident("a`b", ck), "`a``b`");
+        assert_eq!(quote_ident("a\"b", ck), "`a\"b`");
+        assert_eq!(quote_ident("my table", ck), "`my table`");
     }
 
     #[test]
     fn needs_quotes_rules() {
-        for d in [
-            Dialect::Generic,
-            Dialect::Postgres,
-            Dialect::Mysql,
-            Dialect::Sqlite,
-        ] {
+        for d in ALL {
             assert!(needs_quotes("", d));
-            assert!(needs_quotes("select", d));
             assert!(needs_quotes("9lives", d));
             assert!(needs_quotes("a-b", d));
             assert!(needs_quotes("ação", d));
@@ -158,13 +167,26 @@ mod tests {
         assert!(needs_quotes("Pedido", Dialect::Generic));
         assert!(!needs_quotes("Pedido", Dialect::Mysql));
         assert!(!needs_quotes("Pedido", Dialect::Sqlite));
+        assert!(!needs_quotes("Pedido", Dialect::Clickhouse));
+        for d in [
+            Dialect::Generic,
+            Dialect::Postgres,
+            Dialect::Mysql,
+            Dialect::Sqlite,
+        ] {
+            assert!(needs_quotes("select", d), "{d:?}");
+        }
+        // Measured: ClickHouse reads `select` as a column (`SELECT select
+        // FROM t` runs).
+        assert!(!needs_quotes("select", Dialect::Clickhouse));
     }
 
-    const ALL: [Dialect; 4] = [
+    const ALL: [Dialect; 5] = [
         Dialect::Generic,
         Dialect::Postgres,
         Dialect::Mysql,
         Dialect::Sqlite,
+        Dialect::Clickhouse,
     ];
 
     #[test]
@@ -256,15 +278,36 @@ mod tests {
         ] {
             assert!(is_reserved(w, Dialect::Mysql), "{w}");
         }
+        // ClickHouse takes a word as a keyword only where a clause needs
+        // one: `order` and `from` are columns there, `distinct` is not.
+        let ck = Dialect::Clickhouse;
+        assert!(!is_reserved("Order", ck));
+        assert!(!is_reserved("from", ck));
+        assert!(!is_reserved("key", ck));
+        assert!(is_reserved("distinct", ck));
+        assert!(is_reserved("Not", ck));
+        assert!(is_reserved("sample", ck), "after a table, a bare alias");
         for d in ALL {
-            assert!(is_reserved("Order", d), "{d:?}");
             assert!(!is_reserved("customers", d), "{d:?}");
+        }
+        for d in [
+            Dialect::Generic,
+            Dialect::Postgres,
+            Dialect::Mysql,
+            Dialect::Sqlite,
+        ] {
+            assert!(is_reserved("Order", d), "{d:?}");
         }
     }
 
     #[test]
     fn reserved_lists_are_sorted_uppercase() {
-        for list in [PG_RESERVED, MYSQL_RESERVED, SQLITE_RESERVED] {
+        for list in [
+            PG_RESERVED,
+            MYSQL_RESERVED,
+            SQLITE_RESERVED,
+            CLICKHOUSE_RESERVED,
+        ] {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "{:?}", list);
             assert!(list.iter().all(|w| *w == w.to_ascii_uppercase()));
             assert!(list.iter().all(|w| w.len() <= MAX_RESERVED_LEN));
@@ -333,5 +376,9 @@ mod tests {
         assert!(functions(Dialect::Sqlite)
             .iter()
             .any(|(n, _)| *n == "strftime"));
+        assert!(keywords(Dialect::Clickhouse).contains(&"PREWHERE"));
+        assert!(functions(Dialect::Clickhouse)
+            .iter()
+            .any(|(n, _)| *n == "uniqExact"));
     }
 }

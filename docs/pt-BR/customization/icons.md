@@ -12,7 +12,7 @@ icons = "emoji"   # o padrão; ou "nerd", ou "none"
 
 | Valor | Árvores, abas e cabeçalho do editor | Botões |
 |---|---|---|
-| `"emoji"` (padrão) | Emoji: 🐘 PostgreSQL, 🐬 MySQL, 🦭 MariaDB, 🪶 SQLite, 🛢️ bancos, 📁/📂 schemas e pastas, 📄 arquivos e abas | Símbolos Unicode simples (`▶ ■ ◇ ≡ ⌕ ⧉ ⤓ …`) |
+| `"emoji"` (padrão) | Emoji: 🐘 PostgreSQL, 🐬 MySQL, 🦭 MariaDB, ⚡ ClickHouse, 🪶 SQLite, 🛢️ bancos, 📁/📂 schemas e pastas, 📄 arquivos e abas | Símbolos Unicode simples (`▶ ■ ◇ ≡ ⌕ ⧉ ⤓ …`) |
 | `"nerd"` | Glifos de Nerd Font, com o logotipo de cada banco | Glifos de Nerd Font |
 | `"none"` | Nenhum ícone | Símbolos Unicode simples |
 

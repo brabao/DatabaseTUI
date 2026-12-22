@@ -36,7 +36,7 @@ nothing.
 | `#{name}` | every engine but MySQL and MariaDB | MySQL and MariaDB, where `#` starts a comment |
 | `:name`, `:...name` | every engine | right after a name, a digit, `)`, `]`, a quote or `:` (`x::int`, `a[1:2]`), or before `=` (`:=`) |
 | `$1`, `$2` | every engine | inside strings and function bodies |
-| `?`, `?1` | every engine but PostgreSQL | PostgreSQL, where `?` is a JSON operator |
+| `?`, `?1` | every engine but PostgreSQL and ClickHouse | PostgreSQL, where `?` is a JSON operator; ClickHouse, where it is the conditional operator (`a ? b : c`) |
 
 `[parameters]` in `config.toml` chooses the formats, for every engine or per engine (see
 [Configuration](../reference/config.md#parameters)). The history records the statement that

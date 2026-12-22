@@ -1,0 +1,191 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Expression",
+      "Description": "Projection",
+      "Header": [
+        {
+          "Name": "item_id",
+          "Type": "String"
+        },
+        {
+          "Name": "sid",
+          "Type": "String"
+        },
+        {
+          "Name": "price",
+          "Type": "UInt32"
+        },
+        {
+          "Name": "org_price",
+          "Type": "UInt32"
+        },
+        {
+          "Name": "date",
+          "Type": "Date"
+        },
+        {
+          "Name": "updated_at",
+          "Type": "DateTime"
+        }
+      ],
+      "Plans": [
+        {
+          "Node Type": "Limit",
+          "Description": "preliminary LIMIT (without OFFSET)",
+          "Header": [
+            {
+              "Name": "date",
+              "Type": "Date"
+            },
+            {
+              "Name": "item_id",
+              "Type": "String"
+            },
+            {
+              "Name": "sid",
+              "Type": "String"
+            },
+            {
+              "Name": "price",
+              "Type": "UInt32"
+            },
+            {
+              "Name": "org_price",
+              "Type": "UInt32"
+            },
+            {
+              "Name": "updated_at",
+              "Type": "DateTime"
+            }
+          ],
+          "Plans": [
+            {
+              "Node Type": "Sorting",
+              "Description": "Sorting for ORDER BY",
+              "Header": [
+                {
+                  "Name": "date",
+                  "Type": "Date"
+                },
+                {
+                  "Name": "item_id",
+                  "Type": "String"
+                },
+                {
+                  "Name": "sid",
+                  "Type": "String"
+                },
+                {
+                  "Name": "price",
+                  "Type": "UInt32"
+                },
+                {
+                  "Name": "org_price",
+                  "Type": "UInt32"
+                },
+                {
+                  "Name": "updated_at",
+                  "Type": "DateTime"
+                }
+              ],
+              "Plans": [
+                {
+                  "Node Type": "Expression",
+                  "Description": "Before ORDER BY",
+                  "Header": [
+                    {
+                      "Name": "date",
+                      "Type": "Date"
+                    },
+                    {
+                      "Name": "item_id",
+                      "Type": "String"
+                    },
+                    {
+                      "Name": "sid",
+                      "Type": "String"
+                    },
+                    {
+                      "Name": "price",
+                      "Type": "UInt32"
+                    },
+                    {
+                      "Name": "org_price",
+                      "Type": "UInt32"
+                    },
+                    {
+                      "Name": "updated_at",
+                      "Type": "DateTime"
+                    }
+                  ],
+                  "Plans": [
+                    {
+                      "Node Type": "ReadFromMergeTree",
+                      "Description": "default.yeti_202606_adhoc_monthly_shop_price",
+                      "Header": [
+                        {
+                          "Name": "date",
+                          "Type": "Date"
+                        },
+                        {
+                          "Name": "item_id",
+                          "Type": "String"
+                        },
+                        {
+                          "Name": "sid",
+                          "Type": "String"
+                        },
+                        {
+                          "Name": "price",
+                          "Type": "UInt32"
+                        },
+                        {
+                          "Name": "org_price",
+                          "Type": "UInt32"
+                        },
+                        {
+                          "Name": "updated_at",
+                          "Type": "DateTime"
+                        }
+                      ],
+                      "Indexes": [
+                        {
+                          "Type": "MinMax",
+                          "Keys": ["date"],
+                          "Condition": "(date in [20454, +Inf))",
+                          "Initial Parts": 1,
+                          "Selected Parts": 1,
+                          "Initial Granules": 1,
+                          "Selected Granules": 1
+                        },
+                        {
+                          "Type": "Partition",
+                          "Keys": ["toYYYYMM(date)"],
+                          "Condition": "(toYYYYMM(date) in [202601, +Inf))",
+                          "Initial Parts": 1,
+                          "Selected Parts": 1,
+                          "Initial Granules": 1,
+                          "Selected Granules": 1
+                        },
+                        {
+                          "Type": "PrimaryKey",
+                          "Keys": ["date"],
+                          "Condition": "(date in [20454, +Inf))",
+                          "Initial Parts": 1,
+                          "Selected Parts": 1,
+                          "Initial Granules": 1,
+                          "Selected Granules": 1
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

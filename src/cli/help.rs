@@ -64,7 +64,7 @@ Connection:
                             a connection with that name). A filter: to keep an agent
                             inside one group, use 'databasetui mcp --group'
       --url <url>           ad-hoc connection instead: postgres://user@host:port/db,
-                            mysql://..., mariadb://..., sqlite:<path>; options
+                            mysql://..., mariadb://..., clickhouse://..., sqlite:<path>; options
                             ?sslmode=disable|prefer|require|verify-ca|verify-full.
                             Counts as production unless --not-production. No password
                             in the URL: use DATABASETUI_PASSWORD or --password-stdin

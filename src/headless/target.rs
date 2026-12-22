@@ -127,12 +127,14 @@ pub fn parse_url(url: &str, production: bool) -> Result<ConnectionConfig, CliErr
         ));
     }
     let (scheme, rest) = url.split_once("://").ok_or_else(|| {
-        bad("expected postgres://, postgresql://, mysql://, mariadb:// or sqlite:<path>")
+        bad("expected postgres://, postgresql://, mysql://, mariadb://, clickhouse:// or sqlite:<path>")
     })?;
     let (kind, default_port) = match scheme {
         "postgres" | "postgresql" => (DriverKind::Postgres, 5432),
         "mysql" => (DriverKind::Mysql, 3306),
         "mariadb" => (DriverKind::Mariadb, 3306),
+        // The HTTP interface.
+        "clickhouse" => (DriverKind::Clickhouse, 8123),
         other => return Err(bad(&format!("unknown scheme '{other}'"))),
     };
     let (rest, query) = match rest.split_once('?') {

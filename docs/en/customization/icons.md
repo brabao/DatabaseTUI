@@ -12,7 +12,7 @@ icons = "emoji"   # the default; or "nerd", or "none"
 
 | Value | Trees, tabs and editor header | Buttons |
 |---|---|---|
-| `"emoji"` (default) | Emoji: 🐘 PostgreSQL, 🐬 MySQL, 🦭 MariaDB, 🪶 SQLite, 🛢️ databases, 📁/📂 schemas and folders, 📄 files and tabs | Plain Unicode symbols (`▶ ■ ◇ ≡ ⌕ ⧉ ⤓ …`) |
+| `"emoji"` (default) | Emoji: 🐘 PostgreSQL, 🐬 MySQL, 🦭 MariaDB, ⚡ ClickHouse, 🪶 SQLite, 🛢️ databases, 📁/📂 schemas and folders, 📄 files and tabs | Plain Unicode symbols (`▶ ■ ◇ ≡ ⌕ ⧉ ⤓ …`) |
 | `"nerd"` | Nerd Font glyphs, with each engine's logo | Nerd Font glyphs |
 | `"none"` | No icons | Plain Unicode symbols |
 

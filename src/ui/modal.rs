@@ -3143,7 +3143,7 @@ mod tests {
         m.handle_key(key(KeyCode::Char(' ')), 0);
         let text = render(&m, &[]);
         assert!(text.contains(tr(Msg::FormNewTitle)));
-        for name in ["sqlite", "postgres", "mysql", "mariadb"] {
+        for name in ["sqlite", "postgres", "mysql", "mariadb", "clickhouse"] {
             assert!(text.contains(name), "{text}");
         }
         match m.handle_key(key(KeyCode::Enter), 0) {
@@ -5587,11 +5587,19 @@ mod tests {
         insta::assert_snapshot!("docker_list_80x24", term.backend());
 
         let m = Modal::ConnectionForm(Box::new(found_form()));
+        // The engines' icons show when they fit with their names on the
+        // row: five do not (the form keeps its width on a wider terminal),
+        // and the names alone do. With a linked container the form is
+        // wider and SQLite is gone: there they show, as
+        // `connection_form_docker_80x24` above.
         let term = render_icons(&m, IconSet::Emoji);
         let text = screen_text(&term);
-        // An emoji takes two cells: the hidden one reads as a space.
-        assert!(text.contains("🐘  postgres"), "{text}");
-        insta::assert_snapshot!("connection_form_kind_icons_80x24", term.backend());
+        assert!(
+            text.contains("sqlite  postgres  mysql  mariadb  clickhouse"),
+            "{text}"
+        );
+        assert!(!text.contains("🐘"), "{text}");
+        insta::assert_snapshot!("connection_form_kinds_80x24", term.backend());
         let term = render_icons(&m, IconSet::None);
         let text = screen_text(&term);
         assert!(!text.contains("🐘"), "{text}");

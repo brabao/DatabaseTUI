@@ -45,9 +45,12 @@ pub struct ConnectionConfig {
 impl ConnectionConfig {
     /// The transaction mode a new tab on this connection starts in: an
     /// explicit `auto` or `manual` as is; `default` is manual on production
-    /// connections and autocommit elsewhere.
+    /// connections and autocommit elsewhere. An engine without manual
+    /// transactions ([`DriverKind::manual_transactions`]) always starts in
+    /// autocommit: it would refuse the other mode while connecting.
     pub fn initial_tx_mode(&self) -> TxMode {
         match self.transactions {
+            _ if !self.kind.manual_transactions() => TxMode::Auto,
             TxDefault::Auto => TxMode::Auto,
             TxDefault::Manual => TxMode::Manual,
             TxDefault::Default if self.production => TxMode::Manual,
@@ -316,6 +319,8 @@ impl DockerLink {
         self.container_port.unwrap_or(match kind {
             DriverKind::Postgres => 5432,
             DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Sqlite => 3306,
+            // ClickHouse's HTTP interface; the native port is 9000.
+            DriverKind::Clickhouse => 8123,
         })
     }
 }
@@ -884,6 +889,9 @@ container = "legado-mysql"
             network_conn(false, TxDefault::Manual).initial_tx_mode(),
             TxMode::Manual
         );
+        let mut ck = network_conn(true, TxDefault::Manual);
+        ck.kind = DriverKind::Clickhouse;
+        assert_eq!(ck.initial_tx_mode(), TxMode::Auto, "no manual transactions");
         assert_eq!(
             sqlite_conn("s").initial_tx_mode(),
             TxMode::Manual,

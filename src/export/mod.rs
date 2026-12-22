@@ -710,7 +710,11 @@ fn quote_ident(name: &str, dialect: Dialect) -> String {
     if plain {
         return name.to_string();
     }
-    let q = if dialect == Dialect::Mysql { '`' } else { '"' };
+    let q = if matches!(dialect, Dialect::Mysql | Dialect::Clickhouse) {
+        '`'
+    } else {
+        '"'
+    };
     let escaped = name.replace(q, &format!("{q}{q}"));
     format!("{q}{escaped}{q}")
 }

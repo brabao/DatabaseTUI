@@ -100,11 +100,12 @@ impl FormField {
 }
 
 /// Engines offered by the form.
-const KINDS: [(DriverKind, &str); 4] = [
+const KINDS: [(DriverKind, &str); 5] = [
     (DriverKind::Sqlite, "sqlite"),
     (DriverKind::Postgres, "postgres"),
     (DriverKind::Mysql, "mysql"),
     (DriverKind::Mariadb, "mariadb"),
+    (DriverKind::Clickhouse, "clickhouse"),
 ];
 
 /// Password sources, in the form's order.
@@ -123,12 +124,27 @@ const TLS_MODES: [(TlsMode, &str); 5] = [
 /// Transaction defaults, in the form's order.
 const TX_DEFAULTS: [TxDefault; 3] = [TxDefault::Default, TxDefault::Auto, TxDefault::Manual];
 
+/// The same, for an engine without manual transactions
+/// ([`DriverKind::manual_transactions`]).
+const NO_MANUAL_TX_DEFAULTS: [TxDefault; 2] = [TxDefault::Default, TxDefault::Auto];
+
+/// The transaction defaults the form offers for an engine.
+fn tx_defaults(kind: DriverKind) -> &'static [TxDefault] {
+    if kind.manual_transactions() {
+        &TX_DEFAULTS
+    } else {
+        &NO_MANUAL_TX_DEFAULTS
+    }
+}
+
 /// The port the form suggests for an engine.
 fn default_port(kind: DriverKind) -> Option<u16> {
     match kind {
         DriverKind::Sqlite => None,
         DriverKind::Postgres => Some(5432),
         DriverKind::Mysql | DriverKind::Mariadb => Some(3306),
+        // The HTTP interface; the native one is 9000.
+        DriverKind::Clickhouse => Some(8123),
     }
 }
 
@@ -934,6 +950,11 @@ impl ConnectionFormState {
                 if let Some(p) = default_port(self.kind).filter(|_| !self.port_edited) {
                     self.port = p.to_string();
                 }
+                // An engine without manual transactions keeps a default it
+                // can honor.
+                if !self.kind.manual_transactions() && self.transactions == TxDefault::Manual {
+                    self.transactions = TxDefault::Default;
+                }
             }
             FormField::PasswordMode => {
                 self.password_mode = cycle(&PASSWORD_MODES, self.password_mode, forward);
@@ -944,7 +965,7 @@ impl ConnectionFormState {
             }
             FormField::Production => self.production = !self.production,
             FormField::Transactions => {
-                self.transactions = cycle(&TX_DEFAULTS, self.transactions, forward);
+                self.transactions = cycle(tx_defaults(self.kind), self.transactions, forward);
             }
             FormField::Ssh => self.ssh_on = !self.ssh_on,
             FormField::SshSecrets => {
@@ -1239,16 +1260,42 @@ fn body_rows(
                 }
                 (Msg::FormGroup, spans)
             }
-            FormField::Kind => (
-                Msg::FormKind,
-                choices(
-                    KINDS
-                        .iter()
-                        .filter(|(k, _)| f.docker_link.is_none() || *k != DriverKind::Sqlite)
-                        .map(|(k, name)| (with_icon(Icon::Engine(*k), name), *k == f.kind))
-                        .collect(),
-                ),
-            ),
+            FormField::Kind => {
+                let kinds: Vec<(DriverKind, &str)> = KINDS
+                    .iter()
+                    .copied()
+                    .filter(|(k, _)| f.docker_link.is_none() || *k != DriverKind::Sqlite)
+                    .collect();
+                // The engines' icons when they fit with their names on the
+                // row: without them the names alone fit (at 80 columns).
+                let names: usize = kinds
+                    .iter()
+                    .map(|(_, name)| unicode_width::UnicodeWidthStr::width(*name) + 2)
+                    .sum::<usize>()
+                    .saturating_sub(2);
+                let icons: usize = kinds
+                    .iter()
+                    .filter_map(|(k, _)| glyph(icons, Icon::Engine(*k)))
+                    .map(|g| unicode_width::UnicodeWidthStr::width(g) + 1)
+                    .sum();
+                let with_icons = icons > 0 && names + icons <= room;
+                (
+                    Msg::FormKind,
+                    choices(
+                        kinds
+                            .into_iter()
+                            .map(|(k, name)| {
+                                let shown = if with_icons {
+                                    with_icon(Icon::Engine(k), name)
+                                } else {
+                                    name.to_string()
+                                };
+                                (shown, k == f.kind)
+                            })
+                            .collect(),
+                    ),
+                )
+            }
             FormField::Path => (Msg::FormPath, text_field(&f.path)),
             FormField::Host => (Msg::FormHost, hinted(field, &f.host)),
             FormField::Port => (Msg::FormPort, hinted(field, &f.port)),
@@ -1300,7 +1347,7 @@ fn body_rows(
             FormField::Transactions => (
                 Msg::FormTransactions,
                 choices(
-                    TX_DEFAULTS
+                    tx_defaults(f.kind)
                         .iter()
                         .map(|d| (tr(tx_default_msg(*d)).to_string(), *d == f.transactions))
                         .collect(),

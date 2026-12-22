@@ -178,6 +178,18 @@ impl App {
     /// Switches the active tab's mode: in its session, or for the next one
     /// on its connection.
     fn toggle_tx_mode_now(&mut self) {
+        // An engine without manual transactions has no mode to toggle to.
+        let no_manual = {
+            let tab = self.tabs.active();
+            tab.connection_id
+                .as_deref()
+                .and_then(|c| self.store.get(c))
+                .is_some_and(|c| !c.kind.manual_transactions())
+        };
+        if no_manual {
+            self.set_status(tr(Msg::TxNoManual), MessageLevel::Info);
+            return;
+        }
         let tab = self.tabs.active_mut();
         let next = match tab.tx_mode {
             TxMode::Auto => TxMode::Manual,

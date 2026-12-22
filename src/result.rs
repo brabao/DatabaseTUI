@@ -378,9 +378,10 @@ fn raw_text_of(plan: &Plan) -> String {
     use crate::plan::PlanFormat;
     let raw = &plan.raw;
     match raw.format {
-        PlanFormat::PostgresJson | PlanFormat::MysqlJson | PlanFormat::MariadbJson => {
-            pretty_json(&raw.text).unwrap_or_else(|| raw.text.clone())
-        }
+        PlanFormat::PostgresJson
+        | PlanFormat::MysqlJson
+        | PlanFormat::MariadbJson
+        | PlanFormat::ClickhouseJson => pretty_json(&raw.text).unwrap_or_else(|| raw.text.clone()),
         PlanFormat::MysqlTree => raw.text.clone(),
         PlanFormat::SqliteRows => crate::plan::sqlite_tree_text(&raw.text),
     }

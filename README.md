@@ -9,7 +9,7 @@
 server for your AI.</strong></p>
 
 <p align="center">
-PostgreSQL, MySQL, MariaDB and SQLite, in one binary: <code>databasetui</code>.
+PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite, in one binary: <code>databasetui</code>.
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
 ### TUI: a SQL IDE in your terminal
 
-PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH
+PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH
 tunnels and vim mode. A SQL editor with tabs, surrounded by a Files panel, a Databases panel
 (the connection tree), an Output panel (the execution history) and a paged Result grid.
 [Overview](docs/en/overview.md)
@@ -59,9 +59,9 @@ claude mcp add databasetui -- databasetui mcp
 
 - **Editor:** tabs and consoles, run the statement under the cursor or a selection, query parameters (`${id}`, `:name`, `$1`, `?`) asked when a query pasted from code runs, run just the subquery or CTE under the cursor, find and replace, a command palette. [Editor](docs/en/guides/editor.md)
 - **Results:** one result tab per statement, range selection, copy in eight formats and export. [Results](docs/en/guides/results.md)
-- **Connections:** SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+, with TLS and a real server-side cancel. [Connections](docs/en/guides/connections.md)
+- **Connections:** SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ and ClickHouse 23.8+, with TLS and a real server-side cancel. [Connections](docs/en/guides/connections.md)
 - **SSH tunnels:** reach a database through a bastion or a chain of them. [SSH tunnels](docs/en/guides/ssh-tunnels.md)
-- **Docker containers:** pick a PostgreSQL, MySQL or MariaDB container and the connection is filled in; its published port is looked up again on every connect. [Docker containers](docs/en/guides/connections.md#docker-containers)
+- **Docker containers:** pick a PostgreSQL, MySQL, MariaDB or ClickHouse container and the connection is filled in; its published port is looked up again on every connect. [Docker containers](docs/en/guides/connections.md#docker-containers)
 - **Transactions:** autocommit or manual mode per tab, with commit and rollback keys. [Transactions](docs/en/guides/transactions.md)
 - **Production safety:** production connections confirm destructive statements. [Production safety](docs/en/guides/production-safety.md)
 - **Autocomplete and snippets:** keywords, functions, schemas, tables, columns, aliases and `JOIN … ON` clauses. [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md)
@@ -113,7 +113,7 @@ this README, so read the pages there.
 
 **Guides**
 
-- [Connections](docs/en/guides/connections.md) — SQLite, PostgreSQL, MySQL and MariaDB: the connection form, TLS, passwords, testing a connection.
+- [Connections](docs/en/guides/connections.md) — SQLite, PostgreSQL, MySQL, MariaDB and ClickHouse: the connection form, TLS, passwords, testing a connection.
 - [SSH tunnels](docs/en/guides/ssh-tunnels.md) — reach a database through a bastion host with the built-in SSH client.
 - [Transactions](docs/en/guides/transactions.md) — autocommit and manual modes, commit, rollback and closing with a transaction open.
 - [Production safety](docs/en/guides/production-safety.md) — mark connections as production and see where errors happened.

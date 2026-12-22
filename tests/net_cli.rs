@@ -99,7 +99,7 @@ fn kind(t: &Target) -> &'static str {
         DriverKind::Postgres => "postgres",
         DriverKind::Mysql => "mysql",
         DriverKind::Mariadb => "mariadb",
-        DriverKind::Sqlite => unreachable!(),
+        DriverKind::Sqlite | DriverKind::Clickhouse => unreachable!(),
     }
 }
 

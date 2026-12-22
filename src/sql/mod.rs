@@ -31,6 +31,10 @@ pub enum Dialect {
     Mysql,
     /// SQLite: backtick identifiers.
     Sqlite,
+    /// ClickHouse: backtick and double-quoted identifiers with backslash
+    /// escapes, `--` comments without a space, `//` comments and nested
+    /// block comments.
+    Clickhouse,
 }
 
 impl Dialect {
@@ -40,6 +44,7 @@ impl Dialect {
             DriverKind::Sqlite => Dialect::Sqlite,
             DriverKind::Postgres => Dialect::Postgres,
             DriverKind::Mysql | DriverKind::Mariadb => Dialect::Mysql,
+            DriverKind::Clickhouse => Dialect::Clickhouse,
         }
     }
 }

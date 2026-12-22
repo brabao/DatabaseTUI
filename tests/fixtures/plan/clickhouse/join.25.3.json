@@ -1,0 +1,133 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Expression",
+      "Node Id": "Expression_8",
+      "Description": "Project names",
+      "Header": [
+        {
+          "Name": "number",
+          "Type": "UInt64"
+        },
+        {
+          "Name": "b.number",
+          "Type": "UInt64"
+        }
+      ],
+      "Plans": [
+        {
+          "Node Type": "Sorting",
+          "Node Id": "Sorting_7",
+          "Description": "Sorting for ORDER BY",
+          "Header": [
+            {
+              "Name": "__table1.number",
+              "Type": "UInt64"
+            },
+            {
+              "Name": "__table2.number",
+              "Type": "UInt64"
+            }
+          ],
+          "Plans": [
+            {
+              "Node Type": "Expression",
+              "Node Id": "Expression_9",
+              "Description": "(Before ORDER BY + Projection)",
+              "Header": [
+                {
+                  "Name": "__table1.number",
+                  "Type": "UInt64"
+                },
+                {
+                  "Name": "__table2.number",
+                  "Type": "UInt64"
+                }
+              ],
+              "Plans": [
+                {
+                  "Node Type": "Expression",
+                  "Node Id": "Expression_11",
+                  "Header": [
+                    {
+                      "Name": "__table1.number",
+                      "Type": "UInt64"
+                    },
+                    {
+                      "Name": "__table2.number",
+                      "Type": "UInt64"
+                    }
+                  ],
+                  "Plans": [
+                    {
+                      "Node Type": "Join",
+                      "Node Id": "Join_10",
+                      "Header": [
+                        {
+                          "Name": "__table1.number",
+                          "Type": "UInt64"
+                        },
+                        {
+                          "Name": "__table2.number",
+                          "Type": "UInt64"
+                        }
+                      ],
+                      "Plans": [
+                        {
+                          "Node Type": "Expression",
+                          "Node Id": "Expression_1",
+                          "Description": "Change column names to column identifiers",
+                          "Header": [
+                            {
+                              "Name": "__table1.number",
+                              "Type": "UInt64"
+                            }
+                          ],
+                          "Plans": [
+                            {
+                              "Node Type": "ReadFromSystemNumbers",
+                              "Node Id": "ReadFromSystemNumbers_0",
+                              "Header": [
+                                {
+                                  "Name": "number",
+                                  "Type": "UInt64"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "Node Type": "Expression",
+                          "Node Id": "Expression_3",
+                          "Description": "Change column names to column identifiers",
+                          "Header": [
+                            {
+                              "Name": "__table2.number",
+                              "Type": "UInt64"
+                            }
+                          ],
+                          "Plans": [
+                            {
+                              "Node Type": "ReadFromSystemNumbers",
+                              "Node Id": "ReadFromSystemNumbers_2",
+                              "Header": [
+                                {
+                                  "Name": "number",
+                                  "Type": "UInt64"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

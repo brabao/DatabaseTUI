@@ -7,7 +7,7 @@ Ligue um túnel SSH no formulário da conexão para alcançar um banco que só u
 
 ![Abrindo um túnel SSH por um bastion](../../media/ssh-tunnel.gif)
 
-Ligue **Túnel SSH** no formulário da conexão (PostgreSQL, MySQL e MariaDB; SQLite é um
+Ligue **Túnel SSH** no formulário da conexão (PostgreSQL, MySQL, MariaDB e ClickHouse; SQLite é um
 arquivo local) para alcançar um banco que só um bastion enxerga. O databasetui abre a conexão
 SSH sozinho, em segundo plano (não precisa do binário `ssh`, exceto para um
 `ProxyCommand`), e o driver do banco fala com um socket Unix privado que o túnel encaminha

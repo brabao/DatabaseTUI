@@ -753,6 +753,7 @@ fn dialect_of(product: Product) -> Dialect {
         Product::Sqlite => Dialect::Sqlite,
         Product::Postgres => Dialect::Postgres,
         Product::Mysql | Product::Mariadb => Dialect::Mysql,
+        Product::Clickhouse => Dialect::Clickhouse,
     }
 }
 
