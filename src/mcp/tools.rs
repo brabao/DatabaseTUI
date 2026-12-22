@@ -235,7 +235,7 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
                      an operation in it. Some reads (getIndexes, estimatedDocumentCount, stats, collection \
                      listings, a read runCommand, db.aggregate or a pipeline with a stage such as \
                      $indexStats or $unionWith, and distinct on a sharded cluster) run outside the \
-                     transaction and do not see what the script has not committed yet. Some \
+                     transaction and may not see what the script has not committed yet. Some \
                      operations cannot be in a transaction: \
                      createCollection, createView, createIndex, drop, dropIndex, dropDatabase, \
                      renameCollection, $out, $merge and writes to capped or time-series \

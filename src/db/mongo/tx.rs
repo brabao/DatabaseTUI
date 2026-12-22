@@ -8,7 +8,7 @@
 //!   collection: [`WriteOp::in_tx`] and [`MongoBackend::takes_tx_writes`]) commits what came
 //!   before and runs outside. When that commit fails, it does not run.
 //! - A read that a transaction does not take ([`reads_in_tx`]) runs outside, commits nothing
-//!   and does not see what the transaction wrote.
+//!   and may not see what the transaction wrote.
 //! - The transaction ends, for good, when anything that is or would be in it fails: a write or
 //!   a read it takes (each batch of a cursor included), the lookup of a collection's type, its
 //!   opening, or the commit before a write from outside. That is decided here, not left to the

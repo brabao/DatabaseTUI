@@ -105,8 +105,9 @@ Tools:
   list_schemas       the schemas of a connection
   list_tables        the tables and views of a schema
   describe_table     a table's columns, keys and indexes
-  query              one read-only SQL statement
-  execute            one SQL statement that may write (only with --write)
+  query              one read-only SQL statement, or a MongoDB script that only reads
+  execute            one SQL statement that may write, or a MongoDB script that may write
+                     (only with --write)
 
 Options:
       --write               offer the execute tool (not on production connections)
@@ -271,6 +272,14 @@ mod tests {
         assert!(COMMANDS.contains("MongoDB                        the same flags"));
         for word in ["--write", "deleteMany({})", "administrative", "\"atomic\""] {
             assert!(COMMANDS.contains(word), "{word}: {COMMANDS}");
+        }
+        // Both tools of `mcp` take scripts.
+        for tool in [
+            "one read-only SQL statement",
+            "one SQL statement that may write",
+        ] {
+            let line = MCP_HELP.lines().find(|l| l.contains(tool));
+            assert!(line.is_some_and(|l| l.contains("MongoDB")), "{tool}");
         }
     }
 
