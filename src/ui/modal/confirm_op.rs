@@ -5,10 +5,13 @@
 //! reflex must not confirm it: `Enter` does nothing, and `y`, `n` and the
 //! buttons count only after a silence, a time on screen with no key at all
 //! ([`CONFIRM_OP_GRACE`]). Every key the dialog has no use for starts the
-//! silence again, so neither the rest of a sentence nor a key held down (its
-//! repeats arrive as presses) is ever an answer. What it asks about is shown
-//! whole: wrapped at the dialog's width wherever a row ends, and scrolled
-//! when the screen is too short for it.
+//! silence again, so the rest of a sentence is never an answer. Nor is a `y`
+//! held down since before the dialog opened: its repeats arrive as presses,
+//! the first one maybe after the silence, so a `y` also needs a longer time
+//! since the last `y` pressed anywhere in the app ([`CONFIRM_OP_Y_GRACE`]).
+//!
+//! What it asks about is shown whole: wrapped at the dialog's width wherever
+//! a row ends, and scrolled when the screen is too short for it.
 
 use std::time::{Duration, Instant};
 
@@ -28,10 +31,10 @@ use crate::ui::theme::Theme;
 /// somewhere else.
 pub const CONFIRM_OP_GRACE: Duration = Duration::from_millis(400);
 
-/// The first silence of a question that follows an answered one, counted
-/// from that answer: a `y` still held down takes up to about a second to
-/// send its first repeat.
-pub const CONFIRM_OP_NEXT_GRACE: Duration = Duration::from_secs(1);
+/// How long after the last `y` the app received, wherever it went, a `y`
+/// confirms a [`Modal::ConfirmOp`]: one still held down takes up to about a
+/// second to send its first repeat.
+pub const CONFIRM_OP_Y_GRACE: Duration = Duration::from_secs(1);
 
 /// The rows below the operation, always in view: its class, a blank line
 /// and the question.
@@ -47,21 +50,26 @@ impl Modal {
             detail,
             class,
             answers_from: None,
+            last_y: None,
             scroll: 0,
         }
     }
 
     /// Tells a [`Modal::ConfirmOp`] whether it is on screen at `now`. Its
-    /// silence starts when it comes into view; `answered` is when the
-    /// question before it, of the same tab, was answered.
-    pub fn set_confirm_op_seen(&mut self, seen: bool, now: Instant, answered: Option<Instant>) {
-        if let Modal::ConfirmOp { answers_from, .. } = self {
+    /// silence starts when it comes into view; `y` is when the app last
+    /// received a `y`.
+    pub fn set_confirm_op_seen(&mut self, seen: bool, now: Instant, y: Option<Instant>) {
+        if let Modal::ConfirmOp {
+            answers_from,
+            last_y,
+            ..
+        } = self
+        {
+            *last_y = y;
             if !seen {
                 *answers_from = None;
             } else if answers_from.is_none() {
-                let shown = now + CONFIRM_OP_GRACE;
-                *answers_from =
-                    Some(answered.map_or(shown, |at| shown.max(at + CONFIRM_OP_NEXT_GRACE)));
+                *answers_from = Some(now + CONFIRM_OP_GRACE);
             }
         }
     }
@@ -74,14 +82,14 @@ impl Modal {
     }
 
     /// Input at `now` that is no answer to the [`Modal::ConfirmOp`]: its
-    /// silence starts again (a longer one still to go stays).
+    /// silence starts again.
     pub fn restart_silence(&mut self, now: Instant) {
         if let Modal::ConfirmOp {
             answers_from: Some(at),
             ..
         } = self
         {
-            *at = (*at).max(now + CONFIRM_OP_GRACE);
+            *at = now + CONFIRM_OP_GRACE;
         }
     }
 
@@ -93,12 +101,13 @@ impl Modal {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             && !self.is_silent(now);
-        let Modal::ConfirmOp { scroll, .. } = self else {
+        let Modal::ConfirmOp { scroll, last_y, .. } = self else {
             return None;
         };
+        let confirms = answers && last_y.is_none_or(|at| now >= at + CONFIRM_OP_Y_GRACE);
         *scroll = match key.code {
             KeyCode::Esc => return Some(ModalOutcome::OpAnswer(false)),
-            KeyCode::Char('y' | 'Y') if answers => return Some(ModalOutcome::OpAnswer(true)),
+            KeyCode::Char('y' | 'Y') if confirms => return Some(ModalOutcome::OpAnswer(true)),
             KeyCode::Char('n' | 'N') if answers => return Some(ModalOutcome::OpAnswer(false)),
             KeyCode::Up => scroll.saturating_sub(1),
             KeyCode::Down => scroll.saturating_add(1),

@@ -638,14 +638,13 @@ impl App {
             ));
         }
         if let Some(m) = self.modal.as_mut() {
-            m.set_confirm_op_seen(seen, now, tab.answered_at);
+            m.set_confirm_op_seen(seen, now, self.last_y);
         }
     }
 
     /// The [`Modal::ConfirmOp`](crate::ui::modal::Modal::ConfirmOp) open was
     /// answered: tells the script, unless that question is gone.
     pub(super) fn answer_op_question(&mut self, allow: bool) {
-        let now = self.op_now();
         let Some(super::Modal::ConfirmOp { tab, question, .. }) = self.modal.take() else {
             return;
         };
@@ -653,7 +652,6 @@ impl App {
             return;
         };
         let asked = tab.question.take_if(|q| q.question == question);
-        tab.answered_at = Some(now);
         if let (Some(q), Some(s)) = (asked, &tab.session) {
             s.send(SessionCommand::ConfirmOpAnswer {
                 run_id: q.run_id,

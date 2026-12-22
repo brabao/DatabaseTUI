@@ -728,8 +728,8 @@ fn typing_on_past_the_wait_does_not_confirm() {
     wait(&mut t, 399);
     t.plain(KeyCode::Char('y'));
     assert_eq!(asked(&t.app), Some("test.c.drop()"));
-    // A real pause.
-    wait(&mut t, 400);
+    // A real pause, a second after that `y`.
+    wait(&mut t, 1000);
     t.plain(KeyCode::Char('y'));
     until_idle(&mut t);
     assert_eq!(left(&server), "ab");
@@ -753,12 +753,52 @@ fn a_held_y_answers_one_question_only() {
         t.pump_for(Duration::from_millis(50));
         assert_eq!(asked(&t.app), Some("test.b.drop()"), "{gap}");
         assert_eq!(left(&server), "bc");
-        // Released, and pressed again after a real pause.
-        wait(&mut t, 400);
+        // Released, and pressed again a second after its last repeat.
+        wait(&mut t, 970);
         t.plain(KeyCode::Char('y'));
         until_asked(&mut t, "test.c.drop()");
         assert_eq!(left(&server), "c");
     }
+}
+
+/// Nor does one pressed in the editor just before the dialog opened, though
+/// no key comes for longer than the silence before its first repeat.
+#[test]
+fn a_y_held_since_before_the_dialog_confirms_nothing() {
+    for gap in [500, 900] {
+        let (mut t, server) = production(&format!("mongo-flow-ask-held-before-{gap}"));
+        t.type_str("db.c.drop()");
+        t.plain(KeyCode::F(5));
+        t.plain(KeyCode::Char('y'));
+        until_asked(&mut t, "test.c.drop()");
+        wait(&mut t, gap);
+        for _ in 0..100 {
+            t.plain(KeyCode::Char('y'));
+            wait(&mut t, 30);
+        }
+        t.pump_for(Duration::from_millis(50));
+        assert_eq!(asked(&t.app), Some("test.c.drop()"), "{gap}");
+        assert_eq!(left(&server), "abc");
+        assert_eq!(t.app.tabs().active().buffer.text(), "db.c.drop()y");
+        // Released, and pressed again a second after its last repeat.
+        wait(&mut t, 970);
+        t.plain(KeyCode::Char('y'));
+        until_idle(&mut t);
+        assert_eq!(left(&server), "ab");
+    }
+}
+
+/// Only a `y` makes the next `y` wait a second: a no needs just the silence.
+#[test]
+fn a_no_soon_after_a_y_counts() {
+    let (mut t, server) = production("mongo-flow-ask-no-after-y");
+    run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+    t.plain(KeyCode::Char('y'));
+    wait(&mut t, 400);
+    t.plain(KeyCode::Char('n'));
+    until_idle(&mut t);
+    assert_eq!(outcome(&mut t), declined("db.c.drop"));
+    assert_eq!(left(&server), "abc");
 }
 
 #[test]
@@ -843,10 +883,9 @@ fn a_loop_of_drops_asks_each_time() {
         answer(&mut t, 'y');
         until_asked(&mut t, next);
         assert_eq!(left(&server), rest);
-        // Each question waits by itself, and longer than the first: a
-        // second `y` in a row does not answer it.
+        // Each question waits by itself: a second `y` in a row, less than
+        // a second after the first, does not answer it.
         wait(&mut t, 999);
-        assert!(silent(&t));
         t.plain(KeyCode::Char('y'));
         assert_eq!(asked(&t.app), Some(next));
     }

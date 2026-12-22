@@ -386,10 +386,6 @@ pub struct EditorTab {
     /// What the current run waits for a yes or a no about. Gone once it is
     /// answered, the run ends, is stopped or replaced, or the session ends.
     pub question: Option<TabQuestion>,
-    /// When the user last answered a question of this tab: the next one
-    /// waits longer before it takes an answer (see
-    /// [`CONFIRM_OP_NEXT_GRACE`](crate::ui::modal::CONFIRM_OP_NEXT_GRACE)).
-    pub answered_at: Option<Instant>,
     /// The statements of the last run sent from the editor, marked in the
     /// gutter with how each went ([`EditorTab::gutter_marks`]).
     pub run_marks: Option<RunMarks>,
@@ -477,7 +473,6 @@ impl EditorTab {
             stale: Vec::new(),
             fetching: false,
             question: None,
-            answered_at: None,
             run_marks: None,
         }
     }

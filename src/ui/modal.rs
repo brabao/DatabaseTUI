@@ -44,7 +44,7 @@ mod run_part;
 mod ssh;
 
 use confirm_op::{confirm_op_rect, confirm_op_view};
-pub use confirm_op::{CONFIRM_OP_GRACE, CONFIRM_OP_NEXT_GRACE};
+pub use confirm_op::{CONFIRM_OP_GRACE, CONFIRM_OP_Y_GRACE};
 use connection_form::{
     form_cursor, form_field_rows, form_height, form_key, form_view, list_rows, FORM_WIDTH,
 };
@@ -249,7 +249,8 @@ pub enum Modal {
     /// The script of tab `tab`, on a production connection, waits to be
     /// told whether an operation may run. `y` runs it; `n` or `Esc` stops
     /// the script there; `Enter` does nothing. It opens by itself, so the
-    /// letters count only after a silence ([`CONFIRM_OP_GRACE`]). Made by
+    /// letters count only after a silence ([`CONFIRM_OP_GRACE`]), and `y`
+    /// only a while after the last one ([`CONFIRM_OP_Y_GRACE`]). Made by
     /// [`Modal::confirm_op`].
     ConfirmOp {
         /// Id of the tab.
@@ -264,6 +265,8 @@ pub enum Modal {
         /// When its silence ends, if no other key comes; `None` while the
         /// dialog is not on screen.
         answers_from: Option<Instant>,
+        /// When the app last received a `y`, here or anywhere else.
+        last_y: Option<Instant>,
         /// First row of `detail` shown.
         scroll: usize,
     },
@@ -4562,25 +4565,43 @@ mod tests {
     }
 
     #[test]
-    fn confirm_op_is_silent_until_seen_and_longer_after_an_answer() {
+    fn confirm_op_is_silent_until_seen() {
         let start = Instant::now();
         let ms = |n| start + Duration::from_millis(n);
         let mut m = Modal::confirm_op(7, 1, "x".into(), OpClass::Admin);
         assert!(m.is_silent(ms(60_000)));
-        // Seen 100 ms after the last answer: 1 s from that answer.
-        m.set_confirm_op_seen(true, ms(100), Some(start));
-        assert!(m.is_silent(ms(999)) && !m.is_silent(ms(1000)));
-        // An early key never shortens it, a late one lengthens it.
-        m.restart_silence(ms(200));
-        assert!(m.is_silent(ms(999)) && !m.is_silent(ms(1000)));
+        m.set_confirm_op_seen(true, ms(100), None);
+        assert!(m.is_silent(ms(499)) && !m.is_silent(ms(500)));
+        // Still in view: it goes on.
+        m.set_confirm_op_seen(true, ms(200), None);
+        assert!(m.is_silent(ms(499)) && !m.is_silent(ms(500)));
         m.restart_silence(ms(900));
         assert!(m.is_silent(ms(1299)) && !m.is_silent(ms(1300)));
         // Out of view nothing ends it; back in view it starts again.
-        m.set_confirm_op_seen(false, ms(2000), Some(start));
+        m.set_confirm_op_seen(false, ms(2000), None);
         m.restart_silence(ms(2000));
         assert!(m.is_silent(ms(60_000)));
-        m.set_confirm_op_seen(true, ms(3000), Some(start));
+        m.set_confirm_op_seen(true, ms(3000), None);
         assert!(m.is_silent(ms(3399)) && !m.is_silent(ms(3400)));
+    }
+
+    #[test]
+    fn confirm_op_takes_a_y_only_a_second_after_the_last_one() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut m = Modal::confirm_op(7, 1, "x".into(), OpClass::Admin);
+        m.set_confirm_op_seen(true, ms(100), Some(start));
+        let press = |m: &Modal, c, at| m.clone().handle_key_at(key(KeyCode::Char(c)), 0, at);
+        for c in ['y', 'Y'] {
+            assert_eq!(press(&m, c, ms(999)), ModalOutcome::Stay);
+            assert_eq!(press(&m, c, ms(1000)), ModalOutcome::OpAnswer(true));
+        }
+        // A no needs only the silence.
+        assert_eq!(press(&m, 'n', ms(499)), ModalOutcome::Stay);
+        assert_eq!(press(&m, 'n', ms(500)), ModalOutcome::OpAnswer(false));
+        // The `y` that came too early starts the silence again.
+        m.handle_key_at(key(KeyCode::Char('y')), 0, ms(999));
+        assert!(m.is_silent(ms(1398)) && !m.is_silent(ms(1399)));
     }
 
     /// The rows inside the dialog of `m` on a `w` by `h` screen, and whether

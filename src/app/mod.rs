@@ -336,6 +336,10 @@ pub struct App {
     /// The time of the confirmations' silence set by tests; `None` is the
     /// clock.
     op_clock: Option<Instant>,
+    /// When the last `y` was pressed, wherever it went: it may still be held
+    /// down when an operation asks to be confirmed (see
+    /// [`CONFIRM_OP_Y_GRACE`](crate::ui::modal::CONFIRM_OP_Y_GRACE)).
+    last_y: Option<Instant>,
     /// The button under the pointer, while there is one (see
     /// [`App::pointer_moved`]).
     hover: Option<mouse::Hover>,
@@ -561,6 +565,7 @@ impl App {
             mouse: mouse::MouseState::default(),
             mouse_clock: None,
             op_clock: None,
+            last_y: None,
             hover: None,
             spin: (0, None),
             tabs_shown: None,
@@ -1001,6 +1006,13 @@ impl App {
     }
 
     fn on_input(&mut self, e: Event) -> Control {
+        // The dialog open sees it only after this event
+        // (`sync_op_question`), so a `y` never holds itself back.
+        if matches!(&e, Event::Key(k) if k.kind != KeyEventKind::Release
+            && matches!(k.code, KeyCode::Char('y' | 'Y')))
+        {
+            self.last_y = Some(self.op_now());
+        }
         if matches!(e, Event::Key(_) | Event::Paste(_))
             && self.ssh_dialog_shown()
             && Instant::now() < self.ssh_input_from
