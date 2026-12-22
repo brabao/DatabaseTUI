@@ -1923,6 +1923,7 @@ fn tx_default_msg(d: TxDefault) -> Msg {
 mod tests {
     use super::*;
     use crate::config::connections::{ConnectionStore, DockerLink, DockerTarget};
+    use crate::i18n::{init, Locale};
     use crate::mongo::uri::UriError;
 
     fn mongo_form() -> ConnectionFormState {
@@ -2043,6 +2044,7 @@ mod tests {
 
     #[test]
     fn uri_errors_and_notes() {
+        init(Locale::PtBr);
         let mut f = mongo_form();
         assert_eq!(
             f.apply_uri("mongodb://h1,h2:2/"),
