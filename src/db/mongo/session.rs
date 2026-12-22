@@ -35,15 +35,16 @@
 //! of it.
 //!
 //! **Transactions.** [`Session::set_tx_mode`] takes the manual mode when the server has
-//! transactions and the session may write; nothing in the app asks for it but the CLI and the
-//! MCP server. [`TxControl`] then sends the statements' operations in one transaction, whatever
-//! the statement, until [`Session::commit`] or [`Session::rollback`], or an operation that
-//! commits it by itself. In the session of an editor tab or of the AI agent the first write opens
-//! it, and a statement that fails, a cancel included, undoes the transaction it opened; in any
-//! other the first operation does, and only the caller ends it ([`OpensOn`]). One that something
-//! failed in, a cancelled operation included, or that a cancelled statement of a tab or of the
-//! agent wrote in, is [`TxState::Failed`] until then. The session's own operations (the listings
-//! and the sample) are never in it.
+//! transactions and the session may write ([`Session::manual_tx`]). [`TxControl`] then sends
+//! the statements' operations in one transaction, whatever the statement, until
+//! [`Session::commit`] or [`Session::rollback`], or an operation that commits it by itself. In
+//! the session of an editor tab or of the AI agent the first write opens it, and a statement
+//! that fails, a cancel included, undoes the transaction it opened; in any other the first
+//! operation does, and only the caller ends it ([`OpensOn`]). One that something failed in, a
+//! cancelled operation included, or that a cancelled statement of a tab or of the agent wrote
+//! in, is [`TxState::Failed`] until then. So a pending result is released without a cancel
+//! ([`Release::DrainOnly`]). The session's own operations (the listings and the sample) are
+//! never in it.
 //!
 //! **Questions.** On a production connection somebody attends, the engine asks before a
 //! destructive or administrative operation and waits for the answer. While a statement runs
@@ -99,7 +100,7 @@ use crate::db::types::{
     SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
     WriteCounts,
 };
-use crate::db::{CancelHandle, ConnectTarget, DbError, Session};
+use crate::db::{CancelHandle, ConnectTarget, DbError, Release, Session};
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{parse, ShellCommand};
 use crate::plan::RawPlan;
@@ -123,6 +124,9 @@ const SAMPLE_TIME_MS: u64 = 15_000;
 /// The sampled documents read (and added to the inference) at a time.
 const SAMPLE_BATCH: usize = 16;
 
+/// Why an agent's session that was opened to write has no manual mode.
+const AGENT_ONLY_READS: &str = "writes by the AI agent on MongoDB; use its read-only mode";
+
 /// A session on a MongoDB server (see the module documentation).
 pub struct MongoSession {
     /// Where every operation goes.
@@ -130,6 +134,8 @@ pub struct MongoSession {
     version: ServerVersion,
     /// What the barrier does with each class of operation ([`Policy::for_target`]).
     policy: Policy,
+    /// Whether it was opened to only read ([`ConnectTarget::read_only`]).
+    read_only: bool,
     /// The session's random tag in operation comments.
     tag: String,
     /// The connection's database: the only one listed when the user may not list them.
@@ -191,6 +197,7 @@ impl MongoSession {
             backend,
             version: ServerVersion::new(Product::Mongodb, version),
             policy: Policy::for_target(target),
+            read_only: target.read_only,
             tag: session_tag(),
             database: home.clone(),
             home,
@@ -204,6 +211,20 @@ impl MongoSession {
             limits: EngineLimits::from(&target.mongo),
             sample_size: usize::try_from(target.mongo.sample_size).unwrap_or(usize::MAX),
         }
+    }
+
+    /// Why the session has no manual mode; `None` when it has one. A read-only session asks the
+    /// server nothing.
+    async fn no_manual_tx(&self) -> Result<Option<&'static str>, DbError> {
+        if self.read_only {
+            return Ok(Some(READ_ONLY_MANUAL));
+        }
+        if self.backend.tx_support().await? == TxSupport::None {
+            return Ok(Some("transactions on a standalone MongoDB server"));
+        }
+        // The agent's, which only reads even when it was not opened to.
+        let only_reads = self.policy == Policy::ReadOnly;
+        Ok(only_reads.then_some(AGENT_ONLY_READS))
     }
 
     /// The interrupter cancels go to now.
@@ -549,6 +570,16 @@ impl Session for MongoSession {
         true
     }
 
+    fn release_policy(&self, _sql: &str) -> Release {
+        if self.tx.is_active() {
+            // A cancel may find a batch being read, which would end the transaction. Nothing
+            // is drained: `send_docs` stops once nobody takes the rows.
+            Release::DrainOnly
+        } else {
+            Release::CancelThenDrain
+        }
+    }
+
     fn server_version(&self) -> &ServerVersion {
         &self.version
     }
@@ -561,15 +592,14 @@ impl Session for MongoSession {
         self.tx.state()
     }
 
+    async fn manual_tx(&mut self) -> Result<bool, DbError> {
+        Ok(self.no_manual_tx().await?.is_none())
+    }
+
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
         if mode == TxMode::Manual {
-            if self.policy == Policy::ReadOnly {
-                return Err(DbError::Unsupported(READ_ONLY_MANUAL));
-            }
-            if self.backend.tx_support().await? == TxSupport::None {
-                return Err(DbError::Unsupported(
-                    "transactions on a standalone MongoDB server",
-                ));
+            if let Some(why) = self.no_manual_tx().await? {
+                return Err(DbError::Unsupported(why));
             }
         }
         self.tx.set_manual(mode == TxMode::Manual);
@@ -2129,6 +2159,68 @@ mod tests {
             s.schema_columns("loja").await,
             Err(DbError::ConnectionLost(_))
         ));
+    }
+
+    /// The worker gets the commit while the server still reads the batch after the page, on a
+    /// server slow enough for that: stopping the read would end the transaction.
+    #[test]
+    fn a_commit_during_the_batch_after_a_page_commits() {
+        use crate::db::worker::{
+            spawn_session_with, OpenFuture, SessionCommand, SessionEvent, TxOp, PAGE_SIZE,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // An earlier statement opened the transaction, or the one with the page did.
+        let scripts: [&[&str]; 2] = [
+            &["db.c.insertOne({_id: 1})", "db.big.find()"],
+            &["db.c.insertOne({_id: 1}); db.big.find()"],
+        ];
+        for (i, scripts) in scripts.into_iter().enumerate() {
+            let host = format!("fake://sess-page-commit-{i}");
+            let big = (0..1200).map(|i| doc! {"_id": i}).collect();
+            let docs = FakeDocs::new(&host).replica_set();
+            let server = register_fake_docs(docs.collection("test", "big", big));
+            let slow = Arc::new(CountingBackend::new(
+                fake_docs_backend(&host).unwrap(),
+                Duration::from_millis(100),
+            ));
+            let target = ConnectTarget {
+                attended: true,
+                ..target(&host)
+            };
+            let open = move || -> OpenFuture {
+                let session = MongoSession::new(slow, &target, "8.0.4".into());
+                Box::pin(async move { Ok(Box::new(session) as Box<dyn Session>) })
+            };
+            let (tx, events) = std::sync::mpsc::channel();
+            let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Manual, false, tx);
+            for (run_id, script) in (1..).zip(scripts) {
+                handle.send(SessionCommand::Execute {
+                    run_id,
+                    statements: vec![script.to_string()],
+                });
+                let (mut rows, mut done) = (0, false);
+                while rows < PAGE_SIZE && !done {
+                    match events.recv_timeout(Duration::from_secs(10)).unwrap().1 {
+                        SessionEvent::Rows { rows: r, .. } => rows += r.len(),
+                        // The insert alone; the page is full before the other ends.
+                        SessionEvent::Done { .. } => done = true,
+                        SessionEvent::Failed { error, .. } => panic!("{error:?}"),
+                        _ => {}
+                    }
+                }
+            }
+            handle.send(SessionCommand::Commit);
+            let result = loop {
+                let event = events.recv_timeout(Duration::from_secs(10)).unwrap().1;
+                if let SessionEvent::TxDone { op, result } = event {
+                    assert_eq!(op, TxOp::Commit);
+                    break result;
+                }
+            };
+            assert_eq!(result, Ok(()), "{scripts:?}");
+            assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+            assert!(server.killed().is_empty());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

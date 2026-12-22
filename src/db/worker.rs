@@ -14,6 +14,12 @@
 //! through an SSH tunnel first reports its stages
 //! ([`SessionEvent::Connecting`]: each hop's login, then the database).
 //!
+//! `Connected` says whether the session has the manual mode
+//! ([`Session::manual_tx`]; a standalone MongoDB server has none). A tab
+//! that asked for it where there is none opens in autocommit, as its
+//! `TxState` says. The AI agent's session never does: what it writes waits
+//! for a person to commit it, so it is a `ConnectFailed` with the reason.
+//!
 //! Connecting can be given up: a `Cancel` or `Close` received meanwhile (or
 //! every handle dropped) abandons the attempt at once and reports
 //! `ConnectFailed(Cancelled)`. The other commands received meanwhile wait
@@ -186,8 +192,10 @@
 //!
 //! - [`Release::CancelThenDrain`], or a `Rollback`: the statement is cancelled
 //!   (and the cancel awaited, as above), then drained;
-//! - [`Release::DrainOnly`] (cancelling would abort the open transaction):
-//!   the worker emits `Draining { run_id }` and drains without cancelling. A
+//! - [`Release::DrainOnly`] (cancelling would abort the open transaction, on
+//!   PostgreSQL and MongoDB): the worker emits `Draining { run_id }` and
+//!   drains without cancelling. A MongoDB session stops at the first batch
+//!   nobody takes, so there it is over once the batch being read arrives. A
 //!   `Cancel` while draining cancels nothing: the worker emits `Draining`
 //!   again and cancels only on [`SessionCommand::ConfirmAbortTx`]. If the
 //!   drain completes before any confirmation, the run still ends as the
@@ -207,10 +215,11 @@
 //! does not wait for `FetchMore`: queued behind a pending result, it releases
 //! the session at once. Each transaction command answers
 //! `TxDone { op, result }`, then `TxState` and `DatabaseChanged` as they
-//! changed. A `Commit` of a failed transaction (PostgreSQL,
-//! [`TxState::Failed`]) succeeds, because the server rolls the transaction
-//! back instead; its `TxDone { result: Ok }` is followed by
-//! `TxNotice(Msg::TxFailedRolledBack)` before the `TxState` (`Idle`).
+//! changed. A `Commit` of a failed transaction ([`TxState::Failed`]) rolls it
+//! back instead. PostgreSQL's succeeds: its `TxDone { result: Ok }` is
+//! followed by `TxNotice(Msg::TxFailedRolledBack)` before the `TxState`
+//! (`Idle`). MongoDB's is a `TxDone` with the error that ended the
+//! transaction, and no notice.
 //!
 //! `LoadMetadata` never changes the transaction state: sessions answer
 //! metadata lookups without disturbing an open transaction (a failing
@@ -439,6 +448,8 @@ pub enum SessionEvent {
         has_database_level: bool,
         /// The database the session is in, for engines that report one.
         database: Option<String>,
+        /// Whether the session has the manual mode ([`Session::manual_tx`]).
+        manual_tx: bool,
     },
     /// The connection could not be opened; the worker has stopped.
     ConnectFailed(DbError),
@@ -633,8 +644,10 @@ pub struct SessionSpec {
     pub ctx: ConnectContext,
     /// The connect timeout.
     pub timeout: Duration,
-    /// The transaction mode the session starts in. A `read_only` session
-    /// only takes [`TxMode::Auto`] (manual fails the connect).
+    /// The transaction mode the session starts in. Manual gives way to
+    /// [`TxMode::Auto`] when the session does not have it
+    /// ([`Session::manual_tx`]), except in the agent's, which then fails the
+    /// connect. It also fails that of a `read_only` session on the SQL engines.
     pub mode: TxMode,
     /// Whether the session may only read (see
     /// [`ConnectTarget::read_only`](crate::db::ConnectTarget::read_only)).
@@ -731,21 +744,23 @@ pub fn spawn_session(
             }
         })
     };
-    spawn_session_with(rt, id, open, mode, events)
+    spawn_session_with(rt, id, open, mode, agent, events)
 }
 
-/// [`spawn_session`] with the session opened by `open` (for tests).
+/// [`spawn_session`] with the session opened by `open` (for tests); `mode` and
+/// `agent` are those of [`SessionSpec`].
 #[doc(hidden)]
 pub fn spawn_session_with(
     rt: &tokio::runtime::Handle,
     id: SessionId,
     open: impl FnOnce() -> OpenFuture + Send + 'static,
     mode: TxMode,
+    agent: bool,
     events: Sender<(SessionId, SessionEvent)>,
 ) -> SessionHandle {
     let (tx, rx) = tmpsc::unbounded_channel();
     let watcher = Emitter::new(id, events.clone());
-    let worker = rt.spawn(run_worker(open, mode, Emitter::new(id, events), rx));
+    let worker = rt.spawn(run_worker(open, mode, agent, Emitter::new(id, events), rx));
     // The panic watch: a worker that panicked tells the UI before going.
     rt.spawn(async move {
         if let Err(e) = worker.await {
@@ -866,17 +881,26 @@ fn language_of(product: Product) -> Language {
 async fn run_worker(
     open: impl FnOnce() -> OpenFuture,
     mode: TxMode,
+    agent: bool,
     out: Emitter,
     mut cmds: UnboundedReceiver<SessionCommand>,
 ) {
     let connect = async move {
         let mut session = open().await?;
+        let manual_tx = session.manual_tx().await?;
+        // What the agent writes waits for a person: without the manual mode its
+        // session fails, and says why.
+        let mode = if manual_tx || agent {
+            mode
+        } else {
+            TxMode::Auto
+        };
         session.set_tx_mode(mode).await?;
-        Ok(session)
+        Ok((session, manual_tx, mode))
     };
     let mut early = VecDeque::new();
-    let mut session = match connecting(connect, &mut cmds, &mut early).await {
-        Ok(s) => s,
+    let (mut session, manual_tx, mode) = match connecting(connect, &mut cmds, &mut early).await {
+        Ok(opened) => opened,
         Err(e) => {
             out.emit(SessionEvent::ConnectFailed(e));
             return;
@@ -891,6 +915,7 @@ async fn run_worker(
         version: session.server_version().clone(),
         has_database_level: session.has_database_level(),
         database: known.database.clone(),
+        manual_tx,
     });
     out.emit(SessionEvent::TxState {
         state: known.tx,
@@ -909,11 +934,11 @@ async fn run_worker(
 /// order, for the connected worker, except that only the latest `Execute`
 /// or `Explain` is kept and `FetchMore`, `ConfirmAbortTx` and
 /// `ConfirmOpAnswer` (nothing to act on) are dropped.
-async fn connecting(
-    connect: impl std::future::Future<Output = Result<Box<dyn Session>, DbError>>,
+async fn connecting<T>(
+    connect: impl std::future::Future<Output = Result<T, DbError>>,
     cmds: &mut UnboundedReceiver<SessionCommand>,
     early: &mut VecDeque<SessionCommand>,
-) -> Result<Box<dyn Session>, DbError> {
+) -> Result<T, DbError> {
     tokio::pin!(connect);
     loop {
         tokio::select! {
@@ -1256,8 +1281,8 @@ impl<'a> Worker<'a> {
             }
             Queued::Tx(cmd) => cmd,
         };
-        // Only PostgreSQL reports `Failed`, and its `COMMIT` of a failed
-        // transaction succeeds as a rollback.
+        // PostgreSQL's `COMMIT` of a failed transaction succeeds as a rollback;
+        // MongoDB's, the other to report `Failed`, is an error that says so.
         let commit_rolls_back = session.tx_state() == TxState::Failed;
         let (op, result) = match cmd {
             TxCommand::Commit => (TxOp::Commit, session.commit().await),
@@ -2934,7 +2959,7 @@ mod tests {
         let mut early = VecDeque::new();
         let connect = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            Err(DbError::Timeout)
+            Err::<(), _>(DbError::Timeout)
         };
         let res = connecting(connect, &mut cmds, &mut early).await;
         assert_eq!(res.err(), Some(DbError::Timeout));
@@ -3335,7 +3360,7 @@ mod tests {
         let open = move || -> OpenFuture {
             Box::pin(async move { open_session(&cfg, None, &ctx, TIMEOUT, false).await })
         };
-        let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Auto, etx);
+        let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Auto, false, etx);
         handle.send(SessionCommand::Execute {
             run_id: 1,
             statements: vec!["find".into()],
@@ -3431,7 +3456,7 @@ mod tests {
         let open = move || -> OpenFuture {
             Box::pin(async move { open_session(&cfg, None, &ctx, TIMEOUT, false).await })
         };
-        let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Auto, etx);
+        let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Auto, false, etx);
         handle.send(SessionCommand::Execute {
             run_id: 1,
             statements: vec!["find".into()],

@@ -354,7 +354,7 @@ pub enum Release {
     /// Cancel the statement on the server, then read what is left.
     CancelThenDrain,
     /// Read what is left without cancelling (cancelling would abort the
-    /// open transaction, as on PostgreSQL).
+    /// open transaction, as on PostgreSQL and MongoDB).
     DrainOnly,
 }
 
@@ -486,6 +486,14 @@ pub trait Session: Send {
     fn has_database_level(&self) -> bool;
     /// Transaction state after the last statement, commit or rollback.
     fn tx_state(&self) -> TxState;
+    /// Whether this session has the manual mode, which on MongoDB depends on
+    /// the server and on what the session may write: when it does not,
+    /// [`Session::set_tx_mode`] refuses [`TxMode::Manual`] with the reason. The
+    /// SQL engines all have it, and say so in a read-only session too, which
+    /// takes no manual mode either.
+    async fn manual_tx(&mut self) -> Result<bool, DbError> {
+        Ok(true)
+    }
     /// Switches between autocommit and manual transactions.
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError>;
     /// Commits the open transaction (a no-op without one).

@@ -449,7 +449,7 @@ impl TxControl {
     }
 
     /// Whether operations go in a transaction: in manual mode, or while one is open.
-    fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         let state = self.lock();
         state.manual || state.is_open()
     }

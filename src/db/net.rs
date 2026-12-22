@@ -632,6 +632,10 @@ impl Session for Tunneled {
     fn tx_state(&self) -> TxState {
         self.inner.tx_state()
     }
+    async fn manual_tx(&mut self) -> Result<bool, DbError> {
+        let res = self.inner.manual_tx().await;
+        lost_through(res, &self.lease).await
+    }
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
         let res = self.inner.set_tx_mode(mode).await;
         lost_through(res, &self.lease).await
@@ -991,6 +995,19 @@ mod tests {
         // Without the forward: the trait's default, which counts nothing.
         let counts = s.write_counts();
         assert_eq!((counts.done, counts.affected), (1, Some(1)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunneled_session_says_whether_it_has_manual_mode() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-manual-tx";
+        register_fake_docs(FakeDocs::new(host));
+        let target = target(fake_mongo_config(host));
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        // Without the forward: the trait's default, which has it.
+        assert_eq!(s.manual_tx().await, Ok(false));
     }
 
     #[test]

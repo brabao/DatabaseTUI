@@ -12,8 +12,8 @@ use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
 };
 use databasetui::db::testing::{
-    register_fake, register_fake_docs, register_fake_ssh, FakeBehaviour, FakeDocs, FakePlan,
-    FakeSsh,
+    register_fake, register_fake_docs, register_fake_ssh, FakeBehaviour, FakeDocs, FakeDocsServer,
+    FakePlan, FakeSsh,
 };
 use databasetui::db::tx::Tracker;
 use databasetui::db::types::*;
@@ -942,7 +942,7 @@ fn spawn_fake(
         move || -> futures_util::future::BoxFuture<'static, Result<Box<dyn Session>, DbError>> {
             Box::pin(async move { Ok(Box::new(fake) as Box<dyn Session>) })
         };
-    let h = spawn_session_with(rt, ID, open, mode, tx);
+    let h = spawn_session_with(rt, ID, open, mode, false, tx);
     (h, rx)
 }
 
@@ -1485,6 +1485,7 @@ fn transaction_state_and_commands_are_reported() {
                 version: ServerVersion::new(Product::Postgres, "16.4".into()),
                 has_database_level: true,
                 database: Some("app".into()),
+                manual_tx: true,
             },
             SessionEvent::TxState {
                 state: TxState::Idle,
@@ -2156,7 +2157,7 @@ fn spawn_connecting(
                 Ok(Box::new(fake) as Box<dyn Session>)
             })
         };
-    let h = spawn_session_with(rt.handle(), ID, open, TxMode::Auto, tx);
+    let h = spawn_session_with(rt.handle(), ID, open, TxMode::Auto, false, tx);
     (h, rx, release)
 }
 
@@ -2640,4 +2641,333 @@ fn mongo_cursor_that_is_not_last_is_cut_after_the_first_page() {
     assert_eq!(server.ops(), ["find test.big", "close test.big"]);
     assert_eq!(server.killed(), [server.comments()[0].clone()]);
     assert_quiet(&rx);
+}
+
+// ---------------------------------------------------------------------------
+// Manual transactions on MongoDB.
+
+/// What to open on the MongoDB server at `host`, on `test`, as an editor tab does, in `mode`.
+fn mongo_tab(host: &str, mode: TxMode) -> SessionSpec {
+    let mut config = fake_cfg(DriverKind::Mongodb, host);
+    if let ConnectionParams::Network { database, user, .. } = &mut config.params {
+        *database = None;
+        user.clear();
+    }
+    SessionSpec {
+        config,
+        database: None,
+        ctx: ConnectContext {
+            attended: true,
+            ..ctx(Path::new("/nonexistent/dbtui-tests"))
+        },
+        timeout: Duration::from_secs(10),
+        mode,
+        read_only: false,
+        agent: false,
+    }
+}
+
+/// The agent's session on the MongoDB server at `host`.
+fn mongo_agent(host: &str, read_only: bool) -> SessionSpec {
+    let tab = mongo_tab(host, TxMode::Auto);
+    SessionSpec::agent(tab.config, None, read_only, tab.ctx, tab.timeout)
+}
+
+/// Spawns a worker on `spec`; what it reports until its session is open.
+fn open_spec(rt: &Runtime, spec: SessionSpec) -> (SessionHandle, Events, Vec<SessionEvent>) {
+    let (tx, rx) = mpsc::channel();
+    let h = spawn_session(rt.handle(), ID, spec, tx);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    (h, rx, evs)
+}
+
+/// What a session on a MongoDB server reports once open.
+fn mongo_opened(manual_tx: bool, mode: TxMode) -> [SessionEvent; 2] {
+    [
+        SessionEvent::Connected {
+            version: ServerVersion::new(Product::Mongodb, "8.0.4".into()),
+            has_database_level: false,
+            database: Some("test".into()),
+            manual_tx,
+        },
+        tx_state(TxState::Idle, mode),
+    ]
+}
+
+fn tx_state(state: TxState, mode: TxMode) -> SessionEvent {
+    SessionEvent::TxState { state, mode }
+}
+
+/// A replica set at `host` with 1200 documents in `test.big`, and a tab on it in manual mode.
+fn mongo_manual(rt: &Runtime, host: &str) -> (FakeDocsServer, SessionHandle, Events) {
+    let big = (0..1200).map(|i| bson::doc! {"_id": i}).collect();
+    let docs = FakeDocs::new(host)
+        .replica_set()
+        .collection("test", "big", big);
+    let server = register_fake_docs(docs);
+    let (h, rx, evs) = open_spec(rt, mongo_tab(host, TxMode::Manual));
+    assert_eq!(evs, mongo_opened(true, TxMode::Manual));
+    (server, h, rx)
+}
+
+/// Runs `scripts`, the last of which ends in a cursor over `test.big`, until its first page is
+/// full and it waits.
+fn mongo_page(h: &SessionHandle, rx: &Events, scripts: &[&str]) {
+    let last = scripts.len() as u64;
+    for (run, script) in (1..).zip(scripts) {
+        exec(h, run, &[script]);
+        if run == last {
+            collect_rows(rx, run, PAGE_SIZE);
+            assert_quiet(rx);
+        } else {
+            collect_until(rx, |e| is_done(e, run), TIMEOUT);
+        }
+    }
+}
+
+/// The two ways a page comes to wait in a transaction with one document inserted: an earlier
+/// statement opened it, or the one with the page did.
+const PAGE_IN_TX: [&[&str]; 2] = [
+    &["db.c.insertOne({_id: 1})", "db.big.find()"],
+    &["db.c.insertOne({_id: 1}); db.big.find()"],
+];
+
+const IDLE_MANUAL: SessionEvent = SessionEvent::TxState {
+    state: TxState::Idle,
+    mode: TxMode::Manual,
+};
+
+fn is_commit(e: &SessionEvent) -> bool {
+    matches!(
+        e,
+        SessionEvent::TxDone {
+            op: TxOp::Commit,
+            ..
+        }
+    )
+}
+
+#[test]
+fn a_tab_on_a_standalone_opens_in_autocommit() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-standalone";
+    let server = register_fake_docs(FakeDocs::new(host));
+    let (h, rx, evs) = open_spec(&rt, mongo_tab(host, TxMode::Manual));
+    assert_eq!(evs, mongo_opened(false, TxMode::Auto));
+    // It writes at once.
+    exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(is_done(evs.last().unwrap(), 1), "{evs:?}");
+    assert_eq!(server.ops(), ["insertOne test.c"]);
+    assert_quiet(&rx);
+    // Asking for the manual mode later says why not, and changes nothing.
+    h.send(SessionCommand::SetTxMode(TxMode::Manual));
+    let evs = collect_until(&rx, is_tx_done, TIMEOUT);
+    let why = "transactions on a standalone MongoDB server";
+    assert_eq!(
+        evs,
+        [SessionEvent::TxDone {
+            op: TxOp::SetMode,
+            result: Err(DbError::Unsupported(why)),
+        }]
+    );
+    assert_quiet(&rx);
+}
+
+/// A server with transactions says so in either mode, and the tab opens in the one asked for.
+#[test]
+fn a_tab_on_a_replica_set_opens_in_the_mode_asked_for() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-replica";
+    register_fake_docs(FakeDocs::new(host).replica_set());
+    for mode in [TxMode::Auto, TxMode::Manual] {
+        let (_h, _rx, evs) = open_spec(&rt, mongo_tab(host, mode));
+        assert_eq!(evs, mongo_opened(true, mode));
+    }
+}
+
+/// Not knowing is not a no: a tab that asked for manual mode does not write at once instead.
+#[test]
+fn a_tab_that_cannot_ask_about_transactions_does_not_open() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-no-answer";
+    let why = DbError::ConnectionLost("gone".into());
+    register_fake_docs(FakeDocs::new(host).fail_tx_support(why.clone()));
+    let (tx, rx) = mpsc::channel();
+    let spec = mongo_tab(host, TxMode::Manual);
+    let _h = spawn_session(rt.handle(), ID, spec, tx);
+    assert_eq!(wait_stopped(&rx), [SessionEvent::ConnectFailed(why)]);
+}
+
+#[test]
+fn the_agent_never_falls_back_to_autocommit() {
+    let rt = Runtime::new().unwrap();
+    let standalone = "fake://worker-mongo-agent-standalone";
+    let replica = "fake://worker-mongo-agent-replica";
+    let servers = [
+        register_fake_docs(FakeDocs::new(standalone)),
+        register_fake_docs(FakeDocs::new(replica).replica_set()),
+    ];
+    for (host, why) in [
+        (standalone, "transactions on a standalone MongoDB server"),
+        (
+            replica,
+            "writes by the AI agent on MongoDB; use its read-only mode",
+        ),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_session(rt.handle(), ID, mongo_agent(host, false), tx);
+        exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
+        let failed = SessionEvent::ConnectFailed(DbError::Unsupported(why));
+        assert_eq!(wait_stopped(&rx), [failed]);
+        // The one that only reads opens on either, and has no manual mode.
+        let (_h, _rx, evs) = open_spec(&rt, mongo_agent(host, true));
+        assert_eq!(evs, mongo_opened(false, TxMode::Auto));
+    }
+    assert!(servers.iter().all(|s| s.ops().is_empty()));
+}
+
+#[test]
+fn commit_behind_a_pending_page_commits() {
+    let rt = Runtime::new().unwrap();
+    for (i, scripts) in PAGE_IN_TX.into_iter().enumerate() {
+        let (server, h, rx) = mongo_manual(&rt, &format!("fake://worker-mongo-commit-{i}"));
+        mongo_page(&h, &rx, scripts);
+        assert!(server.docs("test", "c").is_empty());
+        h.send(SessionCommand::Commit);
+        let evs = collect_until(&rx, is_tx_done, TIMEOUT);
+        let run = scripts.len() as u64;
+        let committed = SessionEvent::TxDone {
+            op: TxOp::Commit,
+            result: Ok(()),
+        };
+        assert_eq!(evs.last(), Some(&committed), "{evs:?}");
+        assert_eq!(evs[0], SessionEvent::Draining { run_id: run }, "{evs:?}");
+        // The page is the result: the statement did not fail.
+        assert!(evs.iter().any(|e| is_done(e, run)), "{evs:?}");
+        assert_eq!(collect_until(&rx, |_| true, TIMEOUT), [IDLE_MANUAL]);
+        assert_eq!(server.docs("test", "c"), [bson::doc! {"_id": 1}]);
+        assert!(server.killed().is_empty(), "{:?}", server.killed());
+        // Released, not read to its end.
+        assert!(server.batches("test.big") < 12);
+        assert_eq!(server.ops().last().unwrap(), "commit");
+    }
+}
+
+/// Whatever else releases a page (a cancel, another run, another database, the cut of a
+/// statement that is not the last one) leaves the transaction open, and the commit keeps it.
+#[test]
+fn releasing_a_page_leaves_the_transaction_open() {
+    let rt = Runtime::new().unwrap();
+    let next = SessionCommand::Execute {
+        run_id: 9,
+        statements: vec!["db.c.countDocuments({})".into()],
+    };
+    let releases = [
+        SessionCommand::Cancel,
+        next,
+        SessionCommand::UseDatabase("other".into()),
+        // The mode changes, but the transaction is still there.
+        SessionCommand::SetTxMode(TxMode::Auto),
+    ];
+    for (i, release) in releases.into_iter().enumerate() {
+        for (j, scripts) in PAGE_IN_TX.into_iter().enumerate() {
+            let host = format!("fake://worker-mongo-release-{i}-{j}");
+            let (server, h, rx) = mongo_manual(&rt, &host);
+            mongo_page(&h, &rx, scripts);
+            h.send(release.clone());
+            // In autocommit with the transaction still open, a page is as delicate.
+            exec(&h, 10, &["db.getSiblingDB('test').big.find()"]);
+            collect_rows(&rx, 10, PAGE_SIZE);
+            h.send(SessionCommand::Commit);
+            let evs = collect_until(&rx, is_commit, TIMEOUT);
+            let committed = SessionEvent::TxDone {
+                op: TxOp::Commit,
+                result: Ok(()),
+            };
+            assert_eq!(evs.last(), Some(&committed), "{release:?} {evs:?}");
+            assert_eq!(server.docs("test", "c"), [bson::doc! {"_id": 1}]);
+            assert!(server.killed().is_empty(), "{release:?}");
+        }
+    }
+    let (server, h, rx) = mongo_manual(&rt, "fake://worker-mongo-release-cut");
+    let cut = [
+        "db.c.insertOne({_id: 1}); db.big.find()",
+        "db.c.insertOne({_id: 2})",
+    ];
+    exec(&h, 1, &cut);
+    let evs = collect_until(
+        &rx,
+        |e| {
+            matches!(
+                e,
+                SessionEvent::Done { index: 1, .. } | SessionEvent::Failed { .. }
+            )
+        },
+        TIMEOUT,
+    );
+    assert!(is_done(evs.last().unwrap(), 1), "{evs:?}");
+    h.send(SessionCommand::Commit);
+    collect_until(&rx, is_commit, TIMEOUT);
+    assert_eq!(server.docs("test", "c").len(), 2);
+    assert!(server.killed().is_empty());
+}
+
+/// A rollback does not wait for the page: it cancels, and nothing is kept.
+#[test]
+fn rollback_behind_a_pending_page_undoes_it() {
+    let rt = Runtime::new().unwrap();
+    for (i, scripts) in PAGE_IN_TX.into_iter().enumerate() {
+        let (server, h, rx) = mongo_manual(&rt, &format!("fake://worker-mongo-undo-{i}"));
+        mongo_page(&h, &rx, scripts);
+        h.send(SessionCommand::Rollback);
+        let evs = collect_until(&rx, is_tx_done, TIMEOUT);
+        let undone = SessionEvent::TxDone {
+            op: TxOp::Rollback,
+            result: Ok(()),
+        };
+        assert_eq!(evs.last(), Some(&undone), "{evs:?}");
+        assert!(server.docs("test", "c").is_empty());
+        assert!(!server.ops().contains(&"commit".into()));
+    }
+}
+
+#[test]
+fn a_cancel_in_the_transaction_reports_failed() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-cancel";
+    let docs = FakeDocs::new(host).replica_set().hold_write("test", "c", 2);
+    let server = register_fake_docs(docs);
+    let (h, rx, _) = open_spec(&rt, mongo_tab(host, TxMode::Manual));
+    exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert_eq!(evs.last(), Some(&tx_state(TxState::Open, TxMode::Manual)));
+
+    exec(&h, 2, &["db.c.insertOne({_id: 2})"]);
+    let deadline = Instant::now() + TIMEOUT;
+    while server.ops().len() < 3 {
+        assert!(Instant::now() < deadline, "{:?}", server.ops());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    // The state comes first: whoever acts on the failure knows what it left.
+    let [.., state, SessionEvent::Failed { error, .. }] = &evs[..] else {
+        panic!("{evs:?}");
+    };
+    assert_eq!(state, &tx_state(TxState::Failed, TxMode::Manual));
+    assert!(error.is_cancelled(), "{error:?}");
+
+    // The commit undoes it and is an error, not a success with a warning.
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    let [SessionEvent::TxDone {
+        op: TxOp::Commit,
+        result: Err(DbError::Query { .. }),
+    }, state] = &evs[..]
+    else {
+        panic!("{evs:?}");
+    };
+    assert_eq!(state, &IDLE_MANUAL);
+    assert!(server.docs("test", "c").is_empty());
 }
