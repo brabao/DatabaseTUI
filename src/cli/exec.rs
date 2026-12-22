@@ -140,45 +140,89 @@ async fn dispatch(
         } => {
             let sql = read_sql(&sql)?;
             let (target, ctx) = prepare(&paths, &store, peers, &conn, &mut *err)?;
-            let lang = Language::for_kind(target.cfg.kind);
-            let plan = access::decide_in(
-                lang,
-                &sql,
-                target.cfg.production,
-                WriteFlags {
+            let query = Query {
+                paths: &paths,
+                peers,
+                target: &target,
+                ctx: &ctx,
+                database: conn.database,
+                sql: &sql,
+                flags: WriteFlags {
                     write,
                     allow_production,
                 },
-            )?;
-            let at = Timestamp::now();
-            let started = Instant::now();
-            let result = run::run_query(
-                &target,
-                conn.database.as_deref(),
-                &ctx,
-                &sql,
-                plan,
                 limit,
-                started + conn.timeout,
-                interrupted(),
-            )
-            .await
-            .map_err(|e| explain(e, &target, peers));
-            let entry = history_entry(
-                &target,
-                conn.database.clone(),
-                &sql,
-                at,
-                started.elapsed(),
-                &result,
-                RunSource::Cli,
-            );
-            if let Err(e) = record(&paths, entry).await {
-                let _ = writeln!(err, "databasetui: warning: could not record history: {e}");
-            }
-            let outcome = result?;
-            render::query(out, err, f, &outcome, limit, lang).map_err(io_error)
+                timeout: conn.timeout,
+            };
+            query.run(f, out, err).await
         }
+    }
+}
+
+/// One `query` on a connection ready to open.
+struct Query<'a> {
+    paths: &'a AppPaths,
+    peers: &'a [ConnectionConfig],
+    target: &'a Target,
+    ctx: &'a ConnectContext,
+    /// `-d`.
+    database: Option<String>,
+    sql: &'a str,
+    flags: WriteFlags,
+    limit: Option<usize>,
+    timeout: Duration,
+}
+
+impl Query<'_> {
+    /// Decides whether the statement may run, runs it, records it in the history and prints
+    /// its result.
+    async fn run(
+        self,
+        f: OutFormat,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> Result<(), CliError> {
+        let Query {
+            paths,
+            peers,
+            target,
+            ctx,
+            database,
+            sql,
+            flags,
+            limit,
+            timeout,
+        } = self;
+        let lang = Language::for_kind(target.cfg.kind);
+        let production = target.cfg.production;
+        let plan = access::decide_in(lang, sql, production, flags)?;
+        let at = Timestamp::now();
+        let started = Instant::now();
+        let result = run::run_query(
+            target,
+            database.as_deref(),
+            ctx,
+            sql,
+            plan,
+            limit,
+            started + timeout,
+            interrupted(),
+        )
+        .await
+        .map_err(|e| explain(access::refused(e, production, flags), target, peers));
+        let entry = history_entry(
+            target,
+            database,
+            sql,
+            at,
+            started.elapsed(),
+            &result,
+            RunSource::Cli,
+        );
+        if let Err(e) = record(paths, entry).await {
+            let _ = writeln!(err, "databasetui: warning: could not record history: {e}");
+        }
+        render::query(out, err, f, &result?, limit, lang).map_err(io_error)
     }
 }
 
@@ -457,7 +501,9 @@ pub(crate) async fn record(paths: &AppPaths, entry: NewEntry) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::connections::{TlsMode, TxDefault};
+    use crate::config::connections::{MongoParams, TlsMode, TxDefault};
+    use crate::db::testing::{fake_mongo_config, register_fake_docs, FakeDocs};
+    use crate::secrets::MemorySecretStore;
 
     fn conn(name: &str, group: Option<&str>) -> ConnectionConfig {
         ConnectionConfig {
@@ -499,5 +545,185 @@ mod tests {
         let e = connections_in(&all, Some("nada")).unwrap_err();
         assert_eq!(e.code, ErrorCode::Connection);
         assert_eq!(e.message, "No connection group named 'nada'.");
+    }
+
+    /// A MongoDB connection to the fake document server at `host`, on database `loja`.
+    fn mongo_target(host: &str, production: bool) -> Target {
+        let mut cfg = fake_mongo_config(host);
+        cfg.production = production;
+        let ConnectionParams::Network {
+            database,
+            tls,
+            mongo,
+            ..
+        } = &mut cfg.params
+        else {
+            unreachable!("a MongoDB connection is a network one")
+        };
+        *database = Some("loja".into());
+        *tls = TlsMode::Disable;
+        *mongo = Some(MongoParams::default());
+        Target { cfg, ad_hoc: false }
+    }
+
+    /// `query` against a fake server, as `dispatch` runs it: the exit code, standard output
+    /// and standard error, the error printed as `run` prints it.
+    async fn query_in(
+        f: OutFormat,
+        target: &Target,
+        flags: WriteFlags,
+        script: &str,
+    ) -> (i32, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().to_owned(),
+            workspace_dir: dir.path().join("workspace"),
+        };
+        let ctx = ConnectContext::headless(
+            Secrets::new(Arc::new(MemorySecretStore::new())),
+            Tunnels::new(SshEnv::isolated(Path::new("/nonexistent/dbtui-tests"))),
+        );
+        let query = Query {
+            paths: &paths,
+            peers: &[],
+            target,
+            ctx: &ctx,
+            database: None,
+            sql: script,
+            flags,
+            limit: None,
+            timeout: Duration::from_secs(30),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = match query.run(f, &mut out, &mut err).await {
+            Ok(()) => 0,
+            Err(e) => {
+                render::error(&mut out, &mut err, f, &e).unwrap();
+                e.code.exit_code()
+            }
+        };
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// [`query_in`] JSON: everything is on standard output.
+    async fn mongo_query(
+        target: &Target,
+        flags: WriteFlags,
+        script: &str,
+    ) -> (i32, serde_json::Value) {
+        let (code, out, err) = query_in(OutFormat::Json, target, flags, script).await;
+        assert_eq!(err, "");
+        (code, serde_json::from_str(&out).unwrap())
+    }
+
+    const WRITE: WriteFlags = WriteFlags {
+        write: true,
+        allow_production: false,
+    };
+    const BOTH: WriteFlags = WriteFlags {
+        write: true,
+        allow_production: true,
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_write_on_production_needs_allow_production() {
+        let host = "fake://cli-production";
+        let srv = register_fake_docs(FakeDocs::new(host).replica_set());
+        let target = mongo_target(host, true);
+        let script = "db.c.insertOne({_id: 1})";
+        let (code, v) = mongo_query(&target, WRITE, script).await;
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (3, Some("production")),
+            "{v}"
+        );
+        assert!(
+            v["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("--allow-production"),
+            "{v}"
+        );
+        assert!(v["error"].get("atomic").is_none(), "{v}");
+        assert!(srv.docs("loja", "c").is_empty());
+        // The same exit code as SQL's refusal.
+        let sql = access::decide(
+            "insert into t values (1)",
+            crate::sql::Dialect::Postgres,
+            true,
+            WRITE,
+        )
+        .unwrap_err();
+        assert_eq!((sql.code.as_str(), sql.code.exit_code()), ("production", 3));
+        let (code, v) = mongo_query(&target, BOTH, script).await;
+        assert_eq!((code, &v["atomic"]), (0, &serde_json::json!(true)), "{v}");
+        assert_eq!(v["rows_affected"], 1);
+        assert_eq!(srv.docs("loja", "c").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_refusals_have_sql_codes() {
+        let host = "fake://cli-refusals";
+        register_fake_docs(FakeDocs::new(host));
+        let none = WriteFlags::default();
+        for (production, flags, script, code) in [
+            (false, none, "db.c.insertOne({})", "read_only"),
+            (true, none, "db.c.insertOne({})", "read_only"),
+            (true, BOTH, "db.c.drop()", "destructive"),
+            (false, WRITE, "db.adminCommand({shutdown: 1})", "rejected"),
+        ] {
+            let (exit, v) = mongo_query(&mongo_target(host, production), flags, script).await;
+            assert_eq!(
+                (exit, v["error"]["code"].as_str()),
+                (3, Some(code)),
+                "{script} {v}"
+            );
+        }
+    }
+
+    /// The write of `query --help`, on a server without transactions.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_write_without_transactions_says_not_atomic() {
+        let host = "fake://cli-alone";
+        let srv = register_fake_docs(FakeDocs::new(host).collection(
+            "loja",
+            "orders",
+            vec![bson::doc! {"_id": 1, "status": "new"}],
+        ));
+        let target = mongo_target(host, false);
+        let script = r#"db.orders.updateOne({_id: 1}, {$set: {status: "paid"}})"#;
+        let (code, v) = mongo_query(&target, WRITE, script).await;
+        println!("{v:#}");
+        assert_eq!((code, &v["atomic"]), (0, &serde_json::json!(false)), "{v}");
+        assert_eq!(
+            srv.docs("loja", "orders"),
+            [bson::doc! {"_id": 1, "status": "paid"}]
+        );
+        let (code, v) = mongo_query(
+            &target,
+            WRITE,
+            "db.orders.insertOne({_id: 2}); db.orders.insertOne({_id: 2})",
+        )
+        .await;
+        println!("{v:#}");
+        assert_eq!(
+            (code, &v["error"]["atomic"]),
+            (1, &serde_json::json!(false)),
+            "{v}"
+        );
+        // The table of a script that ends in a read.
+        let script = "db.orders.insertOne({_id: 3})\ndb.orders.find({}, {_id: 1})";
+        let (code, out, err) = query_in(OutFormat::Table, &target, WRITE, script).await;
+        println!("{out}");
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        assert!(
+            out.lines().last().unwrap().starts_with("Note: not atomic:"),
+            "{out}"
+        );
     }
 }

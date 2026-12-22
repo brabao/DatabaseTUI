@@ -102,6 +102,13 @@ fn rows_line(o: &QueryOutcome, limit: Option<usize>) -> String {
     }
 }
 
+/// Said of a MongoDB script that wrote outside a transaction (`atomic: false`).
+const NOT_ATOMIC: &str = "Note: not atomic: this server has no transactions, or an operation \
+                          cannot run in one. If a script fails, what it wrote stays.";
+
+/// Said of one that also failed, after its error.
+const NOT_ATOMIC_ERROR: &str = "What the script wrote before the error stays.";
+
 /// The lines that describe a statement without a result set.
 fn write_lines(o: &QueryOutcome) -> Vec<String> {
     let mut lines = vec![match o.summary.rows_affected {
@@ -113,6 +120,9 @@ fn write_lines(o: &QueryOutcome) -> Vec<String> {
             "Note: the statement made an implicit commit (DDL), so it could not be rolled back."
                 .to_owned(),
         );
+    }
+    if o.atomic == Some(false) {
+        lines.push(NOT_ATOMIC.to_owned());
     }
     lines
 }
@@ -131,7 +141,9 @@ fn cut(v: &Value) -> Value {
 /// Prints a `query` result. A MongoDB script's log (what `print` wrote)
 /// is a `log` array in `json`, a first `{"log": [...]}` line in `jsonl`
 /// when not empty, the lines above the grid in `table`, and lines on
-/// stderr in the other formats; SQL has no log.
+/// stderr in the other formats; SQL has no log. Its `atomic`, when known, is a key
+/// after `rows_affected` in `json`; a `false` one is a note below the result in
+/// `table` and on stderr in the other formats.
 pub fn query(
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -153,8 +165,11 @@ pub fn query(
             "row_count": o.rows.len(),
             "truncated": o.truncated,
             "rows_affected": o.summary.rows_affected,
-            "elapsed_ms": o.elapsed.as_millis() as u64,
         });
+        if let Some(atomic) = o.atomic {
+            v["atomic"] = json!(atomic);
+        }
+        v["elapsed_ms"] = json!(o.elapsed.as_millis() as u64);
         if mongo {
             v["log"] = json!(o.log);
         }
@@ -181,11 +196,18 @@ pub fn query(
     if f == OutFormat::Table {
         let rows: Vec<Vec<Value>> = o.rows.iter().map(|r| r.iter().map(cut).collect()).collect();
         export(out, format, &o.columns, &rows, lang)?;
-        return writeln!(out, "{}", rows_line(o, limit));
+        writeln!(out, "{}", rows_line(o, limit))?;
+        if o.atomic == Some(false) {
+            writeln!(out, "{NOT_ATOMIC}")?;
+        }
+        return Ok(());
     }
     export(out, format, &o.columns, &o.rows, lang)?;
     if o.truncated {
         writeln!(err, "databasetui: {}", rows_line(o, limit))?;
+    }
+    if o.atomic == Some(false) {
+        writeln!(err, "databasetui: {NOT_ATOMIC}")?;
     }
     Ok(())
 }
@@ -483,9 +505,10 @@ pub fn describe(out: &mut dyn Write, f: OutFormat, d: &Describe) -> io::Result<(
     Ok(())
 }
 
-/// An error as JSON: `{"error": {"code", "message", "hint"?, "log"?}}`,
-/// with `hint` when there is one and `log` (what a MongoDB script printed
-/// before it failed) when it is not empty. The CLI prints it with the JSON
+/// An error as JSON: `{"error": {"code", "message", "hint"?, "log"?, "atomic"?}}`,
+/// with `hint` when there is one, `log` (what a MongoDB script printed
+/// before it failed) when it is not empty and `atomic` when it is known what
+/// became of what the script wrote. The CLI prints it with the JSON
 /// formats, and the MCP server returns it.
 pub fn error_json(e: &CliError) -> Json {
     let mut body = json!({"code": e.code.as_str(), "message": e.message});
@@ -495,12 +518,15 @@ pub fn error_json(e: &CliError) -> Json {
     if !e.log.is_empty() {
         body["log"] = json!(e.log);
     }
+    if let Some(atomic) = e.atomic {
+        body["atomic"] = json!(atomic);
+    }
     json!({ "error": body })
 }
 
 /// Prints an error: JSON on standard output for the JSON formats (so an
-/// agent always reads valid JSON), the log lines and one or two lines on
-/// stderr otherwise.
+/// agent always reads valid JSON), the log lines and the message, note and
+/// hint on stderr otherwise.
 pub fn error(
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -517,6 +543,9 @@ pub fn error(
     }
     write_log(err, &e.log)?;
     writeln!(err, "databasetui: {}", e.message)?;
+    if e.atomic == Some(false) {
+        writeln!(err, "{NOT_ATOMIC_ERROR}")?;
+    }
     if let Some(h) = &e.hint {
         writeln!(err, "{h}")?;
     }
@@ -752,6 +781,124 @@ mod tests {
         let mut err = Vec::new();
         error(&mut io::sink(), &mut err, OutFormat::Table, &e).unwrap();
         assert_eq!(String::from_utf8(err).unwrap(), "a\ndatabasetui: boom\n");
+    }
+
+    #[test]
+    fn atomic_is_in_json_only_when_known() {
+        for atomic in [None, Some(true), Some(false)] {
+            let o = QueryOutcome {
+                atomic,
+                ..write_outcome(1, false)
+            };
+            let mut out = Vec::new();
+            query(
+                &mut out,
+                &mut io::sink(),
+                OutFormat::Json,
+                &o,
+                None,
+                Language::MongoShell,
+            )
+            .unwrap();
+            let v: Json = serde_json::from_slice(&out).unwrap();
+            assert_eq!(v.get("atomic"), atomic.map(Json::Bool).as_ref(), "{v}");
+            if atomic.is_some() {
+                let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+                let at = keys.iter().position(|k| *k == "atomic").unwrap();
+                assert_eq!(keys[at - 1], "rows_affected", "{keys:?}");
+            }
+            let e = CliError::new(ErrorCode::Database, "boom")
+                .with_log(vec!["a".into()])
+                .with_atomic(atomic);
+            let body = error_json(&e);
+            assert_eq!(
+                body["error"].get("atomic"),
+                atomic.map(Json::Bool).as_ref(),
+                "{body}"
+            );
+            assert!(body.get("atomic").is_none(), "{body}");
+        }
+    }
+
+    const NOTE: &str = "Note: not atomic: this server has no transactions, or an operation cannot \
+                        run in one. If a script fails, what it wrote stays.";
+    const ERROR_NOTE: &str = "What the script wrote before the error stays.";
+    const ALL_FORMATS: [OutFormat; 8] = [
+        OutFormat::Table,
+        OutFormat::Json,
+        OutFormat::Jsonl,
+        OutFormat::Csv,
+        OutFormat::Tsv,
+        OutFormat::Markdown,
+        OutFormat::Sql,
+        OutFormat::Html,
+    ];
+
+    #[test]
+    fn not_atomic_is_said_in_text() {
+        // A write without rows, and a script that ends in a find.
+        let with_rows = outcome_named(&["n"], vec![vec![Value::Int(1)]]);
+        for base in [write_outcome(1, false), with_rows] {
+            for f in ALL_FORMATS {
+                if f == OutFormat::Json {
+                    continue;
+                }
+                let run = |atomic| {
+                    let o = QueryOutcome {
+                        atomic,
+                        ..base.clone()
+                    };
+                    let (mut out, mut err) = (Vec::new(), Vec::new());
+                    query(&mut out, &mut err, f, &o, None, Language::MongoShell).unwrap();
+                    (
+                        String::from_utf8(out).unwrap(),
+                        String::from_utf8(err).unwrap(),
+                    )
+                };
+                let (out, err) = run(Some(false));
+                if f == OutFormat::Table {
+                    assert_eq!(out.lines().last(), Some(NOTE), "{out}");
+                    assert!(err.is_empty(), "{err}");
+                } else {
+                    let line = format!("databasetui: {NOTE}");
+                    assert_eq!(err.lines().last(), Some(line.as_str()), "{f:?} {err}");
+                    assert!(!out.contains("atomic"), "{f:?} {out}");
+                }
+                for atomic in [None, Some(true)] {
+                    let (out, err) = run(atomic);
+                    assert!(!out.contains("atomic"), "{f:?} {out}");
+                    assert!(!err.contains("atomic"), "{f:?} {err}");
+                }
+            }
+        }
+        for f in ALL_FORMATS {
+            for atomic in [None, Some(true), Some(false)] {
+                let e = CliError::new(ErrorCode::Database, "boom")
+                    .with_hint("Do it.")
+                    .with_log(vec!["a".into()])
+                    .with_atomic(atomic);
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                error(&mut out, &mut err, f, &e).unwrap();
+                let err = String::from_utf8(err).unwrap();
+                if matches!(f, OutFormat::Json | OutFormat::Jsonl) {
+                    assert!(err.is_empty(), "{err}");
+                    let v: Json = serde_json::from_slice(&out).unwrap();
+                    assert_eq!(v["error"].get("atomic"), atomic.map(Json::Bool).as_ref());
+                    continue;
+                }
+                assert!(out.is_empty(), "{out:?}");
+                let note = if atomic == Some(false) {
+                    format!("{ERROR_NOTE}\n")
+                } else {
+                    String::new()
+                };
+                assert_eq!(
+                    err,
+                    format!("a\ndatabasetui: boom\n{note}Do it.\n"),
+                    "{f:?}"
+                );
+            }
+        }
     }
 
     fn write_outcome(affected: u64, implicit_commit: bool) -> QueryOutcome {

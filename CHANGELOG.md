@@ -33,10 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JSON, after what the statement printed; MongoDB documents in Extended JSON.
 - MongoDB results exported or copied as JSON or JSON Lines are written in relaxed Extended
   JSON (`$oid`, `$date`, …), in the order of each document's keys.
-- The command line opens MongoDB connections, read-only: `query` runs a mongosh-style
-  script (several statements; the last one's result; what `print` wrote in `log`),
+- The command line opens MongoDB connections, read-only unless `--write`: `query` runs a
+  mongosh-style script (several statements; the last one's result; what `print` wrote in `log`),
   `tables`, `schemas` and `describe` list databases, collections and their fields, and
   `--url` accepts `mongodb://` and `mongodb+srv://`. `config.toml`'s `[mongodb]` applies.
+- `query --write` writes to MongoDB, with `--allow-production` on production, where
+  destructive operations stay refused; administrative ones are always refused. On a replica
+  set or sharded cluster the script runs in one transaction; the output says
+  `atomic: false` when something ran outside it (a standalone server, DDL, `drop`, `$out`,
+  `$merge`, capped or time-series collections), so what a failed script wrote may stay.
 - The MCP server opens MongoDB connections, read-only: `query` (and `execute`, which only
   reads there) takes a mongosh-style script as `script` or `sql`, each call in a fresh
   context, with what `print` wrote in `log`; `list_connections` says each connection's

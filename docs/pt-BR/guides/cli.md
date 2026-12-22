@@ -66,18 +66,74 @@ db.pedidos.find(pagos, {total: 1}).sort({_id: -1}).limit(2)"
 
 Destrutivas são as que a TUI pede para confirmar em produção: `DROP`, `TRUNCATE` e
 `DELETE`/`UPDATE` sem `WHERE`. Na CLI não há quem confirme, então em produção elas são
-recusadas; rode-as pela TUI. Cada `query` roda numa transação própria: confirmada se der
+recusadas; rode-as pela TUI. Cada `query` de SQL roda numa transação própria: confirmada se der
 certo, desfeita em caso de erro, tempo esgotado ou `Ctrl+C`. Controle de transação
 (`BEGIN`, `COMMIT`), instruções que não rodam em transação (como `CREATE INDEX
 CONCURRENTLY` ou `VACUUM`) e mudanças de configuração da sessão são recusados. No MySQL e
 no MariaDB, DDL faz commit sozinho; roda com `--write`, e a saída avisa que não pôde ser
 desfeito.
 
-Em conexões MongoDB toda chamada só lê: `--write` e `--allow-production` não mudam nada
-ali. Um script que escreve (`insertOne`, `updateMany`, `drop` e afins, mesmo dentro de
-`try`/`catch`) é recusado antes de qualquer coisa chegar ao servidor, com o código
-`read_only` (código de saída 3). A escrita no MongoDB pela linha de comando chega numa
-versão futura.
+### Escrevendo no MongoDB
+
+As mesmas flags valem nas conexões MongoDB. Sem `--write`, um script que escreve
+(`insertOne`, `updateMany`, `drop` e afins, mesmo dentro de `try`/`catch`) é recusado antes
+de a escrita chegar ao servidor, com o código `read_only`; numa conexão de produção,
+`--write` sozinho termina em `production`. Com as flags:
+
+| Operação | Conexão normal, `--write` | Produção, `--write --allow-production` |
+|---|---|---|
+| inserções, atualizações, substituições, remoções, `createCollection`, `createView`, `createIndex`, `$out`, `$merge` | permitido | permitido |
+| destrutivas: `drop`, `dropDatabase`, `dropIndex`, `renameCollection`, `deleteMany({})`, `updateMany({}, …)`, um `bulkWrite` com uma das duas últimas | permitido | recusado: `destructive` |
+| administrativas: qualquer `runCommand` ou `adminCommand` que não seja leitura, e escritas em `admin`, `config`, `local` ou numa coleção `system.*` | recusado: `rejected` | recusado: `rejected` |
+
+Uma recusa termina com o código de saída 3 e para o script ali.
+
+```sh
+databasetui query -c eventos -d loja --write '
+db.pedidos.updateOne({_id: 1}, {$set: {status: "pago"}})
+db.auditoria.insertOne({pedido: 1, em: new Date()})'
+```
+
+Coloque o script entre aspas simples: entre aspas duplas, o shell expandiria o `$set`.
+
+Num replica set ou num cluster shardado, o script inteiro roda numa transação, confirmada
+no final: um erro, o tempo esgotado ou `Ctrl+C` desfazem o que ele escreveu. O servidor
+limita quanto tempo uma transação dura (60 segundos, se não for configurado de outro jeito).
+Algumas coisas rodam sem transação:
+
+- toda escrita num servidor standalone, que não tem transações;
+- `createCollection`, `createView`, `createIndex`, `drop`, `dropIndex`, `dropDatabase`,
+  `renameCollection`, `$out` e `$merge`;
+- escritas em coleções capped e time-series.
+
+O que o script escreveu antes de uma dessas é confirmado primeiro, então um script que as
+mistura com inserções deixa de ser tudo ou nada. Um script que tentou escrever diz qual foi
+o caso em `atomic`:
+
+```json
+{
+  "columns": [],
+  "rows": [],
+  "row_count": 0,
+  "truncated": false,
+  "rows_affected": 1,
+  "atomic": false,
+  "elapsed_ms": 9,
+  "log": ["{\n  \"acknowledged\": true,\n  \"insertedId\": null,\n  \"matchedCount\": 1,\n  \"modifiedCount\": 1,\n  \"upsertedCount\": 0\n}"]
+}
+```
+
+`true` quer dizer que tudo rodou na transação. Num erro, `true` quer dizer que nada ficou e
+`false`, que algo pode ter ficado:
+
+```json
+{"error": {"code": "database", "message": "…E11000 duplicate key…", "log": ["…", "Write operations completed before the error: 1. What they wrote stays."], "atomic": false}}
+```
+
+`atomic` não aparece quando o script não escreveu nada, quando um commit ficou sem resposta
+(a mensagem então diz que as escritas podem ter sido aplicadas) e no SQL. Nos outros
+formatos, `false` vira uma nota: abaixo do resultado no `table` e no stderr nos demais, para
+que um pipe receba só os dados.
 
 Todo `query` que chega ao banco fica registrado no Output da TUI, marcado `[CLI]`.
 
@@ -219,8 +275,7 @@ Um agente com terminal só precisa saber que a ferramenta existe. Acrescente ist
 Use a CLI `databasetui` para olhar os bancos (rode `databasetui --help` primeiro).
 Liste-os com `databasetui connections`, explore com `tables` e `describe` e consulte com
 `databasetui query -c <nome> "<sql>"`. Ela é só leitura; não use --write a menos que eu
-peça uma alteração. Em conexões MongoDB, o `query` recebe um script no estilo do mongosh
-e só lê.
+peça uma alteração. Em conexões MongoDB, o `query` recebe um script no estilo do mongosh.
 ```
 
 Se o app do agente suporta MCP, o [servidor MCP](mcp.md) é a escolha mais segura: lá você

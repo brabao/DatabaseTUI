@@ -66,18 +66,72 @@ db.orders.find(paid, {total: 1}).sort({_id: -1}).limit(2)"
 
 Destructive statements are the ones the TUI asks about on production: `DROP`, `TRUNCATE`,
 and `DELETE`/`UPDATE` without `WHERE`. The CLI has nobody to ask, so on production it
-refuses them; run them from the TUI. Each `query` runs in its own transaction: committed
+refuses them; run them from the TUI. Each SQL `query` runs in its own transaction: committed
 when it succeeds, rolled back on an error, a timeout or `Ctrl+C`. Transaction control
 (`BEGIN`, `COMMIT`), statements that cannot run in a transaction (such as `CREATE INDEX
 CONCURRENTLY` or `VACUUM`) and session settings are refused. On MySQL and MariaDB, DDL
 commits by itself; it runs with `--write`, and the output says it could not be rolled
 back.
 
-On MongoDB connections every call only reads: `--write` and `--allow-production` change
-nothing there. A script that writes (`insertOne`, `updateMany`, `drop` and the like, even
-inside `try`/`catch`) is refused before anything reaches the server, with the code
-`read_only` (exit code 3). Writing to MongoDB from the command line arrives in a later
-version.
+### Writing to MongoDB
+
+The same flags rule MongoDB connections. Without `--write`, a script that writes
+(`insertOne`, `updateMany`, `drop` and the like, even inside `try`/`catch`) is refused
+before the write reaches the server, with the code `read_only`; on a production connection,
+`--write` alone ends in `production`. With the flags:
+
+| Operation | Normal connection, `--write` | Production, `--write --allow-production` |
+|---|---|---|
+| inserts, updates, replacements, deletes, `createCollection`, `createView`, `createIndex`, `$out`, `$merge` | allowed | allowed |
+| destructive: `drop`, `dropDatabase`, `dropIndex`, `renameCollection`, `deleteMany({})`, `updateMany({}, …)`, a `bulkWrite` with one of the last two | allowed | refused: `destructive` |
+| administrative: any `runCommand` or `adminCommand` that is not a read, and writes to `admin`, `config`, `local` or a `system.*` collection | refused: `rejected` | refused: `rejected` |
+
+A refusal ends with exit code 3 and stops the script there.
+
+```sh
+databasetui query -c events -d shop --write '
+db.orders.updateOne({_id: 1}, {$set: {status: "paid"}})
+db.audit.insertOne({order: 1, at: new Date()})'
+```
+
+Put the script in single quotes: inside double quotes the shell would expand `$set`.
+
+On a replica set or a sharded cluster the whole script runs in one transaction, committed at
+its end: an error, a timeout or `Ctrl+C` undoes what it wrote. The server limits how long a
+transaction lasts (60 seconds unless configured otherwise). Some things run without one:
+
+- every write on a standalone server, which has no transactions;
+- `createCollection`, `createView`, `createIndex`, `drop`, `dropIndex`, `dropDatabase`,
+  `renameCollection`, `$out` and `$merge`;
+- writes to capped and time-series collections.
+
+What the script wrote before one of these is committed first, so a script that mixes them
+with inserts is no longer all or nothing. A script that tried to write says which in
+`atomic`:
+
+```json
+{
+  "columns": [],
+  "rows": [],
+  "row_count": 0,
+  "truncated": false,
+  "rows_affected": 1,
+  "atomic": false,
+  "elapsed_ms": 9,
+  "log": ["{\n  \"acknowledged\": true,\n  \"insertedId\": null,\n  \"matchedCount\": 1,\n  \"modifiedCount\": 1,\n  \"upsertedCount\": 0\n}"]
+}
+```
+
+`true` means everything ran in the transaction. In an error, `true` means nothing stayed
+and `false` that something may have:
+
+```json
+{"error": {"code": "database", "message": "…E11000 duplicate key…", "log": ["…", "Write operations completed before the error: 1. What they wrote stays."], "atomic": false}}
+```
+
+`atomic` is absent when the script wrote nothing, when a commit got no answer (the message
+then says the writes may have been applied) and on SQL. In the other formats, `false` is a
+note: below the result in `table`, on stderr in the rest, so a pipe gets only the data.
 
 Every `query` that reaches the database is recorded in the TUI's Output, marked `[CLI]`.
 
@@ -219,8 +273,7 @@ An agent with a terminal needs only to know the tool exists. Add this to your pr
 Use the `databasetui` CLI to look at the databases (run `databasetui --help` first).
 List them with `databasetui connections`, explore with `tables` and `describe`, and
 query with `databasetui query -c <name> "<sql>"`. It is read-only; do not use --write
-unless I ask for a change. On MongoDB connections, `query` takes a mongosh-style script
-and only reads.
+unless I ask for a change. On MongoDB connections, `query` takes a mongosh-style script.
 ```
 
 If the agent's app supports MCP, the [MCP server](mcp.md) is the stronger choice: there

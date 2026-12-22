@@ -21,12 +21,19 @@ Access rules (query):
   --write --allow-production     also writes on production connections; destructive
                                  statements (DROP, TRUNCATE, DELETE/UPDATE without WHERE)
                                  are always refused on production
-  MongoDB                        always read-only: the flags change nothing, and a
-                                 write is refused before it reaches the server
+  MongoDB                        the same flags. With --write, administrative operations
+                                 (runCommand other than reads, writes to admin, config,
+                                 local or system.*) are still refused; on production
+                                 also destructive ones (drop, dropDatabase, dropIndex,
+                                 renameCollection, deleteMany({}), updateMany({}, ...))
 
 MongoDB: query takes a mongosh-style script (several statements; the result is the
-last one's, and what print wrote comes back as the log). describe takes the whole
-collection name (a.b is the collection a.b); the database comes from -d.
+last one's, and what print wrote comes back as the log). With --write it runs in one
+transaction on a replica set or sharded cluster. On a standalone server, and for DDL
+(createCollection, createView, createIndex, drop*, renameCollection), $out, $merge and
+capped or time-series collections, it does not: the result says \"atomic\": false
+(see 'query --help'). describe takes the whole collection name (a.b is the collection
+a.b); the database comes from -d.
 
 Groups: saved connections can be in a group (a company or client folder).
   --group <name>                 only the connections of that group (any case): lists
@@ -179,10 +186,17 @@ Filter:
             "Runs exactly one SQL statement, in its own transaction: committed when it\n\
              succeeds, rolled back on an error, a timeout or Ctrl+C. Read-only unless\n\
              --write. Use - to read the SQL from standard input.\n\n\
-             On MongoDB, runs a mongosh-style script, always read-only: several\n\
-             statements, the result of the last one, and what print wrote as the log\n\
-             (\"log\" in JSON; above the table, or on stderr in the other formats).\n\
-             Documents come out as Extended JSON in json and jsonl.",
+             On MongoDB, runs a mongosh-style script: several statements, the result\n\
+             of the last one, and what print wrote as the log (\"log\" in JSON; above\n\
+             the table, or on stderr in the other formats). Documents come out as\n\
+             Extended JSON in json and jsonl. It reads only, unless --write.\n\n\
+             A script that writes runs in one transaction on a replica set or sharded\n\
+             cluster: all or nothing. Not on a standalone server, nor createCollection,\n\
+             createView, createIndex, drop, dropIndex, dropDatabase, renameCollection,\n\
+             $out, $merge and writes to capped or time-series collections: what was\n\
+             written before one of these is committed first. The result of a script that\n\
+             tried to write says \"atomic\": true or false; after an error, true means\n\
+             nothing stayed and false that something may have (a note outside JSON).",
             "\
 Query:
       --limit <rows>        at most this many rows (default 200, 0 for no limit); a cut
@@ -195,7 +209,8 @@ Query:
             "table, json, jsonl, csv, tsv, markdown, sql, html",
             "databasetui query -c sales \"select * from orders where id = 42\"\n  \
              databasetui query -c sales --write \"update orders set status = 'paid' where id = 42\"\n  \
-             databasetui query -c events \"db.orders.find({status: 'paid'}).limit(5)\"",
+             databasetui query -c events \"db.orders.find({status: 'paid'}).limit(5)\"\n  \
+             databasetui query -c events --write 'db.orders.updateOne({_id: 1}, {$set: {status: \"paid\"}})'",
         ),
         CommandName::Mcp => unreachable!("returned above"),
     };
@@ -222,6 +237,7 @@ Query:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::{Cli, Command, SqlSource};
 
     #[test]
     fn group_is_documented() {
@@ -231,6 +247,68 @@ mod tests {
         }
         assert!(COMMANDS.contains("--group"));
         assert!(CONNECTION_OPTIONS.contains("databasetui mcp --group"));
+    }
+
+    #[test]
+    fn mongo_writes_are_documented() {
+        let query = command_help(CommandName::Query);
+        assert!(!query.contains("always read-only"), "{query}");
+        assert!(!COMMANDS.contains("always read-only"), "{COMMANDS}");
+        for word in [
+            "--write",
+            "MongoDB",
+            "\"atomic\"",
+            "standalone",
+            "createIndex",
+            "drop",
+            "$out",
+            "capped",
+            "time-series",
+        ] {
+            assert!(query.contains(word), "{word}: {query}");
+        }
+        assert!(COMMANDS.contains("MongoDB                        the same flags"));
+        for word in ["--write", "deleteMany({})", "administrative", "\"atomic\""] {
+            assert!(COMMANDS.contains(word), "{word}: {COMMANDS}");
+        }
+    }
+
+    /// The examples of `query --help`, split as a shell splits them, are command lines the
+    /// parser takes, and the script of the MongoDB write reaches it whole.
+    #[test]
+    fn query_examples_parse() {
+        let help = command_help(CommandName::Query);
+        let examples = help.split_once("Example:\n").unwrap().1;
+        let mut scripts = Vec::new();
+        for line in examples.lines() {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "databasetui() {{ printf '%s\\0' \"$@\"; }}\n{}",
+                    line.trim()
+                ))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{line}");
+            let args: Vec<String> = String::from_utf8(out.stdout)
+                .unwrap()
+                .split_terminator('\0')
+                .map(str::to_owned)
+                .collect();
+            match crate::cli::parse(&args) {
+                Ok(Cli::Command(Command::Query {
+                    sql: SqlSource::Arg(sql),
+                    ..
+                })) => scripts.push(sql),
+                other => panic!("{line}: {other:?}"),
+            }
+        }
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s == "db.orders.updateOne({_id: 1}, {$set: {status: \"paid\"}})"),
+            "{scripts:?}"
+        );
     }
 
     #[test]
