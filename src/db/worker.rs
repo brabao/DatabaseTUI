@@ -19,8 +19,9 @@
 //! `ConnectFailed(Cancelled)`. The other commands received meanwhile wait
 //! for the session and are then served in the order they came, as if they
 //! had just arrived, except that only the latest run (`Execute` or
-//! `Explain`) is kept (the earlier runs report nothing) and `FetchMore`
-//! and `ConfirmAbortTx`, which have nothing to act on yet, are dropped.
+//! `Explain`) is kept (the earlier runs report nothing) and `FetchMore`,
+//! `ConfirmAbortTx` and `ConfirmOpAnswer`, which have nothing to act on yet,
+//! are dropped.
 //!
 //! For each statement of an [`SessionCommand::Execute`], in order:
 //!
@@ -63,6 +64,31 @@
 //!   since stopping it would undo the write; rows beyond the first page are
 //!   dropped, then `Rows { complete: true }` and `Done` follow as usual.
 //!
+//! # Questions
+//!
+//! A statement may stop at an operation that a person has to confirm first
+//! ([`SinkMsg::Confirm`]: a destructive or administrative operation of a
+//! MongoDB script, on a production connection). The worker keeps the
+//! question and emits [`SessionEvent::ConfirmOp`]; the statement goes on once
+//! [`SessionCommand::ConfirmOpAnswer`] answers it, with a yes or a no. A
+//! statement asks one question at a time, and any number of them. The time
+//! it waits is not in its `elapsed`.
+//!
+//! Only a yes to that very question lets the operation run:
+//!
+//! - an answer that names another run or another question (a second answer to
+//!   the one before, say), or that comes when nothing is asked, between runs
+//!   or while connecting, is ignored;
+//! - whatever stops the statement (`Cancel`, a new run, `Close`, every handle
+//!   dropped) cancels it first and only then drops the question, asked or
+//!   still in the sink. So it ends as cancelled, not as declined;
+//! - a statement that ends takes its question with it: the UI forgets the
+//!   question of a run at its `Done` or `Failed`, or when the session is gone.
+//!
+//! A question may come after rows. The worker reads a MongoDB statement one
+//! message past a full page, so that a question right after it is asked at
+//! once; one that comes after more rows waits, like them, for `FetchMore`.
+//!
 //! # EXPLAIN runs
 //!
 //! For each statement of an [`SessionCommand::Explain`], in order:
@@ -76,11 +102,11 @@
 //!    `sql`), which skips the remaining statements.
 //! 3. `TxState` and `DatabaseChanged` as for a query.
 //!
-//! An EXPLAIN has no result set: no `Columns` or `Rows`, and `FetchMore`
-//! and `ConfirmAbortTx` are ignored. It is a run like any other: it
-//! replaces the previous run (an `Execute` or `Explain`) and is replaced,
-//! cancelled and closed as below, and the commands served between runs
-//! wait for it.
+//! An EXPLAIN has no result set and asks nothing: no `Columns` or `Rows`,
+//! and `FetchMore`, `ConfirmAbortTx` and `ConfirmOpAnswer` are ignored. It is
+//! a run like any other: it replaces the previous run (an `Execute` or
+//! `Explain`) and is replaced, cancelled and closed as below, and the
+//! commands served between runs wait for it.
 //!
 //! **The driver's call is never abandoned midway**: [`Session::explain`]
 //! undoes its wrapper (the transaction or savepoint it ran in) only when it
@@ -210,9 +236,10 @@ use tokio::sync::mpsc::{self as tmpsc, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
+use super::mongo::barrier::OpClass;
 use super::types::{
-    Column, ExecSummary, ForeignKey, Product, SchemaInfo, ServerVersion, SinkMsg, StatementKind,
-    TableColumns, TableDetail, TableInfo, TxMode, TxState, Value,
+    Column, ExecSummary, ForeignKey, OpQuestion, Product, SchemaInfo, ServerVersion, SinkMsg,
+    StatementKind, TableColumns, TableDetail, TableInfo, TxMode, TxState, Value,
 };
 use super::{
     open_agent_session, open_session, side_session_reads_only, CancelHandle, ConnectContext,
@@ -337,6 +364,16 @@ pub enum SessionCommand {
     /// Confirms cancelling a result being drained, which aborts the open
     /// transaction. Ignored otherwise.
     ConfirmAbortTx,
+    /// Answers the question of a [`SessionEvent::ConfirmOp`]. Ignored unless
+    /// that question is the one waiting for an answer.
+    ConfirmOpAnswer {
+        /// The run that asked, from the event.
+        run_id: u64,
+        /// The question, from the event.
+        question: u64,
+        /// Whether the operation may run; without it the statement ends.
+        allow: bool,
+    },
     /// Loads metadata; queued while a run is in progress.
     LoadMetadata {
         /// Caller-chosen cache generation, echoed in the answer so that
@@ -465,7 +502,8 @@ pub enum SessionEvent {
         index: usize,
         /// Statement outcome.
         summary: ExecSummary,
-        /// Execution time, excluding time spent waiting for `FetchMore`.
+        /// Execution time, excluding time spent waiting for `FetchMore` or
+        /// for the answer to a question.
         elapsed: Duration,
         /// Rows delivered in `Rows` events.
         rows_fetched: u64,
@@ -478,7 +516,8 @@ pub enum SessionEvent {
         index: usize,
         /// What went wrong.
         error: DbError,
-        /// Execution time, excluding time spent waiting for `FetchMore`.
+        /// Execution time, excluding time spent waiting for `FetchMore` or
+        /// for the answer to a question.
         elapsed: Duration,
     },
     /// The answer to a [`SessionCommand::LoadMetadata`].
@@ -516,6 +555,21 @@ pub enum SessionEvent {
     Draining {
         /// Run the result belongs to.
         run_id: u64,
+    },
+    /// The running statement waits for a person to say whether an operation
+    /// may run ([`SessionCommand::ConfirmOpAnswer`]). Nothing withdraws it
+    /// but the end of the statement or of the session.
+    ConfirmOp {
+        /// Run the statement belongs to.
+        run_id: u64,
+        /// Which question this is; no other has the same number.
+        question: u64,
+        /// The operation, e.g. `db.c.drop`.
+        op: String,
+        /// What the operation does.
+        class: OpClass,
+        /// The call as it will be sent, cut to a line.
+        detail: String,
     },
     /// A cancellation request failed; the statement goes on running.
     CancelFailed {
@@ -845,8 +899,8 @@ async fn run_worker(
 /// (see the module docs): `Cancel`, `Close` or every handle dropped gives
 /// up the attempt (`Err(Cancelled)`); the others are kept in `early`, in
 /// order, for the connected worker, except that only the latest `Execute`
-/// or `Explain` is kept and `FetchMore`/`ConfirmAbortTx` (nothing to act
-/// on) are dropped.
+/// or `Explain` is kept and `FetchMore`, `ConfirmAbortTx` and
+/// `ConfirmOpAnswer` (nothing to act on) are dropped.
 async fn connecting(
     connect: impl std::future::Future<Output = Result<Box<dyn Session>, DbError>>,
     cmds: &mut UnboundedReceiver<SessionCommand>,
@@ -861,7 +915,11 @@ async fn connecting(
                     // Dropping `connect` abandons the attempt.
                     return Err(DbError::Cancelled);
                 }
-                Some(SessionCommand::FetchMore | SessionCommand::ConfirmAbortTx) => {}
+                Some(
+                    SessionCommand::FetchMore
+                    | SessionCommand::ConfirmAbortTx
+                    | SessionCommand::ConfirmOpAnswer { .. },
+                ) => {}
                 Some(cmd) if is_run(&cmd) => {
                     early.retain(|c| !is_run(c));
                     early.push_back(cmd);
@@ -1159,7 +1217,8 @@ impl<'a> Worker<'a> {
             match queueable(cmd) {
                 Ok(q) => self.queue.push_back(q),
                 Err(SessionCommand::Close) => return,
-                // FetchMore, Cancel and ConfirmAbortTx: nothing to act on.
+                // FetchMore, Cancel, ConfirmAbortTx and ConfirmOpAnswer:
+                // nothing to act on.
                 Err(_) => {}
             }
         }
@@ -1395,8 +1454,9 @@ impl<'a> Worker<'a> {
                 }
                 // Disabled once closing: a closed channel would be ready forever.
                 cmd = self.cmds.recv(), if !closing => {
-                    // FetchMore and ConfirmAbortTx have nothing to act on;
-                    // the commands served between runs are queued.
+                    // FetchMore, ConfirmAbortTx and ConfirmOpAnswer have
+                    // nothing to act on; the commands served between runs
+                    // are queued.
                     if let MidCommand::Abort(next) = mid_command(cmd, &mut self.queue) {
                         abort = Some(merge_abort(self.out, abort.take(), next));
                         cancels.send();
@@ -1557,6 +1617,15 @@ enum MidCommand {
     Abort(Abort),
     /// Cancel a result being drained.
     Confirm,
+    /// Answer the statement's question.
+    Answer {
+        /// The run the answer is for.
+        run_id: u64,
+        /// The question it is for.
+        question: u64,
+        /// Whether the operation may run.
+        allow: bool,
+    },
     /// A transaction command was queued.
     TxQueued {
         /// It is a `Rollback`.
@@ -1588,6 +1657,15 @@ fn mid_command(cmd: Option<SessionCommand>, queue: &mut VecDeque<Queued>) -> Mid
         Err(SessionCommand::FetchMore) => MidCommand::FetchMore,
         Err(SessionCommand::Cancel) => MidCommand::Abort(Abort::Cancel),
         Err(SessionCommand::ConfirmAbortTx) => MidCommand::Confirm,
+        Err(SessionCommand::ConfirmOpAnswer {
+            run_id,
+            question,
+            allow,
+        }) => MidCommand::Answer {
+            run_id,
+            question,
+            allow,
+        },
         Err(_) => MidCommand::Abort(Abort::Close),
     }
 }
@@ -1765,7 +1843,8 @@ struct Statement<'a> {
     /// Classification of the statement.
     kind: StatementKind,
     /// Whether a query may have written, which only its end says (MongoDB: a
-    /// script is classified as a query to page its rows).
+    /// script is classified as a query to page its rows). Such a statement
+    /// may ask as well.
     query_may_write: bool,
     /// [`Session::writes_done_before_rows`] of the session.
     writes_done_before_rows: bool,
@@ -1788,11 +1867,49 @@ struct Progress {
     /// How many columns the stream has announced so far.
     column_count: usize,
     rows_fetched: u64,
+    /// The question waiting for its answer; dropping it is a no.
+    question: Option<OpQuestion>,
     abort: Option<Abort>,
     /// Whether the first abort was a new Execute hitting a pending page.
     quiet: bool,
     /// Releasing by draining, without a cancel ([`Release::DrainOnly`]).
     draining: bool,
+}
+
+/// The time a statement has run, without what it waited for the user.
+struct Clock {
+    started: Instant,
+    /// The waits that are over.
+    waited: Duration,
+    /// When the wait going on began.
+    waiting: Option<Instant>,
+}
+
+impl Clock {
+    fn start() -> Clock {
+        Clock {
+            started: Instant::now(),
+            waited: Duration::ZERO,
+            waiting: None,
+        }
+    }
+
+    /// Stops the clock while the statement is `waiting`.
+    fn set_waiting(&mut self, waiting: bool) {
+        if !waiting {
+            self.waited += self
+                .waiting
+                .take()
+                .map_or(Duration::ZERO, |at| at.elapsed());
+        } else if self.waiting.is_none() {
+            self.waiting = Some(Instant::now());
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        let waiting = self.waiting.map_or(Duration::ZERO, |at| at.elapsed());
+        self.started.elapsed().saturating_sub(self.waited + waiting)
+    }
 }
 
 impl Statement<'_> {
@@ -1833,15 +1950,11 @@ impl Statement<'_> {
         }
         let forced = matches!(next, Abort::Close | Abort::Release { rollback: true });
         p.abort = Some(merge_abort(self.out, p.abort.take(), next));
-        // Dropping the receiver unblocks a driver waiting on `sink.send`;
-        // nothing more is delivered.
-        p.rx = None;
         p.carry.clear();
         p.budget = 0;
         if p.result.is_some() || self.write_applied(p) {
-            return; // Nothing left to interrupt.
-        }
-        if forced {
+            // Nothing left to interrupt.
+        } else if forced {
             p.draining = false;
             cancels.send();
         } else if p.draining {
@@ -1854,6 +1967,22 @@ impl Statement<'_> {
             self.emit_draining();
         } else {
             cancels.send();
+        }
+        // Dropping the receiver unblocks a driver waiting on `sink.send`;
+        // nothing more is delivered. Only now: a question dropped, here or
+        // in the channel, is a no, and the statement would end as declined
+        // if it saw that before the cancel.
+        p.rx = None;
+        p.question = None;
+    }
+
+    /// Answers the question waiting, if it is `question` of this run.
+    fn answer(&self, p: &mut Progress, run_id: u64, question: u64, allow: bool) {
+        let asked = p
+            .question
+            .take_if(|q| (self.run_id, q.id) == (run_id, question));
+        if let Some(asked) = asked {
+            asked.answer(allow);
         }
     }
 
@@ -1879,12 +2008,11 @@ impl Statement<'_> {
         queue: &mut VecDeque<Queued>,
         cancels: &mut Cancels,
     ) -> StmtEnd {
-        let started = Instant::now();
-        let mut paused_for = Duration::ZERO;
-        let mut paused_at: Option<Instant> = None;
+        let mut clock = Clock::start();
 
         // Capacity 1: once a page is full the driver can buffer at most one
-        // more batch before `sink.send` blocks it.
+        // more batch before `sink.send` blocks it (two when the worker reads
+        // one message past the page).
         let (sink, rx) = tmpsc::channel(1);
         let mut exec = session.execute(sql, sink);
         let mut p = Progress {
@@ -1895,6 +2023,7 @@ impl Statement<'_> {
             columns_sent: false,
             column_count: 0,
             rows_fetched: 0,
+            question: None,
             abort: None,
             quiet: false,
             draining: false,
@@ -1902,14 +2031,13 @@ impl Statement<'_> {
         let report = self.report();
 
         loop {
-            let elapsed = || started.elapsed().saturating_sub(paused_for);
             if let Some(res) = p.result.take() {
                 // The driver has finished: everything it produced is in `carry`.
                 if let Some(abort) = p.abort.take() {
-                    return self.aborted(abort, p.quiet, res, elapsed(), p.rows_fetched);
+                    return self.aborted(abort, p.quiet, res, clock.elapsed(), p.rows_fetched);
                 }
                 if let Err(error) = res {
-                    return report.failed(error, elapsed());
+                    return report.failed(error, clock.elapsed());
                 }
                 p.result = Some(res);
             }
@@ -1936,14 +2064,11 @@ impl Statement<'_> {
                             run_id: self.run_id,
                             index: self.index,
                             summary,
-                            elapsed: elapsed(),
+                            elapsed: clock.elapsed(),
                             rows_fetched: p.rows_fetched,
                         });
                     }
                     return StmtEnd::Next;
-                }
-                if p.budget == 0 && paused_at.is_none() {
-                    paused_at = Some(Instant::now());
                 }
             }
 
@@ -1970,6 +2095,8 @@ impl Statement<'_> {
                 continue;
             }
 
+            // Nothing runs while the user is waited for.
+            clock.set_waiting(self.pending_page(&p) || p.question.is_some());
             let closing = matches!(p.abort, Some(Abort::Close));
             let interrupting = cancels.requested()
                 && p.abort.is_some()
@@ -1992,14 +2119,14 @@ impl Statement<'_> {
                     MidCommand::FetchMore => {
                         if p.budget == 0 && p.abort.is_none() && self.paging == Paging::OnDemand {
                             p.budget = PAGE_SIZE;
-                            if let Some(at) = paused_at.take() {
-                                paused_for += at.elapsed();
-                            }
                         }
                     }
                     MidCommand::None => {}
                     MidCommand::Abort(next) => self.stop(&mut p, next, cancels),
                     MidCommand::Confirm => self.confirm(&mut p, cancels),
+                    MidCommand::Answer { run_id, question, allow } => {
+                        self.answer(&mut p, run_id, question, allow);
+                    }
                     MidCommand::TxQueued { rollback } => {
                         // Not pending: it waits for the run to end. A
                         // Rollback behind a drain cancels it.
@@ -2013,23 +2140,31 @@ impl Statement<'_> {
                     // is still buffered into `carry`.
                     if let Some(mut r) = p.rx.take() {
                         while let Ok(msg) = r.try_recv() {
-                            self.accept(msg, &mut p);
+                            // Nobody waits for the answer any more.
+                            if !matches!(msg, SinkMsg::Confirm(_)) {
+                                self.accept(msg, &mut p);
+                            }
                         }
                     }
+                    p.question = None;
                     p.result = Some(res);
                 }
                 // The cancellation took too long: close the connection rather
                 // than risk it reaching the next statement.
                 _ = sleep_until(deadline), if deadline.is_some() => {
-                    return report.cancel_timed_out(closing, p.quiet, elapsed());
+                    return report.cancel_timed_out(closing, p.quiet, clock.elapsed());
                 }
                 // An interrupt sent before the engine started the statement is
                 // lost: repeat it until the driver returns.
                 _ = cancels.retry.tick(), if interrupting => cancels.send(),
                 // With a full first page, keep reading to learn whether more
-                // rows exist (and to drain a write that must finish).
+                // rows exist (and to drain a write that must finish). With a
+                // full page of a statement that may ask, read one message on:
+                // a question does not wait behind the page.
                 msg = recv_sink(&mut p.rx), if p.carry.is_empty()
-                    && (p.budget > 0 || (p.abort.is_none() && self.paging != Paging::OnDemand)) => match msg {
+                    && (p.budget > 0
+                        || (p.abort.is_none()
+                            && (self.paging != Paging::OnDemand || self.query_may_write))) => match msg {
                     Some(msg) => self.accept(msg, &mut p),
                     // The driver dropped the sink; its result follows.
                     None => p.rx = None,
@@ -2038,8 +2173,8 @@ impl Statement<'_> {
         }
     }
 
-    /// Takes one sink message: columns and log text go out at once, rows
-    /// wait in `carry`.
+    /// Takes one sink message: columns, log text and questions go out at
+    /// once, rows wait in `carry`.
     /// Rows still in `carry` when late columns go out were sent before
     /// them, so they get [`Value::Missing`] for the new columns.
     fn accept(&self, msg: SinkMsg, p: &mut Progress) {
@@ -2073,6 +2208,16 @@ impl Statement<'_> {
                 text,
             }),
             SinkMsg::Rows(rows) => p.carry.extend(rows),
+            SinkMsg::Confirm(question) => {
+                self.out.emit(SessionEvent::ConfirmOp {
+                    run_id: self.run_id,
+                    question: question.id,
+                    op: question.op.clone(),
+                    class: question.class,
+                    detail: question.detail.clone(),
+                });
+                p.question = Some(question);
+            }
         }
     }
 
@@ -2154,12 +2299,15 @@ mod tests {
     //! driven by events, never by timing: `execute` reports when it has been
     //! entered, and every `cancel()` call wakes it.
 
+    use std::future::Future;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
     use std::sync::Arc;
 
     use async_trait::async_trait;
     use tokio::sync::Notify;
+
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::db::types::RowSink;
@@ -2181,6 +2329,46 @@ mod tests {
         /// What [`Session::tx_state`] answers: `"abort"` fails and leaves it
         /// `Failed`, as a PostgreSQL error inside a transaction does.
         tx: TxState,
+        /// Where the answer to the question asked arrives.
+        answer: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
+        /// The first cancel found the question already dropped: a "no" the
+        /// statement may see before the cancel.
+        dropped_first: Arc<AtomicBool>,
+        /// What each question ended with.
+        answers: mpsc::Sender<Result<bool, DbError>>,
+    }
+
+    impl Fake {
+        /// Asks whether `op` may run and waits for the answer or a cancel.
+        /// Signals `entered` once the question is in the sink.
+        async fn ask(&self, op: &str, sink: &RowSink) -> Result<(), DbError> {
+            let class = OpClass::Destructive;
+            let (question, answer) = OpQuestion::new(op.into(), class, format!("shop.{op}()"));
+            *self.answer.lock().unwrap() = Some(answer);
+            let _ = sink.send(SinkMsg::Confirm(question)).await;
+            let _ = self.entered.send(());
+            let answered = std::future::poll_fn(|cx| match &mut *self.answer.lock().unwrap() {
+                Some(answer) => std::pin::Pin::new(answer).poll(cx),
+                None => std::task::Poll::Pending,
+            });
+            let got = tokio::select! {
+                biased;
+                _ = self.cancel_called.notified() => {
+                    if self.dropped_first.load(Ordering::SeqCst) {
+                        Ok(false)
+                    } else {
+                        Err(DbError::Cancelled)
+                    }
+                }
+                answer = answered => Ok(answer.unwrap_or(false)),
+            };
+            *self.answer.lock().unwrap() = None;
+            let _ = self.answers.send(got.clone());
+            match got? {
+                true => Ok(()),
+                false => Err(DbError::OpDeclined { op: op.into() }),
+            }
+        }
     }
 
     /// How `"select after writes"` ends.
@@ -2206,6 +2394,34 @@ mod tests {
         async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
             let _ = self.entered.send(());
             match sql {
+                "ask" | "ask twice" => {
+                    self.ask("a", &sink).await?;
+                    if sql == "ask twice" {
+                        self.ask("b", &sink).await?;
+                    }
+                    return Ok(ExecSummary {
+                        kind: StatementKind::Ddl,
+                        rows_affected: None,
+                        extra_results: 0,
+                    });
+                }
+                // A question right after a full page, then one more row.
+                "ask after a page" => {
+                    let col = Column {
+                        name: "x".into(),
+                        type_name: String::new(),
+                    };
+                    let page = (0..PAGE_SIZE as i64).map(|i| vec![Value::Int(i)]);
+                    let _ = sink.send(SinkMsg::Columns(vec![col])).await;
+                    let _ = sink.send(SinkMsg::Rows(page.collect())).await;
+                    self.ask("a", &sink).await?;
+                    let _ = sink.send(SinkMsg::Rows(vec![vec![Value::Int(-1)]])).await;
+                    return Ok(ExecSummary {
+                        kind: StatementKind::Select,
+                        rows_affected: None,
+                        extra_results: 0,
+                    });
+                }
                 // Exactly one page, then (once allowed) one more row.
                 "select page" => {
                     let col = Column {
@@ -2323,7 +2539,14 @@ mod tests {
             let running = self.running.clone();
             let interrupted = self.interrupted.clone();
             let called = self.cancel_called.clone();
+            let answer = self.answer.clone();
+            let dropped_first = self.dropped_first.clone();
             CancelHandle::new(move || {
+                if let Some(mut answer) = answer.lock().unwrap().take() {
+                    if answer.try_recv() == Err(oneshot::error::TryRecvError::Closed) {
+                        dropped_first.store(true, Ordering::SeqCst);
+                    }
+                }
                 if running.load(Ordering::SeqCst) {
                     interrupted.store(true, Ordering::SeqCst);
                 }
@@ -2387,6 +2610,7 @@ mod tests {
         events: Events,
         entered: Receiver<()>,
         proceed: Arc<Notify>,
+        answers: Receiver<Result<bool, DbError>>,
     }
 
     fn spawn_fake() -> Harness {
@@ -2415,6 +2639,7 @@ mod tests {
             ctx.send(cmd).unwrap();
         }
         let (entered_tx, entered) = mpsc::channel();
+        let (answers_tx, answers) = mpsc::channel();
         let proceed = Arc::new(Notify::new());
         let fake_proceed = proceed.clone();
         rt.spawn(async move {
@@ -2426,6 +2651,9 @@ mod tests {
                 proceed: fake_proceed,
                 writes_done,
                 tx: TxState::Idle,
+                answer: Arc::default(),
+                dropped_first: Arc::default(),
+                answers: answers_tx,
             };
             let out = Emitter::new(1, etx);
             let known = Known {
@@ -2451,6 +2679,7 @@ mod tests {
             events,
             entered,
             proceed,
+            answers,
         }
     }
 
@@ -2481,6 +2710,308 @@ mod tests {
             ));
             assert!(self.entered.try_recv().is_err(), "next statement started");
         }
+    }
+
+    impl Harness {
+        /// Runs `sql` as run 1, of one statement.
+        fn execute(&self, sql: &str) {
+            self.handle.send(SessionCommand::Execute {
+                run_id: 1,
+                statements: vec![sql.into()],
+            });
+            assert!(matches!(self.next(), SessionEvent::Started { .. }));
+        }
+
+        /// The question about `op` of run 1, which comes next.
+        fn asked(&self, op: &str) -> u64 {
+            match self.next() {
+                SessionEvent::ConfirmOp {
+                    run_id: 1,
+                    question,
+                    op: asked,
+                    class: OpClass::Destructive,
+                    detail,
+                } => {
+                    assert_eq!((asked.as_str(), detail), (op, format!("shop.{op}()")));
+                    question
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn answer(&self, run_id: u64, question: u64, allow: bool) {
+            self.handle.send(SessionCommand::ConfirmOpAnswer {
+                run_id,
+                question,
+                allow,
+            });
+        }
+
+        /// How run 1 fails, next, and after how long.
+        fn failed(&self) -> (DbError, Duration) {
+            match self.next() {
+                SessionEvent::Failed {
+                    run_id: 1,
+                    error,
+                    elapsed,
+                    ..
+                } => (error, elapsed),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// What the next question of the statement ended with.
+        fn outcome(&self) -> Result<bool, DbError> {
+            self.answers.recv_timeout(TIMEOUT).expect("an outcome")
+        }
+
+        /// Whether the statement is gone without another question.
+        fn outcome_channel_closed(&self) -> bool {
+            self.answers.recv_timeout(TIMEOUT) == Err(RecvTimeoutError::Disconnected)
+        }
+
+        fn assert_no_event(&self) {
+            assert_eq!(
+                self.events.recv_timeout(QUIET),
+                Err(RecvTimeoutError::Timeout)
+            );
+        }
+    }
+
+    /// How long the user takes in the tests of the clock.
+    const THINKING: Duration = Duration::from_millis(600);
+
+    #[test]
+    fn a_question_waits_and_its_time_does_not_count() {
+        let h = spawn_fake();
+        h.execute("ask");
+        let question = h.asked("a");
+        std::thread::sleep(THINKING);
+        assert!(h.events.try_recv().is_err(), "it waits");
+        h.answer(1, question, true);
+        match h.next() {
+            SessionEvent::Done {
+                summary, elapsed, ..
+            } => {
+                assert_eq!(summary.kind, StatementKind::Ddl);
+                assert!(elapsed < THINKING, "{elapsed:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Neither does it when the answer is no, or a cancel.
+        for no in [true, false] {
+            h.execute("ask");
+            let question = h.asked("a");
+            std::thread::sleep(THINKING);
+            let want = if no {
+                h.answer(1, question, false);
+                DbError::OpDeclined { op: "a".into() }
+            } else {
+                h.handle.send(SessionCommand::Cancel);
+                DbError::Cancelled
+            };
+            let (error, elapsed) = h.failed();
+            assert_eq!(error, want);
+            assert!(elapsed < THINKING, "{elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn cancel_while_asking_is_cancelled() {
+        let h = spawn_fake();
+        h.execute("ask twice");
+        let question = h.asked("a");
+        h.handle.send(SessionCommand::Cancel);
+        // Too late: the cancel took the question away.
+        h.answer(1, question, true);
+        assert_eq!(h.failed().0, DbError::Cancelled);
+        assert_eq!(h.outcome(), Err(DbError::Cancelled));
+        // A new run does the same.
+        h.execute("ask twice");
+        h.asked("a");
+        h.handle.send(SessionCommand::Execute {
+            run_id: 2,
+            statements: vec!["quick".into()],
+        });
+        assert_eq!(h.failed().0, DbError::Cancelled);
+        assert!(matches!(h.next(), SessionEvent::Started { run_id: 2, .. }));
+        assert!(matches!(h.next(), SessionEvent::Done { run_id: 2, .. }));
+    }
+
+    /// A full page keeps the question of this (SQL) statement in the sink:
+    /// the cancel comes before anyone read it.
+    #[test]
+    fn cancel_before_the_question_is_read_is_cancelled() {
+        let h = spawn_fake();
+        h.execute("ask after a page");
+        assert!(matches!(h.next(), SessionEvent::Columns { .. }));
+        assert!(matches!(h.next(), SessionEvent::Rows { .. }));
+        for _ in 0..2 {
+            h.entered.recv_timeout(TIMEOUT).expect("the question sent");
+        }
+        h.handle.send(SessionCommand::Cancel);
+        assert_eq!(h.failed().0, DbError::Cancelled);
+        assert_eq!(h.outcome(), Err(DbError::Cancelled));
+    }
+
+    #[test]
+    fn close_while_asking_answers_no() {
+        let h = spawn_fake();
+        h.execute("ask twice");
+        h.asked("a");
+        h.handle.send(SessionCommand::Close);
+        assert_eq!(h.outcome(), Err(DbError::Cancelled));
+        assert!(matches!(
+            h.events.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        // The same once every handle is gone.
+        let mut h = spawn_fake();
+        h.execute("ask twice");
+        h.asked("a");
+        let (tx, _) = tmpsc::unbounded_channel();
+        h.handle = SessionHandle { id: 1, tx };
+        assert_eq!(h.outcome(), Err(DbError::Cancelled));
+        assert!(h.outcome_channel_closed());
+    }
+
+    #[test]
+    fn a_stray_answer_is_ignored() {
+        // Before the statement starts, and between runs.
+        let stray = SessionCommand::ConfirmOpAnswer {
+            run_id: 1,
+            question: 1,
+            allow: true,
+        };
+        let h = spawn_fake_with(vec![
+            stray.clone(),
+            SessionCommand::Execute {
+                run_id: 1,
+                statements: vec!["quick".into()],
+            },
+            stray,
+        ]);
+        assert!(matches!(h.next(), SessionEvent::Started { .. }));
+        assert!(matches!(h.next(), SessionEvent::Done { .. }));
+        // While a statement runs that asked nothing.
+        h.execute("slow");
+        h.answer(1, 1, true);
+        h.assert_no_event();
+        h.handle.send(SessionCommand::Cancel);
+        assert_eq!(h.failed().0, DbError::Cancelled);
+        // For another run, or another question.
+        h.execute("ask");
+        let question = h.asked("a");
+        h.answer(2, question, true);
+        h.answer(1, question + 1, true);
+        h.answer(1, question - 1, true);
+        h.assert_no_event();
+        h.answer(1, question, false);
+        assert_eq!(h.failed().0, DbError::OpDeclined { op: "a".into() });
+        assert_eq!(h.outcome(), Ok(false));
+        // The session is still there.
+        h.execute("quick");
+        assert!(matches!(h.next(), SessionEvent::Done { .. }));
+    }
+
+    /// An answer never waits for a question to come.
+    #[tokio::test]
+    async fn an_answer_while_connecting_is_dropped() {
+        let (tx, mut cmds) = tmpsc::unbounded_channel();
+        tx.send(SessionCommand::ConfirmOpAnswer {
+            run_id: 1,
+            question: 1,
+            allow: true,
+        })
+        .unwrap();
+        tx.send(SessionCommand::Commit).unwrap();
+        let mut early = VecDeque::new();
+        let connect = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Err(DbError::Timeout)
+        };
+        let res = connecting(connect, &mut cmds, &mut early).await;
+        assert_eq!(res.err(), Some(DbError::Timeout));
+        assert_eq!(early, [SessionCommand::Commit]);
+    }
+
+    #[test]
+    fn two_questions_in_one_run() {
+        let h = spawn_fake();
+        h.execute("ask twice");
+        let first = h.asked("a");
+        h.answer(1, first, true);
+        let second = h.asked("b");
+        assert_ne!(first, second);
+        // Another yes to the first one is not a yes to the second.
+        h.answer(1, first, true);
+        h.assert_no_event();
+        h.answer(1, second, true);
+        assert!(matches!(h.next(), SessionEvent::Done { .. }));
+        assert_eq!((h.outcome(), h.outcome()), (Ok(true), Ok(true)));
+        // Nor is it when both came before the second question.
+        h.execute("ask twice");
+        let first = h.asked("a");
+        h.answer(1, first, true);
+        h.answer(1, first, true);
+        let second = h.asked("b");
+        h.assert_no_event();
+        h.answer(1, second, false);
+        assert_eq!(h.failed().0, DbError::OpDeclined { op: "b".into() });
+    }
+
+    /// A question of a statement that waits for `FetchMore` is asked all the
+    /// same, and what the user takes for both counts once.
+    #[test]
+    fn a_question_does_not_wait_behind_a_full_page() {
+        let h = spawn_fake_in(Language::MongoShell, true);
+        h.execute("ask after a page");
+        assert!(matches!(h.next(), SessionEvent::Columns { .. }));
+        assert!(matches!(h.next(), SessionEvent::Rows { .. }));
+        let question = h.asked("a");
+        std::thread::sleep(THINKING);
+        // The next page is asked for before the answer.
+        h.handle.send(SessionCommand::FetchMore);
+        h.assert_no_event();
+        h.answer(1, question, true);
+        match h.next() {
+            SessionEvent::Rows { rows, complete, .. } => {
+                assert_eq!((rows, complete), (vec![vec![Value::Int(-1)]], true));
+            }
+            other => panic!("{other:?}"),
+        }
+        match h.next() {
+            SessionEvent::Done { elapsed, .. } => assert!(elapsed < THINKING, "{elapsed:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_clock_leaves_out_every_wait_once() {
+        let ago = |ms| {
+            Instant::now()
+                .checked_sub(Duration::from_millis(ms))
+                .unwrap()
+        };
+        let mut clock = Clock {
+            started: ago(10_000),
+            waited: Duration::from_millis(1_000),
+            waiting: Some(ago(4_000)),
+        };
+        let about = |clock: &Clock, ms: u64| {
+            let elapsed = clock.elapsed();
+            assert!(
+                (Duration::from_millis(ms)..Duration::from_millis(ms + 900)).contains(&elapsed),
+                "{elapsed:?}"
+            );
+        };
+        about(&clock, 5_000);
+        // Still the same wait.
+        clock.set_waiting(true);
+        about(&clock, 5_000);
+        clock.set_waiting(false);
+        clock.set_waiting(false);
+        about(&clock, 5_000);
     }
 
     /// Whoever acts on a failure (the agent answers the model at once) must

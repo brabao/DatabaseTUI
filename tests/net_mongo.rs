@@ -95,6 +95,8 @@ async fn run(s: &mut Box<dyn Session>, js: &str) -> Result<Output, DbError> {
                     out.columns.extend(c.into_iter().map(|c| c.name))
                 }
                 SinkMsg::Rows(r) => out.rows.extend(r),
+                // Nobody answers: a no.
+                SinkMsg::Confirm(q) => drop(q),
             }
         }
         out

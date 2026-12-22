@@ -1287,6 +1287,20 @@ fn session_event(
             })
         }
         SessionEvent::CancelFailed { error } => Some((error.localized(), MessageLevel::Warning)),
+        // Nothing asks the user yet: the answer is no, at once, so that the
+        // script does not wait for one.
+        SessionEvent::ConfirmOp {
+            run_id, question, ..
+        } => {
+            if let Some(s) = &tab.session {
+                s.send(SessionCommand::ConfirmOpAnswer {
+                    run_id,
+                    question,
+                    allow: false,
+                });
+            }
+            None
+        }
         ev => return statement_event(tab, ev, next_key),
     };
     (Vec::new(), status)
@@ -1431,6 +1445,7 @@ fn statement_event(
         | SessionEvent::TxNotice(_)
         | SessionEvent::Draining { .. }
         | SessionEvent::CancelFailed { .. }
+        | SessionEvent::ConfirmOp { .. }
         | SessionEvent::DatabaseChanged { .. } => (Vec::new(), None),
         SessionEvent::Plan {
             run_id,

@@ -500,6 +500,8 @@ fn write_stream(
             }
             // Printed text is not part of an export.
             SinkMsg::Log(_) => {}
+            // An export runs nothing that needs a yes: dropping the question is a no.
+            SinkMsg::Confirm(question) => drop(question),
             SinkMsg::Rows(rows) => {
                 // Drivers send the columns first; rows without them are dropped.
                 if let Some(ex) = ex.as_mut() {

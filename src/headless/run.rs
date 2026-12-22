@@ -424,6 +424,8 @@ impl<'a> Collector<'a> {
                     self.log.push(line);
                 }
             }
+            // Nobody is there to answer: dropping the question is a no.
+            SinkMsg::Confirm(question) => drop(question),
             _ if !self.result => return true,
             SinkMsg::Columns(c) => self.columns = c,
             SinkMsg::MoreColumns(more) => {
@@ -833,6 +835,23 @@ mod tests {
             describe(s, "main", "nope").await.unwrap_err().code,
             ErrorCode::Database
         );
+    }
+
+    /// Nobody answers here, and the statement goes on to say so itself, even
+    /// when its result is not wanted.
+    #[test]
+    fn a_question_is_a_no() {
+        use crate::db::mongo::barrier::OpClass;
+        use crate::db::types::OpQuestion;
+        for result in [true, false] {
+            let mut log = Log::default();
+            let mut c = Collector::new(None, result, &mut log);
+            let (question, mut answer) =
+                OpQuestion::new("db.c.drop".into(), OpClass::Destructive, "x".into());
+            assert!(!c.take(SinkMsg::Confirm(question)));
+            let closed = tokio::sync::oneshot::error::TryRecvError::Closed;
+            assert_eq!(answer.try_recv(), Err(closed));
+        }
     }
 
     #[test]

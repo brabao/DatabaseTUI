@@ -530,6 +530,24 @@ fn a_production_connection_connects_and_queries() {
     assert!(t.screen().contains("_id"), "{}", t.screen());
 }
 
+/// Nobody is asked yet: the operation is declined at once, and the tab goes on.
+#[test]
+fn a_destructive_operation_on_production_does_not_run() {
+    let server = register_fake_docs(FakeDocs::new("fake://mongo-flow-ask").collection(
+        "test",
+        "c",
+        vec![doc! {"_id": 1}],
+    ));
+    let toml = format!("{TOML}production = true\n").replace("mongo-flow", "mongo-flow-ask");
+    let mut t = bound(&toml);
+    run(&mut t, "{ db.c.drop(); db.d.insertOne({}) }");
+    let e = only_entry(&mut t);
+    let declined = trf(Msg::MongoOpDeclined, &[("op", &"db.c.drop")]);
+    assert_eq!((e.status, e.error), (RunStatus::Error, Some(declined)));
+    assert_eq!(server.docs("test", "c").len(), 1);
+    assert!(server.docs("test", "d").is_empty());
+}
+
 #[test]
 fn text_view_scroll_fetches_more() {
     let docs = (0..1200).map(|i| doc! {"_id": i, "n": i}).collect();

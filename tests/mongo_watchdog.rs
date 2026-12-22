@@ -79,6 +79,38 @@ async fn run(s: &mut Box<dyn Session>, js: &str) -> (Vec<SinkMsg>, Result<ExecSu
     (collect.await.unwrap(), res)
 }
 
+/// A person may take longer than the watchdog: only a cancel starts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_outlives_the_watchdog() {
+    let host = "fake://sess-watchdog-ask";
+    let server = register_fake_docs(FakeDocs::new(host));
+    let ctx = ConnectContext {
+        attended: true,
+        ..ctx()
+    };
+    let mut cfg = config(host);
+    cfg.production = true;
+    let mut s = open_session(&cfg, None, &ctx, Duration::from_secs(10), false)
+        .await
+        .unwrap();
+    assert!(run(&mut s, "var kept = 1").await.1.is_ok());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let person = async {
+        let Some(SinkMsg::Confirm(q)) = rx.recv().await else {
+            panic!("no question")
+        };
+        tokio::time::sleep(WATCHDOG + Duration::from_millis(500)).await;
+        q.answer(true);
+        while rx.recv().await.is_some() {}
+    };
+    let (res, ()) = tokio::join!(s.execute("db.c.drop()", tx), person);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(server.ops(), ["drop test.c"]);
+    // The same engine: its variables are there.
+    let (msgs, _) = run(&mut s, "kept").await;
+    assert!(matches!(&msgs[1], SinkMsg::Rows(r) if r[0][0] == Value::Int(1)));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_that_swallows_the_cancel_loses_the_engine() {
     register_fake_docs(FakeDocs::new("fake://sess-watchdog"));

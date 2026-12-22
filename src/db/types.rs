@@ -2,10 +2,14 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 use super::caps::Caps;
+use super::mongo::barrier::OpClass;
 pub use super::mongo::writes::WriteCounts;
 
 /// Supported database engines.
@@ -246,6 +250,66 @@ pub enum SinkMsg {
     /// before `Columns`, but for the line of a statement that failed after it
     /// had written, which is the last message. SQL sessions never send it.
     Log(String),
+    /// The statement waits for a person to say whether an operation may run
+    /// (MongoDB on a production connection). Dropping it is a no.
+    Confirm(OpQuestion),
+}
+
+/// A question of a running statement, which waits for the answer. The first
+/// answer is the only one, and dropping every clone without one is a no.
+#[derive(Debug, Clone)]
+pub struct OpQuestion {
+    /// Tells this question from any other of the process.
+    pub id: u64,
+    /// The operation, e.g. `db.c.drop`.
+    pub op: String,
+    /// What the operation does.
+    pub class: OpClass,
+    /// The call as it will be sent, cut to a line: `shop.c.deleteMany({})`.
+    pub detail: String,
+    /// Where the answer goes; `None` once given.
+    answer: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+}
+
+impl OpQuestion {
+    /// A question and where its answer arrives: an error there (every clone
+    /// was dropped) is a no.
+    pub fn new(
+        op: String,
+        class: OpClass,
+        detail: String,
+    ) -> (OpQuestion, oneshot::Receiver<bool>) {
+        static LAST_ID: AtomicU64 = AtomicU64::new(0);
+        let (tx, rx) = oneshot::channel();
+        let question = OpQuestion {
+            id: LAST_ID.fetch_add(1, Ordering::Relaxed) + 1,
+            op,
+            class,
+            detail,
+            answer: Arc::new(Mutex::new(Some(tx))),
+        };
+        (question, rx)
+    }
+
+    /// Answers the question; ignored when it already has an answer or nobody
+    /// waits for it any more.
+    pub fn answer(&self, allow: bool) {
+        let tx = self
+            .answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(tx) = tx {
+            let _ = tx.send(allow);
+        }
+    }
+}
+
+/// The same question, not one that reads the same.
+impl PartialEq for OpQuestion {
+    fn eq(&self, other: &OpQuestion) -> bool {
+        Arc::ptr_eq(&self.answer, &other.answer)
+    }
 }
 
 /// Channel used by sessions to stream results; a full channel applies backpressure.
@@ -465,6 +529,23 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_takes_one_answer_and_no_answer_is_a_no() {
+        let ask = || OpQuestion::new("db.c.drop".into(), OpClass::Destructive, "x".into());
+        let (q, mut answer) = ask();
+        q.clone().answer(false);
+        q.answer(true);
+        assert_eq!(answer.try_recv(), Ok(false));
+        let (q, mut answer) = ask();
+        let other = q.clone();
+        drop(q);
+        assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        // The same question, not one that reads the same.
+        assert!(other == other.clone() && other != ask().0 && other.id != ask().0.id);
+        drop(other);
+        assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
 
     #[test]
     fn missing_displays_empty() {

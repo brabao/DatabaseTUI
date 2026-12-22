@@ -1,9 +1,12 @@
 //! What the tests of the engine share.
 
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
 use super::*;
 use crate::db::testing::{fake_docs_backend, register_fake_docs, FakeDocs};
 
-/// The configuration of an engine on the fake document server at `host`.
+/// The configuration of an engine on the fake document server at `host`, with nobody to
+/// answer its questions.
 fn config(
     host: &str,
     policy: Policy,
@@ -20,6 +23,7 @@ fn config(
         interrupter: Interrupter::new(),
         limits,
         writes: WriteLog::default(),
+        questions: unbounded_channel().0,
     }
 }
 
@@ -49,6 +53,15 @@ pub(super) fn engine_and_log(host: &str, policy: Policy) -> (Engine, WriteLog) {
     let cfg = config(host, policy, "loja", Handle::current(), limits);
     let writes = cfg.writes.clone();
     (Engine::start(cfg).unwrap(), writes)
+}
+
+/// Like [`engine_on`], under [`Policy::Ask`], with the questions it asks.
+pub(super) fn asking_engine(host: &str) -> (Engine, UnboundedReceiver<OpQuestion>) {
+    let limits = EngineLimits::default();
+    let mut cfg = config(host, Policy::Ask, "loja", Handle::current(), limits);
+    let (tx, questions) = unbounded_channel();
+    cfg.questions = tx;
+    (Engine::start(cfg).unwrap(), questions)
 }
 
 /// Like [`engine`] (a read-only engine on `test`), with `limits`.

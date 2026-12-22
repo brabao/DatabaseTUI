@@ -405,6 +405,18 @@ impl App {
             }
             SessionEvent::TxDone { op, result } => return self.ai_tx_done(tab_id, op, &result),
             SessionEvent::TxNotice(msg) => self.set_status(tr(msg), MessageLevel::Warning),
+            // Nobody attends the agent's session, so it never asks: a no.
+            SessionEvent::ConfirmOp {
+                run_id, question, ..
+            } => {
+                if let Some(s) = self.ai_session_mut(tab_id) {
+                    s.handle.send(SessionCommand::ConfirmOpAnswer {
+                        run_id,
+                        question,
+                        allow: false,
+                    });
+                }
+            }
             SessionEvent::Connecting { .. }
             | SessionEvent::Started { .. }
             | SessionEvent::Plan { .. }

@@ -417,9 +417,11 @@ pub(super) struct Call<'a> {
     pub(super) op: String,
     pub(super) db: String,
     pub(super) coll: Option<String>,
+    /// What it does, for the question about it.
+    pub(super) class: OpClass,
     /// Where the arguments held an `undefined` that a write may not have ([`undefined_at`]).
     pub(super) undefined_at: Option<String>,
-    values: &'a [Option<Bson>],
+    pub(super) values: &'a [Option<Bson>],
 }
 
 impl Call<'_> {
@@ -428,12 +430,16 @@ impl Call<'_> {
         self.values.len()
     }
 
+    /// The method's name.
+    pub(super) fn method(&self) -> &str {
+        // No method has a dot in its name.
+        self.op.rsplit('.').next().unwrap_or(&self.op)
+    }
+
     /// The message of a method that is not one here, for the paths the barrier never takes.
     pub(super) fn not_a_method(&self) -> String {
-        // No method has a dot in its name.
-        let name = self.op.rsplit('.').next().unwrap_or(&self.op);
         let (kind, names) = methods_of(self.coll.is_some());
-        no_method_text(kind, name, names)
+        no_method_text(kind, self.method(), names)
     }
 
     /// Argument `i`; `None` when missing, `undefined` or `null`.
@@ -627,11 +633,12 @@ impl Shared {
             op,
             db,
             coll,
+            class,
             undefined_at,
             values: &values,
         };
         if class == OpClass::Read {
-            self.confirm(ctx, &call.op, verdict)?;
+            self.confirm(ctx, &call, verdict)?;
             self.run(ctx, method, shape, call)
         } else {
             self.write(ctx, method, shape, &call, verdict)
@@ -644,22 +651,6 @@ impl Shared {
         self.policy
             .check(op, class)
             .map_err(|refusal| self.abort(ctx, refusal))
-    }
-
-    /// Asks about an operation whose `verdict` is a question: `Ok` when it may run. Nobody
-    /// can be asked yet, so the answer is "no", kept like a refusal.
-    pub(super) fn confirm(
-        &self,
-        ctx: &Ctx<'_>,
-        op: &str,
-        verdict: Verdict,
-    ) -> rquickjs::Result<()> {
-        match verdict {
-            Verdict::Run => Ok(()),
-            Verdict::Ask | Verdict::Refuse => {
-                Err(self.abort(ctx, DbError::OpDeclined { op: op.to_string() }))
-            }
-        }
     }
 
     /// Converts the argument list once, with one budget for all of it. This is the last user
@@ -1200,8 +1191,10 @@ impl Shared {
             None => return Ok(number(ctx, 0)),
         };
         let op = format!("db.{coll}.countDocuments");
-        let verdict = self.check(ctx, &op, class_of(Op::Count))?;
-        self.confirm(ctx, &op, verdict)?;
+        // A read, which no policy asks about: a question counts as a no.
+        if self.check(ctx, &op, class_of(Op::Count))? != Verdict::Run {
+            return Err(self.abort(ctx, DbError::OpDeclined { op }));
+        }
         let comment = self.comment();
         let n = self.io(
             ctx,

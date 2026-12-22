@@ -33,6 +33,11 @@
 //! [`DbError::CancelledAfterWrites`], and any other error gets a last log line, which also
 //! mentions a write the server never answered. Nothing is undone: there is no transaction.
 //!
+//! **Questions.** On a production connection somebody attends, the engine asks before a
+//! destructive or administrative operation and waits for the answer. While a statement runs
+//! the session passes each question on as [`SinkMsg::Confirm`]; a sink that is gone drops it,
+//! which is a no. However long the answer takes, only a cancel starts the watchdog.
+//!
 //! **Structure.** `describe_table` and `schema_columns` infer a collection's fields from a
 //! sample of its documents (`aggregate` with a single `$sample` stage, under `maxTimeMS`),
 //! read 16 documents at a time; `schema_columns` samples at most four collections at once,
@@ -61,6 +66,7 @@ use async_trait::async_trait;
 use bson::{doc, Bson, Document};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::runtime::Handle;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinSet;
 
 use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend};
@@ -75,8 +81,9 @@ use super::writes::WriteLog;
 use super::DEFAULT_DATABASE;
 use crate::config::connections::ConnectionParams;
 use crate::db::types::{
-    ColumnInfo, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo, ServerVersion, SinkMsg,
-    StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState, WriteCounts,
+    ColumnInfo, ExecSummary, ForeignKey, OpQuestion, Product, RowSink, SchemaInfo, ServerVersion,
+    SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
+    WriteCounts,
 };
 use crate::db::{CancelHandle, ConnectTarget, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
@@ -120,8 +127,9 @@ pub struct MongoSession {
     /// The interrupter of the current engine (or of the next one), shared with every cancel
     /// handle; replaced when the engine is given up.
     interrupter: Arc<Mutex<Interrupter>>,
-    /// The JavaScript engine, started by the first statement that needs it.
-    engine: Option<Engine>,
+    /// The JavaScript engine, started by the first statement that needs it, and the questions
+    /// it asks: they go with it, so one it asks after it was given up is a no.
+    engine: Option<(Engine, UnboundedReceiver<OpQuestion>)>,
     /// The engine was given up: the next statement says the context is gone.
     context_lost: bool,
     /// Counts the running statement's writes; shared with the engine, and replaced with it.
@@ -254,7 +262,7 @@ impl MongoSession {
         stop: &Interrupter,
         generation: u64,
     ) -> Result<ExecSummary, DbError> {
-        let Evaluated { log, result } = self.eval(sql, stop, generation).await?;
+        let Evaluated { log, result } = self.eval(sql, out, stop, generation).await?;
         for line in log {
             out.send(SinkMsg::Log(line)).await;
         }
@@ -275,18 +283,36 @@ impl MongoSession {
         Ok(summary(StatementKind::Select))
     }
 
-    /// Evaluates `sql` in the engine (started if there is none), giving the engine up when
-    /// it has not answered [`WATCHDOG`] after a cancel.
+    /// Evaluates `sql` in the engine (started if there is none), passing its questions on to
+    /// `out`, and gives the engine up when it has not answered [`WATCHDOG`] after a cancel.
     async fn eval(
         &mut self,
         sql: &str,
+        out: &mut Out,
         stop: &Interrupter,
         generation: u64,
     ) -> Result<Evaluated, DbError> {
-        let engine = self.engine().await?;
-        let reply = tokio::select! {
-            evaluated = engine.eval(sql, generation) => Some(evaluated),
-            () = watchdog(stop, generation) => None,
+        let (engine, questions) = self.engine().await?;
+        // One that a cancelled statement left unread: nobody waits for its answer.
+        while questions.try_recv().is_ok() {}
+        let reply = {
+            let evaluated = engine.eval(sql, generation);
+            let given_up = watchdog(stop, generation);
+            tokio::pin!(evaluated, given_up);
+            loop {
+                tokio::select! {
+                    evaluated = &mut evaluated => break Some(evaluated),
+                    () = &mut given_up => break None,
+                    Some(question) = questions.recv() => {
+                        // A full sink must not keep a cancel (and the watchdog) waiting.
+                        tokio::select! {
+                            biased;
+                            () = stop.interrupted(generation) => {}
+                            _ = out.send(SinkMsg::Confirm(question)) => {}
+                        }
+                    }
+                }
+            }
         };
         match reply {
             Some(evaluated) => Ok(evaluated),
@@ -298,10 +324,11 @@ impl MongoSession {
     }
 
     /// The engine, started on the first call (plan decision 17).
-    async fn engine(&mut self) -> Result<&Engine, DbError> {
-        let engine = match self.engine.take() {
-            Some(engine) => engine,
+    async fn engine(&mut self) -> Result<&mut (Engine, UnboundedReceiver<OpQuestion>), DbError> {
+        let running = match self.engine.take() {
+            Some(running) => running,
             None => {
+                let (questions, asked) = unbounded_channel();
                 let cfg = EngineConfig {
                     backend: self.backend.clone(),
                     policy: self.policy,
@@ -311,14 +338,16 @@ impl MongoSession {
                     interrupter: self.interrupter(),
                     limits: self.limits,
                     writes: self.writes.clone(),
+                    questions,
                 };
                 // `Engine::start` waits for the thread to have the prelude ready.
-                tokio::task::spawn_blocking(move || Engine::start(cfg))
+                let engine = tokio::task::spawn_blocking(move || Engine::start(cfg))
                     .await
-                    .map_err(|e| DbError::ConnectionLost(e.to_string()))??
+                    .map_err(|e| DbError::ConnectionLost(e.to_string()))??;
+                (engine, asked)
             }
         };
-        Ok(self.engine.insert(engine))
+        Ok(self.engine.insert(running))
     }
 
     /// Ends a statement's counts: what it wrote, which the session's counts now include.
@@ -364,7 +393,7 @@ impl MongoSession {
 
     /// Makes `db` (and the engine's `db`, if it runs) database `db`.
     async fn switch(&mut self, db: &str) -> Result<(), DbError> {
-        if let Some(engine) = &self.engine {
+        if let Some((engine, _)) = &self.engine {
             engine.set_database(db).await?;
         }
         self.database = db.to_string();
@@ -1053,7 +1082,8 @@ mod tests {
     }
 
     /// Runs `js`, collecting the sink in a task of its own while `execute` runs (a channel
-    /// read only afterwards would block `execute` past its capacity).
+    /// read only afterwards would block `execute` past its capacity). Nobody answers its
+    /// questions: they are dropped.
     async fn run(
         s: &mut Box<dyn Session>,
         js: &str,
@@ -1062,7 +1092,9 @@ mod tests {
         let collect = tokio::spawn(async move {
             let mut msgs = Vec::new();
             while let Some(m) = rx.recv().await {
-                msgs.push(m);
+                if !matches!(m, SinkMsg::Confirm(_)) {
+                    msgs.push(m);
+                }
             }
             msgs
         });
@@ -1110,6 +1142,7 @@ mod tests {
                 SinkMsg::MoreColumns(c) => format!("more {}", c[0].name),
                 SinkMsg::Rows(r) => format!("rows {}", r.len()),
                 SinkMsg::Log(t) => format!("log {t}"),
+                SinkMsg::Confirm(q) => format!("confirm {}", q.op),
             })
             .collect();
         assert_eq!(shape, ["columns 2", "rows 100", "more extra", "rows 50"]);
@@ -1504,6 +1537,116 @@ mod tests {
             .await
             .unwrap();
         assert!(run(&mut s, "db.c.drop()").await.1.is_ok());
+    }
+
+    /// A session on the production connection to the fake at `host`, with somebody to answer.
+    async fn open_attended(host: &str) -> Box<dyn Session> {
+        let ctx = ConnectContext {
+            attended: true,
+            ..ctx()
+        };
+        let mut cfg = config(host);
+        cfg.production = true;
+        open_session(&cfg, None, &ctx, Duration::from_secs(10), false)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn production_questions_go_through_the_sink() {
+        let host = "fake://sess-ask";
+        let server = register_fake_docs(FakeDocs::new(host));
+        let mut s = open_attended(host).await;
+        let js = "print('x'); db.a.drop(); db.b.drop(); db.c.drop(); db.d.drop()";
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let person = async {
+            let (mut details, mut log) = (Vec::new(), Vec::new());
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    SinkMsg::Confirm(q) => {
+                        assert_eq!(q.class, OpClass::Destructive);
+                        q.answer(details.len() < 2);
+                        details.push(q.detail);
+                    }
+                    SinkMsg::Log(line) => log.push(line),
+                    other => panic!("{other:?}"),
+                }
+            }
+            (details, log)
+        };
+        let (res, (details, log)) = tokio::join!(s.execute(js, tx), person);
+        let declined = |op: &str| Err(DbError::OpDeclined { op: op.into() });
+        assert_eq!(res, declined("db.c.drop"));
+        assert_eq!(details, ["test.a.drop()", "test.b.drop()", "test.c.drop()"]);
+        // What was confirmed and ran is counted.
+        assert_eq!(log, ["x".into(), trf(Msg::MongoWritesKept, &[("n", &2)])]);
+        assert_eq!(server.ops(), ["drop test.a", "drop test.b"]);
+        // A sink that is gone, or that goes with the question unread, is a no.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        assert_eq!(s.execute("db.a.drop()", tx).await, declined("db.a.drop"));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let leave = async {
+            while rx.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(rx);
+        };
+        let (res, ()) = tokio::join!(s.execute("db.a.drop()", tx), leave);
+        assert_eq!(res, declined("db.a.drop"));
+        assert_eq!(server.ops().len(), 2);
+    }
+
+    /// The question waits for room in the sink: the cancel does not, and what is left of the
+    /// question is not asked by the next statement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_reaches_a_question_nobody_reads() {
+        let host = "fake://sess-ask-full";
+        let server = register_fake_docs(FakeDocs::new(host));
+        let mut s = open_attended(host).await;
+        for full in [true, false] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            if full {
+                tx.send(SinkMsg::Log("full".into())).await.unwrap();
+            }
+            let h = s.cancel_handle();
+            let cancel = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                h.cancel().await.unwrap();
+            };
+            let started = std::time::Instant::now();
+            let (res, ()) = tokio::join!(s.execute("db.a.drop()", tx), cancel);
+            assert_eq!(res, Err(DbError::Cancelled));
+            assert!(started.elapsed() < WATCHDOG, "the engine stopped by itself");
+            let left = rx.recv().await.unwrap();
+            assert_eq!(matches!(left, SinkMsg::Log(_)), full, "{left:?}");
+            if let SinkMsg::Confirm(q) = left {
+                q.answer(true); // too late
+            }
+            let (msgs, res) = run(&mut s, "1").await;
+            assert!(res.is_ok());
+            assert!(
+                matches!(&msgs[..], [SinkMsg::Columns(_), SinkMsg::Rows(_)]),
+                "{msgs:?}"
+            );
+        }
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_left_behind_is_not_asked_by_the_next_statement() {
+        let host = "fake://sess-ask-left";
+        register_fake_docs(FakeDocs::new(host));
+        let backend = fake_docs_backend(host).unwrap();
+        let mut m = MongoSession::new(backend, &target(host), "8.0.4".into());
+        let (asks, asked) = unbounded_channel();
+        m.engine().await.unwrap().1 = asked;
+        let (question, answer) = OpQuestion::new("x".into(), OpClass::Admin, "x()".into());
+        assert!(asks.send(question).is_ok());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        assert!(m.execute("1", tx).await.is_ok());
+        assert!(matches!(rx.recv().await, Some(SinkMsg::Columns(_))));
+        assert!(answer.await.is_err(), "a no");
     }
 
     #[tokio::test(flavor = "multi_thread")]

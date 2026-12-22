@@ -390,7 +390,9 @@ pub trait Session: Send {
     /// open transaction; cancelling is the worker's decision, through the
     /// [`CancelHandle`]) and never leaves unread results for the next call.
     /// A MongoDB session sends [`SinkMsg::Log`](types::SinkMsg::Log) before `Columns` (one line
-    /// more may end a statement that fails after it wrote), and when
+    /// more may end a statement that fails after it wrote) and
+    /// [`SinkMsg::Confirm`](types::SinkMsg::Confirm) while the statement waits for a person's
+    /// yes, and when
     /// the receiver is dropped it stops reading and drops its cursor
     /// instead of draining it: the protocol keeps no state to drain (plan
     /// 2a, decision 16).

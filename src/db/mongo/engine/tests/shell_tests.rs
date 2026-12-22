@@ -2,7 +2,9 @@
 
 use bson::doc;
 
-use super::test_support::{engine_on, engine_with_limits, failure, scalar};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::test_support::{asking_engine, engine_on, engine_with_limits, failure, scalar};
 use super::*;
 use crate::db::mongo::barrier::OpClass;
 use crate::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
@@ -416,7 +418,7 @@ async fn every_non_read_is_refused_before_the_backend() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_question_is_a_no_until_someone_can_be_asked() {
+async fn a_question_nobody_can_answer_is_a_no() {
     let server = pedidos("fake://shell-ask");
     let e = engine_on("fake://shell-ask", Policy::Ask);
     for (js, op) in [
@@ -438,6 +440,139 @@ async fn a_question_is_a_no_until_someone_can_be_asked() {
     ] {
         let got = e.eval(js, 1).await.result.err();
         assert_eq!(got, Some(DbError::OpDeclined { op: op.into() }), "{js}");
+    }
+    assert!(server.ops().is_empty(), "{:?}", server.ops());
+}
+
+/// Runs `js` on `e`, answering the questions that come with `answers`, in order (any other
+/// is dropped); what each one showed, and the statement's error.
+async fn answering(
+    (e, questions): &mut (Engine, UnboundedReceiver<OpQuestion>),
+    js: &str,
+    answers: &[bool],
+) -> (Vec<String>, Option<DbError>) {
+    let mut asked = Vec::new();
+    let mut answers = answers.iter();
+    let run = e.eval(js, 1);
+    tokio::pin!(run);
+    loop {
+        tokio::select! {
+            biased;
+            Some(q) = questions.recv() => {
+                if let Some(allow) = answers.next() {
+                    q.answer(*allow);
+                }
+                asked.push(q.detail);
+            }
+            out = &mut run => return (asked, out.result.err()),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_operation_ends_the_script() {
+    let server = register_fake_docs(FakeDocs::new("fake://ask-no"));
+    let mut e = asking_engine("fake://ask-no");
+    let js = "try { db.c.drop() } catch (e) {}; db.d.insertOne({})";
+    // The second time the question is dropped without an answer.
+    for answers in [&[false][..], &[]] {
+        let (asked, error) = answering(&mut e, js, answers).await;
+        assert_eq!(asked, ["loja.c.drop()"]);
+        let op = "db.c.drop".to_string();
+        assert_eq!(error, Some(DbError::OpDeclined { op }));
+    }
+    // Paths of QuickJS-ng that drop an uncatchable error.
+    let js = "new Promise(() => { db.c.drop() }).catch(() => {}); db.d.insertOne({})";
+    let (asked, error) = answering(&mut e, js, &[false]).await;
+    assert_eq!(asked.len(), 1);
+    assert!(
+        matches!(error, Some(DbError::OpDeclined { .. })),
+        "{error:?}"
+    );
+    assert!(server.ops().is_empty(), "{:?}", server.ops());
+    // The engine goes on.
+    assert_eq!(scalar(&e.0, "1", 1).await, Bson::Int32(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_operation_runs() {
+    let server = pedidos("fake://ask-yes");
+    let mut e = asking_engine("fake://ask-yes");
+    // One question for each operation that needs one, a `bulkWrite` as a whole.
+    let js = "const n = db.pedidos.countDocuments(); db.pedidos.insertOne({}); \
+              db.pedidos.bulkWrite([{deleteMany: {filter: {}}}, {insertOne: {document: {_id: 1}}}]); \
+              db.pedidos.deleteMany({}); db.getSiblingDB('outro').dropDatabase()";
+    let (asked, error) = answering(&mut e, js, &[true; 3]).await;
+    assert_eq!(error, None);
+    assert_eq!(
+        asked,
+        [
+            r#"loja.pedidos.bulkWrite([{"deleteMany":{"filter":{}}},{"insertOne":{"document":{"_id":1}}}])"#,
+            "loja.pedidos.deleteMany({})",
+            "outro.dropDatabase()",
+        ]
+    );
+    assert!(server.docs("loja", "pedidos").is_empty());
+    // A yes is for one operation: the next one asks again.
+    let (asked, error) = answering(&mut e, "db.x.drop(); db.y.drop()", &[true, false]).await;
+    assert_eq!(asked, ["loja.x.drop()", "loja.y.drop()"]);
+    assert_eq!(
+        error,
+        Some(DbError::OpDeclined {
+            op: "db.y.drop".into()
+        })
+    );
+    let ops = server.ops();
+    assert!(
+        ops.contains(&"drop loja.x".into()) && !ops.contains(&"drop loja.y".into()),
+        "{ops:?}"
+    );
+}
+
+/// What is asked is what is sent: a value that answers differently each time it is read was
+/// read once, and a malformed call or a refusal asks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_question_shows_what_is_sent() {
+    let server = register_fake_docs(FakeDocs::new("fake://ask-shows"));
+    let mut e = asking_engine("fake://ask-shows");
+    let js = "let n = 0; db.runCommand({fakeAdmin: 1, get a() { return ++n }, \
+              u: 'x\\u001b[2J', when: new Date(0), id: ObjectId('65f0a1b2c3d4e5f6a7b8c9d0')})";
+    let (asked, error) = answering(&mut e, js, &[true]).await;
+    assert_eq!(error, None);
+    assert_eq!(
+        asked,
+        [concat!(
+            r#"loja.runCommand({"fakeAdmin":1,"a":1,"u":"x\u001b[2J","#,
+            r#""when":{"$date":"1970-01-01T00:00:00.000Z"},"id":{"$oid":"65f0a1b2c3d4e5f6a7b8c9d0"}})"#
+        )]
+    );
+    let sent = server.ops().len();
+    for js in ["db.c.drop(1)", "db.c.deleteMany()", "db.c.find()"] {
+        assert!(answering(&mut e, js, &[true]).await.0.is_empty(), "{js}");
+    }
+    assert_eq!(server.ops().len(), sent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_question_is_a_cancel() {
+    let server = register_fake_docs(FakeDocs::new("fake://ask-cancel"));
+    let (e, mut questions) = asking_engine("fake://ask-cancel");
+    // However the answer comes with the cancel: none, a yes or a dropped question. Many times:
+    // the engine may be looking at either when they come.
+    for generation in 1..=60 {
+        let run = e.eval("try { db.c.drop() } catch (e) {}", generation);
+        let cancel = async {
+            let q = questions.recv().await.unwrap();
+            e.interrupter().interrupt(generation);
+            match generation % 3 {
+                0 => q.answer(true),
+                1 => drop(q),
+                _ => return Some(q),
+            }
+            None
+        };
+        let (out, _kept) = tokio::join!(run, cancel);
+        assert_eq!(out.result.err(), Some(DbError::Cancelled), "{generation}");
     }
     assert!(server.ops().is_empty(), "{:?}", server.ops());
 }

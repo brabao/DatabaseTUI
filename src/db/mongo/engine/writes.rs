@@ -63,7 +63,7 @@ impl Shared {
             _ => None,
         };
         self.rethrow_kept(ctx)?;
-        self.confirm(ctx, &call.op, verdict)?;
+        self.confirm(ctx, call, verdict)?;
         let (op, answer) = match plan {
             Plan::One(op, answer) => (op, answer),
             Plan::Bulk(bulk) => return self.write_bulk(ctx, bulk),

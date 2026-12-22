@@ -74,6 +74,7 @@ async fn run(s: &mut Box<dyn Session>, sql: &str) -> Result<Outcome, DbError> {
                 SinkMsg::Rows(r) => rows.extend(r),
                 SinkMsg::MoreColumns(_) => unreachable!("SQL drivers never send late columns"),
                 SinkMsg::Log(_) => unreachable!("SQL drivers never print"),
+                SinkMsg::Confirm(_) => unreachable!("SQL drivers never ask"),
             }
         }
         (cols, rows)

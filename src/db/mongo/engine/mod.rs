@@ -19,7 +19,7 @@
 //! where every check lives: the barrier of the shell API is in `__dbtui.call`
 //! (`engine/shell.rs`), which classifies every operation and refuses what the policy does not
 //! let through before any I/O (the writes are in `engine/writes.rs`, with `engine/bulk.rs` and
-//! `engine/ddl.rs`). The prelude also hangs
+//! `engine/ddl.rs`; the question to a person is in `engine/question.rs`). The prelude also hangs
 //! on it, read-only, the record of the BSON types (`__dbtui.types`: the prototypes of
 //! `ObjectId`, `NumberLong`, ... and helpers over builtins saved before any user code ran),
 //! which the conversions in [`convert`] read, and the constructor of `db` and the mark of the
@@ -59,6 +59,7 @@
 mod bulk;
 pub mod convert;
 mod ddl;
+mod question;
 mod shell;
 mod writes;
 
@@ -71,6 +72,7 @@ use rquickjs::context::EvalOptions;
 use rquickjs::function::{Opt, Rest};
 use rquickjs::{qjs, Coerced, Context, Ctx, Exception, Function, Object, Runtime, Value};
 use tokio::runtime::Handle;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch};
 
 use self::convert::{construct, to_bson, ConvertError, Limits};
@@ -80,6 +82,7 @@ use crate::db::mongo::backend::{CursorRequest, DocStream, MongoBackend};
 use crate::db::mongo::barrier::Policy;
 use crate::db::mongo::convert::relaxed_json;
 use crate::db::mongo::writes::WriteLog;
+use crate::db::types::OpQuestion;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{rewrite_declarations, Rewritten};
@@ -143,6 +146,9 @@ pub struct EngineConfig {
     pub limits: EngineLimits,
     /// Where the writes of each statement are counted; the session takes the counts.
     pub writes: WriteLog,
+    /// Where the questions of [`Policy::Ask`] go. The engine thread waits for the answer; one
+    /// that is dropped, or that finds the channel closed, is a no.
+    pub questions: UnboundedSender<OpQuestion>,
 }
 
 /// The statement's final value (plan decision 23).
@@ -417,6 +423,8 @@ struct Shared {
     policy: Policy,
     /// Where writes are counted.
     writes: WriteLog,
+    /// Where the questions to a person go.
+    questions: UnboundedSender<OpQuestion>,
     /// The session's tag in operation comments.
     tag: String,
     /// The runtime of the backend calls.
@@ -447,6 +455,7 @@ impl Shared {
             backend: cfg.backend.clone(),
             policy: cfg.policy,
             writes: cfg.writes.clone(),
+            questions: cfg.questions.clone(),
             tag: cfg.tag.clone(),
             runtime: cfg.runtime.clone(),
             cursors: RefCell::default(),
