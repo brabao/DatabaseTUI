@@ -63,7 +63,9 @@ impl App {
         // A script in the background that waits for a yes would wait for
         // ever unnoticed.
         let asks = |t: &&EditorTab| t.id != tab.id && t.question.is_some();
-        if let Some(t) = self.tabs.iter().find(asks) {
+        // The dialog on screen is not about that one.
+        let shown = tab.question.is_some();
+        if let Some(t) = self.tabs.iter().find(asks).filter(|_| !shown) {
             return vec![Span::styled(
                 trf(Msg::MongoQuestionWaiting, &[("title", &t.title)]),
                 Style::default().fg(th.warning),

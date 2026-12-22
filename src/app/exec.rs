@@ -633,6 +633,10 @@ impl App {
             self.modal = Some(super::Modal::confirm_op(
                 tab.id,
                 q.question,
+                tab.pending
+                    .as_ref()
+                    .map(|run| run.connection_name.clone())
+                    .unwrap_or_default(),
                 q.detail.clone(),
                 q.class,
             ));

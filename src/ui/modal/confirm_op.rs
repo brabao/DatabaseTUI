@@ -23,6 +23,7 @@ use ratatui::text::Line;
 use super::{centered, Modal, ModalOutcome, ViewLines, CONFIRM_WIDTH, HELP_PAGE};
 use crate::db::mongo::barrier::OpClass;
 use crate::i18n::{tr, Msg};
+use crate::result::{fit, flat_char, text_width};
 use crate::ui::theme::Theme;
 
 /// The silence a [`Modal::ConfirmOp`] needs before `y`, `n` and its buttons
@@ -41,12 +42,20 @@ pub const CONFIRM_OP_Y_GRACE: Duration = Duration::from_secs(1);
 const FOOT_ROWS: u16 = 3;
 
 impl Modal {
-    /// The dialog about question `question` of tab `tab`. It takes no
-    /// answer until [`Modal::set_confirm_op_seen`] says it is on screen.
-    pub fn confirm_op(tab: u64, question: u64, detail: String, class: OpClass) -> Modal {
+    /// The dialog about question `question` of tab `tab`, whose script runs
+    /// on connection `connection`. It takes no answer until
+    /// [`Modal::set_confirm_op_seen`] says it is on screen.
+    pub fn confirm_op(
+        tab: u64,
+        question: u64,
+        connection: String,
+        detail: String,
+        class: OpClass,
+    ) -> Modal {
         Modal::ConfirmOp {
             tab,
             question,
+            connection,
             detail,
             class,
             answers_from: None,
@@ -127,6 +136,21 @@ impl Modal {
         if let Modal::ConfirmOp { detail, scroll, .. } = self {
             *scroll = (*scroll).min(max_scroll(area, detail));
         }
+    }
+}
+
+/// The title of the dialog on `area`: what kind of connection it is about,
+/// and its name, cut to what is left of the border.
+pub(super) fn confirm_op_title(area: Rect, connection: &str) -> String {
+    let kind = tr(Msg::ProductionTitle);
+    let name: String = connection.chars().filter_map(flat_char).collect();
+    // The corners, and a space on each side of the title.
+    let width = usize::from(CONFIRM_WIDTH.min(area.width)).saturating_sub(4);
+    let left = width.saturating_sub(text_width(kind) + 3);
+    let name = fit(&name, u16::try_from(left).unwrap_or(u16::MAX));
+    match name.trim() {
+        "" => kind.to_owned(),
+        name => format!("{kind} · {name}"),
     }
 }
 

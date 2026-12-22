@@ -43,7 +43,7 @@ mod params;
 mod run_part;
 mod ssh;
 
-use confirm_op::{confirm_op_rect, confirm_op_view};
+use confirm_op::{confirm_op_rect, confirm_op_title, confirm_op_view};
 pub use confirm_op::{CONFIRM_OP_GRACE, CONFIRM_OP_Y_GRACE};
 use connection_form::{
     form_cursor, form_field_rows, form_height, form_key, form_view, list_rows, FORM_WIDTH,
@@ -257,6 +257,8 @@ pub enum Modal {
         tab: u64,
         /// The question this dialog answers.
         question: u64,
+        /// The name of the connection the script runs on, for the title.
+        connection: String,
         /// The call as it will be sent. All of it is shown, wrapped, and
         /// scrolled when the screen is too short.
         detail: String,
@@ -2160,9 +2162,8 @@ impl Widget for ModalView<'_> {
             Modal::AiConfirm { .. } => tr(Msg::AiConfirmTitle).into(),
             Modal::AiKey { .. } => tr(Msg::AiKeyTitle).into(),
             Modal::AiNotice { .. } => tr(Msg::AiNoticeTitle).into(),
-            Modal::ConfirmDestructive { .. } | Modal::ConfirmOp { .. } => {
-                tr(Msg::ProductionTitle).into()
-            }
+            Modal::ConfirmDestructive { .. } => tr(Msg::ProductionTitle).into(),
+            Modal::ConfirmOp { connection, .. } => confirm_op_title(area, connection),
             Modal::ConfirmAnalyze { .. } => tr(Msg::AnalyzeTitle).into(),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyTitle).into(),
             Modal::SshPrompt { title, .. } => title.clone(),
@@ -4509,7 +4510,7 @@ mod tests {
 
     /// A [`Modal::ConfirmOp`] about `detail`, seen since `now`.
     fn confirm_op_at(detail: &str, now: Instant) -> Modal {
-        let mut m = Modal::confirm_op(7, 1, detail.into(), OpClass::Destructive);
+        let mut m = Modal::confirm_op(7, 1, "p".into(), detail.into(), OpClass::Destructive);
         m.set_confirm_op_seen(true, now, None);
         m
     }
@@ -4568,7 +4569,7 @@ mod tests {
     fn confirm_op_is_silent_until_seen() {
         let start = Instant::now();
         let ms = |n| start + Duration::from_millis(n);
-        let mut m = Modal::confirm_op(7, 1, "x".into(), OpClass::Admin);
+        let mut m = Modal::confirm_op(7, 1, "p".into(), "x".into(), OpClass::Admin);
         assert!(m.is_silent(ms(60_000)));
         m.set_confirm_op_seen(true, ms(100), None);
         assert!(m.is_silent(ms(499)) && !m.is_silent(ms(500)));
@@ -4589,7 +4590,7 @@ mod tests {
     fn confirm_op_takes_a_y_only_a_second_after_the_last_one() {
         let start = Instant::now();
         let ms = |n| start + Duration::from_millis(n);
-        let mut m = Modal::confirm_op(7, 1, "x".into(), OpClass::Admin);
+        let mut m = Modal::confirm_op(7, 1, "p".into(), "x".into(), OpClass::Admin);
         m.set_confirm_op_seen(true, ms(100), Some(start));
         let press = |m: &Modal, c, at| m.clone().handle_key_at(key(KeyCode::Char(c)), 0, at);
         for c in ['y', 'Y'] {

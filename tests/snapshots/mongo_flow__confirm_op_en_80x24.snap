@@ -11,7 +11,7 @@ expression: screen
 │                      ││                                                      │
 │                      ││                                                      │
 ╰──────────────────────╯│                                                      │
-╭ Production connection ───────────────────────────────────────────────────────╮
+╭ Production connection · mongo ───────────────────────────────────────────────╮
 │ test.c.deleteMany({})                                                        │
 │ destructive                                                                  │
 │                                                                              │

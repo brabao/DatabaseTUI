@@ -1477,3 +1477,51 @@ fn mongo_export_dialog_exports_documents() {
     assert!(st.documents);
     assert!(st.validate().unwrap().options.documents);
 }
+
+/// Two connections may have a database of the same name, and the dialog opens by itself.
+#[test]
+fn the_question_names_its_connection() {
+    let words = tr(Msg::ProductionTitle);
+    for (name, shown) in [
+        ("loja \\u001b[1m", "loja  [1m ─".to_owned()),
+        // Cut at the dialog's width: the name, never the words.
+        (
+            &"x".repeat(100),
+            format!("{}… ╮", "x".repeat(72 - words.chars().count())),
+        ),
+    ] {
+        let _server = abc("mongo-flow-ask-named");
+        let toml = production_toml("mongo-flow-ask-named");
+        let toml = toml.replace("name = \"mongo\"", &format!("name = \"{name}\""));
+        let mut t = bound(&toml);
+        run_until_asked(&mut t, "db.c.drop()", "test.c.drop()");
+        let screen = t.screen_sized(80, 24);
+        let title = format!("╭ {words} · {shown}");
+        assert!(screen.contains(&title), "{title}\n{screen}");
+        t.plain(KeyCode::Esc);
+        until_idle(&mut t);
+    }
+}
+
+/// The dialog on screen is the active tab's: the status says nothing of another one's
+/// question meanwhile.
+#[test]
+fn the_question_shown_hides_that_of_another_tab() {
+    let (mut t, _server) = production("mongo-flow-ask-two");
+    ask_in_background(&mut t, "db.a.drop()");
+    let title = t.app.tabs().iter().next().unwrap().title.clone();
+    let waiting = trf(Msg::MongoQuestionWaiting, &[("title", &title)]);
+    assert!(t.status_line().contains(&waiting), "{}", t.status_line());
+    if t.app.tabs().active().connection_id.is_none() {
+        bind(&mut t);
+    }
+    run_until_asked(&mut t, "db.b.drop()", "test.b.drop()");
+    assert!(!t.status_line().contains(&title), "{}", t.status_line());
+    t.plain(KeyCode::Esc);
+    t.pump_until("the end of the run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    // The end of the run is what it says first.
+    t.plain(KeyCode::Right);
+    assert!(t.status_line().contains(&waiting), "{}", t.status_line());
+}
