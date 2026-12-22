@@ -159,6 +159,12 @@ Cada uma com o motivo e o custo se estiver errada. As que mudam o spec entram ne
 25. **Um statement que falha com log abre a visão em texto**, que termina com o erro, como num shell.
     A linha do que ficou gravado ia para o log, e o painel só mostra o erro: ninguém a via. Custo: uma
     janela a mais depois de um script que imprimiu e falhou.
+26. **Qualquer falha dentro da transação a encerra de vez, mesmo capturada pelo script**: a de uma
+    escrita, de uma leitura, de um lote de cursor ou da consulta que decide onde a escrita roda. O
+    servidor não garante isso: ele recusa alguns comandos antes de entrar na transação, e o commit
+    seguinte daria certo com metade do script (medido). Uma falha de operação que roda fora
+    (`dropIndex`, `stats`) não encerra nada. Custo: um script que captura de propósito uma leitura que
+    falha perde o que escreveu.
 
 ## Pontos que o compilador não acusa
 
@@ -580,7 +586,7 @@ Serviço `mongo80-rs`: `mongo:8.0`, `command: ["--replSet", "rs0", "--bind_ip_al
 
 - [ ] **Step 1:** `grep -rniE "read-only|only read|somente leitura|só lê|só leitura" README.md docs site src/i18n.rs` e corrigir o que ficou falso; o que continua verdade (padrão do CLI, agente, usuário com papel `read`) fica. `guides/connections.md` e `guides/production-safety.md` (nos dois idiomas) dizem que toda conexão de produção começa em modo manual: no MongoDB, não.
 - [ ] **Step 2:** o guia ganha "Writing"/"Escrita": o que roda, a tabela de §7.8, a confirmação, onde aparece a resposta, transação no CLI/MCP, `atomic`, 60 s, 16 MB por chamada, o que cancelar deixa, o cursor que não atravessa um `drop`, as leituras que ficam fora da transação, `writeConcern` numa operação (o servidor o recusa dentro da transação do CLI). Limitações: o terceiro argumento de `find` é ignorado; sem F7/F8 ainda, `insertOne` não põe o `_id` gerado no objeto do script.
-- [ ] **Step 3:** spec: emendas da etapa 3 com as decisões 3, 6, 8, 9, 10, 13, 14, 15, 16 e 19 a 25.
+- [ ] **Step 3:** spec: emendas da etapa 3 com as decisões 3, 6, 8, 9, 10, 13, 14, 15, 16 e 19 a 26.
 - [ ] **Step 4:** todos os comandos dos Global Constraints e a integração da Task 14.
 - [ ] **Step 5: Commit** `docs(mongo): writing to MongoDB`
 
