@@ -55,8 +55,9 @@ confirmation`, and the dialog opens once you go to that tab. The wait does not c
 statement's time.
 
 Inserts, updates and deletes with a filter, `createIndex`, `$out` and `$merge` run without a
-question. In the command line and MCP nobody can answer, so what would ask here is refused
-there (see [Writing to MongoDB](cli.md#writing-to-mongodb)).
+question, except in `admin`, `config`, `local` or a `system.*` collection, where every write
+asks. In the command line and MCP nobody can answer, so what would ask here is refused there
+(see [Writing to MongoDB](cli.md#writing-to-mongodb)).
 
 ## Errors and positions
 

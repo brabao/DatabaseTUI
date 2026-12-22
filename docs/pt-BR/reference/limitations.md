@@ -76,13 +76,16 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
 - Na TUI cada operação é salva por si só: ainda não há modo manual, `F7` nem `F8` no MongoDB.
   A linha de comando e o MCP rodam um script numa transação, cujos limites estão em
   [Escrevendo no MongoDB](../guides/cli.md#escrevendo-no-mongodb).
-- Um script cancelado ou que falhou deixa o que já tinha escrito fora de uma transação; a
-  mensagem diz quantas operações de escrita foram.
+- Um script cancelado ou que falhou deixa o que já tinha escrito fora de uma transação. A
+  mensagem conta as operações de escrita que completaram; de um `updateMany`, um
+  `deleteMany`, um `$out` ou um `$merge` que falhou ela só diz que alguns documentos podem
+  ter mudado.
 - `insertOne` e `insertMany` não põem o `_id` que geram no objeto do script: pegue-o na
   resposta (`insertedId`, `insertedIds`).
 - Os argumentos de uma chamada podem somar até 16 MB, então um `insertMany` ou `bulkWrite`
   grande precisa ser dividido.
-- Um `bulkWrite` com `{ordered: false}` informa só o primeiro erro.
+- Um `bulkWrite` com `{ordered: false}` informa só o primeiro erro, e numa transação para
+  nele.
 - `find` e `findOne` leem só o filtro e a projeção: um terceiro argumento é ignorado. Use os
   métodos do cursor (`limit`, `sort`, `hint`…).
 - Um laço de corpo vazio com `;` (`while (next());`) é erro de sintaxe fora de um bloco ou de

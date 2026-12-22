@@ -1095,14 +1095,15 @@ Stage 3 writes to MongoDB, from the TUI, the command line and the MCP server.
   terminal too small to draw it, it keeps the keys from the editor and takes no yes.
 - **Transactions** (`db::mongo::tx::TxControl`). A tab runs in autocommit
   (`ConnectionConfig::initial_tx_mode` says so for every MongoDB connection); only
-  `headless::script` asks for the manual mode. There, the first operation a transaction takes
-  opens one. A write it does not take (`WriteOp::in_tx`: DDL, `$out`, `$merge`;
-  `takes_tx_writes`: capped and time-series collections, looked up once each) commits what
-  came before and runs outside; a read it does not take (`reads_in_tx`) runs outside and
-  commits nothing. Any failure of an operation in it ends it for good, whether the script
-  catches the error or not: the server ends it after most errors but not all, and a script
-  that goes on must not keep half of what it wrote. A cursor opened in a transaction that
-  ended fails and says to use `toArray()`.
+  `headless::script` asks for the manual mode. There, the first operation a transaction
+  takes opens one. A write it does not take (`WriteOp::in_tx`: DDL, `$out`, `$merge`,
+  anything in `admin`, `config`, `local` or `system.*`; `takes_tx_writes`: capped and
+  time-series collections, looked up once each) commits what came before and runs outside; a
+  read it does not take (`reads_in_tx`) runs outside and commits nothing. Any failure of an
+  operation in it ends it for good, whether the script catches the error or not: the server
+  ends it after most errors but not all, and a script that goes on must not keep half of
+  what it wrote. A cursor opened in a transaction that ended fails and says to use
+  `toArray()`.
 - **Closing a transaction** (`db::mongo::client`, `undo` and `outdate`). The driver takes a
   transaction for started once its first operation ends, so an operation dropped halfway
   leaves one the driver would not abort. The backend marks the transaction while an operation
@@ -1112,9 +1113,13 @@ Stage 3 writes to MongoDB, from the TUI, the command line and the MCP server.
   transaction by itself, in about a minute, and never commits it.
 - **Counts** (`Session::write_counts`, `WriteCounts`). `TxControl` counts each write as it
   sends it: started, done, outside the transaction, kept, and whether a commit has no known
-  outcome. The log is outside the engine, so it survives one the watchdog gave up. The session
-  makes the summary from it (the strongest kind, the documents written),
-  `DbError::CancelledAfterWrites`, and the last log line of a statement that failed.
+  outcome. The log is outside the engine, so it survives one the watchdog gave up. The
+  session makes the summary from it (the strongest kind, the documents written),
+  `DbError::CancelledAfterWrites`, and the last log lines of a statement that failed: how
+  many operations were kept, and (`may_be_partial`) that the one that failed may have
+  changed some documents, for the writes whose error does not say how many
+  (`WriteOp::may_fail_halfway`). `headless::script` holds both back and writes the script's
+  own; the MCP server cuts a long log before them.
 - **The headless script** (`headless::script::run_script`). With `Plan::Write` it puts the
   session in manual mode (a standalone server answers `Unsupported`, and the script runs
   without a transaction), runs the statements, commits, and after any failure waits up to

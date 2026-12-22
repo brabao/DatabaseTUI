@@ -85,16 +85,16 @@ leitura, escritas em `admin`, `config`, `local` ou numa coleção `system.*`) s�
 com `rejected` em qualquer conexão. Nenhuma pergunta é feita. Uma recusa para o script ali.
 
 Num replica set ou num cluster shardado um script do `execute` roda numa transação,
-confirmada no fim: um erro (mesmo um que o script capture), um tempo esgotado ou um
-cancelamento desfaz o que ele escreveu. Um servidor standalone não tem transações, e algumas
-operações não rodam numa (veja [Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb), também
-para o que muda numa transação): o que foi escrito fora da transação,
-ou confirmado antes de uma operação dessas, fica. A resposta de um script que enviou uma
-escrita diz o caso em `atomic`, e o erro dele também: `true` quer dizer que toda escrita foi
-na transação (num erro, nada ficou), `false` que nem todas foram (num erro, algo pode ter
-ficado, então confira os dados antes de rodar o script de novo). Quando o servidor não
-confirma um commit, o erro diz isso e vem sem `atomic`: as escritas podem ter sido
-aplicadas.
+confirmada no fim: um erro que encerra o script, o erro de uma operação da transação (mesmo
+um que o script capture), um tempo esgotado ou um cancelamento desfaz o que ele escreveu. Um
+servidor standalone não tem transações, e algumas operações não rodam numa (veja
+[Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb), também para o que muda numa transação): o que foi
+escrito fora da transação, ou confirmado antes de uma operação dessas, fica. A resposta de
+um script que enviou uma escrita diz o caso em `atomic`, e o erro dele também: `true` quer
+dizer que toda escrita foi na transação (num erro, nada ficou), `false` que nem todas foram
+(num erro, algo pode ter ficado, então confira os dados antes de rodar o script de novo).
+Quando o servidor não confirma um commit, o erro diz isso e vem sem `atomic`: as escritas
+podem ter sido aplicadas.
 
 Outras opções:
 

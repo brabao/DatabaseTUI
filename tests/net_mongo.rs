@@ -1408,7 +1408,7 @@ async fn a_failed_insert_many_says_how_many_went_in() {
 }
 
 /// A duplicate key on the fifth document of an `updateMany`: the four before it changed, and
-/// the server does not say how many. In a transaction nothing stays, and nothing is said.
+/// its error does not say how many. In a transaction nothing stays, and nothing is said.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_update_many_that_fails_halfway_says_that_some_may_have_changed() {
     let partial = tr(Msg::MongoMayBePartial);

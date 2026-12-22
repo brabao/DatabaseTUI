@@ -20,9 +20,10 @@ como JSON indentado (documentos do MongoDB em Extended JSON relaxado). Um statem
 imprimiu algo e depois falhou já abre em texto, no final: o que ele imprimiu, seguido do
 erro. Rolar além do fim carrega mais linhas, como na grade, e `y` copia o texto inteiro; `t`
 de novo volta para a grade. Um statement do MongoDB que só imprime, ou cujo valor é a
-resposta de uma escrita, já abre em texto. As ações próprias da grade (busca, seleção,
-Copiar como, Ver valor, os modos visuais do vim) só dizem qual tecla volta para a grade, e
-mostrar o texto encerra um modo visual.
+resposta de uma escrita (`insertOne`, `updateMany`…), já abre em texto; o nome que o
+`createIndex` devolve e o `true` do `drop` ficam na grade. As ações próprias da grade
+(busca, seleção, Copiar como, Ver valor, os modos visuais do vim) só dizem qual tecla volta
+para a grade, e mostrar o texto encerra um modo visual.
 
 ## Totais da seleção
 

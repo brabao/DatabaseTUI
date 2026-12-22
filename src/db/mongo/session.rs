@@ -1480,8 +1480,8 @@ mod tests {
         assert!(msgs.is_empty(), "{msgs:?}");
     }
 
-    /// The server does not say how many documents a write to many of them changed before it
-    /// failed: the statement says that there may be some, even with nothing else kept.
+    /// The error of a write to many documents does not say how many it had changed: the
+    /// statement says that there may be some, even with nothing else kept.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_write_to_many_documents_may_have_changed_some() {
         let boom = DbError::Query {

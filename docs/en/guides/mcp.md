@@ -84,16 +84,16 @@ last two) are refused with `destructive`; administrative ones (a `runCommand` ot
 read, writes to `admin`, `config`, `local` or a `system.*` collection) are refused with
 `rejected` on any connection. No question is ever asked. A refusal stops the script there.
 
-On a replica set or a sharded cluster an `execute` script runs in one transaction,
-committed at its end: an error (even one the script catches), a timeout or a cancel undoes
-what it wrote. A standalone server has no transactions, and some operations cannot run in
-one (see [Writing to MongoDB](cli.md#writing-to-mongodb), also for what changes in a
-transaction): what was written outside the
-transaction, or committed before such an operation, stays. The answer of a script that
-sent a write says which in `atomic`, and so does its error: `true` means every write was in
-the transaction (in an error, nothing stayed), `false` that not all were (in an error,
-something may have stayed, so check the data before running the script again). When the
-server does not confirm a commit, the error says so and has no `atomic`: the writes may
+On a replica set or a sharded cluster an `execute` script runs in one transaction, committed
+at its end: an error that ends the script, the error of an operation in the transaction
+(even one the script catches), a timeout or a cancel undoes what it wrote. A standalone
+server has no transactions, and some operations cannot run in one (see
+[Writing to MongoDB](cli.md#writing-to-mongodb), also for what changes in a transaction): what was
+written outside the transaction, or committed before such an operation, stays. The answer of
+a script that sent a write says which in `atomic`, and so does its error: `true` means every
+write was in the transaction (in an error, nothing stayed), `false` that not all were (in an
+error, something may have stayed, so check the data before running the script again). When
+the server does not confirm a commit, the error says so and has no `atomic`: the writes may
 have been applied.
 
 Other options:

@@ -113,16 +113,17 @@ mistura com inserções deixa de ser tudo ou nada. Na transação:
   depois falha também, e nada do que ela escreveu fica. Para seguir depois de uma chave
   duplicada, procure o documento antes. Um erro num argumento, ou numa operação fora da
   transação (um `dropIndex` de um índice que não existe), não encerra nada.
-- `estimatedDocumentCount`, `getIndexes`, `stats`, `runCommand`, `db.aggregate` e estágios
-  como `$unionWith` ou `$collStats` leem fora dela, e podem não ver o que o script acabou de
-  escrever.
+- `estimatedDocumentCount`, `getIndexes`, `stats`, `runCommand`, `db.aggregate`, estágios
+  como `$unionWith` ou `$collStats`, e o `distinct` num cluster shardado leem fora dela, e
+  podem não ver o que o script acabou de escrever.
 - Um cursor não continua depois de um commit no meio: antes de um `drop`, leia-o inteiro com
   `toArray()`.
 - Um `writeConcern` numa operação falha; o das opções da conexão é usado no commit. Um que o
   servidor não consegue cumprir (`w=3` num set de dois) termina como um commit sem resposta,
   abaixo.
-- `readConcernLevel=linearizable` ou `available` nas opções da conexão faz todo script de
-  escrita falhar, porque transações não os aceitam.
+- `readConcernLevel=linearizable` ou `available` nas opções da conexão faz um script com
+  `--write` falhar na primeira operação que iria na transação, mesmo uma leitura, porque
+  transações não os aceitam. O que roda fora dela (`createIndex`, `drop`) continua rodando.
 
 Um script que tentou escrever diz qual foi o caso em `atomic`:
 
@@ -145,6 +146,10 @@ Um script que tentou escrever diz qual foi o caso em `atomic`:
 ```json
 {"error": {"code": "database", "message": "…E11000 duplicate key…", "log": ["…", "Write operations completed before the error: 1. What they wrote stays."], "atomic": false}}
 ```
+
+A contagem é de operações completas. Quando um `updateMany`, um `deleteMany`, um `$out` ou
+um `$merge` falha fora de uma transação, o `log` termina com mais uma linha:
+`A operação que falhou pode ter mudado alguns documentos antes do erro.`
 
 `atomic` não aparece quando o script não enviou nenhuma escrita, quando um commit ficou sem resposta
 (a mensagem então diz que as escritas podem ter sido aplicadas) e no SQL. Nos outros

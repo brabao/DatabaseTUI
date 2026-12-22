@@ -518,11 +518,16 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
   quando devolve documento), para o resumo e o histórico dizerem um número só. DDL e
   `runCommand` administrativo não contam documentos (`None`). Custo: um `findOneAndUpdate` com
   upsert e `returnDocument: "before"` conta 0;
-- um **erro no meio de um statement que já escreveu** ganha uma última linha no log ("operações
-  de escrita completadas antes do erro: N"), e o cancelamento um erro próprio
-  (`DbError::CancelledAfterWrites`), porque o worker descarta o log depois de um cancelamento.
-  Os dois também dizem quando uma operação ficou sem resposta e pode ter sido aplicada. Custo:
-  uma variante a mais, que todo `== Cancelled` precisa conhecer (`is_cancelled()`);
+- um **erro no meio de um statement que já escreveu** ganha uma última linha no log
+  ("operações de escrita completadas antes do erro: N"), e o cancelamento um erro próprio
+  (`DbError::CancelledAfterWrites`), porque o worker descarta o log depois de um
+  cancelamento. Os dois também dizem quando uma operação ficou sem resposta e pode ter sido
+  aplicada. A contagem é de operações completas: um `updateMany` que para numa chave
+  duplicada já mudou os documentos anteriores, e o driver não diz quantos. Por isso a falha
+  de um `updateMany`, um `deleteMany`, um `$out` ou um `$merge` fora de uma transação ganha
+  mais uma linha no log, mesmo com N zero (um `insertMany` já diz quantos entraram). Custo:
+  a linha também aparece quando o servidor recusou a operação antes de começar; uma variante
+  a mais, que todo `== Cancelled` precisa conhecer (`is_cancelled()`);
 - um **statement que falha com log abre a visão em texto**, no fim, que termina com o erro,
   como num shell: o painel só mostrava o erro, e a linha do que ficou gravado ninguém via.
   Custo: uma janela a mais depois de um script que imprimiu e falhou.)
@@ -804,17 +809,18 @@ nada no Mongo, e a recusa da barreira sai com o código `read_only`.)
 
 (Emenda 3, 2026-12-22, decisões 13, 14, 15, 16, 21 e 26 do plano da etapa 3:
 - **o que não roda em transação faz commit do que veio antes e roda fora**: DDL, `drop*`,
-  `renameCollection`, `$out`/`$merge` e coleções time-series e capped, que o servidor recusa em
-  transação. A resposta diz `atomic: false`. O precedente é o commit implícito de DDL no MySQL,
-  e recusar o script tornaria `drop` impossível pelo CLI. Um cursor aberto na transação que
-  terminou não lê mais, e a mensagem manda usar `toArray()` antes. Custo: um script que mistura
-  inserts e um `drop` perde o tudo ou nada, e diz isso;
+  `renameCollection`, `$out`/`$merge`, escritas em coleções time-series e capped e as em
+  `admin`, `config`, `local` e `system.*` (que o CLI e o MCP já recusam), que o servidor
+  recusa em transação. A resposta diz `atomic: false`. O precedente é o commit implícito de
+  DDL no MySQL, e recusar o script tornaria `drop` impossível pelo CLI. Um cursor aberto na
+  transação que terminou não lê mais, e a mensagem manda usar `toArray()` antes. Custo: um
+  script que mistura inserts e um `drop` perde o tudo ou nada, e diz isso;
 - **as leituras vão na mesma transação** quando o servidor deixa, para o script ver o que
   escreveu; as outras (`runCommand` de leitura, `estimatedDocumentCount`, `getIndexes`,
-  listagens, stats, `aggregate` de database, estágios como `$collStats` e `$unionWith`) vão
-  fora, sem commit, e podem não ver o que ainda não foi confirmado. A transação lê sempre do
-  primário. Custo: ela dura o script inteiro, e o servidor a aborta aos 60 s
-  (`transactionLifetimeLimitSeconds`);
+  listagens, stats, `aggregate` de database, estágios como `$collStats` e `$unionWith`, e o
+  `distinct` num cluster shardado) vão fora, sem commit, e podem não ver o que ainda não foi
+  confirmado. A transação lê sempre do primário. Custo: ela dura o script inteiro, e o
+  servidor a aborta aos 60 s (`transactionLifetimeLimitSeconds`);
 - **`atomic` só aparece quando o script tentou escrever**, no sucesso e no erro: `true` quando
   tudo rodou na transação (num erro, nada ficou), `false` quando algo rodou fora (num erro, algo
   pode ter ficado). SQL não ganha o campo, porque lá a promessa é sempre a mesma. Custo: quem

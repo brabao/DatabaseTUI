@@ -193,7 +193,7 @@ impl WriteOp {
     }
 
     /// Whether it changes documents one by one and, when the server fails it, may have changed
-    /// some without saying so: a write to many documents, `$merge` and `$out`, or a user's
+    /// some without its error saying so: a write to many documents, `$merge` and `$out`, or a user's
     /// command that is one of those. The error of an [`WriteOp::InsertMany`] has the count.
     pub fn may_fail_halfway(&self) -> bool {
         match self {

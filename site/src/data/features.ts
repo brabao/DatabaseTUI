@@ -538,13 +538,13 @@ claude mcp add databasetui -- \\
         '`TX`, `TX!`, `TX?` and `MANUAL` on the tab label and the editor border',
         'Your own `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work in both modes',
         'On PostgreSQL, statements that cannot run in a transaction are refused before they are sent',
-        'Production connections start in manual mode',
+        'Production connections start in manual mode, except on MongoDB',
       ],
       'pt-br': [
         '`TX`, `TX!`, `TX?` e `MANUAL` no rótulo da aba e na borda do editor',
         'Os seus `BEGIN`, `COMMIT`, `ROLLBACK` e savepoints funcionam nos dois modos',
         'No PostgreSQL, statements que não podem rodar numa transação são recusados antes de serem enviados',
-        'Conexões de produção começam no modo manual',
+        'Conexões de produção começam no modo manual, menos no MongoDB',
       ],
     },
   },
@@ -562,13 +562,13 @@ claude mcp add databasetui -- \\
     points: {
       en: [
         'A red `●` before its name in the tree and on its tabs',
-        'Its tabs open in manual transaction mode',
+        'Its tabs open in manual transaction mode, except on MongoDB',
         'A `WHERE` inside a subquery does not count; CTEs and MySQL’s multi-table form are checked too',
         'Errors show their line and column, and `Enter` in the Output goes to them',
       ],
       'pt-br': [
         'Um `●` vermelho antes do nome na árvore e nas abas',
-        'As abas abrem no modo de transação manual',
+        'As abas abrem no modo de transação manual, menos no MongoDB',
         'Um `WHERE` dentro de uma subconsulta não conta; CTEs e a forma multitabela do MySQL também são conferidas',
         'Erros mostram linha e coluna, e `Enter` na Saída leva até eles',
       ],

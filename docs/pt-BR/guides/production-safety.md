@@ -55,8 +55,9 @@ confirmação`, e o diálogo abre quando você vai para aquela aba. A espera nã
 statement.
 
 Inserções, atualizações e remoções com filtro, `createIndex`, `$out` e `$merge` rodam sem
-pergunta. Na linha de comando e no MCP ninguém pode responder, então o que aqui pergunta lá é
-recusado (veja [Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb)).
+pergunta, menos em `admin`, `config`, `local` ou numa coleção `system.*`, onde toda escrita
+pergunta. Na linha de comando e no MCP ninguém pode responder, então o que aqui pergunta lá
+é recusado (veja [Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb)).
 
 ## Erros e posições
 

@@ -96,8 +96,10 @@ without the fields they lack; the other formats write the grid's text.
 
 ## Writing
 
-The write methods take what they take in mongosh and answer the same reply, shown as text;
-`findOneAnd…` returns the document, in the grid. The summary counts the documents written.
+The write methods take what they take in mongosh and answer the same reply, shown as text.
+What is not such a reply shows in the grid: the document of `findOneAnd…`, the name
+`createIndex` returns and the `true` or `false` of `drop`. The summary counts the documents
+written.
 
 ```js
 db.orders.updateMany({status: "new", at: {$lt: ISODate("2026-01-01")}}, {$set: {status: "old"}})
@@ -108,18 +110,25 @@ In the TUI each operation is saved on its own, as in mongosh; there is no manual
 MongoDB yet. The command line and MCP run the whole script in a transaction where the server
 has them (see [Command line and MCP](#command-line-and-mcp)).
 
-- **Cancelling and errors:** what was already written stays, and databasetui says how much:
+- **Cancelling and errors:** what was already written stays, and databasetui says how many
+  operations had completed:
   `Cancelled. Write operations completed: 3; what they wrote stays.` When one was still
   running, it may have been applied, and the message says that too. A failed statement says
-  the same in the line before its error.
+  the same before its error. An `updateMany` that stops at a duplicate key has changed the
+  documents before it, and how many is not known: when an `updateMany`, a `deleteMany` (in a
+  `bulkWrite` too), an `$out` or a `$merge` fails, one more line says
+  `The operation that failed may have changed some documents before the error.`
 - **`bulkWrite`** checks all its items before it sends the first one, then sends them one by
   one. In order, it stops at the first error, a failed write concern included. With
   `{ordered: false}` it runs the others and reports only the first error, with how many
-  completed: `(operations completed: 2 of 4)`.
+  completed: `(operations completed: 2 of 4)`. In the transaction of the command line and
+  MCP it stops at the first error too, and nothing of it stays.
 - **`undefined` in the filter** of a write is an error, since it is most likely a mistyped
   name, and as `null` it would match every document without the field.
-- **An unknown option** is an error that lists the ones the method takes; `w: 0` is refused,
-  as the server would not answer.
+- **An unknown option** of a write to documents or of `aggregate` is an error that lists the
+  ones the method takes. The options of `createIndex`, `createCollection` and `createView`
+  go to the server, which checks them; `find`, `countDocuments` and `distinct` ignore the
+  ones they do not know. A write with `w: 0` is refused, as the server would not answer.
 - **16 MB** is the most the arguments of one call may add up to: split a large `insertMany`.
 
 ## Safety

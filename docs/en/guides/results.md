@@ -20,9 +20,10 @@ indented JSON (MongoDB documents in relaxed Extended JSON). A statement that pri
 something and then failed opens in text, at its end: what it printed, followed by its error.
 Scrolling past the end loads more rows, as in the grid, and `y` copies the whole text; `t`
 again goes back to the grid. A MongoDB statement that only prints, or whose value is the
-reply of a write, opens in text. The grid's own actions (search, selection, Copy as, View
-value, the vim visual modes) only say which key goes back to the grid, and showing the text
-ends a visual mode.
+reply of a write (`insertOne`, `updateMany`…), opens in text; the name `createIndex` returns
+and the `true` of `drop` are in the grid. The grid's own actions (search, selection, Copy
+as, View value, the vim visual modes) only say which key goes back to the grid, and showing
+the text ends a visual mode.
 
 ## Selection totals
 

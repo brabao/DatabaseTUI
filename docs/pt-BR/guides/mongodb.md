@@ -98,7 +98,9 @@ campos que eles não têm; os outros formatos escrevem o texto da grade.
 ## Escrita
 
 Os métodos de escrita recebem o que recebem no mongosh e dão a mesma resposta, mostrada em
-texto; `findOneAnd…` devolve o documento, na grade. O resumo conta os documentos gravados.
+texto. O que não é uma resposta dessas aparece na grade: o documento do `findOneAnd…`, o
+nome que o `createIndex` devolve e o `true` ou `false` do `drop`. O resumo conta os
+documentos gravados.
 
 ```js
 db.orders.updateMany({status: "new", at: {$lt: ISODate("2026-01-01")}}, {$set: {status: "old"}})
@@ -109,18 +111,26 @@ Na TUI cada operação é salva por si só, como no mongosh; ainda não há modo
 A linha de comando e o MCP rodam o script inteiro numa transação quando o servidor as tem
 (veja [Linha de comando e MCP](#linha-de-comando-e-mcp)).
 
-- **Cancelamento e erros:** o que já foi gravado fica, e o databasetui diz quanto:
+- **Cancelamento e erros:** o que já foi gravado fica, e o databasetui diz quantas operações
+  tinham completado:
   `Cancelado. Operações de escrita completadas: 3; o que elas gravaram fica.` Se uma ainda
   estava rodando, ela pode ter sido aplicada, e a mensagem também diz isso. Um statement que
-  falha diz o mesmo na linha antes do erro.
-- **`bulkWrite`** confere todos os itens antes de enviar o primeiro, e então os envia um a um.
-  Em ordem, ele para no primeiro erro, inclusive uma falha de write concern. Com
+  falha diz o mesmo antes do erro. Um `updateMany` que para numa chave duplicada já mudou os
+  documentos anteriores, e não dá para saber quantos: quando um `updateMany`, um
+  `deleteMany` (também num `bulkWrite`), um `$out` ou um `$merge` falha, mais uma linha diz
+  `A operação que falhou pode ter mudado alguns documentos antes do erro.`
+- **`bulkWrite`** confere todos os itens antes de enviar o primeiro, e então os envia um a
+  um. Em ordem, ele para no primeiro erro, inclusive uma falha de write concern. Com
   `{ordered: false}` ele roda os outros e informa só o primeiro erro, com quantos
-  completaram: `(operações completadas: 2 de 4)`.
+  completaram: `(operações completadas: 2 de 4)`. Na transação da linha de comando e do MCP
+  ele também para no primeiro erro, e nada dele fica.
 - **`undefined` no filtro** de uma escrita é erro, porque quase sempre é um nome digitado
   errado, e como `null` ele casaria com todo documento sem o campo.
-- **Uma opção desconhecida** é um erro que lista as que o método aceita; `w: 0` é recusado,
-  porque o servidor não responderia.
+- **Uma opção desconhecida** de uma escrita de documentos ou do `aggregate` é um erro que
+  lista as que o método aceita. As opções de `createIndex`, `createCollection` e
+  `createView` vão para o servidor, que as confere; `find`, `countDocuments` e `distinct`
+  ignoram as que não conhecem. Uma escrita com `w: 0` é recusada, porque o servidor não
+  responderia.
 - **16 MB** é o máximo que os argumentos de uma chamada podem somar: divida um `insertMany`
   grande.
 

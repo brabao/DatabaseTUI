@@ -18,10 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     aggregations, `use`, `show dbs`, `show collections`, variables and loops, with documents
     in the result grid. Autocomplete suggests collections, methods and databases.
   - **Writing:** inserts, updates, replacements and deletes, `bulkWrite`, `findOneAnd*`,
-    indexes, collections and views, `$out` and `$merge`. The reply opens as text, and the
-    summary and the history count the documents written. Each operation is saved on its own:
-    a script that fails or is cancelled says how many write operations had completed, since
-    what they wrote stays.
+    indexes, collections and views, `$out` and `$merge`. The reply of a write to documents
+    opens as text, and the summary and the history count the documents written. Each
+    operation is saved on its own: a script that fails or is cancelled says how many write
+    operations had completed, since what they wrote stays, and whether the one that failed
+    may have changed some documents.
   - **Production:** the script stops before each destructive or administrative operation and
     asks. `y` runs it; `n` or `Esc` ends the script there. MongoDB tabs always start in
     autocommit.
@@ -36,16 +37,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `--allow-production` on production, where destructive operations stay refused);
     administrative operations are always refused. On a replica set or a sharded cluster the
     script runs in one transaction. `atomic` in the answer is `false` when something ran
-    outside it (a standalone server, indexes, `drop`, `$out`, `$merge`, capped or
-    time-series collections), so what a failed script wrote may stay.
+    outside it (a standalone server, changes to the structure (`createCollection`,
+    `createView`, `createIndex`, `dropIndex`, `renameCollection`, `drop`, `dropDatabase`),
+    `$out`, `$merge`, capped or time-series collections), so what a failed script wrote may
+    stay.
   - **Settings:** `[mongodb]` in `config.toml` sets how many documents are sampled per
     collection (`sample_size`) and the memory and stack a script may use
     (`memory_limit_mb`, `stack_limit_kb`).
   - A guide in English and Portuguese.
 - A text view of the result (`t` in the Result panel, or its Text button): the rows as JSON,
-  after what the statement printed. MongoDB documents show, copy and export as relaxed
-  Extended JSON (`$oid`, `$date`, …), in the order of their keys. A MongoDB statement that
-  fails after printing something opens in it, with the error at the end.
+  after what the statement printed. MongoDB documents show there, and copy and export as
+  JSON and JSON Lines, in relaxed Extended JSON (`$oid`, `$date`, …), in the order of their
+  keys; the other formats write the grid's text. A MongoDB statement that fails after
+  printing something opens in it, with the error at the end.
 
 ### Changed
 
