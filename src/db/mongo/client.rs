@@ -36,7 +36,9 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend};
-use super::writes::{keys_of, options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply};
+use super::writes::{
+    keys_of, options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply, BULK_OPTIONS,
+};
 use crate::db::net::redact;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -313,21 +315,16 @@ fn bad_option(message: String) -> DbError {
     }
 }
 
-/// Refuses an option `op` does not take, and a key its `writeConcern` or `collation` does
-/// not: the driver would ignore both in silence.
-fn check_option_names(op: &WriteOp) -> Result<(), DbError> {
+/// Refuses an option of `op` outside `accepted`, and a key its `writeConcern` or `collation`
+/// does not take: the driver would ignore both in silence.
+fn check_option_names(op: &str, accepted: &[&str], options: &Document) -> Result<(), DbError> {
     let unknown = |name: &str, accepted: &[&str]| {
         bad_option(trf(
             Msg::MongoUnknownOption,
-            &[
-                ("op", &op.name()),
-                ("name", &name),
-                ("list", &accepted.join(", ")),
-            ],
+            &[("op", &op), ("name", &name), ("list", &accepted.join(", "))],
         ))
     };
-    let accepted = options_of(op);
-    for (name, value) in op.options().into_iter().flatten() {
+    for (name, value) in options {
         if !accepted.contains(&name.as_str()) {
             return Err(unknown(name, accepted));
         }
@@ -337,6 +334,21 @@ fn check_option_names(op: &WriteOp) -> Result<(), DbError> {
         if let Some(key) = inner.keys().find(|key| !keys.contains(&key.as_str())) {
             return Err(unknown(&format!("{name}.{key}"), keys));
         }
+    }
+    Ok(())
+}
+
+/// [`check_option_names`] with the options of `op`.
+fn check_options(op: &WriteOp) -> Result<(), DbError> {
+    op.options().map_or(Ok(()), |options| {
+        check_option_names(op.name(), options_of(op), options)
+    })
+}
+
+/// Refuses a write concern of `op` that asks for no answer.
+fn check_acknowledged(op: &str, concern: Option<WriteConcern>) -> Result<(), DbError> {
+    if concern.is_some_and(|c| c.w == Some(Acknowledgment::Nodes(0))) {
+        return Err(bad_option(trf(Msg::MongoUnacknowledged, &[("op", &op)])));
     }
     Ok(())
 }
@@ -357,7 +369,7 @@ pub(crate) fn validate(op: &WriteOp) -> Result<(), DbError> {
         Some(first) if first.starts_with('$') => Err(bad(Msg::MongoReplacementOperators)),
         _ => Ok(()),
     };
-    check_option_names(op)?;
+    check_options(op)?;
     let concern = match op {
         WriteOp::InsertOne { options, .. } => insert_one_options(options)?.write_concern,
         WriteOp::InsertMany { docs, options, .. } => {
@@ -397,29 +409,43 @@ pub(crate) fn validate(op: &WriteOp) -> Result<(), DbError> {
         WriteOp::Aggregate { options, .. } => aggregate_options(options)?.write_concern,
         WriteOp::Drop { .. } | WriteOp::Command { .. } => None,
     };
-    if concern.is_some_and(|c| c.w == Some(Acknowledgment::Nodes(0))) {
-        return Err(bad(Msg::MongoUnacknowledged));
-    }
-    Ok(())
+    check_acknowledged(op.name(), concern)
+}
+
+/// The options of `bulkWrite`, which the driver never gets: the engine sends its items one
+/// operation at a time.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkOptions {
+    ordered: Option<bool>,
+    write_concern: Option<WriteConcern>,
+    #[serde(rename = "bypassDocumentValidation")]
+    _bypass: Option<bool>,
+    #[serde(rename = "let")]
+    _variables: Option<Document>,
+}
+
+/// Whether a `bulkWrite` with `options` stops at its first error. Refuses options that are
+/// unknown or of the wrong type, as [`validate`] does.
+pub(crate) fn bulk_is_ordered(options: &Document) -> Result<bool, DbError> {
+    const OP: &str = "bulkWrite";
+    check_option_names(OP, BULK_OPTIONS, options)?;
+    let options: BulkOptions = read_options(options)?;
+    check_acknowledged(OP, options.write_concern)?;
+    Ok(options.ordered.unwrap_or(true))
 }
 
 /// `op` as it is sent: with `comment` as its comment, in place of the user's if there is one.
 /// Refuses an option `op` does not take, which the driver would ignore in silence.
 fn tagged(mut op: WriteOp, comment: &str) -> Result<WriteOp, DbError> {
-    check_option_names(&op)?;
-    match &mut op {
-        WriteOp::InsertOne { options, .. }
-        | WriteOp::InsertMany { options, .. }
-        | WriteOp::Update { options, .. }
-        | WriteOp::Replace { options, .. }
-        | WriteOp::Delete { options, .. }
-        | WriteOp::FindAndModify { options, .. }
-        | WriteOp::Aggregate { options, .. }
-        | WriteOp::Command { cmd: options, .. } => {
-            options.insert("comment", comment);
-        }
-        // It holds no document: `write` builds the command.
-        WriteOp::Drop { .. } => {}
+    check_options(&op)?;
+    // A `Drop` holds no document: `write` builds the command.
+    let tagged = match &mut op {
+        WriteOp::Command { cmd, .. } => Some(cmd),
+        op => op.options_mut(),
+    };
+    if let Some(tagged) = tagged {
+        tagged.insert("comment", comment);
     }
     Ok(op)
 }
@@ -614,8 +640,9 @@ impl MongoBackend for DriverBackend {
                 batch_size,
                 max_time_ms,
                 hint: index,
+                options,
             } => {
-                let mut options = AggregateOptions::default();
+                let mut options = aggregate_options(options)?;
                 options.batch_size = *batch_size;
                 options.max_time = max_time(*max_time_ms);
                 options.hint = hint(index.as_ref())?;
@@ -1280,16 +1307,7 @@ mod tests {
     fn validate_refuses_what_would_fail_before_it_is_sent() {
         let text = |msg, op: &str| trf(msg, &[("op", &op)]);
         let with = |mut op: WriteOp, set: Document| {
-            match &mut op {
-                WriteOp::InsertOne { options, .. }
-                | WriteOp::InsertMany { options, .. }
-                | WriteOp::Update { options, .. }
-                | WriteOp::Replace { options, .. }
-                | WriteOp::Delete { options, .. }
-                | WriteOp::FindAndModify { options, .. }
-                | WriteOp::Aggregate { options, .. } => *options = set,
-                WriteOp::Drop { .. } | WriteOp::Command { .. } => unreachable!(),
-            }
+            *op.options_mut().expect("an operation with options") = set;
             op
         };
         let operators = |d: Document| Change::Update(UpdateSpec::Document(d));
@@ -1341,6 +1359,33 @@ mod tests {
         }
         let want = text(Msg::MongoNoDocuments, "insertMany");
         assert_eq!(query_message(validate(&op)), want);
+    }
+
+    #[test]
+    fn bulk_options_are_checked_like_the_others() {
+        assert!(BULK_OPTIONS.is_sorted());
+        assert_eq!(bulk_is_ordered(&doc! {}), Ok(true));
+        let all = doc! {
+            "bypassDocumentValidation": true, "comment": "x", "let": {"a": 1},
+            "ordered": false, "writeConcern": {"w": 1},
+        };
+        assert_eq!(bulk_is_ordered(&all), Ok(false));
+        let nulls = BULK_OPTIONS
+            .iter()
+            .map(|name| (name.to_string(), Bson::Null))
+            .collect();
+        assert_eq!(bulk_is_ordered(&nulls), Ok(true));
+        for bad in [
+            doc! {"ordered": 1},
+            doc! {"let": 1},
+            doc! {"bypassDocumentValidation": "x"},
+            doc! {"writeConcern": 1},
+            doc! {"writeConcern": {"w": 0}},
+            doc! {"writeConcern": {"journal": true}},
+            doc! {"upsert": true},
+        ] {
+            query_message(bulk_is_ordered(&bad));
+        }
     }
 
     #[test]

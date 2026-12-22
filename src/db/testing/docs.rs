@@ -30,6 +30,26 @@ struct DocColl {
     view: bool,
     /// A view made by a command, whose pipeline the fake cannot answer: reading it fails.
     unreadable: bool,
+    /// What `listCollections` reports as its options.
+    options: Document,
+}
+
+impl DocColl {
+    fn new(db: &str, name: &str, docs: Vec<Document>) -> DocColl {
+        DocColl {
+            db: db.to_owned(),
+            name: name.to_owned(),
+            docs,
+            view: false,
+            unreadable: false,
+            options: Document::new(),
+        }
+    }
+
+    /// The most bytes it holds, when it is capped.
+    fn cap(&self) -> Option<f64> {
+        self.options.get("size").and_then(as_f64)
+    }
 }
 
 /// What a fake document server holds: all that a write changes, in one value.
@@ -79,8 +99,10 @@ enum Fault {
 /// - `aggregate` ending in `$out`, after the stages reads take; no `$merge`.
 /// - Commands: `create` (also a view, which the fake cannot read: every read of it is
 ///   `fake: unsupported view read`, unlike a view declared with [`FakeDocs::view`], which is
-///   empty), `createIndexes`, `dropIndexes`, `renameCollection` (on `admin`, `dropTarget`),
-///   `dropDatabase`, and any `fakeAdmin...`, which does nothing; each answers `{ok: 1.0}`.
+///   empty; and with `capped` and `size`, which `listCollections` reports: a write that would
+///   make the server delete the oldest documents is unsupported), `createIndexes`, `dropIndexes`, `renameCollection` (on `admin`, `dropTarget`),
+///   `dropDatabase`, and any `fakeAdmin...`, which does nothing; each answers `{ok: 1.0}`, with
+///   a `writeConcernError` when its write concern fails ([`FakeDocs::fail_write_concern`]).
 ///
 /// Filters are the ones reads take. The options `hint`, `maxTimeMS`, `writeConcern`,
 /// `bypassDocumentValidation`, `allowDiskUse`, `batchSize` and `comment` change nothing here;
@@ -132,24 +154,15 @@ impl FakeDocs {
 
     /// Adds a collection holding `docs`; collections list in the order they were added.
     pub fn collection(mut self, db: &str, name: &str, docs: Vec<Document>) -> Self {
-        self.data.colls.push(DocColl {
-            db: db.to_owned(),
-            name: name.to_owned(),
-            docs,
-            view: false,
-            unreadable: false,
-        });
+        self.data.colls.push(DocColl::new(db, name, docs));
         self
     }
 
     /// Adds an empty view, which `listCollections` reports with type `view`.
     pub fn view(mut self, db: &str, name: &str) -> Self {
         self.data.colls.push(DocColl {
-            db: db.to_owned(),
-            name: name.to_owned(),
-            docs: Vec::new(),
             view: true,
-            unreadable: false,
+            ..DocColl::new(db, name, Vec::new())
         });
         self
     }
@@ -260,6 +273,8 @@ struct DocsLog {
     batches: HashMap<String, usize>,
     /// Writes started, per `(database, collection)`.
     writes: HashMap<(String, String), usize>,
+    /// The commands received, with their database.
+    commands: Vec<(String, Document)>,
 }
 
 struct DocsState {
@@ -276,6 +291,13 @@ impl DocsState {
         if !comment.is_empty() {
             log.comments.push(comment.to_owned());
         }
+    }
+
+    /// Keeps `cmd` as it came, but its comment.
+    fn record_command(&self, db: &str, cmd: &Document) {
+        let mut cmd = cmd.clone();
+        cmd.remove("comment");
+        lock(&self.log).commands.push((db.to_owned(), cmd));
     }
 
     fn docs_of(&self, db: &str, coll: &str) -> Vec<Document> {
@@ -319,6 +341,12 @@ impl FakeDocsServer {
     /// The comment of each operation that carried one, in order.
     pub fn comments(&self) -> Vec<String> {
         lock(&self.0.log).comments.clone()
+    }
+
+    /// Every command the server received, in order, with its database: the ones of
+    /// `run_command` and the [`WriteOp::Command`]s, as they came but for the `comment`.
+    pub fn commands(&self) -> Vec<(String, Document)> {
+        lock(&self.0.log).commands.clone()
     }
 
     /// Every [`CursorRequest`] `open_cursor` received, in order (refused ones included).
@@ -470,12 +498,17 @@ fn same_doc(a: &Document, b: &Document) -> bool {
     )
 }
 
+/// Whether two values are the same, type included.
+fn same_value(a: &Bson, b: &Bson) -> bool {
+    same_doc(&doc! {"v": a.clone()}, &doc! {"v": b.clone()})
+}
+
 /// Equality as the server sees it: numbers compare by value across types, and the order of
 /// the fields of a subdocument counts.
 fn bson_eq(a: &Bson, b: &Bson) -> bool {
     match (as_f64(a), as_f64(b)) {
         (Some(x), Some(y)) => x == y,
-        _ => same_doc(&doc! {"v": a.clone()}, &doc! {"v": b.clone()}),
+        _ => same_value(a, b),
     }
 }
 
@@ -647,7 +680,7 @@ impl MongoBackend for FakeDocsBackend {
                 doc! {
                     "name": c.name.clone(),
                     "type": if c.view { "view" } else { "collection" },
-                    "options": {},
+                    "options": c.options.clone(),
                 }
             })
             .collect())
@@ -668,8 +701,13 @@ impl MongoBackend for FakeDocsBackend {
                 )
             }
             CursorRequest::Aggregate {
-                db, coll, pipeline, ..
+                db,
+                coll,
+                pipeline,
+                options,
+                ..
             } => {
+                check_option_values(options)?;
                 let (ns, docs) = match coll {
                     Some(c) => (format!("{db}.{c}"), self.0.read(db, c)),
                     None => (db.clone(), Ok(Vec::new())),
@@ -758,6 +796,7 @@ impl MongoBackend for FakeDocsBackend {
         let name = cmd.keys().next().cloned().unwrap_or_default();
         let comment = cmd.get_str("comment").unwrap_or_default().to_owned();
         self.0.record(format!("command {db} {name}"), &comment);
+        self.0.record_command(db, &cmd);
         let target = cmd.get_str(&name).unwrap_or_default().to_owned();
         match name.as_str() {
             // `ok` is an Int32 here: the plan wants `runCommand({ping: 1}).ok` to round-trip so.
@@ -784,6 +823,9 @@ impl MongoBackend for FakeDocsBackend {
         let mut concern_fails = false;
         let (record, target) = describe_write(&op)?;
         self.0.record(record, comment);
+        if let WriteOp::Command { db, cmd } = &op {
+            self.0.record_command(db, cmd);
+        }
         if let Some(target) = target {
             let nth = {
                 let mut log = lock(&self.0.log);
@@ -808,6 +850,11 @@ impl MongoBackend for FakeDocsBackend {
         let reply = lock(&self.0.data).write(op, oversample)?;
         if concern_fails {
             let late = "waiting for replication timed out";
+            // The driver reads the reply of a command to nobody: the error stays in it.
+            if let WriteReply::Command(mut reply) = reply {
+                reply.insert("writeConcernError", doc! {"code": 64, "errmsg": late});
+                return Ok(WriteReply::Command(reply));
+            }
             return Err(WriteError {
                 error: fake_query(&trf(Msg::MongoWriteConcernFailed, &[("error", &late)])),
                 applied: true,
@@ -875,7 +922,7 @@ impl Drop for FakeDocStream {
 /// honor.
 fn check_options(op: &WriteOp) -> Result<(), DbError> {
     let accepted = options_of(op);
-    for (name, value) in op.options().into_iter().flatten() {
+    for name in op.options().into_iter().flat_map(Document::keys) {
         if !accepted.contains(&name.as_str()) {
             return Err(fake_query(&trf(
                 Msg::MongoUnknownOption,
@@ -886,6 +933,22 @@ fn check_options(op: &WriteOp) -> Result<(), DbError> {
                 ],
             )));
         }
+    }
+    let Some(options) = op.options() else {
+        return Ok(());
+    };
+    check_option_values(options)?;
+    let new = options.get_bool("returnNewDocument").ok();
+    let named = options.get_str("returnDocument").ok();
+    if new.zip(named).is_some_and(|(n, d)| n != (d == "after")) {
+        return Err(fake_query(tr(Msg::MongoReturnDocumentConflict)));
+    }
+    Ok(())
+}
+
+/// Refuses an option the fake cannot honor, or of a type the driver does not take.
+fn check_option_values(options: &Document) -> Result<(), DbError> {
+    for (name, value) in options {
         let supported = match name.as_str() {
             "comment" => true,
             "upsert"
@@ -901,13 +964,6 @@ fn check_options(op: &WriteOp) -> Result<(), DbError> {
         };
         if !supported {
             return Err(fake_query(&format!("fake: unsupported option {name}")));
-        }
-    }
-    if let Some(options) = op.options() {
-        let new = options.get_bool("returnNewDocument").ok();
-        let named = options.get_str("returnDocument").ok();
-        if new.zip(named).is_some_and(|(n, d)| n != (d == "after")) {
-            return Err(fake_query(tr(Msg::MongoReturnDocumentConflict)));
         }
     }
     Ok(())
@@ -1048,7 +1104,8 @@ impl<'a> Modify<'a> {
                         }
                     }
                 }
-                if old_id.is_some_and(|old| new.get("_id").is_none_or(|id| !bson_eq(old, id))) {
+                // Unlike a replacement, operators may not even change the type of a number.
+                if old_id.is_some_and(|old| new.get("_id").is_none_or(|id| !same_value(old, id))) {
                     return Err(immutable_id());
                 }
                 new
@@ -1150,13 +1207,7 @@ impl DocsData {
     fn docs_mut(&mut self, db: &str, coll: &str) -> &mut Vec<Document> {
         let found = self.colls.iter().position(|c| c.db == db && c.name == coll);
         let at = found.unwrap_or_else(|| {
-            self.colls.push(DocColl {
-                db: db.to_owned(),
-                name: coll.to_owned(),
-                docs: Vec::new(),
-                view: false,
-                unreadable: false,
-            });
+            self.colls.push(DocColl::new(db, coll, Vec::new()));
             self.colls.len() - 1
         });
         &mut self.colls[at].docs
@@ -1250,7 +1301,30 @@ impl DocsData {
             return Err(duplicate_key(db, coll, &id));
         }
         docs.push(doc);
+        if self.overflows(db, coll) {
+            self.docs_mut(db, coll).pop();
+            return Err(fake_query("fake: unsupported write past a capped size"));
+        }
         Ok(id)
+    }
+
+    /// Whether `db.coll` is capped and holds more than its size.
+    fn overflows(&self, db: &str, coll: &str) -> bool {
+        let size = |d: &Document| bson::serialize_to_vec(d).map_or(f64::MAX, |b| b.len() as f64);
+        self.coll(db, coll).is_some_and(|c| {
+            c.cap()
+                .is_some_and(|cap| c.docs.iter().map(size).sum::<f64>() > cap)
+        })
+    }
+
+    /// Refuses to change the documents of a capped collection, which may outgrow it.
+    fn check_not_capped(&self, db: &str, coll: &str) -> Result<(), DbError> {
+        if self.coll(db, coll).is_some_and(|c| c.cap().is_some()) {
+            return Err(fake_query(
+                "fake: unsupported change in a capped collection",
+            ));
+        }
+        Ok(())
     }
 
     /// `updateOne`, `updateMany` and `replaceOne`.
@@ -1264,6 +1338,7 @@ impl DocsData {
         upsert: bool,
     ) -> Result<WriteReply, DbError> {
         self.check_writable(db, coll)?;
+        self.check_not_capped(db, coll)?;
         let mut found = self.matching(db, coll, filter, None)?;
         if !many {
             found.truncate(1);
@@ -1313,7 +1388,10 @@ impl DocsData {
             check_projection(p)?;
         }
         match change {
-            Some(_) => self.check_writable(db, coll)?,
+            Some(_) => {
+                self.check_writable(db, coll)?;
+                self.check_not_capped(db, coll)?;
+            }
             None => self.check_not_view(db, coll)?,
         }
         let sort = options.get_document("sort").ok();
@@ -1445,6 +1523,7 @@ impl DocsData {
                     return Err(fake_query("fake: unsupported stage").into());
                 };
                 self.check_writable(&to_db, &to_coll)?;
+                self.check_not_capped(&to_db, &to_coll)?;
                 let docs = run_pipeline(self.read(&db, &from)?, &pipeline, oversample)?
                     .into_iter()
                     .map(with_id)
@@ -1469,7 +1548,7 @@ impl DocsData {
             return Ok(());
         }
         let takes: &[&str] = match name {
-            "create" => &["viewOn", "pipeline"],
+            "create" => &["viewOn", "pipeline", "capped", "size"],
             "createIndexes" => &["indexes"],
             "dropIndexes" => &["index"],
             "renameCollection" => &["to", "dropTarget"],
@@ -1491,6 +1570,16 @@ impl DocsData {
                 if cmd.contains_key("pipeline") && !cmd.contains_key("viewOn") {
                     return Err(unsupported());
                 }
+                let size = cmd.get("size").and_then(as_f64).filter(|n| *n > 0.0);
+                let options = match (cmd.get("capped"), cmd.get("size"), size) {
+                    (None, None, _) => Document::new(),
+                    (Some(Bson::Boolean(true)), Some(size), Some(_))
+                        if !cmd.contains_key("viewOn") =>
+                    {
+                        doc! {"capped": true, "size": size.clone()}
+                    }
+                    _ => return Err(fake_query("fake: unsupported create options")),
+                };
                 if self.coll(db, coll).is_some() {
                     return Err(fake_query(&format!(
                         "Collection {db}.{coll} already exists."
@@ -1498,6 +1587,7 @@ impl DocsData {
                 }
                 self.docs_mut(db, coll);
                 if let Some(c) = self.colls.last_mut() {
+                    c.options = options;
                     c.view = cmd.contains_key("viewOn");
                     c.unreadable = c.view;
                 }
@@ -1731,6 +1821,7 @@ mod tests {
             batch_size: None,
             max_time_ms: None,
             hint: None,
+            options: doc! {},
         };
         let mut cur = b.open_cursor(&agg, "k").await.unwrap();
         assert_eq!(cur.next_batch(10).await.unwrap().len(), 2);
@@ -1741,6 +1832,7 @@ mod tests {
             batch_size: None,
             max_time_ms: None,
             hint: None,
+            options: doc! {},
         };
         let err = b.open_cursor(&bad, "k").await.err().unwrap();
         assert!(err.to_string().contains("fake: unsupported stage"), "{err}");
@@ -1932,6 +2024,7 @@ mod tests {
             batch_size: Some(2),
             max_time_ms: Some(15_000),
             hint: None,
+            options: doc! {},
         };
         let docs = b
             .open_cursor(&sample, "c")
@@ -1954,6 +2047,7 @@ mod tests {
             batch_size: None,
             max_time_ms: None,
             hint: None,
+            options: doc! {},
         };
         assert!(b
             .open_cursor(&failing, "c")
@@ -1994,6 +2088,7 @@ mod tests {
             batch_size: None,
             max_time_ms: None,
             hint: None,
+            options: doc! {},
         };
         let err = b.open_cursor(&bad, "c").await.err().unwrap();
         assert!(err.to_string().contains("fake: unsupported stage"), "{err}");
@@ -2254,8 +2349,13 @@ mod tests {
                 assert!(message.contains("fake: unsupported update"), "{message}");
             }
         }
-        let op = update(doc! {}, doc! {"$set": {"_id": 2}}, false, doc! {});
-        assert!(refused(&b, op).await.contains("immutable field '_id'"));
+        // As the server: the same number of another type is another `_id`.
+        for id in [Bson::Int32(2), Bson::Double(1.0), Bson::Int64(1)] {
+            let op = update(doc! {}, doc! {"$set": {"_id": id}}, false, doc! {});
+            assert!(refused(&b, op).await.contains("immutable field '_id'"));
+        }
+        let op = update(doc! {}, doc! {"$set": {"_id": 1}}, false, doc! {});
+        assert_eq!(b.write(op, "c").await.unwrap(), updated(1, 0, None));
         let op = WriteOp::Update {
             ns: ns("p"),
             filter: doc! {},
@@ -2372,6 +2472,8 @@ mod tests {
         for (cmd, why) in [
             (doc! {"create": "a"}, "already exists"),
             (doc! {"create": "b", "capped": true}, "fake: unsupported"),
+            (doc! {"create": "b", "size": 4096}, "fake: unsupported"),
+            (doc! {"create": "b", "max": 5}, "fake: unsupported"),
             (
                 doc! {"dropIndexes": "a", "index": "nope"},
                 "index not found",
@@ -2409,6 +2511,42 @@ mod tests {
         for op in ["command loja create", "command admin renameCollection"] {
             assert!(server.ops().iter().any(|o| o == op), "{op}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_creates_a_capped_collection() {
+        let (server, b) = fake("fake://docs-capped", vec![]);
+        let create = doc! {"create": "log", "capped": true, "size": 60};
+        b.write(command("loja", create.clone()), "c1")
+            .await
+            .unwrap();
+        b.run_command("loja", doc! {"ping": 1, "comment": "c2"})
+            .await
+            .unwrap();
+        assert_eq!(
+            server.commands(),
+            [
+                ("loja".to_string(), create),
+                ("loja".to_string(), doc! {"ping": 1})
+            ]
+        );
+        let listed = b.list_collections("loja", "c").await.unwrap();
+        assert_eq!(
+            listed[1].get_document("options").unwrap(),
+            &doc! {"capped": true, "size": 60}
+        );
+        let insert = |id: i32| insert_one("log", doc! {"_id": id, "s": "0123456789"});
+        b.write(insert(1), "c").await.unwrap();
+        let message = refused(&b, insert(2)).await;
+        assert!(message.contains("fake: unsupported"), "{message}");
+        assert_eq!(server.docs("loja", "log").len(), 1);
+        let out = WriteOp::Aggregate {
+            db: "loja".into(),
+            coll: Some("p".into()),
+            pipeline: vec![doc! {"$out": "log"}],
+            options: doc! {},
+        };
+        assert!(refused(&b, out).await.contains("capped"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2531,6 +2669,7 @@ mod tests {
             batch_size: None,
             max_time_ms: None,
             hint: None,
+            options: doc! {},
         };
         let out = WriteOp::Aggregate {
             db: "loja".into(),

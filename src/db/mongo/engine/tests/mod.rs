@@ -1,6 +1,8 @@
 //! The tests of the engine: the statements and the sandbox here, the rest by subject.
 
 mod bson_tests;
+mod bulk_tests;
+mod ddl_tests;
 mod shell_tests;
 pub(super) mod test_support;
 mod write_tests;

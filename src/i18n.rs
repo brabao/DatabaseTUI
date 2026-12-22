@@ -1125,6 +1125,23 @@ pub enum Msg {
     MongoUnacknowledged,
     /// MongoDB write: the filter of `{op}` holds `undefined` at `{path}`.
     MongoUndefinedInFilter,
+    /// MongoDB write: the raw command of `{op}` holds `undefined` at `{path}`.
+    MongoUndefinedInCommand,
+    /// MongoDB `bulkWrite`: failed (`{error}`) with `{done}` of its `{total}` items done.
+    MongoBulkFailed,
+    /// MongoDB `bulkWrite`: item `{n}` (from 0) of `{op}` is not one operation; `{list}` are
+    /// the operations there are.
+    MongoBulkItem,
+    /// MongoDB `bulkWrite`: what is at `{path}` in the items of `{op}` is not a document.
+    MongoPathDocument,
+    /// MongoDB DDL: argument `{n}` of `{op}` is not `true` or `false`.
+    MongoArgBoolean,
+    /// MongoDB DDL: argument `{n}` of `{op}` does not say which index.
+    MongoArgIndex,
+    /// MongoDB DDL: `{op}` got as an option (`{name}`) what is not one of its options.
+    MongoNotAnOption,
+    /// MongoDB DDL: `{op}` got an argument, and takes none.
+    MongoNoArguments,
     /// MongoDB `findOneAnd*`: `returnDocument` and `returnNewDocument` ask for opposite things.
     MongoReturnDocumentConflict,
     /// SSH resolution line: the agent is used.
@@ -3317,6 +3334,32 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::MongoUndefinedInFilter) => "{op}: {path} is undefined in the filter",
         (Locale::PtBr, Msg::MongoUndefinedInFilter) => "{op}: {path} é undefined no filtro",
+        (Locale::En, Msg::MongoUndefinedInCommand) => "{op}: {path} is undefined in the command",
+        (Locale::PtBr, Msg::MongoUndefinedInCommand) => "{op}: {path} é undefined no comando",
+        (Locale::En, Msg::MongoBulkFailed) => "{error} (operations completed: {done} of {total})",
+        (Locale::PtBr, Msg::MongoBulkFailed) => {
+            "{error} (operações completadas: {done} de {total})"
+        }
+        (Locale::En, Msg::MongoBulkItem) => {
+            "{op}: [{n}] must be a document with one operation, among: {list}"
+        }
+        (Locale::PtBr, Msg::MongoBulkItem) => {
+            "{op}: [{n}] precisa ser um documento com uma operação, entre: {list}"
+        }
+        (Locale::En, Msg::MongoPathDocument) => "{op}: {path} must be a document.",
+        (Locale::PtBr, Msg::MongoPathDocument) => "{op}: {path} precisa ser um documento.",
+        (Locale::En, Msg::MongoArgBoolean) => "{op}: argument {n} must be true or false.",
+        (Locale::PtBr, Msg::MongoArgBoolean) => "{op}: o argumento {n} precisa ser true ou false.",
+        (Locale::En, Msg::MongoArgIndex) => {
+            "{op}: argument {n} must be the name or the keys of an index, or, in dropIndexes, a list of names."
+        }
+        (Locale::PtBr, Msg::MongoArgIndex) => {
+            "{op}: o argumento {n} precisa ser o nome ou as chaves de um índice ou, em dropIndexes, uma lista de nomes."
+        }
+        (Locale::En, Msg::MongoNotAnOption) => "{op}: {name} is not accepted as an option.",
+        (Locale::PtBr, Msg::MongoNotAnOption) => "{op}: {name} não é aceito como opção.",
+        (Locale::En, Msg::MongoNoArguments) => "{op} takes no arguments.",
+        (Locale::PtBr, Msg::MongoNoArguments) => "{op} não recebe argumentos.",
         (Locale::En, Msg::MongoReturnDocumentConflict) => {
             "returnDocument and returnNewDocument disagree; use only one of them."
         }

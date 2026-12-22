@@ -318,19 +318,21 @@ pub(super) fn argument_to_bson(
 
 /// The path (`a.b`, `$and.0._id`) of the first `undefined` in `d`.
 pub(super) fn undefined_in(d: &Document) -> Option<String> {
-    fn within(key: &str, b: &Bson) -> Option<String> {
-        let rest = match b {
-            Bson::Undefined => return Some(key.to_string()),
-            Bson::Document(d) => undefined_in(d),
-            Bson::Array(items) => items
-                .iter()
-                .enumerate()
-                .find_map(|(i, item)| within(&i.to_string(), item)),
-            _ => None,
-        };
-        rest.map(|rest| format!("{key}.{rest}"))
-    }
-    d.iter().find_map(|(key, b)| within(key, b))
+    d.iter().find_map(|(key, b)| undefined_within(key, b))
+}
+
+/// The path of the first `undefined` in `b`, the value of `key`, which starts it.
+pub(super) fn undefined_within(key: &str, b: &Bson) -> Option<String> {
+    let rest = match b {
+        Bson::Undefined => return Some(key.to_string()),
+        Bson::Document(d) => undefined_in(d),
+        Bson::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| undefined_within(&i.to_string(), item)),
+        _ => None,
+    };
+    rest.map(|rest| format!("{key}.{rest}"))
 }
 
 /// Replaces every `undefined` in `b` with `null`, as mongosh sends it.

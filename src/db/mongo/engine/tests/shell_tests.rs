@@ -2,7 +2,7 @@
 
 use bson::doc;
 
-use super::test_support::{engine_on, engine_with_limits, scalar};
+use super::test_support::{engine_on, engine_with_limits, failure, scalar};
 use super::*;
 use crate::db::mongo::barrier::OpClass;
 use crate::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
@@ -429,56 +429,59 @@ async fn a_question_is_a_no_until_someone_can_be_asked() {
             "db.pedidos.deleteMany",
         ),
         ("db.getSiblingDB('admin').x.insertOne({})", "db.x.insertOne"),
+        ("db.pedidos.drop()", "db.pedidos.drop"),
+        (
+            "db.pedidos.bulkWrite([{insertOne: {document: {}}}, {deleteMany: {filter: {}}}])",
+            "db.pedidos.bulkWrite",
+        ),
+        ("db.adminCommand({killOp: 1, op: 5})", "db.adminCommand"),
     ] {
         let got = e.eval(js, 1).await.result.err();
         assert_eq!(got, Some(DbError::OpDeclined { op: op.into() }), "{js}");
-    }
-    // With no way to run it, there is nothing to ask.
-    for js in ["db.pedidos.drop()", "db.adminCommand({killOp: 1, op: 5})"] {
-        let got = e.eval(js, 1).await.result.err();
-        assert!(
-            matches!(got, Some(DbError::OpRefused { .. })),
-            "{js}: {got:?}"
-        );
     }
     assert!(server.ops().is_empty(), "{:?}", server.ops());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nothing_is_written_yet_even_when_the_policy_lets_it() {
-    let server = pedidos("fake://shell-free");
+async fn every_method_has_a_path_when_the_policy_lets_it() {
+    pedidos("fake://shell-free");
     let e = engine_on("fake://shell-free", Policy::Free);
     for js in [
         "db.pedidos.bulkWrite([{insertOne: {document: {}}}])",
         "db.pedidos.createIndex({a: 1})",
-        "db.pedidos.createIndexes([{a: 1}])",
+        "db.pedidos.createIndexes([{b: 1}])",
         "db.pedidos.dropIndex('a_1')",
         "db.pedidos.dropIndexes()",
-        "db.pedidos.drop()",
+        "db.pedidos.aggregate([{$out: 'y'}])",
         "db.pedidos.renameCollection('x')",
+        "db.x.drop()",
         "db.createCollection('x')",
-        "db.createView('x', 'pedidos', [])",
+        "db.createView('v', 'y', [])",
+        "db.runCommand({fakeAdmin: 1})",
+        "db.adminCommand({fakeAdmin: 1})",
         "db.dropDatabase()",
-        "db.pedidos.aggregate([{$out: 'x'}])",
-        "db.pedidos.aggregate([{$merge: {into: 'x'}}]).toArray()",
-        "db.aggregate([{$documents: []}, {$out: 'x'}])",
-        "db.runCommand({insert: 'pedidos', documents: [{}]})",
-        "db.adminCommand({killOp: 1, op: 5})",
-        "__dbtui.call('eval', 'loja', null, [])",
     ] {
         let got = e.eval(js, 1).await.result.err();
-        assert!(
-            matches!(
-                got,
-                Some(DbError::OpRefused {
-                    policy: Policy::Free,
-                    ..
-                })
-            ),
-            "{js}: {got:?}"
-        );
+        assert_eq!(got, None, "{js}");
     }
-    assert!(server.ops().is_empty(), "{:?}", server.ops());
+    // The fake has no such stage or command: the error is the server's.
+    for js in [
+        "db.pedidos.aggregate([{$merge: {into: 'x'}}]).toArray()",
+        "db.aggregate([{$documents: []}, {$out: 'x'}])",
+        "db.adminCommand({killOp: 1, op: 5})",
+    ] {
+        let message = failure(&e, js).await;
+        assert!(message.contains("fake: unsupported"), "{js}: {message}");
+    }
+    // A name that is not a method, given to the host function itself.
+    for (js, name) in [
+        ("__dbtui.call('eval', 'loja', null, [])", "'eval'"),
+        ("__dbtui.call('eval', 'loja', 'pedidos', [])", "'eval'"),
+        ("__dbtui.call('drop', 'loja', null, [])", "'drop'"),
+    ] {
+        let message = failure(&e, js).await;
+        assert!(message.contains(name), "{js}: {message}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -89,3 +89,29 @@ pub(super) async fn scalar(e: &Engine, js: &str, generation: u64) -> Bson {
         Err(err) => panic!("{js}: {err}"),
     }
 }
+
+/// The document `js` ends with, seen from a variable: a final reply goes to the log.
+pub(super) async fn reply(e: &Engine, js: &str) -> Document {
+    match e.eval(&format!("[{js}]"), 1).await.result {
+        Ok(Final::Docs(mut docs)) if docs.len() == 1 => docs.remove(0),
+        Ok(_) => panic!("{js}: not a document"),
+        Err(err) => panic!("{js}: {err}"),
+    }
+}
+
+/// The message of the error `js` ends with.
+pub(super) async fn failure(e: &Engine, js: &str) -> String {
+    match e.eval(js, 1).await.result {
+        Err(DbError::Query { message, .. }) => message,
+        Err(other) => panic!("{js}: {other:?}"),
+        Ok(_) => panic!("{js}: no error"),
+    }
+}
+
+/// The message of an option `op` does not take.
+pub(super) fn unknown_option(op: &str, name: &str, list: &str) -> String {
+    trf(
+        Msg::MongoUnknownOption,
+        &[("op", &op), ("name", &name), ("list", &list)],
+    )
+}

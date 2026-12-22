@@ -622,6 +622,7 @@ async fn sample(
         batch_size: Some(u32::try_from(size.min(1000)).unwrap_or(1000)),
         max_time_ms: Some(SAMPLE_TIME_MS),
         hint: None,
+        options: Document::new(),
     };
     let mut stream = backend.open_cursor(&req, &comment).await?;
     let mut inference = Inference::new();
@@ -1344,7 +1345,8 @@ mod tests {
                 pipeline: sample_pipeline(5),
                 batch_size: Some(5),
                 max_time_ms: Some(15_000),
-                hint: None
+                hint: None,
+                options: Document::new(),
             }]
         );
         let ops = server.ops();

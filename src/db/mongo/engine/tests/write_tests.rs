@@ -2,37 +2,12 @@
 
 use bson::doc;
 
-use super::test_support::{engine_and_log, engine_on, scalar};
+use super::test_support::{engine_and_log, engine_on, failure, reply, scalar, unknown_option};
 use super::*;
 use crate::db::mongo::barrier::OpClass;
 use crate::db::mongo::writes::WriteCounts;
 use crate::db::testing::{register_fake_docs, FakeDocs};
 use crate::db::types::StatementKind;
-
-/// The document `js` ends with, seen from a variable: a final reply goes to the log.
-async fn reply(e: &Engine, js: &str) -> Document {
-    match e.eval(&format!("[{js}]"), 1).await.result {
-        Ok(Final::Docs(mut docs)) if docs.len() == 1 => docs.remove(0),
-        Ok(_) => panic!("{js}: not a document"),
-        Err(err) => panic!("{js}: {err}"),
-    }
-}
-
-/// The message of the error `js` ends with.
-async fn failure(e: &Engine, js: &str) -> String {
-    match e.eval(js, 1).await.result {
-        Err(DbError::Query { message, .. }) => message,
-        Err(other) => panic!("{js}: {other:?}"),
-        Ok(_) => panic!("{js}: no error"),
-    }
-}
-
-fn unknown_option(op: &str, name: &str, list: &str) -> String {
-    trf(
-        Msg::MongoUnknownOption,
-        &[("op", &op), ("name", &name), ("list", &list)],
-    )
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn crud_replies_have_the_shell_shape() {

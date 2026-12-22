@@ -59,6 +59,9 @@ pub enum CursorRequest {
         max_time_ms: Option<u64>,
         /// The index hint, if any.
         hint: Option<Bson>,
+        /// The user's other options, among the ones
+        /// [`options_of`](super::writes::options_of) lists for a [`WriteOp::Aggregate`].
+        options: Document,
     },
 }
 

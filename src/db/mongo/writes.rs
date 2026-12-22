@@ -170,6 +170,20 @@ impl WriteOp {
             WriteOp::Drop { .. } | WriteOp::Command { .. } => None,
         }
     }
+
+    /// The user's options, to change them; `None` for the operations that take none.
+    pub fn options_mut(&mut self) -> Option<&mut Document> {
+        match self {
+            WriteOp::InsertOne { options, .. }
+            | WriteOp::InsertMany { options, .. }
+            | WriteOp::Update { options, .. }
+            | WriteOp::Replace { options, .. }
+            | WriteOp::Delete { options, .. }
+            | WriteOp::FindAndModify { options, .. }
+            | WriteOp::Aggregate { options, .. } => Some(options),
+            WriteOp::Drop { .. } | WriteOp::Command { .. } => None,
+        }
+    }
 }
 
 /// What the server answered to a [`WriteOp`].
@@ -315,6 +329,45 @@ pub fn options_of(op: &WriteOp) -> &'static [&'static str] {
             "writeConcern",
         ],
         WriteOp::Drop { .. } | WriteOp::Command { .. } => &[],
+    }
+}
+
+/// The options `bulkWrite` takes, sorted. Each goes to the operations that take it too, but
+/// `comment`, which the session's replaces.
+pub const BULK_OPTIONS: &[&str] = &[
+    "bypassDocumentValidation",
+    "comment",
+    "let",
+    "ordered",
+    "writeConcern",
+];
+
+/// The operations an item of `bulkWrite` may be, sorted.
+pub const BULK_OPERATIONS: &[&str] = &[
+    "deleteMany",
+    "deleteOne",
+    "insertOne",
+    "replaceOne",
+    "updateMany",
+    "updateOne",
+];
+
+/// The keys the document of a `bulkWrite` item takes, sorted, by the item's operation; `None`
+/// for a name outside [`BULK_OPERATIONS`].
+pub fn bulk_keys_of(operation: &str) -> Option<&'static [&'static str]> {
+    match operation {
+        "insertOne" => Some(&["document"]),
+        "updateOne" | "updateMany" => Some(&[
+            "arrayFilters",
+            "collation",
+            "filter",
+            "hint",
+            "update",
+            "upsert",
+        ]),
+        "replaceOne" => Some(&["collation", "filter", "hint", "replacement", "upsert"]),
+        "deleteOne" | "deleteMany" => Some(&["collation", "filter", "hint"]),
+        _ => None,
     }
 }
 
