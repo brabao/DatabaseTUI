@@ -2073,43 +2073,158 @@ async fn cancelling_the_first_operation_leaves_no_transaction() {
     assert!(docs(&t, name).await[0].contains_key("k"));
 }
 
+/// A session in manual mode that reaches `t` through `network`.
+async fn open_manual_through(t: &Target, network: &LostAnswer) -> Box<dyn Session> {
+    let cfg = with(with_options(t, "directConnection=true"), |_, port, _, _| {
+        *port = network.port
+    });
+    let mut s = open_with(&cfg, None, &ctx(), false).await;
+    s.set_tx_mode(TxMode::Manual).await.unwrap();
+    s
+}
+
 /// The same with an operation still on its way when the rollback ends, for a slow network: it
 /// must not open the transaction then, for nobody would end it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_operation_that_arrives_after_the_rollback_does_nothing() {
     let Some(t) = replica_set() else { return };
-    let scratch = Scratch::new(&t, "tx_late");
-    let name = scratch.name();
-    seed(&t, DB, name, vec![doc! {"_id": 1}]).await;
+    let mut scratch = Scratch::new(&t, "tx_late");
+    let name = scratch.name().to_owned();
+    let view = scratch.also(format!("{name}_view")).to_owned();
+    let series = scratch.also(format!("{name}_series")).to_owned();
+    seed(&t, DB, &name, vec![doc! {"_id": 1}]).await;
+    let db = client(&t).database(DB);
+    for cmd in [
+        doc! {"create": &view, "viewOn": &name, "pipeline": []},
+        doc! {"create": &series, "timeseries": {"timeField": "at"}},
+    ] {
+        db.run_command(cmd).await.unwrap();
+    }
+    seed(&t, DB, &series, vec![doc! {"at": DateTime::now()}]).await;
     let write = format!("db.{name}.updateOne({{_id: 1}}, {{$set: {{k: 1}}}})");
-    for call in [
-        "updateOne({_id: 1}, {$set: {late: 'sent late'}})",
+    let reads = [
         "find({late: {$ne: 'sent late'}}).toArray()",
         "aggregate([{$match: {late: {$ne: 'sent late'}}}]).toArray()",
         "countDocuments({late: {$ne: 'sent late'}})",
         "distinct('_id', {late: {$ne: 'sent late'}})",
-    ] {
+    ];
+    let mut calls = vec![format!(
+        "db.{name}.updateOne({{_id: 1}}, {{$set: {{late: 'sent late'}}}})"
+    )];
+    for coll in [&name, &view, &series] {
+        calls.extend(reads.map(|read| format!("db.{coll}.{read}")));
+    }
+    for js in calls {
         let network = LostAnswer::late(&t, "sent late");
-        let cfg = with(
-            with_options(&t, "directConnection=true"),
-            |_, port, _, _| *port = network.port,
-        );
-        let mut s = open_with(&cfg, None, &ctx(), false).await;
-        s.set_tx_mode(TxMode::Manual).await.unwrap();
+        let mut s = open_manual_through(&t, &network).await;
         let sent = || async { network.has_seen_one() };
-        let js = format!("db.{name}.{call}");
         let e = cancel_when(&mut s, &js, wait_for("the operation", sent)).await;
         assert_eq!(e, DbError::Cancelled, "{js}");
         s.rollback().await.unwrap();
         network.let_go();
         let answered = || async { network.has_lost_one() };
         wait_for("the late answer", answered).await;
-        assert_no_transaction_left(&t, name).await;
-        assert!(!docs(&t, name).await[0].contains_key("late"), "{js}");
+        assert_no_transaction_left(&t, &name).await;
+        assert!(!docs(&t, &name).await[0].contains_key("late"), "{js}");
         // The session goes on, with the same document.
         run(&mut s, &write).await.unwrap();
         s.commit().await.unwrap();
     }
+}
+
+/// After one that succeeded, an operation cannot open the transaction again: the server refuses
+/// it by itself when it arrives late, and the rollback sends nothing for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_operation_that_arrives_after_the_rollback_does_nothing() {
+    let Some(t) = replica_set() else { return };
+    let scratch = Scratch::new(&t, "tx_late_second");
+    let name = scratch.name();
+    seed(&t, DB, name, vec![doc! {"_id": 1}]).await;
+    let network = LostAnswer::late_before(&t, "sent late", "dbtui: no index");
+    let mut s = open_manual_through(&t, &network).await;
+    let js = format!(
+        "db.{name}.insertOne({{_id: 2}}); \
+         db.{name}.updateOne({{_id: 1}}, {{$set: {{late: 'sent late'}}}})"
+    );
+    let sent = || async { network.has_seen_one() };
+    let e = cancel_when(&mut s, &js, wait_for("the operation", sent)).await;
+    assert_eq!(e, DbError::Cancelled);
+    s.rollback().await.unwrap();
+    assert!(!network.has_seen_other());
+    network.let_go();
+    let answered = || async { network.has_lost_one() };
+    wait_for("the late answer", answered).await;
+    assert_eq!(docs(&t, name).await, [doc! {"_id": 1}]);
+    assert_no_transaction_left(&t, name).await;
+}
+
+/// What the rollback sends to have a late operation refused reads nothing, whatever the
+/// transaction began with: on a view, any read that runs goes through its whole pipeline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_does_not_wait_for_a_slow_view() {
+    let Some(t) = replica_set() else { return };
+    let mut scratch = Scratch::new(&t, "tx_view");
+    let name = scratch.name().to_owned();
+    let view = scratch.also(format!("{name}_view")).to_owned();
+    seed(&t, DB, &name, vec![doc! {"_id": 1}]).await;
+    // A hundred million documents, whose `_id` is only known at the end.
+    let count = || doc! {"$range": [0, 10_000]};
+    let cmd = doc! {"create": &view, "viewOn": &name, "pipeline": [
+        {"$set": {"i": count()}}, {"$unwind": "$i"},
+        {"$set": {"j": count()}}, {"$unwind": "$j"},
+        {"$project": {"_id": {"$add": ["$i", "$j"]}}},
+    ]};
+    let client = client(&t);
+    client.database(DB).run_command(cmd).await.unwrap();
+    let mut s = open_manual(&t).await;
+    let js = format!("db.{view}.find({{_id: -1}}).toArray()");
+    // The server says it runs on the collection of the view.
+    let running =
+        || async { dbtui_ops(&client, &view).await + dbtui_ops(&client, &name).await > 0 };
+    let e = cancel_when(&mut s, &js, wait_for("the read", running)).await;
+    assert_eq!(e, DbError::Cancelled);
+    let at = Instant::now();
+    s.rollback().await.unwrap();
+    let took = at.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_no_transaction_left(&t, &name).await;
+}
+
+/// An operation that arrives in the middle of the rollback, and is a long one, is ended too:
+/// the rollback does not wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_does_not_wait_for_a_late_operation() {
+    let Some(t) = replica_set() else { return };
+    let scratch = Scratch::new(&t, "tx_late_long");
+    let name = scratch.name();
+    seed(&t, DB, name, with_a_slow_one()).await;
+    let watcher = client(&t);
+    // The other word is in the last operation a rollback sends.
+    let network = LostAnswer::late_before(&t, "sent late", "dbtui: no index");
+    let mut s = open_manual_through(&t, &network).await;
+    let js = format!(
+        "db.{name}.updateMany({}, {{$set: {{late: 'sent late'}}}})",
+        busy_filter()
+    );
+    let sent = || async { network.has_seen_one() };
+    let e = cancel_when(&mut s, &js, wait_for("the operation", sent)).await;
+    assert_eq!(e, DbError::Cancelled);
+    let arrives = async {
+        let killed = || async { network.has_seen_other() };
+        wait_for("the end of the rollback", killed).await;
+        network.let_go();
+        let running = || async { dbtui_ops(&watcher, name).await > 0 };
+        wait_for("the late operation", running).await;
+        network.let_other_go();
+    };
+    let at = Instant::now();
+    let (ended, ()) = tokio::join!(s.rollback(), arrives);
+    ended.unwrap();
+    let took = at.elapsed();
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    assert_eq!(s.tx_state(), TxState::Idle);
+    assert_no_transaction_left(&t, name).await;
+    assert!(docs(&t, name).await.iter().all(|d| !d.contains_key("late")));
 }
 
 /// The server refuses writes to them in a transaction: they run outside, and what came before

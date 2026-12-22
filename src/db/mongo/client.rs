@@ -24,9 +24,9 @@
 //! an operation dropped halfway may have started it on the server, which would keep it and its
 //! locks for a minute. So each operation marks the transaction while it runs, and leaves it
 //! marked when the server did not answer; one found marked is closed with `killSessions` too,
-//! and stays there, marked, until that succeeds. The operation may even reach the server after
-//! that, and would start the transaction then: a newer one in the same session, which reads
-//! nothing and is aborted, makes the server refuse it ([`DriverBackend::outdate`]).
+//! and stays there, marked, until that succeeds. The first operation may even reach the server
+//! after that, and would start the transaction then: a newer one in the same session makes the
+//! server refuse it ([`DriverBackend::outdate`]). The later operations cannot start one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -79,6 +79,12 @@ const AUTHENTICATION_FAILED: i32 = 18;
 /// MongoDB's `NamespaceNotFound` error code.
 const NAMESPACE_NOT_FOUND: i32 = 26;
 
+/// The index the read of [`DriverBackend::outdate`] asks for, which no collection has.
+const NO_INDEX: &str = "dbtui: no index";
+
+/// How long [`DriverBackend::undo`] waits for the server to take the newer transaction.
+const OUTDATE_LIMIT: Duration = Duration::from_secs(1);
+
 /// The open transaction of a backend, shared with the cursors that read in it.
 type TxSlot = Arc<Mutex<Option<OpenTx>>>;
 
@@ -87,8 +93,11 @@ struct OpenTx {
     session: ClientSession,
     /// Tells it from the backend's other transactions, for its cursors.
     number: u64,
-    /// The collection of its first operation, once sent; none for one on the whole database.
+    /// The first collection it used, once sent; none while it only used a whole database.
     first: Option<Ns>,
+    /// An operation succeeded, so the server has started it: no other can start it again.
+    /// One the server refused ends it, and no other is sent.
+    started: bool,
     /// An operation (or the commit) is running, or ended without the server's answer: when
     /// nobody holds the lock, it is the latter.
     interrupted: bool,
@@ -97,6 +106,7 @@ struct OpenTx {
 impl OpenTx {
     /// The operation [`enter_tx`] let in ended, with `error` if it failed.
     fn leave(&mut self, error: Option<&DbError>) {
+        self.started |= error.is_none();
         self.interrupted = error.is_some_and(|e| !matches!(e, DbError::Query { .. }));
     }
 }
@@ -463,33 +473,59 @@ impl DriverBackend {
         if interrupted {
             // First: the operation that got no answer may still be running, and the abort
             // would wait for it.
-            let kill = doc! {"killSessions": [tx.session.id().clone()]};
-            let admin = self.client.database("admin");
-            admin.run_command(kill).await.map_err(|e| self.err(e))?;
+            self.kill_session(tx).await?;
         }
         let _ = tx.session.abort_transaction().await;
-        if interrupted {
-            self.outdate(tx).await;
+        if interrupted && !tx.started {
+            // No answer in time: the operation arrived in between and the server runs it, or
+            // the server is slow. Whatever runs is ended, and one more try is enough for the
+            // former; the latter is no reason to fail.
+            for _ in 0..2 {
+                if self.outdate(tx).await {
+                    break;
+                }
+                self.kill_session(tx).await?;
+            }
         }
         *slot = None;
         Ok(())
     }
 
-    /// Makes the server refuse what may still arrive of `tx`, which is over: a session takes
-    /// nothing of a transaction older than its last one. That one reads from the collection
-    /// `tx` began with, which the user could already use. Where it fails (no permission to
-    /// read there) an operation that arrives late still opens `tx`, until the server ends it.
-    async fn outdate(&self, tx: &mut OpenTx) {
+    /// Ends on the server what the session of `tx` runs, and its transaction.
+    async fn kill_session(&self, tx: &OpenTx) -> Result<(), DbError> {
+        let kill = doc! {"killSessions": [tx.session.id().clone()]};
+        let admin = self.client.database("admin");
+        let killed = admin.run_command(kill).await;
+        killed.map(drop).map_err(|e| self.err(e))
+    }
+
+    /// Makes the server refuse the first operation of `tx`, which is over, if it still
+    /// arrives: a session takes nothing of a transaction older than its last one. `false` when
+    /// the server did not answer within [`OUTDATE_LIMIT`]: an operation of a session waits for
+    /// the one that runs in it.
+    ///
+    /// The newer transaction is a read of the first collection `tx` used, which the user could
+    /// already use. It asks for an index that does not exist, so it fails before it reads
+    /// anything, but after the server took its transaction for the last one. Without that, a
+    /// read of a view would go through its whole pipeline, whatever the filter; and a time
+    /// limit on the server could end it too early. (Of a collection that does not exist it
+    /// succeeds, with nothing.) Where it is refused before (no permission to read there), and
+    /// for a transaction that only used a whole database, an operation that arrives late still
+    /// opens `tx`, until the server ends it.
+    async fn outdate(&self, tx: &mut OpenTx) -> bool {
         let Some(ns) = &tx.first else {
-            return;
+            return true;
         };
+        let coll = self.collection(ns);
         let session = &mut tx.session;
-        if start_tx(session).await.is_ok() {
-            let coll = self.collection(ns);
-            let nothing = coll.find_one(doc! {"_id": Bson::Null});
-            let _ = nothing.session(&mut *session).await;
-            let _ = session.abort_transaction().await;
-        }
+        let newer = async {
+            start_tx(session).await?;
+            let read = coll.find_one(doc! {}).hint(Hint::Name(NO_INDEX.to_owned()));
+            read.session(&mut *session).await
+        };
+        let in_time = tokio::time::timeout(OUTDATE_LIMIT, newer).await.is_ok();
+        let _ = tx.session.abort_transaction().await;
+        in_time
     }
 
     /// The documents of a command that answers with a cursor (`listCollections`,
@@ -1214,6 +1250,7 @@ impl MongoBackend for DriverBackend {
             session,
             number: self.begun.fetch_add(1, Ordering::Relaxed) + 1,
             first: None,
+            started: false,
             interrupted: false,
         });
         Ok(())

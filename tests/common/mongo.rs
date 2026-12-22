@@ -248,6 +248,38 @@ pub fn mongo_url(t: &Target, port: u16, options: &str) -> String {
     format!("mongodb://{user}localhost:{port}/{DB}?{auth}{options}")
 }
 
+/// Looks for a word in what a client sends, and may make it wait there.
+struct Gate {
+    word: &'static str,
+    /// Whether the word came.
+    seen: AtomicBool,
+    /// Whether what holds the word waits.
+    shut: AtomicBool,
+}
+
+impl Gate {
+    fn new(word: &'static str, shut: bool) -> Arc<Gate> {
+        Arc::new(Gate {
+            word,
+            seen: AtomicBool::new(false),
+            shut: AtomicBool::new(shut),
+        })
+    }
+
+    /// Whether `bytes` hold the word; when they do and the gate is shut, once it opens.
+    fn pass(&self, bytes: &[u8]) -> bool {
+        let word = self.word.as_bytes();
+        let found = bytes.windows(word.len()).any(|w| w == word);
+        if found {
+            self.seen.store(true, Ordering::SeqCst);
+            while self.shut.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        found
+    }
+}
+
 /// A port that leads to a server until a client sends a given word: from there on, that
 /// connection never gets another byte; it may also hold back what the client sent
 /// ([`LostAnswer::late`]). Only for a connection with `directConnection=true`, or
@@ -255,10 +287,10 @@ pub fn mongo_url(t: &Target, port: u16, options: &str) -> String {
 pub struct LostAnswer {
     /// The port, on this machine.
     pub port: u16,
-    /// Whether the word went by.
-    seen: Arc<AtomicBool>,
-    /// Whether what holds the word waits here.
-    held: Arc<AtomicBool>,
+    /// For the word.
+    gate: Arc<Gate>,
+    /// For another word, whose answers are not lost.
+    other: Option<Arc<Gate>>,
     /// Whether the server answered and the answer was lost.
     lost: Arc<AtomicBool>,
 }
@@ -267,24 +299,29 @@ impl LostAnswer {
     /// One before `t`, for what holds `word`; `delivered` is whether that reaches the server,
     /// so that only its answer is lost. It lasts until the process ends.
     pub fn start(t: &Target, word: &'static str, delivered: bool) -> LostAnswer {
-        LostAnswer::new(t, word, delivered, false)
+        LostAnswer::new(t, Gate::new(word, false), delivered, None)
     }
 
     /// One before `t` where what holds `word` waits until [`LostAnswer::let_go`], even if the
     /// client hangs up meanwhile: a slow network.
     pub fn late(t: &Target, word: &'static str) -> LostAnswer {
-        LostAnswer::new(t, word, true, true)
+        LostAnswer::new(t, Gate::new(word, true), true, None)
     }
 
-    fn new(t: &Target, word: &'static str, delivered: bool, late: bool) -> LostAnswer {
+    /// [`LostAnswer::late`] where what holds `other` waits too, until
+    /// [`LostAnswer::let_other_go`]; its answers come back.
+    pub fn late_before(t: &Target, word: &'static str, other: &'static str) -> LostAnswer {
+        let other = Gate::new(other, true);
+        LostAnswer::new(t, Gate::new(word, true), true, Some(other))
+    }
+
+    fn new(t: &Target, gate: Arc<Gate>, delivered: bool, other: Option<Arc<Gate>>) -> LostAnswer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = ("127.0.0.1", t.port);
         let lost = Arc::new(AtomicBool::new(false));
         let any_lost = lost.clone();
-        let seen = Arc::new(AtomicBool::new(false));
-        let held = Arc::new(AtomicBool::new(late));
-        let (any_seen, any_held) = (seen.clone(), held.clone());
+        let gates = (gate.clone(), other.clone());
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let server = TcpStream::connect(server).unwrap();
@@ -292,15 +329,14 @@ impl LostAnswer {
                 let cut = Arc::new(AtomicBool::new(false));
                 let (from, to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
                 let (cutting, any_lost) = (cut.clone(), any_lost.clone());
-                let (seen, held) = (any_seen.clone(), any_held.clone());
+                let (gate, other) = gates.clone();
                 std::thread::spawn(move || {
                     copy(from, to, |bytes| {
-                        if bytes.windows(word.len()).any(|w| w == word.as_bytes()) {
+                        if gate.pass(bytes) {
                             cutting.store(true, Ordering::SeqCst);
-                            seen.store(true, Ordering::SeqCst);
-                            while held.load(Ordering::SeqCst) {
-                                std::thread::sleep(Duration::from_millis(5));
-                            }
+                        }
+                        if let Some(other) = &other {
+                            other.pass(bytes);
                         }
                         delivered || !cutting.load(Ordering::SeqCst)
                     })
@@ -316,20 +352,33 @@ impl LostAnswer {
         });
         LostAnswer {
             port,
-            seen,
-            held,
+            gate,
+            other,
             lost,
         }
     }
 
     /// Whether the client sent the word.
     pub fn has_seen_one(&self) -> bool {
-        self.seen.load(Ordering::SeqCst)
+        self.gate.seen.load(Ordering::SeqCst)
     }
 
     /// Lets what [`LostAnswer::late`] holds go on to the server.
     pub fn let_go(&self) {
-        self.held.store(false, Ordering::SeqCst);
+        self.gate.shut.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the client sent the other word of [`LostAnswer::late_before`].
+    pub fn has_seen_other(&self) -> bool {
+        let other = self.other.as_ref();
+        other.is_some_and(|gate| gate.seen.load(Ordering::SeqCst))
+    }
+
+    /// Lets what holds the other word go on to the server.
+    pub fn let_other_go(&self) {
+        if let Some(gate) = &self.other {
+            gate.shut.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Whether an answer was lost: what it answered has run.
