@@ -40,14 +40,23 @@ struct DocsData {
     indexes: Vec<(String, String, Vec<Document>)>,
 }
 
-/// What the nth write on a collection does instead of running.
+/// What goes wrong with the nth write on a collection.
 #[derive(Clone)]
 struct WriteFault {
     db: String,
     coll: String,
     nth: usize,
-    /// The error it fails with; `None` holds it forever.
-    error: Option<DbError>,
+    fault: Fault,
+}
+
+#[derive(Clone)]
+enum Fault {
+    /// It fails with this error, changing nothing.
+    Fail(DbError),
+    /// It stays pending forever, changing nothing.
+    Hold,
+    /// It runs, and then its write concern fails.
+    WriteConcern,
 }
 
 /// A fake document server (see the module docs). Build it, then
@@ -187,7 +196,7 @@ impl FakeDocs {
             db: db.to_owned(),
             coll: coll.to_owned(),
             nth,
-            error: Some(error),
+            fault: Fault::Fail(error),
         });
         self
     }
@@ -199,7 +208,19 @@ impl FakeDocs {
             db: db.to_owned(),
             coll: coll.to_owned(),
             nth,
-            error: None,
+            fault: Fault::Hold,
+        });
+        self
+    }
+
+    /// Makes the `nth` write on `db.coll` (from 1, as in [`FakeDocs::fail_write`]) run and then
+    /// fail its write concern, as a server that does not replicate it in time.
+    pub fn fail_write_concern(mut self, db: &str, coll: &str, nth: usize) -> Self {
+        self.write_faults.push(WriteFault {
+            db: db.to_owned(),
+            coll: coll.to_owned(),
+            nth,
+            fault: Fault::WriteConcern,
         });
         self
     }
@@ -760,6 +781,7 @@ impl MongoBackend for FakeDocsBackend {
 
     async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError> {
         check_options(&op)?;
+        let mut concern_fails = false;
         let (record, target) = describe_write(&op)?;
         self.0.record(record, comment);
         if let Some(target) = target {
@@ -775,14 +797,27 @@ impl MongoBackend for FakeDocsBackend {
                 .write_faults
                 .iter()
                 .find(|f| (&f.db, &f.coll) == (&target.0, &target.1) && f.nth == nth);
-            match fault.map(|f| &f.error) {
-                Some(Some(error)) => return Err(error.clone().into()),
-                Some(None) => std::future::pending::<()>().await,
+            match fault.map(|f| &f.fault) {
+                Some(Fault::Fail(error)) => return Err(error.clone().into()),
+                Some(Fault::Hold) => std::future::pending::<()>().await,
+                Some(Fault::WriteConcern) => concern_fails = true,
                 None => {}
             }
         }
         let oversample = self.0.spec.oversample;
-        lock(&self.0.data).write(op, oversample)
+        let reply = lock(&self.0.data).write(op, oversample)?;
+        if concern_fails {
+            let late = "waiting for replication timed out";
+            return Err(WriteError {
+                error: fake_query(&trf(Msg::MongoWriteConcernFailed, &[("error", &late)])),
+                applied: true,
+                inserted: match reply {
+                    WriteReply::InsertedMany(ids) => ids.len() as u64,
+                    _ => 0,
+                },
+            });
+        }
+        Ok(reply)
     }
 
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {

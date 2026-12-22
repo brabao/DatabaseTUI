@@ -104,6 +104,60 @@ pub fn class_of(op: Op<'_>) -> OpClass {
     }
 }
 
+/// The class of `op` run on database `db`, where `colls` are the collections it names (its
+/// own, and the one it makes or renames to).
+///
+/// A write to a database or a collection of the server's own ([`is_reserved`]) is
+/// administrative whatever the method: deleting a document of `admin.system.users` deletes a
+/// user. An aggregate writes where its `$out` or `$merge` says.
+pub fn class_at(op: Op<'_>, db: &str, colls: &[&str]) -> OpClass {
+    let class = class_of(op);
+    let reserved = match (class, op) {
+        (OpClass::Read | OpClass::Admin, _) => false,
+        (_, Op::Aggregate(pipeline)) => pipeline_writes_reserved(pipeline, db),
+        _ => is_reserved(db, "") || colls.iter().any(|coll| is_reserved(db, coll)),
+    };
+    if reserved {
+        OpClass::Admin
+    } else {
+        class
+    }
+}
+
+/// Whether `db.coll` belongs to the server: anything in `admin`, `config` or `local`, and the
+/// collection `system` or one under `system.` anywhere. Database names are compared without
+/// case: the server takes no two that differ only by it.
+fn is_reserved(db: &str, coll: &str) -> bool {
+    ["admin", "config", "local"]
+        .iter()
+        .any(|name| db.eq_ignore_ascii_case(name))
+        || coll == "system"
+        || coll.starts_with("system.")
+}
+
+/// Whether a `$out` or `$merge` of `pipeline`, run on `db`, writes to a reserved collection.
+/// Fails closed: a target that cannot be read is one.
+fn pipeline_writes_reserved(pipeline: &[Document], db: &str) -> bool {
+    let reserved = |target: Option<&Bson>| match target {
+        Some(Bson::String(coll)) => is_reserved(db, coll),
+        Some(Bson::Document(to)) => match (to.get("db"), to.get("coll")) {
+            (None, Some(Bson::String(coll))) => is_reserved(db, coll),
+            (Some(Bson::String(db)), Some(Bson::String(coll))) => is_reserved(db, coll),
+            _ => true,
+        },
+        _ => true,
+    };
+    pipeline
+        .iter()
+        .flatten()
+        .any(|(stage, target)| match (stage.as_str(), target) {
+            ("$out", target) => reserved(Some(target)),
+            ("$merge", Bson::Document(merge)) => reserved(merge.get("into")),
+            ("$merge", target) => reserved(Some(target)),
+            _ => false,
+        })
+}
+
 /// A `bulkWrite` item that deletes or updates many documents with no filter. Fails closed:
 /// an item that is not a document is destructive, and a malformed operation body or a
 /// filter that is not a document counts as filterless (as for `updateMany`/`deleteMany`).
@@ -318,6 +372,83 @@ mod tests {
         for (op, want) in table {
             assert_eq!(class_of(op), want, "{op:?}");
         }
+    }
+
+    #[test]
+    fn a_write_to_the_server_s_own_collections_is_administrative() {
+        use Op::*;
+        let some = doc! {"a": 1};
+        for db in ["admin", "config", "local", "Admin"] {
+            for op in [
+                InsertOne,
+                DeleteMany(&some),
+                CreateIndex,
+                Drop,
+                DropDatabase,
+            ] {
+                assert_eq!(class_at(op, db, &["x"]), OpClass::Admin, "{db} {op:?}");
+                assert_eq!(class_at(op, db, &[]), OpClass::Admin, "{db} {op:?}");
+            }
+            assert_eq!(class_at(Find, db, &["system.users"]), OpClass::Read);
+        }
+        for coll in ["system", "system.users", "system.buckets.x"] {
+            assert_eq!(class_at(DeleteOne, "shop", &[coll]), OpClass::Admin);
+            // The new name counts as well as the old one.
+            assert_eq!(
+                class_at(RenameCollection, "shop", &["a", coll]),
+                OpClass::Admin
+            );
+            assert_eq!(class_at(Find, "shop", &[coll]), OpClass::Read);
+        }
+        for coll in ["systems", "a.system.b", "System.x", "administration"] {
+            assert_eq!(class_at(DeleteOne, "shop", &[coll]), OpClass::Write);
+        }
+        assert_eq!(class_at(Drop, "shop", &["a"]), OpClass::Destructive);
+        assert_eq!(
+            class_at(DropDatabase, "administration", &[]),
+            OpClass::Destructive
+        );
+    }
+
+    #[test]
+    fn an_aggregate_is_judged_by_where_it_writes() {
+        let out = |stage: Document| class_at(Op::Aggregate(&[stage]), "shop", &["system.a"]);
+        for plain in [
+            doc! {"$out": "x"},
+            doc! {"$out": {"db": "other", "coll": "x"}},
+            doc! {"$merge": "x"},
+            doc! {"$merge": {"into": "x"}},
+            doc! {"$merge": {"into": {"db": "other", "coll": "x"}}},
+            doc! {"$merge": {"into": {"coll": "x"}}},
+        ] {
+            assert_eq!(out(plain.clone()), OpClass::Write, "{plain}");
+        }
+        for reserved in [
+            doc! {"$out": "system.x"},
+            doc! {"$out": {"db": "admin", "coll": "x"}},
+            doc! {"$merge": "system.x"},
+            doc! {"$merge": {"into": "system.x"}},
+            doc! {"$merge": {"into": {"db": "config", "coll": "x"}}},
+            // Unreadable targets.
+            doc! {"$out": 1},
+            doc! {"$out": {"db": 1, "coll": "x"}},
+            doc! {"$merge": {}},
+            // Any stage counts.
+            doc! {"$match": {}, "$out": {"db": "local", "coll": "x"}},
+        ] {
+            assert_eq!(out(reserved.clone()), OpClass::Admin, "{reserved}");
+        }
+        let plain_out = [doc! {"$out": "x"}];
+        let class = |db| class_at(Op::Aggregate(&plain_out), db, &["a"]);
+        assert_eq!(
+            (class("shop"), class("admin")),
+            (OpClass::Write, OpClass::Admin)
+        );
+        let read = [doc! {"$match": {}}];
+        assert_eq!(
+            class_at(Op::Aggregate(&read), "admin", &["a"]),
+            OpClass::Read
+        );
     }
 
     #[test]

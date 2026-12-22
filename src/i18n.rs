@@ -1115,6 +1115,16 @@ pub enum Msg {
     /// MongoDB write: an option (`{name}`) that `{op}` does not take; `{list}` are the ones
     /// it does.
     MongoUnknownOption,
+    /// MongoDB write: the update of `{op}` is empty or has a field with no update operator.
+    MongoUpdateOperators,
+    /// MongoDB write: the replacement of `{op}` starts with an update operator.
+    MongoReplacementOperators,
+    /// MongoDB write: `{op}` got an empty array of documents.
+    MongoNoDocuments,
+    /// MongoDB write: `{op}` asked for a write concern with `w: 0`.
+    MongoUnacknowledged,
+    /// MongoDB write: the filter of `{op}` holds `undefined` at `{path}`.
+    MongoUndefinedInFilter,
     /// MongoDB `findOneAnd*`: `returnDocument` and `returnNewDocument` ask for opposite things.
     MongoReturnDocumentConflict,
     /// SSH resolution line: the agent is used.
@@ -3285,6 +3295,28 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoUnknownOption) => {
             "{op}: opção desconhecida {name} (aceita: {list})"
         }
+        (Locale::En, Msg::MongoUpdateOperators) => {
+            "{op}: the update must have only operators, such as $set."
+        }
+        (Locale::PtBr, Msg::MongoUpdateOperators) => {
+            "{op}: a atualização precisa ter só operadores, como $set."
+        }
+        (Locale::En, Msg::MongoReplacementOperators) => {
+            "{op}: the replacement must not have update operators, such as $set."
+        }
+        (Locale::PtBr, Msg::MongoReplacementOperators) => {
+            "{op}: o documento novo não pode ter operadores de atualização, como $set."
+        }
+        (Locale::En, Msg::MongoNoDocuments) => "{op}: the array has no documents.",
+        (Locale::PtBr, Msg::MongoNoDocuments) => "{op}: o array não tem documentos.",
+        (Locale::En, Msg::MongoUnacknowledged) => {
+            "{op}: a writeConcern with w: 0 is not supported, as the server would not answer."
+        }
+        (Locale::PtBr, Msg::MongoUnacknowledged) => {
+            "{op}: writeConcern com w: 0 não é aceito, porque o servidor não responderia."
+        }
+        (Locale::En, Msg::MongoUndefinedInFilter) => "{op}: {path} is undefined in the filter",
+        (Locale::PtBr, Msg::MongoUndefinedInFilter) => "{op}: {path} é undefined no filtro",
         (Locale::En, Msg::MongoReturnDocumentConflict) => {
             "returnDocument and returnNewDocument disagree; use only one of them."
         }

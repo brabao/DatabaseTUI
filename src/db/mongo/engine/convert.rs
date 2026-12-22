@@ -242,6 +242,9 @@ struct Prelude<'js> {
     ctx: Ctx<'js>,
     types: Option<Object<'js>>,
     protos: Option<Object<'js>>,
+    /// Whether a nested `undefined` is `Bson::Undefined` instead of `null` in an array and
+    /// nothing in a document.
+    keep_undefined: bool,
 }
 
 impl<'js> Prelude<'js> {
@@ -250,6 +253,7 @@ impl<'js> Prelude<'js> {
             ctx,
             types: None,
             protos: None,
+            keep_undefined: false,
         }
     }
 
@@ -298,6 +302,45 @@ impl<'js> Prelude<'js> {
 pub fn to_bson(v: &Value<'_>, limits: &mut Limits<'_>) -> Result<Option<Bson>, ConvertError> {
     let mut js = Prelude::new(v.ctx().clone());
     value_to_bson(v, 0, limits, &mut js)
+}
+
+/// Converts an argument of a shell call: as [`to_bson`], but an `undefined` inside it is
+/// `Bson::Undefined`, for the caller to find ([`undefined_in`]) and replace
+/// ([`undefined_to_null`]): a key that vanished would widen a filter.
+pub(super) fn argument_to_bson(
+    v: &Value<'_>,
+    limits: &mut Limits<'_>,
+) -> Result<Option<Bson>, ConvertError> {
+    let mut js = Prelude::new(v.ctx().clone());
+    js.keep_undefined = true;
+    value_to_bson(v, 0, limits, &mut js)
+}
+
+/// The path (`a.b`, `$and.0._id`) of the first `undefined` in `d`.
+pub(super) fn undefined_in(d: &Document) -> Option<String> {
+    fn within(key: &str, b: &Bson) -> Option<String> {
+        let rest = match b {
+            Bson::Undefined => return Some(key.to_string()),
+            Bson::Document(d) => undefined_in(d),
+            Bson::Array(items) => items
+                .iter()
+                .enumerate()
+                .find_map(|(i, item)| within(&i.to_string(), item)),
+            _ => None,
+        };
+        rest.map(|rest| format!("{key}.{rest}"))
+    }
+    d.iter().find_map(|(key, b)| within(key, b))
+}
+
+/// Replaces every `undefined` in `b` with `null`, as mongosh sends it.
+pub(super) fn undefined_to_null(b: &mut Bson) {
+    match b {
+        Bson::Undefined => *b = Bson::Null,
+        Bson::Document(d) => d.iter_mut().for_each(|(_, b)| undefined_to_null(b)),
+        Bson::Array(items) => items.iter_mut().for_each(undefined_to_null),
+        _ => {}
+    }
 }
 
 fn value_to_bson<'js>(
@@ -564,7 +607,12 @@ fn array_to_bson<'js>(
         // The element's key (its index in decimal), type byte and NUL.
         limits.grow(decimal_len(i) + 2)?;
         let item: Value = arr.get(i)?;
-        out.push(value_to_bson(&item, depth + 1, limits, js)?.unwrap_or(Bson::Null));
+        let absent = if js.keep_undefined {
+            Bson::Undefined
+        } else {
+            Bson::Null
+        };
+        out.push(value_to_bson(&item, depth + 1, limits, js)?.unwrap_or(absent));
     }
     Ok(out)
 }
@@ -585,8 +633,14 @@ fn object_to_document<'js>(
         let item: Value = obj.get(key.clone())?;
         let name = key.to_string()?;
         limits.grow(name.len() + 2)?;
-        if let Some(b) = value_to_bson(&item, depth + 1, limits, js)? {
-            out.insert(name, b);
+        match value_to_bson(&item, depth + 1, limits, js)? {
+            Some(b) => {
+                out.insert(name, b);
+            }
+            None if js.keep_undefined => {
+                out.insert(name, Bson::Undefined);
+            }
+            None => {}
         }
     }
     Ok(out)

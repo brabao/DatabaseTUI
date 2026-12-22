@@ -2,7 +2,8 @@
 //! and count, and the server's answer as the document the shell shows.
 //!
 //! Nothing here runs JavaScript before the operation is sent: [`build`] reads the BSON the
-//! barrier classified, and what it builds is what goes to the backend. The document of an
+//! barrier classified, checks the whole call (the backend's `validate` included), and what it
+//! builds is what goes to the backend. The document of an
 //! answer is marked by the prelude (`shell.reply`), so that a statement that ends with it
 //! shows it in the log and not in the grid.
 
@@ -11,17 +12,16 @@ use rquickjs::{Ctx, Value};
 
 use super::shell::{shell_fn, throw_error, Call, Method, Shape};
 use super::Shared;
-use crate::db::mongo::barrier::{OpClass, Verdict};
-use crate::db::mongo::writes::{
-    keys_of, options_of, Change, Ns, UpdateSpec, WriteError, WriteLog, WriteOp, WriteReply,
-};
+use crate::db::mongo::barrier::Verdict;
+use crate::db::mongo::client::validate;
+use crate::db::mongo::writes::{Change, Ns, UpdateSpec, WriteError, WriteLog, WriteOp, WriteReply};
 use crate::db::types::StatementKind;
 use crate::db::DbError;
 use crate::i18n::{trf, Msg};
 
 impl Shared {
     /// Runs a write the barrier did not refuse: checks its arguments, asks when `verdict` is
-    /// a question, then sends it. One with no path here yet is refused.
+    /// a question, then sends it. One with no path here yet is refused, without a question.
     pub(super) fn write<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -36,11 +36,11 @@ impl Shared {
             }
             None => None,
         };
-        self.confirm(ctx, &call.op, verdict)?;
         let Some(op) = op else {
             return Err(self.refuse(ctx, call));
         };
-        let kind = kind_of(&op, call.class);
+        self.confirm(ctx, &call.op, verdict)?;
+        let kind = kind_of(&op, method);
         let one_document = matches!(op, WriteOp::InsertOne { .. });
         let comment = self.comment();
         // Counted inside the future: an operation cancelled before its first poll was never
@@ -103,6 +103,12 @@ impl Shared {
 /// with them; `None` for a method with no write path.
 fn build(method: Method, shape: Shape<'_>, call: &Call<'_>) -> Result<Option<WriteOp>, String> {
     use Method::*;
+    if let Some(path) = &call.undefined_in_filter {
+        return Err(trf(
+            Msg::MongoUndefinedInFilter,
+            &[("op", &call.op), ("path", path)],
+        ));
+    }
     let ns = Ns {
         db: call.db.clone(),
         // `Method::parse` gives the methods below only with a collection.
@@ -159,8 +165,11 @@ fn build(method: Method, shape: Shape<'_>, call: &Call<'_>) -> Result<Option<Wri
         },
         _ => return Ok(None),
     };
-    check_options(&op, &call.op)?;
-    Ok(Some(op))
+    match validate(&op) {
+        Ok(()) => Ok(Some(op)),
+        Err(DbError::Query { message, .. }) => Err(message),
+        Err(other) => Err(other.localized()),
+    }
 }
 
 /// Argument `i` as the change of an update: operators or a pipeline.
@@ -183,37 +192,8 @@ fn options(call: &Call<'_>, i: usize) -> Result<Document, String> {
     Ok(options)
 }
 
-/// Refuses an option `op` does not take, and a key its `writeConcern` or `collation` does
-/// not: the driver would ignore both in silence. `shown` is the operation's name in the
-/// message.
-fn check_options(op: &WriteOp, shown: &str) -> Result<(), String> {
-    let unknown = |name: &str, accepted: &[&str]| {
-        trf(
-            Msg::MongoUnknownOption,
-            &[
-                ("op", &shown),
-                ("name", &name),
-                ("list", &accepted.join(", ")),
-            ],
-        )
-    };
-    let accepted = options_of(op);
-    for (name, value) in op.options().into_iter().flatten() {
-        if !accepted.contains(&name.as_str()) {
-            return Err(unknown(name, accepted));
-        }
-        let (Some(keys), Bson::Document(inner)) = (keys_of(name), value) else {
-            continue;
-        };
-        if let Some(key) = inner.keys().find(|key| !keys.contains(&key.as_str())) {
-            return Err(unknown(&format!("{name}.{key}"), keys));
-        }
-    }
-    Ok(())
-}
-
-/// The kind of statement `op`, of class `class`, makes.
-fn kind_of(op: &WriteOp, class: OpClass) -> StatementKind {
+/// The kind of statement `op`, made by `method`, is.
+fn kind_of(op: &WriteOp, method: Option<Method>) -> StatementKind {
     match op {
         WriteOp::InsertOne { .. } | WriteOp::InsertMany { .. } | WriteOp::Aggregate { .. } => {
             StatementKind::Insert
@@ -224,7 +204,12 @@ fn kind_of(op: &WriteOp, class: OpClass) -> StatementKind {
             Change::Update(_) | Change::Replace(_) => StatementKind::Update,
             Change::Delete => StatementKind::Delete,
         },
-        WriteOp::Command { .. } if class == OpClass::Admin => StatementKind::Other,
+        // The user's own command, and not one the engine wrote for a shell method.
+        WriteOp::Command { .. }
+            if matches!(method, Some(Method::RunCommand | Method::AdminCommand)) =>
+        {
+            StatementKind::Other
+        }
         WriteOp::Drop { .. } | WriteOp::Command { .. } => StatementKind::Ddl,
     }
 }

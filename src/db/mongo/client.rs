@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use bson::{doc, Bson, Document};
 use mongodb::error::{Error, ErrorKind, WriteConcernError, WriteFailure};
 use mongodb::options::{
-    AggregateOptions, ClientOptions, CountOptions, DeleteOptions, DistinctOptions,
+    Acknowledgment, AggregateOptions, ClientOptions, CountOptions, DeleteOptions, DistinctOptions,
     EstimatedDocumentCountOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions,
     FindOneAndUpdateOptions, FindOptions, Hint, InsertManyOptions, InsertOneOptions,
     ListDatabasesOptions, ReplaceOptions, ReturnDocument, RunCursorCommandOptions,
@@ -36,7 +36,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend};
-use super::writes::{options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply};
+use super::writes::{keys_of, options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply};
 use crate::db::net::redact;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -313,21 +313,100 @@ fn bad_option(message: String) -> DbError {
     }
 }
 
-/// `op` as it is sent: with `comment` as its comment, in place of the user's if there is one.
-/// Refuses an option `op` does not take, which the driver would ignore in silence.
-fn tagged(mut op: WriteOp, comment: &str) -> Result<WriteOp, DbError> {
-    let accepted = options_of(&op);
-    let mut names = op.options().into_iter().flat_map(Document::keys);
-    if let Some(unknown) = names.find(|name| !accepted.contains(&name.as_str())) {
-        return Err(bad_option(trf(
+/// Refuses an option `op` does not take, and a key its `writeConcern` or `collation` does
+/// not: the driver would ignore both in silence.
+fn check_option_names(op: &WriteOp) -> Result<(), DbError> {
+    let unknown = |name: &str, accepted: &[&str]| {
+        bad_option(trf(
             Msg::MongoUnknownOption,
             &[
                 ("op", &op.name()),
-                ("name", unknown),
+                ("name", &name),
                 ("list", &accepted.join(", ")),
             ],
-        )));
+        ))
+    };
+    let accepted = options_of(op);
+    for (name, value) in op.options().into_iter().flatten() {
+        if !accepted.contains(&name.as_str()) {
+            return Err(unknown(name, accepted));
+        }
+        let (Some(keys), Bson::Document(inner)) = (keys_of(name), value) else {
+            continue;
+        };
+        if let Some(key) = inner.keys().find(|key| !keys.contains(&key.as_str())) {
+            return Err(unknown(&format!("{name}.{key}"), keys));
+        }
     }
+    Ok(())
+}
+
+/// Refuses with a [`DbError::Query`] a write that would fail before it is sent: an option
+/// that is unknown or of the wrong type, and what the driver checks by itself (an update that
+/// is not made of operators, a replacement that is, no documents to insert, a write concern
+/// with no answer).
+pub(crate) fn validate(op: &WriteOp) -> Result<(), DbError> {
+    let bad = |msg| bad_option(trf(msg, &[("op", &op.name())]));
+    let check_update = |update: &UpdateSpec| match update {
+        UpdateSpec::Document(d) if d.is_empty() || d.keys().any(|k| !k.starts_with('$')) => {
+            Err(bad(Msg::MongoUpdateOperators))
+        }
+        UpdateSpec::Document(_) | UpdateSpec::Pipeline(_) => Ok(()),
+    };
+    let check_replacement = |d: &Document| match d.keys().next() {
+        Some(first) if first.starts_with('$') => Err(bad(Msg::MongoReplacementOperators)),
+        _ => Ok(()),
+    };
+    check_option_names(op)?;
+    let concern = match op {
+        WriteOp::InsertOne { options, .. } => insert_one_options(options)?.write_concern,
+        WriteOp::InsertMany { docs, options, .. } => {
+            if docs.is_empty() {
+                return Err(bad(Msg::MongoNoDocuments));
+            }
+            insert_many_options(options)?.write_concern
+        }
+        WriteOp::Update {
+            update, options, ..
+        } => {
+            check_update(update)?;
+            update_options(options)?.write_concern
+        }
+        WriteOp::Replace {
+            replacement,
+            options,
+            ..
+        } => {
+            check_replacement(replacement)?;
+            replace_options(options)?.write_concern
+        }
+        WriteOp::Delete { options, .. } => delete_options(options)?.write_concern,
+        WriteOp::FindAndModify {
+            change, options, ..
+        } => match change {
+            Change::Update(update) => {
+                check_update(update)?;
+                find_one_and_update_options(options)?.write_concern
+            }
+            Change::Replace(replacement) => {
+                check_replacement(replacement)?;
+                find_one_and_replace_options(options)?.write_concern
+            }
+            Change::Delete => find_one_and_delete_options(options)?.write_concern,
+        },
+        WriteOp::Aggregate { options, .. } => aggregate_options(options)?.write_concern,
+        WriteOp::Drop { .. } | WriteOp::Command { .. } => None,
+    };
+    if concern.is_some_and(|c| c.w == Some(Acknowledgment::Nodes(0))) {
+        return Err(bad(Msg::MongoUnacknowledged));
+    }
+    Ok(())
+}
+
+/// `op` as it is sent: with `comment` as its comment, in place of the user's if there is one.
+/// Refuses an option `op` does not take, which the driver would ignore in silence.
+fn tagged(mut op: WriteOp, comment: &str) -> Result<WriteOp, DbError> {
+    check_option_names(&op)?;
     match &mut op {
         WriteOp::InsertOne { options, .. }
         | WriteOp::InsertMany { options, .. }
@@ -1195,6 +1274,73 @@ mod tests {
         query_message(find_one_and_delete_options(&doc! {"maxTimeMS": -1}));
         query_message(insert_many_options(&doc! {"writeConcern": 1}));
         query_message(delete_options(&doc! {"hint": 1}));
+    }
+
+    #[test]
+    fn validate_refuses_what_would_fail_before_it_is_sent() {
+        let text = |msg, op: &str| trf(msg, &[("op", &op)]);
+        let with = |mut op: WriteOp, set: Document| {
+            match &mut op {
+                WriteOp::InsertOne { options, .. }
+                | WriteOp::InsertMany { options, .. }
+                | WriteOp::Update { options, .. }
+                | WriteOp::Replace { options, .. }
+                | WriteOp::Delete { options, .. }
+                | WriteOp::FindAndModify { options, .. }
+                | WriteOp::Aggregate { options, .. } => *options = set,
+                WriteOp::Drop { .. } | WriteOp::Command { .. } => unreachable!(),
+            }
+            op
+        };
+        let operators = |d: Document| Change::Update(UpdateSpec::Document(d));
+        let all = [
+            insert_one(),
+            insert_many(),
+            update(doc! {}),
+            replace(),
+            delete(),
+            find_and_modify(operators(doc! {"$set": {"a": 1}})),
+            find_and_modify(Change::Replace(doc! {"a": 1})),
+            find_and_modify(Change::Delete),
+            aggregate(),
+        ];
+        for op in all {
+            assert_eq!(validate(&op), Ok(()), "{op:?}");
+            // `null` is "not given" for every option.
+            let nulls = options_of(&op)
+                .iter()
+                .map(|name| (name.to_string(), Bson::Null))
+                .collect();
+            assert_eq!(validate(&with(op.clone(), nulls)), Ok(()), "{op:?}");
+            for concern in [doc! {"w": 0}, doc! {"w": 0, "j": true}] {
+                let got = validate(&with(op.clone(), doc! {"writeConcern": concern}));
+                let want = text(Msg::MongoUnacknowledged, op.name());
+                assert_eq!(query_message(got), want);
+            }
+            query_message(validate(&with(op.clone(), doc! {"writeConcern": 1})));
+            let nested = validate(&with(op.clone(), doc! {"writeConcern": {"journal": true}}));
+            assert!(query_message(nested).contains("writeConcern.journal"));
+        }
+        for bad in [doc! {}, doc! {"a": 1}, doc! {"$set": {"a": 1}, "b": 1}] {
+            let mut op = update(doc! {});
+            if let WriteOp::Update { update, .. } = &mut op {
+                *update = UpdateSpec::Document(bad.clone());
+            }
+            let want = text(Msg::MongoUpdateOperators, op.name());
+            assert_eq!(query_message(validate(&op)), want, "{bad}");
+            let op = find_and_modify(operators(bad));
+            let want = text(Msg::MongoUpdateOperators, "findOneAndUpdate");
+            assert_eq!(query_message(validate(&op)), want);
+        }
+        let op = find_and_modify(Change::Replace(doc! {"$set": {"a": 1}}));
+        let want = text(Msg::MongoReplacementOperators, "findOneAndReplace");
+        assert_eq!(query_message(validate(&op)), want);
+        let mut op = insert_many();
+        if let WriteOp::InsertMany { docs, .. } = &mut op {
+            docs.clear();
+        }
+        let want = text(Msg::MongoNoDocuments, "insertMany");
+        assert_eq!(query_message(validate(&op)), want);
     }
 
     #[test]

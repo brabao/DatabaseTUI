@@ -3,7 +3,7 @@
 //! every cursor method. The prelude wraps them into `db`, collections and cursors.
 //!
 //! **The barrier.** [`Shared::call`] converts the arguments to BSON once, classifies the
-//! operation from that BSON ([`class_of`]) and asks the [`Policy`] before any I/O; a refusal
+//! operation from that BSON and where it goes ([`class_at`]) and asks the [`Policy`] before any I/O; a refusal
 //! is kept and thrown as an uncatchable exception (see the engine's module documentation):
 //! whatever JavaScript does, no I/O follows it and it is the statement's result. The I/O
 //! then uses the same BSON:
@@ -17,7 +17,9 @@
 //! **Writes.** An operation that is not a read goes to `Shared::write` (`engine/writes.rs`),
 //! never to [`Shared::run`]. There the order is: the refusal, the check of the arguments, the
 //! question ([`Verdict::Ask`]), the I/O. So a session that may not write always answers its
-//! refusal, and nobody confirms a malformed call. The writes with no path yet (`bulkWrite`,
+//! refusal, and nobody confirms a malformed call. An `undefined` inside the arguments is sent
+//! as `null`, as in mongosh, except in the filter of a write, where it is an error: most
+//! likely a mistyped name, and `null` matches every document without the field. The writes with no path yet (`bulkWrite`,
 //! indexes, collections, `$out`/`$merge` and administrative commands) are refused whatever
 //! the policy.
 //!
@@ -43,10 +45,12 @@ use bson::{doc, Bson, Document};
 use rquickjs::object::Property;
 use rquickjs::{qjs, Array, Ctx, Object, Value};
 
-use super::convert::{has_own, to_bson, to_js, ConvertError};
+use super::convert::{
+    argument_to_bson, has_own, to_js, undefined_in, undefined_to_null, ConvertError,
+};
 use super::{op_comment, CursorSource, PendingCursor, Shared};
 use crate::db::mongo::backend::{CursorRequest, DocStream, FindSpec};
-use crate::db::mongo::barrier::{class_of, Op, OpClass, Verdict};
+use crate::db::mongo::barrier::{class_at, class_of, Op, OpClass, Verdict};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 
@@ -281,6 +285,28 @@ impl Method {
         })
     }
 
+    /// Whether the first argument is the filter of a write.
+    fn takes_write_filter(self) -> bool {
+        use Method::*;
+        matches!(
+            self,
+            UpdateOne
+                | UpdateMany
+                | ReplaceOne
+                | DeleteOne
+                | DeleteMany
+                | FindOneAndUpdate
+                | FindOneAndReplace
+                | FindOneAndDelete
+        )
+    }
+
+    /// Whether the first argument is the name of a collection the operation makes.
+    fn makes_named_collection(self) -> bool {
+        use Method::*;
+        matches!(self, RenameCollection | CreateCollection | CreateView)
+    }
+
     /// The operation the barrier classifies; `None` for a command that is not a document.
     fn op<'a>(self, shape: &'a Shape<'_>) -> Option<Op<'a>> {
         use Method::*;
@@ -365,6 +391,14 @@ impl<'a> Shape<'a> {
     }
 }
 
+/// The converted arguments of a call: no `undefined` is left inside them.
+struct Args {
+    /// Each argument; `None` for `undefined`.
+    values: Vec<Option<Bson>>,
+    /// Where the filter of a write held `undefined`, if it did.
+    undefined_in_filter: Option<String>,
+}
+
 /// One call of `__dbtui.call`, past the barrier: the operation's name (for messages), its
 /// class, where it goes and its converted arguments (borrowed, as [`Shape`] borrows them).
 pub(super) struct Call<'a> {
@@ -372,6 +406,8 @@ pub(super) struct Call<'a> {
     pub(super) class: OpClass,
     pub(super) db: String,
     pub(super) coll: Option<String>,
+    /// Where the filter of a write held `undefined`, if it did.
+    pub(super) undefined_in_filter: Option<String>,
     values: &'a [Option<Bson>],
 }
 
@@ -536,22 +572,35 @@ impl Shared {
         let name = text(0)?.ok_or_else(|| not_string(1))?;
         let db = text(1)?.ok_or_else(|| not_string(2))?;
         let coll = text(2)?;
-        let values = self.convert_args(ctx, args.get(3))?;
+        let method = Method::parse(&name, coll.is_some());
+        let Args {
+            values,
+            undefined_in_filter,
+        } = self.convert_args(ctx, method, args.get(3))?;
         let op = match &coll {
             Some(c) => format!("db.{c}.{name}"),
             None => format!("db.{name}"),
         };
-        let method = Method::parse(&name, coll.is_some());
         let shape = Shape::of(&values);
+        let made = match values.first() {
+            Some(Some(Bson::String(made)))
+                if method.is_some_and(Method::makes_named_collection) =>
+            {
+                Some(made.as_str())
+            }
+            _ => None,
+        };
+        let colls: Vec<&str> = coll.as_deref().into_iter().chain(made).collect();
         let class = method
             .and_then(|m| m.op(&shape))
-            .map_or(OpClass::Admin, class_of);
+            .map_or(OpClass::Admin, |op| class_at(op, &db, &colls));
         let verdict = self.check(ctx, &op, class)?;
         let call = Call {
             op,
             class,
             db,
             coll,
+            undefined_in_filter,
             values: &values,
         };
         match method {
@@ -602,28 +651,46 @@ impl Shared {
     /// Converts the argument list once, with one budget for all of it. This is the last user
     /// code (getters, `toJSON`, proxies) of a call; an error it kept without stopping (a
     /// refusal inside a `Promise` executor) ends the call here, before any I/O.
+    /// An `undefined` inside an argument becomes `null`; one in the filter of a write
+    /// (`method`) is told apart first.
     fn convert_args<'js>(
         &self,
         ctx: &Ctx<'js>,
+        method: Option<Method>,
         list: Option<&Value<'js>>,
-    ) -> rquickjs::Result<Vec<Option<Bson>>> {
+    ) -> rquickjs::Result<Args> {
+        let mut out = Vec::new();
         let Some(list) = list.filter(|v| !v.is_undefined() && !v.is_null()) else {
-            return Ok(Vec::new());
+            return Ok(Args {
+                values: out,
+                undefined_in_filter: None,
+            });
         };
         let mut limits = self.limits();
-        let mut out = Vec::new();
         match list.as_array() {
             Some(arr) => {
                 for i in 0..arr.len().min(MAX_ARGS) {
                     let v: Value = arr.get(i)?;
-                    out.push(to_bson(&v, &mut limits).map_err(|e| self.throw(ctx, e))?);
+                    out.push(argument_to_bson(&v, &mut limits).map_err(|e| self.throw(ctx, e))?);
                 }
             }
             // Not a list: the one argument.
-            None => out.push(to_bson(list, &mut limits).map_err(|e| self.throw(ctx, e))?),
+            None => out.push(argument_to_bson(list, &mut limits).map_err(|e| self.throw(ctx, e))?),
         }
         self.rethrow_kept(ctx)?;
-        Ok(out)
+        let undefined_in_filter = match out.first() {
+            Some(Some(Bson::Document(filter)))
+                if method.is_some_and(Method::takes_write_filter) =>
+            {
+                undefined_in(filter)
+            }
+            _ => None,
+        };
+        out.iter_mut().flatten().for_each(undefined_to_null);
+        Ok(Args {
+            values: out,
+            undefined_in_filter,
+        })
     }
 
     /// The comment of every operation of the running statement.
@@ -742,10 +809,13 @@ impl Shared {
             CountDocuments | Count => {
                 let filter = args.doc(0).map_err(bad)?.unwrap_or_default();
                 let (skip, limit) = match (method, args.doc(1).map_err(bad)?) {
-                    (CountDocuments, Some(opts)) => (
-                        optional_number(opts.get("skip"), &args.op, 2).map_err(bad)?,
-                        optional_number(opts.get("limit"), &args.op, 2).map_err(bad)?,
-                    ),
+                    (CountDocuments, Some(opts)) => {
+                        let given = |name| opts.get(name).filter(|b| !matches!(b, Bson::Null));
+                        (
+                            optional_number(given("skip"), &args.op, 2).map_err(bad)?,
+                            optional_number(given("limit"), &args.op, 2).map_err(bad)?,
+                        )
+                    }
                     _ => (None, None),
                 };
                 let n = self.io(
@@ -895,7 +965,8 @@ impl Shared {
             "sort" | "limit" | "skip" | "project" | "projection" | "hint" | "maxTimeMS"
             | "batchSize" => {
                 let value = self
-                    .convert_args(ctx, args.get(2))?
+                    .convert_args(ctx, None, args.get(2))?
+                    .values
                     .into_iter()
                     .next()
                     .flatten();

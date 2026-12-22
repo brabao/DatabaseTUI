@@ -18,13 +18,13 @@
 //! replace anything the prelude defines; it cannot get past the Rust functions, which are
 //! where every check lives: the barrier of the shell API is in `__dbtui.call`
 //! (`engine/shell.rs`), which classifies every operation and refuses what the policy does not
-//! let through before any I/O (the writes are in `engine/writes.rs`). The prelude also hangs on it, read-only, the record of the BSON types
-//! (`__dbtui.types`: the prototypes of `ObjectId`, `NumberLong`, ... and helpers over
-//! builtins saved before any user code ran), which the conversions in [`convert`] read, and
-//! the constructor of `db` and the mark of the replies of writes (`__dbtui.shell`). A script
-//! can call these too: marking a value of its own only sends it to the log. The prelude is evaluated as `prelude.js`, so
-//! an error's position (the first `eval_script` frame of its stack) is always in the
-//! statement.
+//! let through before any I/O (the writes are in `engine/writes.rs`). The prelude also hangs
+//! on it, read-only, the record of the BSON types (`__dbtui.types`: the prototypes of
+//! `ObjectId`, `NumberLong`, ... and helpers over builtins saved before any user code ran),
+//! which the conversions in [`convert`] read, and the constructor of `db` and the mark of the
+//! replies of writes (`__dbtui.shell`). A script can call these too: marking a value of its
+//! own only sends it to the log. The prelude is evaluated as `prelude.js`, so an error's
+//! position (the first `eval_script` frame of its stack) is always in the statement.
 //!
 //! **Limits.** The configured [`EngineLimits`] (by default [`MEMORY_LIMIT`] of heap and
 //! [`STACK_LIMIT`] of QuickJS stack) per engine; an
@@ -2178,15 +2178,26 @@ mod shell_tests {
         let server = pedidos("fake://shell-ask");
         let e = engine_on("fake://shell-ask", Policy::Ask);
         for (js, op) in [
-            ("db.pedidos.drop()", "db.pedidos.drop"),
+            (
+                "db.pedidos.updateMany({}, {$set: {a: 1}})",
+                "db.pedidos.updateMany",
+            ),
             (
                 "try { db.pedidos.deleteMany({}) } catch (e) {} db.pedidos.find().toArray()",
                 "db.pedidos.deleteMany",
             ),
-            ("db.adminCommand({killOp: 1, op: 5})", "db.adminCommand"),
+            ("db.getSiblingDB('admin').x.insertOne({})", "db.x.insertOne"),
         ] {
             let got = e.eval(js, 1).await.result.err();
             assert_eq!(got, Some(DbError::OpDeclined { op: op.into() }), "{js}");
+        }
+        // With no way to run it, there is nothing to ask.
+        for js in ["db.pedidos.drop()", "db.adminCommand({killOp: 1, op: 5})"] {
+            let got = e.eval(js, 1).await.result.err();
+            assert!(
+                matches!(got, Some(DbError::OpRefused { .. })),
+                "{js}: {got:?}"
+            );
         }
         assert!(server.ops().is_empty(), "{:?}", server.ops());
     }
@@ -2874,11 +2885,11 @@ mod write_tests {
                 collation,
             ),
         ] {
-            let op = format!("db.c.{}", &call[..call.find('(').unwrap()]);
+            let op = &call[..call.find('(').unwrap()];
             let js = format!("let m; try {{ db.c.{call} }} catch (e) {{ m = e.message }}; m");
             assert_eq!(
                 scalar(&e, &js, 1).await,
-                Bson::String(unknown_option(&op, name, list)),
+                Bson::String(unknown_option(op, name, list)),
                 "{call}"
             );
         }
@@ -2890,6 +2901,212 @@ mod write_tests {
         )
         .await;
         assert_eq!(server.ops(), ["insertOne loja.c"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_malformed_write_is_an_argument_error() {
+        let server = register_fake_docs(FakeDocs::new("fake://write-malformed"));
+        let (e, log) = engine_and_log("fake://write-malformed", Policy::Free);
+        for call in [
+            "updateOne({}, {$set: {a: 1}}, {upsert: 1})",
+            "deleteMany({}, {hint: 1})",
+            "insertOne({}, {writeConcern: 1})",
+            "findOneAndDelete({}, {maxTimeMS: '5'})",
+            "findOneAndUpdate({}, {$set: {a: 1}}, {returnDocument: 'after', returnNewDocument: false})",
+            "updateMany({}, {a: 1})",
+            "updateMany({}, {})",
+            "findOneAndUpdate({}, {a: 1})",
+            "replaceOne({}, {$set: {a: 1}})",
+            "findOneAndReplace({}, {$set: {a: 1}})",
+            "insertMany([])",
+            "insertOne({}, {writeConcern: {w: 0}})",
+            "deleteMany({}, {writeConcern: {w: 0, j: true}})",
+        ] {
+            let js = format!(
+                "let m; try {{ db.c.{call} }} catch (e) {{ m = e instanceof TypeError }}; m"
+            );
+            assert_eq!(scalar(&e, &js, 1).await, Bson::Boolean(true), "{call}");
+        }
+        assert_eq!(log.take(), WriteCounts::default());
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn undefined_in_a_write_filter_is_an_error() {
+        let docs = vec![doc! {"_id": 1, "a": 1}, doc! {"_id": 2}];
+        let server = register_fake_docs(FakeDocs::new("fake://write-undefined").collection(
+            "loja",
+            "c",
+            docs.clone(),
+        ));
+        let (e, log) = engine_and_log("fake://write-undefined", Policy::Free);
+        for (call, path) in [
+            ("deleteOne({_id: ({}).typo})", "_id"),
+            ("deleteMany({_id: undefined})", "_id"),
+            ("deleteMany({a: 1, b: {c: undefined}})", "b.c"),
+            ("deleteMany({_id: {$in: [1, undefined]}})", "_id.$in.1"),
+            ("deleteMany({_id: {$in: [1, , 2]}})", "_id.$in.1"),
+            (
+                "updateMany({$and: [{a: 1}, {_id: undefined}]}, {$set: {a: 2}})",
+                "$and.1._id",
+            ),
+            ("updateOne({_id: undefined}, {$set: {a: 2}})", "_id"),
+            ("replaceOne({_id: undefined}, {a: 2})", "_id"),
+            ("findOneAndUpdate({_id: undefined}, {$set: {a: 2}})", "_id"),
+            ("findOneAndReplace({_id: undefined}, {a: 2})", "_id"),
+            ("findOneAndDelete({_id: undefined})", "_id"),
+        ] {
+            let op = format!("db.c.{}", &call[..call.find('(').unwrap()]);
+            let js = format!("let m; try {{ db.c.{call} }} catch (e) {{ m = e.message }}; m");
+            let want = trf(Msg::MongoUndefinedInFilter, &[("op", &op), ("path", &path)]);
+            assert_eq!(scalar(&e, &js, 1).await, Bson::String(want), "{call}");
+        }
+        assert_eq!(log.take(), WriteCounts::default());
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+        assert_eq!(server.docs("loja", "c"), docs);
+        // The refusal still comes first.
+        let refusing = engine_on("fake://write-undefined", Policy::ReadOnly);
+        assert!(matches!(
+            refusing
+                .eval("db.c.deleteMany({_id: undefined})", 1)
+                .await
+                .result,
+            Err(DbError::OpRefused { .. })
+        ));
+        // Anywhere else it is `null`, and a whole argument is not given.
+        reply(
+            &e,
+            "db.c.updateMany({a: 1}, {$set: {a: undefined}}, undefined)",
+        )
+        .await;
+        reply(
+            &e,
+            "db.c.insertOne({_id: 3, b: [undefined], c: {d: undefined}})",
+        )
+        .await;
+        assert_eq!(
+            server.docs("loja", "c"),
+            [
+                doc! {"_id": 1, "a": null},
+                doc! {"_id": 2},
+                doc! {"_id": 3, "b": [null], "c": {"d": null}},
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn undefined_in_a_read_is_null() {
+        register_fake_docs(FakeDocs::new("fake://read-undefined").collection(
+            "loja",
+            "c",
+            vec![doc! {"_id": 1}],
+        ));
+        let e = engine_on("fake://read-undefined", Policy::ReadOnly);
+        match e
+            .eval(
+                "db.c.find({a: undefined, b: {$in: [undefined]}}).sort({c: undefined})",
+                1,
+            )
+            .await
+            .result
+        {
+            Ok(Final::Cursor(PendingCursor {
+                source: CursorSource::Unopened(CursorRequest::Find { spec, .. }),
+                ..
+            })) => {
+                assert_eq!(spec.filter, doc! {"a": null, "b": {"$in": [null]}});
+                assert_eq!(spec.sort, Some(doc! {"c": null}));
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        // Options and whole arguments: not given.
+        let js = "db.c.countDocuments(undefined, {limit: undefined, skip: undefined})";
+        assert_eq!(scalar(&e, js, 1).await, Bson::Int32(1));
+        // A stage that would vanish is still judged.
+        assert!(matches!(
+            e.eval("db.c.aggregate([{$match: {}}, {$out: undefined}])", 1)
+                .await
+                .result,
+            Err(DbError::OpRefused { .. })
+        ));
+        // What a script shows is as before.
+        let out = e
+            .eval("print({a: undefined}); ({b: 1, a: undefined})", 1)
+            .await;
+        assert_eq!(out.log, ["{}"]);
+        assert!(matches!(out.result, Ok(Final::Docs(d)) if d == [doc! {"b": 1}]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn writes_to_the_server_s_collections_are_administrative() {
+        let server = register_fake_docs(FakeDocs::new("fake://write-system"));
+        let e = engine_on("fake://write-system", Policy::Unattended);
+        for (js, op) in [
+            ("db.getSiblingDB('admin').x.insertOne({})", "db.x.insertOne"),
+            (
+                "db.getSiblingDB('config').x.updateOne({}, {$set: {a: 1}})",
+                "db.x.updateOne",
+            ),
+            ("db.system.users.deleteOne({})", "db.system.users.deleteOne"),
+            ("db.getCollection('system').drop()", "db.system.drop"),
+            ("db.c.renameCollection('system.x')", "db.c.renameCollection"),
+            ("db.createCollection('system.x')", "db.createCollection"),
+            ("db.createView('system.x', 'c', [])", "db.createView"),
+            ("db.getSiblingDB('local').dropDatabase()", "db.dropDatabase"),
+            (
+                "db.c.aggregate([{$out: {db: 'admin', coll: 'x'}}])",
+                "db.c.aggregate",
+            ),
+        ] {
+            assert_eq!(
+                e.eval(js, 1).await.result.err(),
+                Some(DbError::OpRefused {
+                    op: op.into(),
+                    class: OpClass::Admin,
+                    policy: Policy::Unattended,
+                }),
+                "{js}"
+            );
+        }
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+        reply(&e, "db.systems.insertOne({})").await;
+        assert_eq!(server.ops(), ["insertOne loja.systems"]);
+        assert_eq!(
+            scalar(&e, "db.system.users.countDocuments({})", 1).await,
+            Bson::Int32(0)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_write_concern_counts_what_was_written() {
+        let server = register_fake_docs(
+            FakeDocs::new("fake://write-concern")
+                .fail_write_concern("loja", "c", 1)
+                .fail_write_concern("loja", "c", 2)
+                .fail_write_concern("loja", "c", 3),
+        );
+        let (e, log) = engine_and_log("fake://write-concern", Policy::Free);
+        for (call, affected) in [
+            ("insertOne({_id: 1})", Some(1)),
+            ("insertMany([{_id: 2}, {_id: 3}])", Some(2)),
+            ("updateMany({}, {$set: {a: 1}})", None),
+        ] {
+            let js = format!("let m; try {{ db.c.{call} }} catch (e) {{ m = e.message }}; m");
+            let Bson::String(message) = scalar(&e, &js, 1).await else {
+                panic!("{call}: no error")
+            };
+            assert!(message.contains("replication timed out"), "{message}");
+            let counts = log.take();
+            assert_eq!(
+                (counts.affected, counts.started, counts.done, counts.ended),
+                (affected, 1, 1, 1),
+                "{call}"
+            );
+        }
+        assert_eq!(
+            server.docs("loja", "c"),
+            [1, 2, 3].map(|id| doc! {"_id": id, "a": 1})
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
