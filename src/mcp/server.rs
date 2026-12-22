@@ -46,6 +46,8 @@ pub struct Server {
     pub timeout: Duration,
     /// The read-only sessions.
     pub sessions: Arc<Sessions>,
+    /// Read by each call while it runs: who gets to write it has waited for all of them.
+    pub running: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// The saved connections a call sees. They are also the peers of the
@@ -338,12 +340,13 @@ impl ServerHandler for Server {
     ) -> Result<CallToolResponse, ErrorData> {
         let call = tools::parse(&request.name, request.arguments.as_ref(), &self.policy)
             .map_err(|m| ErrorData::invalid_params(m, None))?;
+        let _running = self.running.read().await;
         Ok(self.run(call, context.ct).await.into())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
     use crate::db::ConnectContext;
@@ -356,7 +359,7 @@ mod tests {
 
     /// A server over a `connections.toml` with one MongoDB connection,
     /// `mongo`, to the fake document server at `host`.
-    fn server(host: &str, write: bool) -> (tempfile::TempDir, Server) {
+    pub(crate) fn server(host: &str, write: bool) -> (tempfile::TempDir, Server) {
         server_on(host, write, false, false)
     }
 
@@ -395,6 +398,7 @@ mod tests {
             group_names: vec![],
             timeout: Duration::from_secs(5),
             sessions: Arc::new(Sessions::new(ctx, super::super::IDLE)),
+            running: Arc::default(),
         };
         (dir, s)
     }

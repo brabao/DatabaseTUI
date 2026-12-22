@@ -23,8 +23,8 @@ use crate::db::{open_session, ConnectContext, DbError, Release, Session};
 use crate::lang::Language;
 
 /// How long a cancelled statement, or the rollback of a script, may take
-/// before the CLI gives up waiting for it.
-pub(super) const STOP_GRACE: Duration = Duration::from_secs(5);
+/// before the CLI or the MCP server gives up waiting for it.
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Why a run stopped early.
 pub(super) enum Stop {

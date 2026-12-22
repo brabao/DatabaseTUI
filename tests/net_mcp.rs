@@ -10,7 +10,7 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bson::doc;
 use databasetui::db::types::DriverKind;
@@ -37,7 +37,7 @@ fn kind(t: &Target) -> &'static str {
 struct Mcp {
     _dir: tempfile::TempDir,
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     next_id: u64,
 }
@@ -72,7 +72,7 @@ impl Mcp {
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take();
         let out = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -103,14 +103,31 @@ impl Mcp {
     }
 
     fn send(&mut self, v: Value) {
-        writeln!(self.stdin, "{v}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{v}").unwrap();
+        stdin.flush().unwrap();
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    /// Sends a request without waiting for the answer; its id.
+    fn start_request(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    /// Closes the server's input, as a client that goes away, and waits for it to end.
+    fn close(mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the server did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.start_request(method, params);
         loop {
             let line = self
                 .lines
@@ -204,6 +221,38 @@ fn pg_execute_commits() {
     }
 }
 
+/// A client that goes away while a write runs: the server undoes it before it ends, and the
+/// statement stops.
+#[test]
+fn pg_closing_the_client_undoes_the_write() {
+    for t in targets(&PG) {
+        let name = format!("mcp_closed_{}_{}", t.name, std::process::id());
+        let mut check = Mcp::start(&t, &["--write"]);
+        let args = |sql: String| json!({"connection": "db", "sql": sql});
+        check.call("execute", args(format!("create table {name} (id int)")));
+        let running = format!(
+            "select count(*) as v from pg_stat_activity where state = 'active' \
+             and query like 'insert into {name}%'"
+        );
+        let mut m = Mcp::start(&t, &["--write"]);
+        let slow = format!("insert into {name} select 1 from pg_sleep(30)");
+        m.start_request(
+            "tools/call",
+            json!({"name": "execute", "arguments": args(slow)}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while check.scalar(&running) != 1 {
+            assert!(Instant::now() < deadline, "{}: it did not start", t.name);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        m.close();
+        assert_eq!(check.scalar(&running), 0, "{}", t.name);
+        let count = check.scalar(&format!("select count(*) as v from {name}"));
+        assert_eq!(count, 0, "{}", t.name);
+        check.call("execute", args(format!("drop table {name}")));
+    }
+}
+
 #[test]
 fn mysql_query_and_session_reuse() {
     for t in targets(&MY) {
@@ -289,6 +338,55 @@ fn mongo_mcp_a_failed_script_does_not_reach_the_next() {
         assert_eq!(v["rows_affected"], 1, "{}: {v}", t.name);
         assert_eq!(v["atomic"], in_tx, "{}: {v}", t.name);
         assert_eq!(rt.block_on(ids(&t, name)).len(), left + 1, "{}", t.name);
+    }
+}
+
+/// How many operations on collection `name` run on `t` now.
+async fn operations(t: &Target, name: &str) -> usize {
+    let pipeline = [
+        doc! {"$currentOp": {"allUsers": true}},
+        doc! {"$match": {"ns": format!("{DB}.{name}")}},
+    ];
+    let admin = client(t).database("admin");
+    let mut found = admin.aggregate(pipeline).await.unwrap();
+    let mut n = 0;
+    while found.advance().await.unwrap() {
+        n += 1;
+    }
+    n
+}
+
+/// A client that goes away in the middle of a script: before it ends the server stops the
+/// operation, and undoes the script where there are transactions.
+#[test]
+fn mongo_mcp_closing_the_client_undoes_the_script() {
+    for t in targets(&MONGO) {
+        let scratch = Scratch::new(&t, "mcp_closed");
+        let name = scratch.name();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(seed(&t, DB, name, vec![doc! {"_id": 1, "slow": true}]));
+        let mut m = Mcp::start(&t, &["--write"]);
+        let busy = busy_filter();
+        let script = format!(
+            "db.{name}.insertOne({{_id: 2}}); db.{name}.updateMany({busy}, {{$set: {{k: 1}}}})"
+        );
+        let args = json!({"connection": "db", "script": script});
+        m.start_request("tools/call", json!({"name": "execute", "arguments": args}));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while rt.block_on(operations(&t, name)) == 0 {
+            assert!(Instant::now() < deadline, "{}: it did not start", t.name);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Past the insert, which may be the one seen above.
+        std::thread::sleep(Duration::from_millis(500));
+        m.close();
+        assert_eq!(rt.block_on(operations(&t, name)), 0, "{}", t.name);
+        let in_tx = t.name == MONGO_RS;
+        let left = rt.block_on(ids(&t, name)).len();
+        assert_eq!(left, if in_tx { 1 } else { 2 }, "{}", t.name);
+        if in_tx {
+            rt.block_on(assert_no_transaction_left(&t, name));
+        }
     }
 }
 

@@ -571,6 +571,29 @@ fn exits_on_stdin_close() {
 }
 
 #[test]
+fn closing_stdin_undoes_a_running_write() {
+    let h = Home::new();
+    let mut m = Mcp::legacy(&h, &["--write"]);
+    let long = "insert into t (b) \
+                with recursive c(x) as (select 1 union all select x + 1 from c where x < 100000000) \
+                select 'x' from c where x % 1000 = 0";
+    m.start(
+        "tools/call",
+        json!({"name": "execute", "arguments": {"connection": "demo", "sql": long}}),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    assert_eq!(m.finish(), Some(0));
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(scalar(&h.db("demo"), "select count(*) from t"), 5);
+    let hist = h.home().join("data").join("history.sqlite");
+    assert_eq!(
+        scalar(&hist, "select count(*) from history where source = 'mcp'"),
+        1
+    );
+}
+
+#[test]
 fn missing_password_names_the_variable() {
     let h = Home::new();
     let toml = h.home().join("config").join("connections.toml");
