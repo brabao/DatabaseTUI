@@ -510,12 +510,18 @@ async fn a_confirmed_operation_runs() {
               db.pedidos.deleteMany({}); db.getSiblingDB('outro').dropDatabase()";
     let (asked, error) = answering(&mut e, js, &[true; 3]).await;
     assert_eq!(error, None);
+    let kinds: &dyn std::fmt::Display = &"deleteMany: 1, insertOne: 1";
+    let words = trf(
+        Msg::MongoBulkDestructive,
+        &[("n", &2), ("kinds", kinds), ("k", &1)],
+    );
+    let items = r#"[0] {"deleteMany":{"filter":{}}}, [1] {"insertOne":{"document":{"_id":1}}}"#;
     assert_eq!(
         asked,
         [
-            r#"loja.pedidos.bulkWrite([{"deleteMany":{"filter":{}}},{"insertOne":{"document":{"_id":1}}}])"#,
-            "loja.pedidos.deleteMany({})",
-            "outro.dropDatabase()",
+            format!("loja.pedidos.bulkWrite({words}{items})"),
+            "loja.pedidos.deleteMany({})".into(),
+            "outro.dropDatabase()".into(),
         ]
     );
     assert!(server.docs("loja", "pedidos").is_empty());
@@ -567,22 +573,21 @@ async fn a_long_question_shows_what_matters() {
     // What comes after a long value is still there.
     let js = "db.pedidos.updateMany({}, {$set: {status: 'x'.repeat(181), statusCode: 7}})";
     let (asked, _) = answering(&mut e, js, &[false]).await;
-    let start = r#"loja.pedidos.updateMany({}, {"$set":{"status":"xxx"#;
-    let shown = |q: &String| q.starts_with(start) && q.ends_with(r#"xxx…","statusCode":7}})"#);
-    assert!(asked.len() == 1 && shown(&asked[0]), "{asked:?}");
+    let status = format!(r#""{}"… (181)"#, "x".repeat(80));
+    let set = format!(r#"{{"$set":{{"status":{status},"statusCode":7}}}}"#);
+    assert_eq!(asked, [format!("loja.pedidos.updateMany({{}}, {set})")]);
 
     let js =
         "let items = []; for (let i = 0; i < 40; i++) items.push({insertOne: {document: {i}}});
               items.push({deleteMany: {filter: {}}}); db.pedidos.bulkWrite(items)";
     let (asked, _) = answering(&mut e, js, &[false]).await;
-    let args: [(&str, &dyn std::fmt::Display); 4] = [
+    let args: [(&str, &dyn std::fmt::Display); 3] = [
         ("n", &41),
         ("kinds", &"deleteMany: 1, insertOne: 40"),
         ("k", &1),
-        ("i", &40),
     ];
     let words = trf(Msg::MongoBulkDestructive, &args);
-    let item = r#"{"deleteMany":{"filter":{}}}"#;
+    let item = r#"[0] {"insertOne":{"document":{"i":0}}}, [40] {"deleteMany":{"filter":{}}}"#;
     assert_eq!(asked, [format!("loja.pedidos.bulkWrite({words}{item})")]);
 
     let (asked, _) = answering(&mut e, "db.adminCommand({fakeAdmin: 1})", &[false]).await;

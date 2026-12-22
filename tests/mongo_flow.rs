@@ -1163,6 +1163,31 @@ fn a_long_confirmation_shows_where_it_writes() {
     assert_eq!(outcome(&mut t), declined("db.c.aggregate"));
 }
 
+/// What does not fit in a question at all is said to be a part, before any scrolling, and the
+/// person may still say yes.
+#[test]
+fn a_confirmation_of_a_part_says_so() {
+    let (mut t, server) = production("mongo-flow-ask-part");
+    t.type_str(
+        "db.runCommand({fakeAdmin: 1, ids: Array.from({length: 2000}, (_, i) => i), end: 1})",
+    );
+    t.plain(KeyCode::F(5));
+    t.pump_until("the question", TIMEOUT, |a| asked(a).is_some());
+    let screen = t.screen_sized(80, 24);
+    for text in [
+        tr(Msg::MongoQuestionPart),
+        "test.runCommand({\"fakeAdmin\":1,\"ids\":[0,1,",
+        tr(Msg::MongoConfirmOp),
+        "▼",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(server.commands().is_empty());
+    answer(&mut t, 'y');
+    until_idle(&mut t);
+    assert_eq!(server.commands().len(), 1);
+}
+
 #[test]
 fn confirm_op_snapshot() {
     let english = english_run(ENGLISH_RUN);

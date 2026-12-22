@@ -411,49 +411,176 @@ async fn a_yes_runs_nothing_when_the_commit_before_it_fails() {
     }
 }
 
-/// Nobody approves what they do not see: where a pipeline writes comes before what is cut, for
-/// the agent and for a tab on production, which is asked about the server's own collections.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_long_question_shows_where_it_writes() {
-    for (host, free, out, want) in [
-        ("fake://agent-long", true, "'customers'", "test.customers"),
-        (
-            "fake://agent-long-tab",
-            false,
-            "{db: 'admin', coll: 'customers'}",
-            "admin.customers",
-        ),
-    ] {
-        register_fake_docs(FakeDocs::new(host).replica_set());
-        let mut cfg = fake_mongo_config(host);
-        cfg.production = !free;
-        let ctx = ctx(true);
-        let mut s = if free {
-            open_agent_session(&cfg, None, &ctx, TIMEOUT, false).await
-        } else {
-            open_session(&cfg, None, &ctx, TIMEOUT, false).await
-        }
-        .unwrap();
-        s.set_tx_mode(TxMode::Manual).await.unwrap();
-        let js = format!(
-            "db.c.aggregate([{{$match: {{note: {{$ne: 'x'.repeat(400)}}}}}}, {{$out: {out}}}])"
-        );
-        let (tx, mut rx) = channel(1);
-        let person = async {
-            let mut details = Vec::new();
-            while let Some(msg) = rx.recv().await {
-                if let SinkMsg::Confirm(q) = msg {
+/// The text of each question of `js`, all of them answered with a no, what it printed, and how
+/// it ended.
+async fn details(
+    s: &mut Box<dyn Session>,
+    js: &str,
+) -> (Vec<String>, Vec<String>, Result<ExecSummary, DbError>) {
+    let (tx, mut rx) = channel(1);
+    let person = async {
+        let (mut details, mut log) = (Vec::new(), Vec::new());
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                SinkMsg::Confirm(q) => {
                     q.answer(false);
                     details.push(q.detail.clone());
                 }
+                SinkMsg::Log(line) => log.push(line),
+                _ => {}
             }
-            details
+        }
+        (details, log)
+    };
+    let (ended, (details, log)) = tokio::join!(s.execute(js, tx), person);
+    (details, log, ended)
+}
+
+/// Nobody approves what they do not see: whatever is long before it, what decides the effect of
+/// an operation is in its question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_shows_all_that_an_operation_does() {
+    let host = "fake://agent-shows";
+    let (server, mut s) = agent(host, FakeDocs::new(host), true).await;
+    // Long texts, and `n` items made by `item`.
+    let mut missing = Vec::new();
+    let start = "var pad = 'x'.repeat(400); \
+                 var many = (n, item) => Array.from({length: n}, (_, i) => item(i)); ";
+    for (js, wants) in [
+        (
+            "db.c.aggregate([{$match: {note: {$ne: pad}}}, {$out: 'customers'}])",
+            &["$out → test.customers: test.c.aggregate([", "\"$ne\":\"xxx"][..],
+        ),
+        (
+            "db.runCommand({createIndexes: 'c', indexes: [{key: {at: 1}, name: 'at_1', \
+             background: true, unique: false, sparse: false, hidden: false, v: 2, \
+             partialFilterExpression: {a: 1}, expireAfterSeconds: 0}], comment: pad})",
+            &["\"expireAfterSeconds\":0"],
+        ),
+        (
+            "db.runCommand({createIndexes: 'c', indexes: many(12, (i) => i < 11 \
+             ? {key: {['field' + i]: 1}, name: 'i' + i} \
+             : {key: {at: 1}, name: 'ttl', expireAfterSeconds: 0}), comment: pad})",
+            &["\"field10\"", "\"ttl\"", "\"expireAfterSeconds\":0"],
+        ),
+        (
+            "db.runCommand({delete: 'c', deletes: many(21, (i) => i < 20 \
+             ? {q: {_id: i}, limit: 1} : {q: {}, limit: 0})})",
+            &["{\"q\":{\"_id\":19},\"limit\":1}", "{\"q\":{},\"limit\":0}"],
+        ),
+        (
+            "db.adminCommand({applyOps: many(21, (i) => i < 20 \
+             ? {op: 'i', ns: 'test.c', o: {_id: i}} : {op: 'c', ns: 'test.$cmd', o: {drop: 'c'}})})",
+            &["\"o\":{\"_id\":19}", "\"o\":{\"drop\":\"c\"}"],
+        ),
+        (
+            "db.adminCommand({bulkWrite: 1, ops: many(21, (i) => i < 20 \
+             ? {insert: 0, document: {_id: i}} : {delete: 0, filter: {}, multi: true}), \
+             nsInfo: [{ns: 'test.c'}]})",
+            &["{\"delete\":0,\"filter\":{},\"multi\":true}", "\"ns\":\"test.c\""],
+        ),
+        (
+            "db.runCommand({grantRolesToUser: 'u', roles: [...many(40, () => 'read'), 'root']})",
+            &["\"read\",\"root\"]"],
+        ),
+        (
+            "db.runCommand({convertToCapped: 'c', \
+             ...Object.fromEntries(many(100, (i) => ['junk' + i, i])), size: 1})",
+            &["\"junk99\":99", "\"size\":1}"],
+        ),
+        (
+            "db.c.aggregate([{$merge: {into: 'd', whenMatched: many(10, (i) => i < 9 \
+             ? {$set: {['a' + i]: pad}} : {$replaceWith: {gone: 1}})}}])",
+            &["$merge → test.d ", "{\"$replaceWith\":{\"gone\":1}}", ": test.c.aggregate(["],
+        ),
+        (
+            "db.c.updateMany({}, {$set: {a: pad}, $inc: {b: 1}, $mul: {c: 2}, $min: {d: 1}, \
+             $max: {e: 1}, $rename: {f: 'g'}, $push: {h: pad}, $pull: {i: pad}, $unset: {j: 1}})",
+            &["updateMany({}, ", "\"$unset\":{\"j\":1}"],
+        ),
+        (
+            "db.runCommand({collMod: 'c', comment: pad, validator: {a: pad, b: pad}, \
+             index: {name: pad, expireAfterSeconds: 0}})",
+            &["\"validator\":{\"a\":\"xxx", "\"expireAfterSeconds\":0"],
+        ),
+        // It asks because no transaction takes it, so it is about all of its writes.
+        (
+            "db.log.bulkWrite([...many(30, (i) => ({insertOne: {document: {_id: i, a: pad}}})), \
+             ...many(9, (i) => ({updateOne: {filter: {_id: i}, update: {$set: {a: pad}}}})), \
+             {deleteOne: {filter: {last: 1}}}])",
+            &[
+                "deleteOne: 1, insertOne: 30, updateOne: 9",
+                "\"document\":{\"_id\":0,",
+                "\"filter\":{\"_id\":8}",
+                "{\"deleteOne\":{\"filter\":{\"last\":1}}}",
+            ],
+        ),
+        (
+            "db.log.insertMany(many(500, (i) => ({_id: i, a: pad})), {ordered: false})",
+            &["500", "{\"_id\":0,\"a\":\"xxx", "{\"ordered\":false})"],
+        ),
+    ] {
+        let (asked, _, _) = details(&mut s, &format!("{start}{js}")).await;
+        let [text] = &asked[..] else {
+            panic!("{js}: {asked:?}");
         };
-        let (_, details) = tokio::join!(s.execute(&js, tx), person);
-        let start = format!("$out → {want}: test.c.aggregate([");
-        let shown = |d: &String| d.starts_with(&start) && d.contains("$ne");
-        assert!(details.len() == 1 && shown(&details[0]), "{details:?}");
+        let mut rest = text.as_str();
+        // A text of 400 characters says so.
+        let length = js.contains("pad").then_some(" (400)");
+        for want in wants {
+            match rest.split_once(want) {
+                Some((_, after)) => rest = after,
+                None => missing.push(format!("{want} is not in {text}")),
+            }
+        }
+        if length.is_some_and(|length| !text.contains(length)) {
+            missing.push(format!("no length in {text}"));
+        }
     }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+    assert!(sent(&server).is_empty());
+}
+
+/// Nobody can approve what does not fit in a question. The agent is told to split it, and may;
+/// a person sees that it is only a part.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_too_long_to_show() {
+    let js = "db.runCommand({delete: 'c', deletes: \
+              Array.from({length: 300}, (_, i) => ({q: {_id: i}, limit: 1}))})";
+    let host = "fake://agent-too-long";
+    let (server, mut s) = agent(host, FakeDocs::new(host), false).await;
+    runs(&mut s, &server, "db.c.insertOne({_id: 1})").await;
+    let before = sent(&server);
+    let caught = format!("try {{ {js} }} catch (e) {{ print(e.name + ': ' + e.message) }}");
+    let (asked, log, ended) = details(&mut s, &caught).await;
+    assert_eq!((asked, ended.is_ok()), (Vec::new(), true));
+    let [log] = &log[..] else { panic!("{log:?}") };
+    let n = log
+        .strip_prefix(
+            "TypeError: This operation is too long to be shown to the person who must approve it (",
+        )
+        .and_then(|l| {
+            l.strip_suffix(" characters, at most 4000). Split it into smaller operations.")
+        });
+    let n: usize = n.unwrap_or_else(|| panic!("{log}")).parse().unwrap();
+    assert!((7000..10_000).contains(&n), "{n}");
+    assert_eq!((sent(&server), s.tx_state()), (before, TxState::Open));
+
+    let host = "fake://agent-too-long-tab";
+    let server = register_fake_docs(FakeDocs::new(host));
+    let mut cfg = fake_mongo_config(host);
+    cfg.production = true;
+    let mut s = open_session(&cfg, None, &ctx(true), TIMEOUT, false)
+        .await
+        .unwrap();
+    let (asked, _, ended) = details(&mut s, js).await;
+    assert_eq!((asked.len(), ended), (1, declined("db.runCommand")));
+    // First, where it is seen without scrolling.
+    let (line, text) = asked[0].split_once('\n').expect("a line about it");
+    assert_eq!(line, tr(Msg::MongoQuestionPart));
+    assert!(text.starts_with("test.runCommand({\"delete\":\"c\",\"deletes\":[{\"q\":{\"_id\":0}"));
+    assert_eq!(text.chars().count(), 4001);
+    assert!(text.ends_with('…') && sent(&server).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

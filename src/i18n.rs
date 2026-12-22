@@ -1065,16 +1065,22 @@ pub enum Msg {
     MongoQuestionWaiting,
     /// Status: the active tab's script waits for the answer to its question.
     MongoWaiting,
-    /// The question about a long `bulkWrite` with nothing destructive: its operations (`{n}`),
-    /// how many there are of each kind (`{kinds}`: `insertOne: 2, updateOne: 1`); the first one
-    /// follows.
+    /// The question about a `bulkWrite` with nothing destructive: its operations (`{n}`) and how
+    /// many there are of each kind (`{kinds}`: `insertOne: 2, updateOne: 1`); some of them follow.
     MongoBulkOperations,
-    /// The question about a long `bulkWrite`: its operations (`{n}`, `{kinds}`), the destructive
-    /// ones (`{k}`) and the position of the first of these (`{i}`), which follows.
+    /// The question about a `bulkWrite`: its operations (`{n}`, `{kinds}`) and how many are
+    /// destructive (`{k}`); these follow.
     MongoBulkDestructive,
-    /// The question about a long `bulkWrite` on something of the server's own: its operations
-    /// (`{n}`, `{kinds}`); the first one follows.
+    /// The question about a `bulkWrite` on something of the server's own: its operations (`{n}`,
+    /// `{kinds}`), which follow.
     MongoBulkAllAdmin,
+    /// The question about an `insertMany`: its documents (`{n}`); the first one follows.
+    MongoInsertDocuments,
+    /// The line of a question about an operation too long to be shown whole.
+    MongoQuestionPart,
+    /// For the AI agent's model, in English: what it asked for has `{n}` characters, and a
+    /// question shows at most `{max}`.
+    MongoQuestionTooLong,
     /// Operation class: write.
     MongoClassWrite,
     /// Operation class: destructive.
@@ -3274,19 +3280,20 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::MongoWaiting) => "Waiting for confirmation",
         (Locale::PtBr, Msg::MongoWaiting) => "Esperando confirmação",
-        (Locale::En, Msg::MongoBulkOperations) => "{n} operations ({kinds}); first is [0]: ",
-        (Locale::PtBr, Msg::MongoBulkOperations) => "{n} operações ({kinds}); a primeira é [0]: ",
-        (Locale::En, Msg::MongoBulkDestructive) => {
-            "{n} operations ({kinds}), {k} destructive; first is [{i}]: "
-        }
-        (Locale::PtBr, Msg::MongoBulkDestructive) => {
-            "{n} operações ({kinds}), {k} destrutivas; a primeira é [{i}]: "
-        }
-        (Locale::En, Msg::MongoBulkAllAdmin) => {
-            "{n} operations ({kinds}), all administrative; first is [0]: "
-        }
+        (Locale::En, Msg::MongoBulkOperations) => "{n} operations ({kinds}): ",
+        (Locale::PtBr, Msg::MongoBulkOperations) => "{n} operações ({kinds}): ",
+        (Locale::En, Msg::MongoBulkDestructive) => "{n} operations ({kinds}), {k} destructive: ",
+        (Locale::PtBr, Msg::MongoBulkDestructive) => "{n} operações ({kinds}), {k} destrutivas: ",
+        (Locale::En, Msg::MongoBulkAllAdmin) => "{n} operations ({kinds}), all administrative: ",
         (Locale::PtBr, Msg::MongoBulkAllAdmin) => {
-            "{n} operações ({kinds}), todas administrativas; a primeira é [0]: "
+            "{n} operações ({kinds}), todas administrativas: "
+        }
+        (Locale::En, Msg::MongoInsertDocuments) => "{n} documents, the first: ",
+        (Locale::PtBr, Msg::MongoInsertDocuments) => "{n} documentos, o primeiro: ",
+        (Locale::En, Msg::MongoQuestionPart) => "Only part of this operation is shown.",
+        (Locale::PtBr, Msg::MongoQuestionPart) => "Só uma parte desta operação é mostrada.",
+        (Locale::En | Locale::PtBr, Msg::MongoQuestionTooLong) => {
+            "This operation is too long to be shown to the person who must approve it ({n} characters, at most {max}). Split it into smaller operations."
         }
         (Locale::En, Msg::MongoClassWrite) => "write",
         (Locale::PtBr, Msg::MongoClassWrite) => "escrita",
