@@ -36,7 +36,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend};
-use super::writes::{options_of, Change, Ns, UpdateSpec, WriteOp, WriteReply};
+use super::writes::{options_of, Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply};
 use crate::db::net::redact;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -216,26 +216,6 @@ fn concern_failed(c: &WriteConcernError) -> String {
     trf(Msg::MongoWriteConcernFailed, &[("error", &c.message)])
 }
 
-/// The text of a failed `insertMany` of `total` documents, with how many were inserted: an
-/// ordered one stops at its first error, an unordered one skips the documents that failed.
-fn describe_insert_many(e: &Error, total: usize, ordered: bool) -> String {
-    let error = describe(e);
-    let ErrorKind::InsertMany(failed) = e.kind.as_ref() else {
-        return error;
-    };
-    match failed.write_errors.as_deref() {
-        Some(errors @ [first, ..]) => {
-            let n = if ordered {
-                first.index
-            } else {
-                total.saturating_sub(errors.len())
-            };
-            trf(Msg::MongoInsertManyFailed, &[("error", &error), ("n", &n)])
-        }
-        _ => error,
-    }
-}
-
 /// Whether the server refused the login.
 fn is_auth_failure(e: &Error) -> bool {
     match e.kind.as_ref() {
@@ -257,12 +237,7 @@ fn connect_error(e: &Error, secret: &Option<Secret>) -> DbError {
 
 /// A failed operation on a connected client as [`DbError`].
 fn op_error(e: &Error, secret: &Option<Secret>) -> DbError {
-    op_error_saying(e, &describe(e), secret)
-}
-
-/// [`op_error`] with `text` as its message.
-fn op_error_saying(e: &Error, text: &str, secret: &Option<Secret>) -> DbError {
-    let message = redact(text, secret.as_ref());
+    let message = redact(&describe(e), secret.as_ref());
     match e.kind.as_ref() {
         ErrorKind::Io(_)
         | ErrorKind::ConnectionPoolCleared { .. }
@@ -275,6 +250,40 @@ fn op_error_saying(e: &Error, text: &str, secret: &Option<Secret>) -> DbError {
             message,
             position: None,
         },
+    }
+}
+
+/// A failed write as [`WriteError`]: one whose write concern failed was applied.
+fn write_error(e: &Error, secret: &Option<Secret>) -> WriteError {
+    WriteError {
+        error: op_error(e, secret),
+        applied: matches!(
+            e.kind.as_ref(),
+            ErrorKind::Write(WriteFailure::WriteConcernError(_))
+        ),
+        inserted: 0,
+    }
+}
+
+/// A failed `insertMany` of `total` documents as [`WriteError`]: an ordered one stops at its
+/// first error, an unordered one skips the documents that failed.
+fn insert_many_error(
+    e: &Error,
+    total: usize,
+    ordered: bool,
+    secret: &Option<Secret>,
+) -> WriteError {
+    let inserted = match e.kind.as_ref() {
+        ErrorKind::InsertMany(failed) => match failed.write_errors.as_deref() {
+            Some([first, ..]) if ordered => first.index,
+            errors => total.saturating_sub(errors.map_or(0, <[_]>::len)),
+        },
+        _ => 0,
+    };
+    WriteError {
+        error: op_error(e, secret),
+        applied: inserted > 0,
+        inserted: inserted as u64,
     }
 }
 
@@ -310,7 +319,14 @@ fn tagged(mut op: WriteOp, comment: &str) -> Result<WriteOp, DbError> {
     let accepted = options_of(&op);
     let mut names = op.options().into_iter().flat_map(Document::keys);
     if let Some(unknown) = names.find(|name| !accepted.contains(&name.as_str())) {
-        return Err(bad_option(format!("unknown option: {unknown}")));
+        return Err(bad_option(trf(
+            Msg::MongoUnknownOption,
+            &[
+                ("op", &op.name()),
+                ("name", unknown),
+                ("list", &accepted.join(", ")),
+            ],
+        )));
     }
     match &mut op {
         WriteOp::InsertOne { options, .. }
@@ -357,9 +373,7 @@ impl SkippedOptions {
             (None, named) => Ok(named),
             (Some(true), None | Some(ReturnDocument::After)) => Ok(Some(ReturnDocument::After)),
             (Some(false), None | Some(ReturnDocument::Before)) => Ok(Some(ReturnDocument::Before)),
-            (Some(_), Some(_)) => Err(bad_option(
-                "returnDocument and returnNewDocument disagree".to_owned(),
-            )),
+            (Some(_), Some(_)) => Err(bad_option(tr(Msg::MongoReturnDocumentConflict).to_owned())),
         }
     }
 }
@@ -431,7 +445,8 @@ fn updated(r: UpdateResult) -> WriteReply {
 }
 
 /// Whether the collection of a `drop` existed, from the server's answer. For one that does
-/// not exist, 6.0 fails with `NamespaceNotFound` and 8.0 leaves `ns` out of the reply. A write concern that failed is an error, as the driver makes it for other writes.
+/// not exist, 6.0 fails with `NamespaceNotFound` and 8.0 leaves `ns` out of the reply.
+/// A write concern that failed is an error, as the driver makes it for other writes.
 fn dropped(answer: Result<Document, Error>) -> Result<bool, Error> {
     let reply = match answer {
         Ok(reply) => reply,
@@ -608,7 +623,7 @@ impl MongoBackend for DriverBackend {
             .map_err(|e| self.err(e))
     }
 
-    async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, DbError> {
+    async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError> {
         match tagged(op, comment)? {
             WriteOp::InsertOne { ns, doc, options } => {
                 let options = insert_one_options(&options)?;
@@ -626,10 +641,7 @@ impl MongoBackend for DriverBackend {
                     .insert_many(&docs)
                     .with_options(options)
                     .await
-                    .map_err(|e| {
-                        let text = describe_insert_many(&e, docs.len(), ordered);
-                        op_error_saying(&e, &text, &self.secret)
-                    })?;
+                    .map_err(|e| insert_many_error(&e, docs.len(), ordered, &self.secret))?;
                 let mut ids: Vec<(usize, Bson)> = inserted.inserted_ids.into_iter().collect();
                 ids.sort_unstable_by_key(|(index, _)| *index);
                 Ok(WriteReply::InsertedMany(
@@ -720,8 +732,12 @@ impl MongoBackend for DriverBackend {
                 let mut cursor = self
                     .aggregate(&db, coll.as_deref(), pipeline, options)
                     .await
-                    .map_err(|e| self.err(e))?;
-                while cursor.advance().await.map_err(|e| self.err(e))? {}
+                    .map_err(|e| write_error(&e, &self.secret))?;
+                while cursor
+                    .advance()
+                    .await
+                    .map_err(|e| write_error(&e, &self.secret))?
+                {}
                 Ok(WriteReply::Ran)
             }
             WriteOp::Drop { ns } => {
@@ -736,7 +752,7 @@ impl MongoBackend for DriverBackend {
                 .await
                 .map(WriteReply::Command),
         }
-        .map_err(|e| self.err(e))
+        .map_err(|e| write_error(&e, &self.secret))
     }
 
     /// Finds the operations whose command (or, for a `getMore`, whose cursor's command)
@@ -1153,8 +1169,13 @@ mod tests {
         ));
         assert!(matches!(returned(doc! {}), Ok(None)));
         // The two disagree: neither may be dropped in silence.
-        let both = doc! {"returnDocument": "before", "returnNewDocument": true};
-        assert!(matches!(returned(both), Err(DbError::Query { .. })));
+        for (named, new) in [("before", true), ("after", false)] {
+            let both = doc! {"returnDocument": named, "returnNewDocument": new};
+            assert_eq!(
+                query_message(returned(both)),
+                tr(Msg::MongoReturnDocumentConflict)
+            );
+        }
     }
 
     /// The message of a [`DbError::Query`].
@@ -1195,12 +1216,19 @@ mod tests {
 
     #[test]
     fn an_unknown_option_is_a_query_error() {
-        let message = query_message(tagged(update(doc! {"upsret": true}), "dbtui:1"));
-        assert!(message.contains("upsret"), "{message}");
+        let op = update(doc! {"upsert": true, "upsret": true});
+        let list = options_of(&op).join(", ");
+        assert_eq!(
+            query_message(tagged(op, "dbtui:1")),
+            trf(
+                Msg::MongoUnknownOption,
+                &[("op", &"updateOne"), ("name", &"upsret"), ("list", &list)]
+            )
+        );
     }
 
     /// A driver error that holds `value`, read from the server's own form of it.
-    fn write_error<T: serde::de::DeserializeOwned>(value: Document) -> T {
+    fn driver_error<T: DeserializeOwned>(value: Document) -> T {
         bson::deserialize_from_document(value).unwrap()
     }
 
@@ -1209,31 +1237,61 @@ mod tests {
         let duplicate = doc! {"index": 3, "code": 11000, "errmsg": "E11000 duplicate key"};
         let timeout = doc! {"code": 64, "codeName": "WriteConcernTimeout", "errmsg": "timed out"};
         let not_met = trf(Msg::MongoWriteConcernFailed, &[("error", &"timed out")]);
-        let inserted = |n: usize| {
-            trf(
-                Msg::MongoInsertManyFailed,
-                &[("error", &"E11000 duplicate key"), ("n", &n)],
-            )
+        let failed = |message: &str, applied: bool, inserted: u64| WriteError {
+            error: DbError::Query {
+                message: message.to_owned(),
+                position: None,
+            },
+            applied,
+            inserted,
         };
 
-        let failed = WriteFailure::WriteError(write_error(duplicate.clone()));
+        let refused = WriteFailure::WriteError(driver_error(duplicate.clone()));
         assert_eq!(
-            describe(&ErrorKind::Write(failed).into()),
-            "E11000 duplicate key"
+            write_error(&ErrorKind::Write(refused).into(), &None),
+            failed("E11000 duplicate key", false, 0)
         );
-        let failed = WriteFailure::WriteConcernError(write_error(timeout.clone()));
-        assert_eq!(describe(&ErrorKind::Write(failed).into()), not_met);
+        let applied = WriteFailure::WriteConcernError(driver_error(timeout.clone()));
+        assert_eq!(
+            write_error(&ErrorKind::Write(applied).into(), &None),
+            failed(&not_met, true, 0)
+        );
 
-        let many = |value: Document| Error::from(ErrorKind::InsertMany(write_error(value)));
-        let ordered = many(doc! {"writeErrors": [duplicate.clone()]});
-        assert_eq!(describe_insert_many(&ordered, 10, true), inserted(3));
-        let unordered = many(doc! {"writeErrors": [duplicate.clone(), duplicate.clone()]});
-        assert_eq!(describe_insert_many(&unordered, 10, false), inserted(8));
-        let concern = many(doc! {"writeConcernError": timeout.clone()});
-        assert_eq!(describe_insert_many(&concern, 10, true), not_met);
-        // Any other failure reads as it does elsewhere.
-        let other = Error::from(ErrorKind::Shutdown);
-        assert_eq!(describe_insert_many(&other, 10, true), describe(&other));
+        let many = |value: Document, ordered: bool| {
+            let e = Error::from(ErrorKind::InsertMany(driver_error(value)));
+            insert_many_error(&e, 10, ordered, &None)
+        };
+        assert_eq!(
+            many(doc! {"writeErrors": [duplicate.clone()]}, true),
+            failed("E11000 duplicate key", true, 3)
+        );
+        let two = doc! {"writeErrors": [duplicate.clone(), duplicate.clone()]};
+        assert_eq!(many(two, false), failed("E11000 duplicate key", true, 8));
+        let mut first = duplicate.clone();
+        first.insert("index", 0);
+        assert_eq!(
+            many(doc! {"writeErrors": [first]}, true),
+            failed("E11000 duplicate key", false, 0)
+        );
+        assert_eq!(
+            many(doc! {"writeConcernError": timeout}, true),
+            failed(&not_met, true, 10)
+        );
+        // Any other failure is what it is elsewhere, with nothing known to be written.
+        let lost = Error::from(ErrorKind::Shutdown);
+        assert_eq!(
+            insert_many_error(&lost, 10, true, &None),
+            WriteError::from(op_error(&lost, &None))
+        );
+    }
+
+    #[test]
+    fn a_write_error_does_not_show_the_password() {
+        let secret = Some(Secret::new("hunter22".to_owned()));
+        let e = doc! {"writeErrors": [{"index": 1, "code": 1, "errmsg": "no hunter22"}]};
+        let e = Error::from(ErrorKind::InsertMany(driver_error(e)));
+        let message = query_message(Err::<(), _>(insert_many_error(&e, 2, true, &secret).error));
+        assert!(!message.contains("hunter22"), "{message}");
     }
 
     #[test]
@@ -1244,15 +1302,22 @@ mod tests {
         assert!(!dropped(Ok(doc! {"ok": 1.0})).unwrap());
         let command = |code: i32| {
             let error = doc! {"code": code, "errmsg": "ns not found"};
-            Error::from(ErrorKind::Command(write_error(error)))
+            Error::from(ErrorKind::Command(driver_error(error)))
         };
         assert!(!dropped(Err(command(NAMESPACE_NOT_FOUND))).unwrap());
         assert!(dropped(Err(command(UNAUTHORIZED))).is_err());
         let failed =
             doc! {"ns": "shop.orders", "writeConcernError": {"code": 64, "errmsg": "late"}};
         assert_eq!(
-            describe(&dropped(Ok(failed)).unwrap_err()),
-            trf(Msg::MongoWriteConcernFailed, &[("error", &"late")])
+            write_error(&dropped(Ok(failed)).unwrap_err(), &None),
+            WriteError {
+                error: DbError::Query {
+                    message: trf(Msg::MongoWriteConcernFailed, &[("error", &"late")]),
+                    position: None
+                },
+                applied: true,
+                inserted: 0
+            }
         );
     }
 }

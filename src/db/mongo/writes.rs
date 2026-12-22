@@ -7,6 +7,8 @@
 
 use bson::{Bson, Document};
 
+use crate::db::DbError;
+
 /// A collection in its database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ns {
@@ -38,7 +40,6 @@ pub enum Change {
 
 /// One operation that changes the server.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(clippy::large_enum_variant)] // Short-lived request value; boxing would complicate every constructor.
 pub enum WriteOp {
     /// `insertOne`.
     InsertOne {
@@ -130,6 +131,27 @@ pub enum WriteOp {
 }
 
 impl WriteOp {
+    /// The name of the operation in the shell, or of the command.
+    pub fn name(&self) -> &str {
+        match self {
+            WriteOp::InsertOne { .. } => "insertOne",
+            WriteOp::InsertMany { .. } => "insertMany",
+            WriteOp::Update { many: false, .. } => "updateOne",
+            WriteOp::Update { many: true, .. } => "updateMany",
+            WriteOp::Replace { .. } => "replaceOne",
+            WriteOp::Delete { many: false, .. } => "deleteOne",
+            WriteOp::Delete { many: true, .. } => "deleteMany",
+            WriteOp::FindAndModify { change, .. } => match change {
+                Change::Update(_) => "findOneAndUpdate",
+                Change::Replace(_) => "findOneAndReplace",
+                Change::Delete => "findOneAndDelete",
+            },
+            WriteOp::Aggregate { .. } => "aggregate",
+            WriteOp::Drop { .. } => "drop",
+            WriteOp::Command { cmd, .. } => cmd.keys().next().map_or("", String::as_str),
+        }
+    }
+
     /// The user's options; `None` for the operations that take none.
     pub fn options(&self) -> Option<&Document> {
         match self {
@@ -171,6 +193,32 @@ pub enum WriteReply {
     Dropped(bool),
     /// The server's reply to an [`WriteOp::Command`].
     Command(Document),
+}
+
+/// A [`WriteOp`] that failed, and what is known of the changes it made all the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteError {
+    /// What went wrong, in the server's words. How many documents went in is only in
+    /// [`inserted`](WriteError::inserted): the text for it depends on the transaction.
+    pub error: DbError,
+    /// Whether the operation is known to have changed data: its write concern failed, or an
+    /// `insertMany` stopped halfway. The driver says nothing of an `updateMany`, a
+    /// `deleteMany` or a `$merge` that fails halfway, nor of a connection lost meanwhile:
+    /// they are `false` here.
+    pub applied: bool,
+    /// How many documents of an [`WriteOp::InsertMany`] were inserted; 0 for the others.
+    pub inserted: u64,
+}
+
+impl From<DbError> for WriteError {
+    /// An operation that changed nothing.
+    fn from(error: DbError) -> WriteError {
+        WriteError {
+            error,
+            applied: false,
+            inserted: 0,
+        }
+    }
 }
 
 /// The options `op` takes, sorted. `comment` is one of them, but the session's replaces it.

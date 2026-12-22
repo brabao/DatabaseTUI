@@ -1104,6 +1104,11 @@ pub enum Msg {
     MongoWriteConcernFailed,
     /// MongoDB `insertMany`: failed (`{error}`) after `{n}` documents were inserted.
     MongoInsertManyFailed,
+    /// MongoDB write: an option (`{name}`) that `{op}` does not take; `{list}` are the ones
+    /// it does.
+    MongoUnknownOption,
+    /// MongoDB `findOneAnd*`: `returnDocument` and `returnNewDocument` ask for opposite things.
+    MongoReturnDocumentConflict,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -3248,6 +3253,16 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::MongoInsertManyFailed) => "{error} (documents inserted: {n})",
         (Locale::PtBr, Msg::MongoInsertManyFailed) => "{error} (documentos inseridos: {n})",
+        (Locale::En, Msg::MongoUnknownOption) => "{op}: unknown option {name} (it takes: {list})",
+        (Locale::PtBr, Msg::MongoUnknownOption) => {
+            "{op}: opção desconhecida {name} (aceita: {list})"
+        }
+        (Locale::En, Msg::MongoReturnDocumentConflict) => {
+            "returnDocument and returnNewDocument disagree; use only one of them."
+        }
+        (Locale::PtBr, Msg::MongoReturnDocumentConflict) => {
+            "returnDocument e returnNewDocument se contradizem; use só uma delas."
+        }
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
         (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",

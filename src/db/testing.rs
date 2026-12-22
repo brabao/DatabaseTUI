@@ -81,7 +81,7 @@ use bson::{doc, Bson, Document};
 use tokio::sync::Notify;
 
 use super::mongo::backend::{CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend};
-use super::mongo::writes::{WriteOp, WriteReply};
+use super::mongo::writes::{WriteError, WriteOp, WriteReply};
 use super::mongo::MongoDriver;
 use super::types::{
     Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo,
@@ -1758,8 +1758,8 @@ impl MongoBackend for FakeDocsBackend {
         }
     }
 
-    async fn write(&self, _op: WriteOp, _comment: &str) -> Result<WriteReply, DbError> {
-        Err(fake_query("fake: unsupported write"))
+    async fn write(&self, _op: WriteOp, _comment: &str) -> Result<WriteReply, WriteError> {
+        Err(fake_query("fake: unsupported write").into())
     }
 
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {

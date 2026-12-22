@@ -8,7 +8,7 @@
 use async_trait::async_trait;
 use bson::{Bson, Document};
 
-use super::writes::{WriteOp, WriteReply};
+use super::writes::{WriteError, WriteOp, WriteReply};
 use crate::db::DbError;
 
 /// What `find` sends; the cursor methods of the shell fill it before it opens.
@@ -121,7 +121,7 @@ pub trait MongoBackend: Send + Sync {
     async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError>;
     /// Runs `op` with `comment` as its comment, whatever its options say. An option outside
     /// [`options_of`](super::writes::options_of) is a [`DbError::Query`] and nothing is sent.
-    async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, DbError>;
+    async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError>;
     /// Kills the server operations whose comment is `comment`; how many there were. The
     /// server's refusal (no permission for `killOp`) is [`DbError::CancelFailed`] with
     /// [`Msg::MongoKillOpDenied`](crate::i18n::Msg::MongoKillOpDenied); any other failure

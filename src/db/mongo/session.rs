@@ -798,7 +798,7 @@ mod tests {
     use super::*;
     use crate::config::connections::{ConnectionConfig, ConnectionParams};
     use crate::config::settings::MongoSettings;
-    use crate::db::mongo::writes::{WriteOp, WriteReply};
+    use crate::db::mongo::writes::{WriteError, WriteOp, WriteReply};
     use crate::db::testing::{fake_docs_backend, fake_mongo_config, register_fake_docs, FakeDocs};
     use crate::db::types::{DriverKind, Value};
     use crate::db::{open_session, ConnectContext};
@@ -970,7 +970,7 @@ mod tests {
             self.inner.run_command(db, cmd).await
         }
 
-        async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, DbError> {
+        async fn write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, WriteError> {
             self.inner.write(op, comment).await
         }
 
