@@ -568,3 +568,33 @@ async fn a_refusal_or_a_cancel_wins_over_a_rejection() {
     ));
     assert_eq!(scalar(&e, "7", 3).await, Bson::Int32(7));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_out_of_memory_with_no_room_for_its_error_says_so() {
+    let e = engine_with_limits(
+        "fake://engine-oom-null",
+        EngineLimits {
+            memory: 16 << 20,
+            stack: STACK_LIMIT,
+        },
+    );
+    let oom = trf(Msg::MongoOutOfMemory, &[("mb", &16)]);
+    // Small values fill the heap to the last byte: QuickJS cannot make the error and
+    // throws `null`.
+    for js in [
+        "(() => { const a = []; while (true) a.push({}) })()",
+        "(() => { let a = null; while (true) a = {a} })()",
+        "(() => { let a = null; while (true) a = [a] })()",
+        "(async () => { let a = null; while (true) a = {a} })(); 7",
+        "(async () => { await null; let a = null; while (true) a = {a} })()",
+    ] {
+        assert_eq!(failure(&e, js).await, oom, "{js}");
+        // A script's own `null` is not one, whatever ran before it.
+        assert_eq!(failure(&e, "throw null").await, "null", "after {js}");
+    }
+    // What stays in a global fills the heap for the next statement too.
+    let js = "var keep = null; while (true) keep = {keep}";
+    for js in [js, "keep = null"] {
+        assert_eq!(failure(&e, js).await, oom, "{js}");
+    }
+}

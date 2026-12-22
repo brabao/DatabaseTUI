@@ -558,6 +558,41 @@ impl Shared {
         }
     }
 
+    /// The garbage collection threshold that tells of a full heap ([`Shared::heap_filled`]).
+    fn full_mark(&self) -> qjs::size_t {
+        let limit = self.memory_limit();
+        limit - limit / 8
+    }
+
+    /// Prepares [`Shared::heap_filled`] for a statement.
+    fn mark_heap(&self) {
+        // SAFETY: as in `clamp`.
+        unsafe {
+            if qjs::JS_GetGCThreshold(self.rt.get()) >= self.full_mark() {
+                qjs::JS_SetGCThreshold(self.rt.get(), self.memory_limit() / 2);
+            }
+        }
+    }
+
+    /// Whether the running statement came to the heap limit, or close. With no room for the
+    /// error of an out of memory QuickJS throws `null`, which a script can throw as well.
+    /// What tells them apart is the garbage collection threshold: every new object, the one
+    /// of that error included, collects first when the heap is past it, and leaves it at one
+    /// and a half times what is in use. [`Shared::mark_heap`] lowers what an earlier
+    /// statement left. A heap that was full when the statement began may have no room for a
+    /// new object at all, so what is in use counts too.
+    fn heap_filled(&self) -> bool {
+        let rt = self.rt.get();
+        // SAFETY: as in `clamp`; `JS_ComputeMemoryUsage` fills the structure whole.
+        let (threshold, used) = unsafe {
+            let mut usage = std::mem::MaybeUninit::<qjs::JSMemoryUsage>::zeroed();
+            qjs::JS_ComputeMemoryUsage(rt, usage.as_mut_ptr());
+            (qjs::JS_GetGCThreshold(rt), usage.assume_init().malloc_size)
+        };
+        threshold >= self.full_mark()
+            || qjs::size_t::try_from(used).is_ok_and(|used| used >= self.full_mark())
+    }
+
     /// Rethrows the kept error, if any, as an uncatchable exception.
     fn rethrow_kept(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         if self.kept.borrow().is_some() {
@@ -763,6 +798,7 @@ impl Worker {
         *self.shared.log.borrow_mut() = Log::default();
         let stmt = rewrite_declarations(stmt);
         let result = self.context.with(|ctx| {
+            self.shared.mark_heap();
             let result = self.statement(&ctx, &stmt);
             // Nothing of this statement is the next one's.
             self.shared.forget_rejections();
@@ -884,6 +920,9 @@ impl Worker {
                 other => query(other.to_string(), None),
             };
         };
+        if value.is_null() && self.shared.heap_filled() {
+            return out_of_memory(ctx, self.shared.memory);
+        }
         let Some(ex) = value.as_exception() else {
             let text = value
                 .get::<Coerced<String>>()
