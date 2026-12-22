@@ -655,7 +655,7 @@ decididas:
 | 2. o worker e o modo manual | concluída | `a98372a`, `7cbe77a` |
 | 3. a transação que o servidor encerra | concluída | `fd5d020`, `5e7025d`, `2c9606a` |
 | 4. modo manual na TUI | concluída | `823b01a`, `203d97b`, `63b9d3e` |
-| 5. o comando `explain` | pendente | |
+| 5. o comando `explain` | concluída | `f18f34d`, `ef2abcf`, `2e7e2a7`, `e54cfdd` |
 | 6. o plano na tela | pendente | |
 | 7. a política do agente | pendente | |
 | 8. o agente numa conexão Mongo | pendente | |
