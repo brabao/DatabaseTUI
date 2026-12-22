@@ -86,9 +86,11 @@ pub enum TxState {
     Idle,
     /// A transaction is open.
     Open,
-    /// The open transaction failed and only accepts a rollback (PostgreSQL).
+    /// The open transaction failed and only accepts a rollback (PostgreSQL, MongoDB). A commit
+    /// rolls it back; on MongoDB it is also an error, which says why.
     Failed,
-    /// The state cannot be known (e.g. after a procedure that may commit).
+    /// The state cannot be known (e.g. after a procedure that may commit, or a commit that got
+    /// no answer).
     Unknown,
 }
 

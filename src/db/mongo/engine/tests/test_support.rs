@@ -3,6 +3,7 @@
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use super::*;
+use crate::db::mongo::tx::OpensOn;
 use crate::db::mongo::writes::WriteLog;
 use crate::db::testing::{fake_docs_backend, register_fake_docs, FakeDocs};
 
@@ -17,7 +18,7 @@ fn config(
 ) -> EngineConfig {
     let backend = fake_docs_backend(host).unwrap();
     EngineConfig {
-        tx: TxControl::new(backend.clone(), WriteLog::default()),
+        tx: TxControl::new(backend.clone(), WriteLog::default(), OpensOn::AnyOperation),
         backend,
         policy,
         database: database.into(),
@@ -54,7 +55,7 @@ pub(super) fn engine_and_log(host: &str, policy: Policy) -> (Engine, WriteLog) {
     let limits = EngineLimits::default();
     let mut cfg = config(host, policy, "loja", Handle::current(), limits);
     let writes = WriteLog::default();
-    cfg.tx = TxControl::new(cfg.backend.clone(), writes.clone());
+    cfg.tx = TxControl::new(cfg.backend.clone(), writes.clone(), OpensOn::AnyOperation);
     (Engine::start(cfg).unwrap(), writes)
 }
 

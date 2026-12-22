@@ -38,8 +38,11 @@
 //! transactions and the session may write; nothing in the app asks for it but the CLI and the
 //! MCP server. [`TxControl`] then sends the statements' operations in one transaction, whatever
 //! the statement, until [`Session::commit`] or [`Session::rollback`], or an operation that
-//! commits it by itself. A cancel does not end it: the caller rolls it back. The session's own
-//! operations (the listings and the sample) are never in it.
+//! commits it by itself. In the session of an editor tab or of the AI agent the first write opens
+//! it, and a statement that fails, a cancel included, undoes the transaction it opened; in any
+//! other the first operation does, and only the caller ends it ([`OpensOn`]). One that something
+//! failed in, or an operation cancelled halfway, is [`TxState::Failed`] until then. The session's
+//! own operations (the listings and the sample) are never in it.
 //!
 //! **Questions.** On a production connection somebody attends, the engine asks before a
 //! destructive or administrative operation and waits for the answer. While a statement runs
@@ -85,7 +88,7 @@ use super::engine::{
     PendingCursor,
 };
 use super::structure::{self, sample_pipeline, Inference};
-use super::tx::TxControl;
+use super::tx::{OpensOn, TxControl};
 use super::writes::WriteLog;
 use super::DEFAULT_DATABASE;
 use crate::config::connections::ConnectionParams;
@@ -176,8 +179,14 @@ impl MongoSession {
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| DEFAULT_DATABASE.to_string());
         let writes = WriteLog::default();
+        // Somebody, or the agent, runs statements one at a time and leaves the transaction open.
+        let opens_on = if target.attended || target.agent {
+            OpensOn::Write
+        } else {
+            OpensOn::AnyOperation
+        };
         MongoSession {
-            tx: TxControl::new(backend.clone(), writes.clone()),
+            tx: TxControl::new(backend.clone(), writes.clone(), opens_on),
             backend,
             version: ServerVersion::new(Product::Mongodb, version),
             policy: Policy::for_target(target),
@@ -461,7 +470,10 @@ impl Session for MongoSession {
         self.settle();
         let generation = self.generation;
         let mut out = Out { sink, open: true };
+        self.tx.begin_statement();
         let result = self.statement(sql, &mut out, generation).await;
+        // First: what it undoes is not among what the statement leaves.
+        let result = self.tx.end_statement(result).await;
         self.generation = generation + 1;
         let writes = self.settle();
         match result {
@@ -545,11 +557,7 @@ impl Session for MongoSession {
     }
 
     fn tx_state(&self) -> TxState {
-        if self.tx.is_open() {
-            TxState::Open
-        } else {
-            TxState::Idle
-        }
+        self.tx.state()
     }
 
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
@@ -568,7 +576,7 @@ impl Session for MongoSession {
     }
 
     /// Fails when anything in the transaction failed, caught by the script or not, and undoes
-    /// it. A commit whose outcome is not known, dropped midway included, says so in
+    /// it; or once, without a transaction, when the last statement undid its own. A commit whose outcome is not known, dropped midway included, says so in
     /// [`Session::write_counts`]; the transaction is still open then, for a rollback to close
     /// what may be left of it on the server.
     async fn commit(&mut self) -> Result<(), DbError> {
@@ -1669,6 +1677,34 @@ mod tests {
         assert!(counts.in_flight());
         assert_eq!(m.settle(), WriteCounts::default());
         assert_eq!(m.write_counts(), counts);
+    }
+
+    /// Whose statements open a transaction only when they write: a tab's and the agent's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_opens_a_transaction_only_for_a_script() {
+        let host = "fake://sess-opens-on";
+        register_fake_docs(FakeDocs::new(host).replica_set());
+        for (attended, agent, read) in [
+            (false, false, TxState::Open),
+            (true, false, TxState::Idle),
+            (false, true, TxState::Idle),
+        ] {
+            let target = ConnectTarget {
+                attended,
+                agent,
+                ..target(host)
+            };
+            let backend = fake_docs_backend(host).unwrap();
+            let mut m = MongoSession::new(backend, &target, "8.0.4".into());
+            // The agent's is read-only for now, which has no manual mode.
+            m.policy = Policy::Free;
+            m.set_tx_mode(TxMode::Manual).await.unwrap();
+            let mut s: Box<dyn Session> = Box::new(m);
+            assert!(run(&mut s, "db.c.findOne()").await.1.is_ok());
+            assert_eq!(s.tx_state(), read, "{attended} {agent}");
+            assert!(run(&mut s, "db.c.insertOne({})").await.1.is_ok());
+            assert_eq!(s.tx_state(), TxState::Open, "{attended} {agent}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
