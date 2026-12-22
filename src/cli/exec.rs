@@ -535,26 +535,38 @@ mod tests {
                 RunSource::Cli,
             )
         };
-        let error = |code, kind, atomic| {
+        let error = |code, kind, atomic, stayed| {
             CliError::new(code, "first\nsecond")
                 .with_kind(kind)
                 .with_atomic(atomic)
+                .with_stayed(stayed)
         };
         let noted = format!("first{note}\nsecond");
-        for (code, kind, atomic, stored_kind, stored) in [
+        for (code, kind, atomic, stayed, stored_kind, stored) in [
             // Something ran outside a transaction.
             (
                 ErrorCode::Database,
                 Some(Insert),
                 Some(false),
+                true,
                 Insert,
                 noted.as_str(),
+            ),
+            // The one write, outside a transaction, changed nothing.
+            (
+                ErrorCode::Database,
+                Some(Insert),
+                Some(false),
+                false,
+                Insert,
+                "first\nsecond",
             ),
             // A commit without an answer.
             (
                 ErrorCode::Database,
                 Some(Insert),
                 None,
+                true,
                 Insert,
                 noted.as_str(),
             ),
@@ -562,6 +574,7 @@ mod tests {
                 ErrorCode::Timeout,
                 Some(Insert),
                 Some(false),
+                true,
                 Insert,
                 noted.as_str(),
             ),
@@ -570,17 +583,25 @@ mod tests {
                 ErrorCode::Database,
                 Some(Insert),
                 Some(true),
+                false,
                 Insert,
                 "first\nsecond",
             ),
             // Nothing was sent.
-            (ErrorCode::ReadOnly, None, None, Select, "first\nsecond"),
+            (
+                ErrorCode::ReadOnly,
+                None,
+                None,
+                false,
+                Select,
+                "first\nsecond",
+            ),
         ] {
-            let got = entry(error(code, kind, atomic));
+            let got = entry(error(code, kind, atomic, stayed));
             assert_eq!(
                 (got.kind, got.error.as_deref()),
                 (stored_kind, Some(stored)),
-                "{code:?} {kind:?} {atomic:?}"
+                "{code:?} {kind:?} {atomic:?} {stayed}"
             );
         }
     }
@@ -794,6 +815,16 @@ mod tests {
             (1, &serde_json::json!(false)),
             "{v}"
         );
+        // In text it says what may have stayed, but not when nothing did.
+        let stayed = "Some of what the script wrote before the error may have stayed.";
+        for (script, said) in [
+            ("db.orders.insertOne({_id: 1})", false),
+            ("db.orders.insertOne({_id: 9}); nope()", true),
+        ] {
+            let (code, out, err) = query_in(OutFormat::Table, &target, WRITE, script).await;
+            assert_eq!((code, out.as_str()), (1, ""), "{script}");
+            assert_eq!(err.contains(stayed), said, "{script}: {err}");
+        }
         // The table of a script that ends in a read.
         let script = "db.orders.insertOne({_id: 3})\ndb.orders.find({}, {_id: 1})";
         let (code, out, err) = query_in(OutFormat::Table, &target, WRITE, script).await;

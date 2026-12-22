@@ -98,9 +98,11 @@ pub struct CliError {
     /// What a MongoDB script printed before it failed (empty otherwise).
     pub log: Vec<String>,
     /// What became of what a MongoDB script wrote before it failed: `true`, nothing stayed;
-    /// `false`, some of it may have. `None` when it wrote nothing, when nobody knows, and for
-    /// every other error.
+    /// `false`, some of it ran outside a transaction, where it stays if it changed anything.
+    /// `None` when it wrote nothing, when nobody knows, and for every other error.
     pub atomic: Option<bool>,
+    /// What [`CliError::may_have_stayed`] answers (`false` for every other error).
+    pub stayed: bool,
     /// The strongest kind of write a MongoDB script sent before it failed (`None` when it
     /// sent none, and for every other error).
     pub kind: Option<StatementKind>,
@@ -118,6 +120,7 @@ impl CliError {
             hint: None,
             log: Vec::new(),
             atomic: None,
+            stayed: false,
             kind: None,
             cancel_pending: false,
         }
@@ -147,16 +150,23 @@ impl CliError {
         self
     }
 
+    /// The same error saying whether something the script wrote stayed, or may have.
+    pub fn with_stayed(mut self, stayed: bool) -> Self {
+        self.stayed = stayed;
+        self
+    }
+
     /// The same error saying whether a cancel is still on its way.
     pub(crate) fn with_cancel_pending(mut self, pending: bool) -> Self {
         self.cancel_pending = pending;
         self
     }
 
-    /// Whether a script failed leaving some of what it wrote on the server, or maybe so: it
-    /// sent a write, and not all of them are known to be undone.
+    /// Whether a script failed leaving some of what it wrote on the server, or maybe so. A
+    /// write outside a transaction that changed nothing leaves nothing, though it was not
+    /// [`atomic`](CliError::atomic).
     pub fn may_have_stayed(&self) -> bool {
-        self.kind.is_some() && self.atomic != Some(true)
+        self.stayed
     }
 
     /// A database-layer error.

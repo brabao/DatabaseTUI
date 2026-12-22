@@ -59,6 +59,7 @@ pub(super) async fn run_script(
         Ok(())
     };
     let started = Instant::now();
+    let mut ended = started;
     match begun {
         Err(e) => result = Err(e),
         Ok(()) => {
@@ -79,6 +80,7 @@ pub(super) async fn run_script(
                     collect.release();
                 }
                 cancel_pending = collect.cancel_pending;
+                ended = collect.ended;
                 let last_lines = collect.held;
                 result = summary
                     .map(|summary| (collect.columns, collect.rows, collect.truncated, summary));
@@ -89,7 +91,7 @@ pub(super) async fn run_script(
             }
         }
     }
-    let elapsed = started.elapsed();
+    let elapsed = ended.duration_since(started);
     if write {
         // The interrupt is polled again only if it has not fired: then the result is an error.
         if result.is_ok() {
@@ -141,6 +143,7 @@ pub(super) async fn run_script(
             let e = say_what_stayed(e, &counts, &mut log);
             let sent = counts.kind.filter(|_| counts.started > 0);
             let e = e.with_log(log).with_atomic(atomic).with_kind(sent);
+            let e = e.with_stayed(may_have_stayed(&counts));
             Err(e.with_cancel_pending(cancel_pending))
         }
     }
@@ -200,6 +203,13 @@ fn atomic(counts: &WriteCounts, succeeded: bool) -> Option<bool> {
 /// operations that were done, or one that got no answer.
 fn stays(counts: &WriteCounts) -> bool {
     counts.kept > 0 || counts.in_flight()
+}
+
+/// Whether a script that wrote `counts` and failed left something on the server, or may have.
+/// A commit without an answer counts only when there was something to commit.
+fn may_have_stayed(counts: &WriteCounts) -> bool {
+    let commit_unknown = counts.commit_unknown && counts.started > 0;
+    stays(counts) || counts.may_be_partial || commit_unknown
 }
 
 /// Says what a failed script left on the server: in the error of one that
@@ -700,12 +710,81 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.atomic, Some(false));
+        assert!(e.may_have_stayed());
         assert_eq!(srv.docs("loja", "c"), [doc! {"_id": 1}, doc! {"_id": 2}]);
-        // One that fails halfway does not say what it changed: something may have stayed.
+        // One write that failed left nothing, though it was in no transaction.
         let e = mongo_write(host, "db.c.insertOne({_id: 1})")
             .await
             .unwrap_err();
         assert_eq!(e.atomic, Some(false));
+        assert!(!e.may_have_stayed());
+    }
+
+    /// Only what stayed, or may have, makes an error say so: the history and the CLI go by it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_an_error_says_whether_anything_may_have_stayed() {
+        let boom = || server_error("boom");
+        let lost = DbError::ConnectionLost("gone".into());
+        for (i, (script, replica, stayed)) in [
+            // Refused before it changed anything.
+            ("db.f.insertOne({})", false, false),
+            ("db.f.insertOne({})", true, false),
+            ("db.c.insertOne({}); db.f.insertOne({})", true, false),
+            ("db.c.insertOne({}); db.f.insertOne({})", false, true),
+            ("db.c.insertOne({}); db.x.drop(); nope()", true, true),
+            // It may have changed some documents.
+            ("db.f.updateMany({}, {$set: {a: 1}})", false, true),
+            ("db.f.updateMany({}, {$set: {a: 1}})", true, false),
+            // It got no answer.
+            ("db.gone.insertOne({})", false, true),
+            ("db.c.find(); nope()", true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let host = format!("fake://run-stayed-{i}");
+            let mut docs = FakeDocs::new(&host)
+                .fail_write("loja", "f", 1, boom())
+                .fail_write("loja", "gone", 1, lost.clone());
+            if replica {
+                docs = docs.replica_set();
+            }
+            register_fake_docs(docs);
+            let e = mongo_write(&host, script).await.unwrap_err();
+            assert_eq!(e.may_have_stayed(), stayed, "{script} {replica}: {e:?}");
+        }
+        // A commit without an answer, of a script that wrote and of one that did not.
+        for (script, stayed) in [("db.c.insertOne({})", true), ("db.c.findOne()", false)] {
+            let host = format!("fake://run-stayed-commit-{stayed}");
+            register_fake_docs(FakeDocs::new(&host).replica_set().lose_commit(1));
+            let e = mongo_write(&host, script).await.unwrap_err();
+            assert_eq!(e.may_have_stayed(), stayed, "{script}: {e:?}");
+        }
+    }
+
+    /// The time reported is the one of the query, not of the cancel of what it left unread.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_the_wait_for_a_cancel_is_not_in_the_time() {
+        let host = "fake://run-cut-time";
+        let docs = (0..5000).map(|i| doc! {"_id": i}).collect();
+        let fake = FakeDocs::new(host).collection("loja", "c", docs);
+        register_fake_docs(fake.kill_ops_after("never"));
+        let started = Instant::now();
+        let o = run_query(
+            &mongo_target(host),
+            None,
+            &ctx(),
+            "db.c.find()",
+            Plan::ReadOnly,
+            Some(1),
+            started + Duration::from_secs(3),
+            never(),
+        )
+        .await
+        .unwrap();
+        assert!(o.truncated && o.cancel_pending);
+        assert!(started.elapsed() >= Duration::from_secs(3));
+        assert!(o.elapsed < Duration::from_secs(2), "{:?}", o.elapsed);
     }
 
     /// What stays counts the whole script, and is the last line of the log even when the

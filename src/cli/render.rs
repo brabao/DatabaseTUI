@@ -106,7 +106,7 @@ fn rows_line(o: &QueryOutcome, limit: Option<usize>) -> String {
 const NOT_ATOMIC: &str = "Note: not atomic: this server has no transactions, or an operation \
                           cannot run in one. If a script fails, some of what it wrote may stay.";
 
-/// Said of one that also failed, after its error.
+/// Said of one that also failed, after its error, when something stayed or may have.
 const NOT_ATOMIC_ERROR: &str = "Some of what the script wrote before the error may have stayed.";
 
 /// Said, after its error, of one that its transaction undid (`atomic: true`): the replies of
@@ -548,9 +548,10 @@ pub fn error(
     write_log(err, &e.log)?;
     writeln!(err, "databasetui: {}", e.message)?;
     match e.atomic {
-        Some(false) => writeln!(err, "{NOT_ATOMIC_ERROR}")?,
         Some(true) => writeln!(err, "{UNDONE}")?,
-        None => {}
+        Some(false) if e.may_have_stayed() => writeln!(err, "{NOT_ATOMIC_ERROR}")?,
+        // Nothing stayed, or the message says that nobody knows.
+        Some(false) | None => {}
     }
     if let Some(h) = &e.hint {
         writeln!(err, "{h}")?;
@@ -879,11 +880,20 @@ mod tests {
             }
         }
         for f in ALL_FORMATS {
-            for atomic in [None, Some(true), Some(false)] {
+            for (atomic, stayed) in [
+                (None, false),
+                (Some(true), false),
+                (Some(false), true),
+                // It failed before it changed anything.
+                (Some(false), false),
+                // The message of a commit without an answer says it.
+                (None, true),
+            ] {
                 let e = CliError::new(ErrorCode::Database, "boom")
                     .with_hint("Do it.")
                     .with_log(vec!["a".into()])
-                    .with_atomic(atomic);
+                    .with_atomic(atomic)
+                    .with_stayed(stayed);
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 error(&mut out, &mut err, f, &e).unwrap();
                 let err = String::from_utf8(err).unwrap();
@@ -894,11 +904,11 @@ mod tests {
                     continue;
                 }
                 assert!(out.is_empty(), "{out:?}");
-                let note = match atomic {
-                    Some(false) => format!("{ERROR_NOTE}\n"),
+                let note = match (atomic, stayed) {
+                    (Some(false), true) => format!("{ERROR_NOTE}\n"),
                     // The replies of what was undone are in the log above.
-                    Some(true) => "Nothing the script wrote was kept.\n".to_owned(),
-                    None => String::new(),
+                    (Some(true), _) => "Nothing the script wrote was kept.\n".to_owned(),
+                    _ => String::new(),
                 };
                 assert_eq!(
                     err,

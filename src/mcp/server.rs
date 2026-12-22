@@ -551,6 +551,8 @@ pub(super) mod tests {
         let v = v.unwrap();
         assert_eq!(v["rows"].as_array().unwrap().len(), 3, "{v}");
         assert_eq!(fake.cancels(), 1, "the call ended before its cancel");
+        // The wait is not time the query took.
+        assert!(v["elapsed_ms"].as_u64().unwrap() < 900, "{v}");
         // Nothing to cancel, nothing to wait for; and the session is the same.
         let v = call(&s, first_rows("select 1")).await.unwrap();
         assert_eq!(v["rows"].as_array().unwrap().len(), 1, "{v}");
@@ -703,6 +705,23 @@ pub(super) mod tests {
             let want = ("insert".to_owned(), "error".to_owned(), "mcp".to_owned());
             assert_eq!(h, [want]);
         }
+    }
+
+    /// The history of a write that changed nothing is a plain error, with a transaction or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_a_failed_write_that_left_nothing_is_a_plain_error() {
+        let host = "fake://mcp-nothing-stayed";
+        register_fake_docs(FakeDocs::new(host).collection("loja", "c", vec![doc! {"_id": 1}]));
+        let (_d, s) = server(host, true);
+        let e = call(&s, execute("db.c.insertOne({_id: 1})"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.atomic, Some(false));
+        assert!(!e.may_have_stayed());
+        let e = call(&s, execute("db.c.insertOne({_id: 2}); nope()"))
+            .await
+            .unwrap_err();
+        assert!(e.may_have_stayed());
     }
 
     #[tokio::test(flavor = "multi_thread")]

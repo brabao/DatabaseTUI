@@ -174,7 +174,7 @@ pub async fn execute_on(
         CliError::from_db,
     )
     .await;
-    let elapsed = started.elapsed();
+    let elapsed = collect.ended.duration_since(started);
     let Collector {
         columns,
         rows,
@@ -222,7 +222,8 @@ pub async fn execute_on(
 /// until it ends, `deadline` passes or `interrupt` fires (then it is
 /// cancelled). A database error becomes a CLI error through `db_error`.
 /// The cancel of a result cut at the limit is waited for too, within
-/// [`STOP_GRACE`], the deadline and the interrupt ([`Collector::cancel_pending`]).
+/// [`STOP_GRACE`], the deadline and the interrupt ([`Collector::cancel_pending`]);
+/// [`Collector::ended`] is from before that wait.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_one<I: Future<Output = ()>>(
     session: &mut dyn Session,
@@ -300,6 +301,8 @@ pub(super) async fn run_one<I: Future<Output = ()>>(
             },
         }
     };
+    // The wait below is not the statement's.
+    collect.ended = Instant::now();
     if !cut.is_empty() {
         let grace = deadline.min(Instant::now() + STOP_GRACE);
         collect.cancel_pending = tokio::select! {
@@ -328,6 +331,9 @@ pub(super) struct Collector<'a> {
     /// The cancel of the rest of the result did not complete
     /// ([`QueryOutcome::cancel_pending`]).
     pub(super) cancel_pending: bool,
+    /// When the statement ended, before the wait for the cancel of the rest of its result; its
+    /// start until then, and when it was stopped.
+    pub(super) ended: Instant,
     /// The log of the whole script.
     log: &'a mut Log,
     /// The bytes of log this statement sent so far.
@@ -348,6 +354,7 @@ impl<'a> Collector<'a> {
             rows: Vec::new(),
             truncated: false,
             cancel_pending: false,
+            ended: Instant::now(),
             log,
             printed: 0,
             held: Vec::new(),
