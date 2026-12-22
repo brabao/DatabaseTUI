@@ -553,6 +553,44 @@ async fn the_question_shows_what_is_sent() {
     assert_eq!(server.ops().len(), sent);
 }
 
+/// What does not fit is said to be missing, and what the question is about stays in sight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_question_shows_what_matters() {
+    register_fake_docs(FakeDocs::new("fake://ask-long"));
+    let mut e = asking_engine("fake://ask-long");
+    // A key that is the start of an earlier or a later one does not replace it.
+    let js = "db.pedidos.updateMany({}, {$set: {status: 'x'.repeat(181), statusCode: 7}})";
+    let (asked, _) = answering(&mut e, js, &[false]).await;
+    let start = r#"loja.pedidos.updateMany({}, {"$set":{"status":""#;
+    let shown = "x".repeat(200 - start.len());
+    assert_eq!(asked, [format!("{start}{shown}…")]);
+
+    let js =
+        "let items = []; for (let i = 0; i < 40; i++) items.push({insertOne: {document: {i}}});
+              items.push({deleteMany: {filter: {}}}); db.pedidos.bulkWrite(items)";
+    let (asked, _) = answering(&mut e, js, &[false]).await;
+    let args: [(&str, &dyn std::fmt::Display); 3] = [("n", &41), ("k", &1), ("i", &40)];
+    let words = trf(Msg::MongoBulkDestructive, &args);
+    let item = r#"{"deleteMany":{"filter":{}}}"#;
+    assert_eq!(asked, [format!("loja.pedidos.bulkWrite({words}{item})")]);
+
+    let (asked, _) = answering(&mut e, "db.adminCommand({fakeAdmin: 1})", &[false]).await;
+    assert_eq!(asked, [r#"admin.adminCommand({"fakeAdmin":1})"#]);
+
+    // The name in the message is as short, and as harmless, as the one in the question.
+    let js = "db.getCollection('a\\u001b' + 'x'.repeat(5000)).drop()";
+    let (asked, error) = answering(&mut e, js, &[false]).await;
+    let Some(DbError::OpDeclined { op }) = error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        op.starts_with(r"db.a\u001bxx") && op.ends_with("x.drop"),
+        "{op}"
+    );
+    assert!(op.chars().count() < 60, "{op}");
+    assert_eq!(asked, [format!("loja.{}()", &op["db.".len()..])]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_a_question_is_a_cancel() {
     let server = register_fake_docs(FakeDocs::new("fake://ask-cancel"));

@@ -85,9 +85,9 @@
 //! - a statement that ends takes its question with it: the UI forgets the
 //!   question of a run at its `Done` or `Failed`, or when the session is gone.
 //!
-//! A question may come after rows. The worker reads a MongoDB statement one
-//! message past a full page, so that a question right after it is asked at
-//! once; one that comes after more rows waits, like them, for `FetchMore`.
+//! A session asks only before the first `Columns` of the statement (MongoDB
+//! sends rows once the script has ended), so no question ever waits behind a
+//! full page.
 //!
 //! # EXPLAIN runs
 //!
@@ -1843,8 +1843,7 @@ struct Statement<'a> {
     /// Classification of the statement.
     kind: StatementKind,
     /// Whether a query may have written, which only its end says (MongoDB: a
-    /// script is classified as a query to page its rows). Such a statement
-    /// may ask as well.
+    /// script is classified as a query to page its rows).
     query_may_write: bool,
     /// [`Session::writes_done_before_rows`] of the session.
     writes_done_before_rows: bool,
@@ -2011,8 +2010,7 @@ impl Statement<'_> {
         let mut clock = Clock::start();
 
         // Capacity 1: once a page is full the driver can buffer at most one
-        // more batch before `sink.send` blocks it (two when the worker reads
-        // one message past the page).
+        // more batch before `sink.send` blocks it.
         let (sink, rx) = tmpsc::channel(1);
         let mut exec = session.execute(sql, sink);
         let mut p = Progress {
@@ -2158,13 +2156,9 @@ impl Statement<'_> {
                 // lost: repeat it until the driver returns.
                 _ = cancels.retry.tick(), if interrupting => cancels.send(),
                 // With a full first page, keep reading to learn whether more
-                // rows exist (and to drain a write that must finish). With a
-                // full page of a statement that may ask, read one message on:
-                // a question does not wait behind the page.
+                // rows exist (and to drain a write that must finish).
                 msg = recv_sink(&mut p.rx), if p.carry.is_empty()
-                    && (p.budget > 0
-                        || (p.abort.is_none()
-                            && (self.paging != Paging::OnDemand || self.query_may_write))) => match msg {
+                    && (p.budget > 0 || (p.abort.is_none() && self.paging != Paging::OnDemand)) => match msg {
                     Some(msg) => self.accept(msg, &mut p),
                     // The driver dropped the sink; its result follows.
                     None => p.rx = None,
@@ -2958,32 +2952,6 @@ mod tests {
         h.assert_no_event();
         h.answer(1, second, false);
         assert_eq!(h.failed().0, DbError::OpDeclined { op: "b".into() });
-    }
-
-    /// A question of a statement that waits for `FetchMore` is asked all the
-    /// same, and what the user takes for both counts once.
-    #[test]
-    fn a_question_does_not_wait_behind_a_full_page() {
-        let h = spawn_fake_in(Language::MongoShell, true);
-        h.execute("ask after a page");
-        assert!(matches!(h.next(), SessionEvent::Columns { .. }));
-        assert!(matches!(h.next(), SessionEvent::Rows { .. }));
-        let question = h.asked("a");
-        std::thread::sleep(THINKING);
-        // The next page is asked for before the answer.
-        h.handle.send(SessionCommand::FetchMore);
-        h.assert_no_event();
-        h.answer(1, question, true);
-        match h.next() {
-            SessionEvent::Rows { rows, complete, .. } => {
-                assert_eq!((rows, complete), (vec![vec![Value::Int(-1)]], true));
-            }
-            other => panic!("{other:?}"),
-        }
-        match h.next() {
-            SessionEvent::Done { elapsed, .. } => assert!(elapsed < THINKING, "{elapsed:?}"),
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]

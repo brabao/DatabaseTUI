@@ -1042,6 +1042,12 @@ pub enum Msg {
     MongoRefusedProduction,
     /// MongoDB barrier: the operation was not confirmed (`{op}`).
     MongoOpDeclined,
+    /// The question about a long `bulkWrite`: its operations (`{n}`), the destructive ones
+    /// (`{k}`) and the position of the first of these (`{i}`), which follows.
+    MongoBulkDestructive,
+    /// The question about a long `bulkWrite` on something of the server's own: its operations
+    /// (`{n}`); the first one follows.
+    MongoBulkAllAdmin,
     /// Operation class: write.
     MongoClassWrite,
     /// Operation class: destructive.
@@ -3168,6 +3174,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::MongoOpDeclined) => "{op} was not confirmed; the script stopped there.",
         (Locale::PtBr, Msg::MongoOpDeclined) => "{op} não foi confirmada; o script parou ali.",
+        (Locale::En, Msg::MongoBulkDestructive) => {
+            "{n} operations, {k} destructive; first is [{i}]: "
+        }
+        (Locale::PtBr, Msg::MongoBulkDestructive) => {
+            "{n} operações, {k} destrutivas; a primeira é [{i}]: "
+        }
+        (Locale::En, Msg::MongoBulkAllAdmin) => {
+            "{n} operations, all administrative; first is [0]: "
+        }
+        (Locale::PtBr, Msg::MongoBulkAllAdmin) => {
+            "{n} operações, todas administrativas; a primeira é [0]: "
+        }
         (Locale::En, Msg::MongoClassWrite) => "write",
         (Locale::PtBr, Msg::MongoClassWrite) => "escrita",
         (Locale::En, Msg::MongoClassDestructive) => "destructive",

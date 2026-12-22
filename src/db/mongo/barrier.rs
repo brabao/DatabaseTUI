@@ -168,7 +168,7 @@ fn pipeline_writes_reserved(pipeline: &[Document], db: &str) -> bool {
 /// A `bulkWrite` item that deletes or updates many documents with no filter. Fails closed:
 /// an item that is not a document is destructive, and a malformed operation body or a
 /// filter that is not a document counts as filterless (as for `updateMany`/`deleteMany`).
-fn bulk_item_is_destructive(item: &Bson) -> bool {
+pub(super) fn bulk_item_is_destructive(item: &Bson) -> bool {
     let Bson::Document(item) = item else {
         return true;
     };

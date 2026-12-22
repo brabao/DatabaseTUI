@@ -391,11 +391,11 @@ pub trait Session: Send {
     /// [`CancelHandle`]) and never leaves unread results for the next call.
     /// A MongoDB session sends [`SinkMsg::Log`](types::SinkMsg::Log) before `Columns` (one line
     /// more may end a statement that fails after it wrote) and
-    /// [`SinkMsg::Confirm`](types::SinkMsg::Confirm) while the statement waits for a person's
-    /// yes, and when
-    /// the receiver is dropped it stops reading and drops its cursor
-    /// instead of draining it: the protocol keeps no state to drain (plan
-    /// 2a, decision 16).
+    /// [`SinkMsg::Confirm`](types::SinkMsg::Confirm) when the statement waits for a person's
+    /// yes, which only happens before its first `Columns`: whoever reads the sink may stop at
+    /// a page of rows and miss no question. When the receiver is dropped it stops reading and
+    /// drops its cursor instead of draining it: the protocol keeps no state to drain (plan 2a,
+    /// decision 16).
     ///
     /// # Read-only sessions
     ///

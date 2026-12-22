@@ -44,6 +44,7 @@ use rquickjs::object::Property;
 use rquickjs::{qjs, Array, Ctx, Object, Value};
 
 use super::convert::{argument_to_bson, has_own, to_js, undefined_to_null, ConvertError};
+use super::question::shown_name;
 use super::writes::{pipeline_and_options, undefined_at};
 use super::{op_comment, CursorSource, PendingCursor, Shared};
 use crate::db::mongo::backend::{CursorRequest, DocStream, FindSpec};
@@ -411,8 +412,9 @@ struct Args {
     undefined_at: Option<String>,
 }
 
-/// One call of `__dbtui.call`, past the barrier: the operation's name (for messages), where
-/// it goes and its converted arguments (borrowed, as [`Shape`] borrows them).
+/// One call of `__dbtui.call`, past the barrier: the operation's name (for messages, its
+/// parts as [`shown_name`] writes them), where it goes and its converted arguments (borrowed,
+/// as [`Shape`] borrows them).
 pub(super) struct Call<'a> {
     pub(super) op: String,
     pub(super) db: String,
@@ -608,8 +610,8 @@ impl Shared {
             undefined_at,
         } = self.convert_args(ctx, method, args.get(3))?;
         let op = match &coll {
-            Some(c) => format!("db.{c}.{name}"),
-            None => format!("db.{name}"),
+            Some(c) => format!("db.{}.{}", shown_name(c), shown_name(&name)),
+            None => format!("db.{}", shown_name(&name)),
         };
         let shape = Shape::of(&values);
         let made = match values.first() {
@@ -1190,7 +1192,7 @@ impl Shared {
             Some(None) => return Err(self.no_method(ctx, "cursor", "count", &CURSOR_OPS)),
             None => return Ok(number(ctx, 0)),
         };
-        let op = format!("db.{coll}.countDocuments");
+        let op = format!("db.{}.countDocuments", shown_name(&coll));
         // A read, which no policy asks about: a question counts as a no.
         if self.check(ctx, &op, class_of(Op::Count))? != Verdict::Run {
             return Err(self.abort(ctx, DbError::OpDeclined { op }));
