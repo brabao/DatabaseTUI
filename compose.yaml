@@ -24,7 +24,11 @@
 # and TLS optional (`preferTLS`) with the test-only certificate of
 # tests/fixtures/tls, signed by the test CA there (`ca.pem`), for the names
 # localhost, mongo60, mongo80 and 127.0.0.1 (its network alias
-# `mongo80-unlisted` is deliberately not among them).
+# `mongo80-unlisted` is deliberately not among them). `mongo80-rs` is a replica
+# set of one member (`rs0`), the server with transactions, without
+# authentication. The driver talks to the member by the address in the set's
+# configuration, `localhost:27081`, so the server listens on that same port
+# inside the container, where the health check starts the set.
 
 x-password: &password 'p@ss:w/ord ção"''\'
 
@@ -175,6 +179,25 @@ services:
         aliases: [mongo80-unlisted]
     command: ["--tlsMode", "preferTLS", "--tlsCertificateKeyFile", "/tls/server.pem",
               "--tlsCAFile", "/tls/ca.pem", "--tlsAllowConnectionsWithoutCertificates"]
+  mongo80-rs:
+    image: mongo:8.0
+    ports: ["27081:27081"]
+    command: ["--replSet", "rs0", "--bind_ip_all", "--port", "27081"]
+    # Healthy only as the primary. Until the set exists `hello` has no `setName`; the first
+    # check creates it, and one that finds the server still loading it fails and is repeated.
+    healthcheck:
+      <<: *mongo-healthcheck
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --port
+        - "27081"
+        - --eval
+        - >-
+          if (!db.hello().setName)
+          rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'localhost:27081'}]});
+          quit(db.hello().isWritablePrimary ? 0 : 1)
 
 configs:
   # The exact password, without a newline (see tests/docker/sshd).

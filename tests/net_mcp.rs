@@ -1,8 +1,9 @@
 //! The MCP server (`databasetui mcp`) against the servers of
 //! `compose.yaml`: a query, the session kept open between calls, a write
 //! through `execute`, and MongoDB scripts (a fresh context per call, written
-//! through `execute` alone). Skipped unless `DBTUI_IT=1` (run `scripts/it.sh pg18 mysql84
-//! mongo60 mongo80`, or any subset).
+//! through `execute` alone, all or nothing where the server has transactions). Skipped
+//! unless `DBTUI_IT=1` (run `scripts/it.sh pg18 mysql84 mongo60 mongo80 mongo80-rs`, or any
+//! subset).
 
 mod common;
 
@@ -15,8 +16,10 @@ use bson::doc;
 use databasetui::db::types::DriverKind;
 use serde_json::{json, Value};
 
-use common::mongo::{client, mongo_toml, seed, Scratch, DB};
-use common::net::{enabled, running, Target, MONGO, MY, PASSWORD, PG};
+use common::mongo::{
+    assert_no_transaction_left, busy_filter, client, ids, mongo_toml, seed, Scratch, DB,
+};
+use common::net::{enabled, running, Target, MONGO, MONGO_RS, MY, PASSWORD, PG};
 
 fn kind(t: &Target) -> &'static str {
     match t.kind {
@@ -41,13 +44,18 @@ struct Mcp {
 
 impl Mcp {
     fn start(t: &Target, args: &[&str]) -> Mcp {
+        Mcp::start_on(t, false, args)
+    }
+
+    /// [`Mcp::start`], on a production connection or not.
+    fn start_on(t: &Target, production: bool, args: &[&str]) -> Mcp {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
         let connections = if t.kind == DriverKind::Mongodb {
-            mongo_toml("db-id", "db", t, false)
+            mongo_toml("db-id", "db", t, production)
         } else {
             format!(
-                "[[connection]]\nid = \"db-id\"\nname = \"db\"\nkind = \"{}\"\nproduction = false\n\
+                "[[connection]]\nid = \"db-id\"\nname = \"db\"\nkind = \"{}\"\nproduction = {production}\n\
                  host = \"127.0.0.1\"\nport = {}\nuser = \"dbtui\"\ndatabase = \"dbtui\"\npassword = \"keyring\"\n",
                 kind(t),
                 t.port
@@ -243,8 +251,70 @@ fn mongo_mcp_fresh_context_and_execute_writes() {
         // `execute` does, outside production; `atomic` as the server has transactions.
         let v = m.call("execute", json!({"connection": "db", "script": script}));
         assert_eq!(v["rows_affected"], 3, "{}: {v}", t.name);
-        assert!(v["atomic"].is_boolean(), "{}: {v}", t.name);
+        assert_eq!(v["atomic"], t.name == MONGO_RS, "{}: {v}", t.name);
         assert_eq!(count(), 0, "{}", t.name);
         drop(scratch);
+    }
+}
+
+/// The scripts of one server share a session: one that fails, or runs out of time, leaves
+/// nothing open in it, and what it says is of itself alone.
+#[test]
+fn mongo_mcp_a_failed_script_does_not_reach_the_next() {
+    for t in targets(&MONGO) {
+        let in_tx = t.name == MONGO_RS;
+        let scratch = Scratch::new(&t, "mcp_failed");
+        let name = scratch.name();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let slow = doc! {"_id": 1, "slow": true};
+        rt.block_on(seed(&t, DB, name, vec![slow]));
+        let mut m = Mcp::start(&t, &["--write", "--timeout", "5"]);
+        let args = |script: String| json!({"connection": "db", "script": script});
+        let duplicate = format!("db.{name}.insertOne({{_id: 2}}); db.{name}.insertOne({{_id: 1}})");
+        let busy = busy_filter();
+        let endless = format!(
+            "db.{name}.insertOne({{_id: 3}}); db.{name}.updateMany({busy}, {{$set: {{k: 1}}}})"
+        );
+        for (script, code) in [(duplicate, "database"), (endless, "timeout")] {
+            let e = m.call_err("execute", args(script));
+            assert_eq!(e["code"], code, "{}: {e}", t.name);
+            assert_eq!(e["atomic"], in_tx, "{}: {e}", t.name);
+        }
+        let left = rt.block_on(ids(&t, name)).len();
+        assert_eq!(left, if in_tx { 1 } else { 3 }, "{}", t.name);
+        if in_tx {
+            rt.block_on(assert_no_transaction_left(&t, name));
+        }
+        let v = m.call("execute", args(format!("db.{name}.insertOne({{_id: 4}})")));
+        assert_eq!(v["rows_affected"], 1, "{}: {v}", t.name);
+        assert_eq!(v["atomic"], in_tx, "{}: {v}", t.name);
+        assert_eq!(rt.block_on(ids(&t, name)).len(), left + 1, "{}", t.name);
+    }
+}
+
+#[test]
+fn mongo_mcp_production_rules() {
+    for t in targets(&MONGO) {
+        let scratch = Scratch::new(&t, "mcp_production");
+        let name = scratch.name();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let insert = format!("db.{name}.insertOne({{_id: 1}})");
+        let args = |script: &str| json!({"connection": "db", "script": script});
+        let mut m = Mcp::start_on(&t, true, &["--write"]);
+        let e = m.call_err("execute", args(&insert));
+        assert_eq!(e["code"], "production", "{}: {e}", t.name);
+        assert_eq!(rt.block_on(ids(&t, name)).len(), 0, "{}", t.name);
+        let mut m = Mcp::start_on(&t, true, &["--write", "--allow-production"]);
+        let v = m.call("execute", args(&insert));
+        assert_eq!(v["atomic"], t.name == MONGO_RS, "{}: {v}", t.name);
+        for (script, code) in [
+            (format!("db.{name}.deleteMany({{}})"), "destructive"),
+            (format!("db.{name}.drop()"), "destructive"),
+            (format!("db.runCommand({{drop: '{name}'}})"), "rejected"),
+        ] {
+            let e = m.call_err("execute", args(&script));
+            assert_eq!(e["code"], code, "{}: {script}: {e}", t.name);
+        }
+        assert_eq!(rt.block_on(ids(&t, name)).len(), 1, "{}", t.name);
     }
 }

@@ -57,24 +57,28 @@ transaction that is rolled back, or under names no other test uses.
 | `mariadb114` | `mariadb:11.4` | 33114 |
 | `mongo60` | `mongo:6.0` | 27060 |
 | `mongo80` | `mongo:8.0` | 27080 |
+| `mongo80-rs` | `mongo:8.0`, a replica set of one member | 27081 |
 | `ssh-bastion` | built from `tests/docker/sshd` | 2222 |
 | `ssh-inner` | the `ssh-bastion` image (built once) | none |
 
-Every server has database `dbtui` and, except `mongo60` (no authentication), user
-`dbtui`; PostgreSQL also has a database `other`. The password, `p@ss:w/ord ção"'\`,
+Every server has database `dbtui` and, except `mongo60` and `mongo80-rs` (no
+authentication), user `dbtui`; PostgreSQL also has a database `other`. The password, `p@ss:w/ord ção"'\`,
 mixes the characters that break naive quoting in URLs, shells and SQL
 (`tests/common/net.rs` has it as `PASSWORD`). PostgreSQL runs with TLS on, using the
 Debian "snakeoil" self-signed certificate that ships in the image: enough for
 `tls = "require"`, which does not verify the certificate. MySQL and MariaDB 11.4 make
 their own self-signed certificates, and MariaDB 10.6 gets one generated when its
-container starts. Of the MongoDB servers, `mongo60` runs without authentication (the
-tests connect with no user and no password), and `mongo80` has user `dbtui`, defined in
-`admin`, and TLS optional (`preferTLS`) with the certificate of `tests/fixtures/tls`,
-signed by the test CA there (`ca.pem`, for the names `localhost`, `mongo60`, `mongo80`
-and `127.0.0.1`). The MongoDB tests (`tests/net_mongo.rs`) work in collections named
-after the test and the process id, which they drop at the end; `tests/net_cli.rs` and
-`tests/net_mcp.rs` also run against `mongo60` and `mongo80`
-(`scripts/it.sh mongo60 mongo80`). The two SSH servers
+container starts. Of the MongoDB servers, `mongo60` and `mongo80-rs` run without
+authentication (the tests connect with no user and no password), and `mongo80` has user
+`dbtui`, defined in `admin`, and TLS optional (`preferTLS`) with the certificate of
+`tests/fixtures/tls`, signed by the test CA there (`ca.pem`, for the names `localhost`,
+`mongo60`, `mongo80` and `127.0.0.1`). `mongo80-rs` is the one with transactions, which a
+standalone server does not have: the tests of a write that is all or nothing need it. Its
+health check creates the replica set, whose member is `localhost:27081`: the driver goes on
+to that address, so the container listens on the published port. The MongoDB tests
+(`tests/net_mongo.rs`) work in collections named after the test and the process id, which
+they drop at the end; `tests/net_cli.rs` and `tests/net_mcp.rs` also run against the three
+of them (`scripts/it.sh mongo60 mongo80 mongo80-rs`). The two SSH servers
 (`tests/net_ssh.rs`) are OpenSSH on Alpine, built by Compose the first time they start:
 user `dbtui` with the same password and the test-only key of `tests/fixtures/ssh`.
 `ssh-bastion` reaches every other service by name; `ssh-inner` is not published, so only

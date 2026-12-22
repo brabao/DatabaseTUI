@@ -61,8 +61,9 @@ pub const MY: [Target; 4] = [
 ];
 
 /// The MongoDB servers: `mongo60` without authentication, `mongo80` with
-/// user `dbtui` (defined in `admin`) and optional TLS (see `compose.yaml`).
-pub const MONGO: [Target; 2] = [
+/// user `dbtui` (defined in `admin`) and optional TLS, and `mongo80-rs`
+/// ([`MONGO_RS`]) without authentication (see `compose.yaml`).
+pub const MONGO: [Target; 3] = [
     Target {
         name: "mongo60",
         kind: DriverKind::Mongodb,
@@ -73,10 +74,18 @@ pub const MONGO: [Target; 2] = [
         kind: DriverKind::Mongodb,
         port: 27080,
     },
+    Target {
+        name: MONGO_RS,
+        kind: DriverKind::Mongodb,
+        port: 27081,
+    },
 ];
 
-/// The MongoDB server that runs without authentication.
-pub const MONGO_NO_AUTH: &str = "mongo60";
+/// The MongoDB server that is a replica set, the only one with transactions.
+pub const MONGO_RS: &str = "mongo80-rs";
+
+/// The MongoDB server that runs with authentication (and TLS).
+pub const MONGO_AUTH: &str = "mongo80";
 
 /// The password of user `dbtui` on every server (see `compose.yaml`).
 pub const PASSWORD: &str = "p@ss:w/ord ção\"'\\";
@@ -115,11 +124,11 @@ pub fn service_running(name: &str) -> bool {
 
 /// A saved connection to `t` as user `dbtui`, database `dbtui`, password
 /// from the keyring (see [`secrets`]). On MongoDB the user is defined in
-/// `admin`; on the server without authentication there is no user and no
+/// `admin`; on the ones without authentication there is no user and no
 /// password.
 pub fn config(t: &Target) -> ConnectionConfig {
     let (user, password, mongo) = match t.kind {
-        DriverKind::Mongodb if t.name == MONGO_NO_AUTH => (
+        DriverKind::Mongodb if t.name != MONGO_AUTH => (
             String::new(),
             PasswordMode::None,
             Some(MongoParams::default()),

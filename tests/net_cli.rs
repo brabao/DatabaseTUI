@@ -1,20 +1,27 @@
 //! The CLI mode (`databasetui query`, `describe`, ...) against the servers
 //! of `compose.yaml`: passwords from the environment, `--url`, structure,
 //! a write over the row limit, the production rules, an SSH tunnel, and
-//! read-only MongoDB scripts. Skipped unless `DBTUI_IT=1` (run
-//! `scripts/it.sh pg18 mysql84 mongo60 mongo80 ssh-bastion`, or any subset).
+//! MongoDB scripts, read-only and with `--write`. Skipped unless `DBTUI_IT=1`
+//! (run `scripts/it.sh pg18 mysql84 mongo60 mongo80 mongo80-rs ssh-bastion`,
+//! or any subset).
 
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use bson::oid::ObjectId;
 use bson::{doc, DateTime, Decimal128};
 use databasetui::db::types::DriverKind;
+use databasetui::i18n::{tr, trf, Msg};
+use serde_json::{json, Value};
 
-use common::mongo::{client, mongo_toml, seed, Scratch, DB};
-use common::net::{enabled, running, service_running, Target, MONGO, MY, PASSWORD, PG};
+use common::mongo::{
+    assert_no_transaction_left, busy_filter, client, docs, ids, mongo_toml, mongo_url, seed,
+    LostAnswer, Scratch, DB,
+};
+use common::net::{enabled, running, service_running, Target, MONGO, MONGO_RS, MY, PASSWORD, PG};
 
 /// The test-only key of user `dbtui` on the SSH servers.
 const USER_KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ssh/id_ed25519");
@@ -61,7 +68,7 @@ impl Home {
         self.dir.path()
     }
 
-    /// Runs the binary with `env` added.
+    /// Runs the binary with `env` added; panics if it has not ended after a minute.
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_databasetui"));
         cmd.args(args)
@@ -72,7 +79,32 @@ impl Home {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        cmd.output().unwrap()
+        // To files: nobody has to read a pipe while this waits.
+        let written = |name: &str| std::fs::File::create(self.path().join(name)).unwrap();
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(written("stdout"))
+            .stderr(written("stderr"))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("still running after a minute: {args:?}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let read = |name: &str| std::fs::read(self.path().join(name)).unwrap();
+        Output {
+            status,
+            stdout: read("stdout"),
+            stderr: read("stderr"),
+        }
     }
 }
 
@@ -409,4 +441,241 @@ fn mongo_cli_url_tables_and_dotted_describe() {
         .collect();
     assert_eq!(columns, ["_id", "cidade"], "{v}");
     drop(scratch);
+}
+
+/// Runs `script` on `t` with `--write`, outside production, with `options` in the URL and
+/// `args` added; the exit code and the JSON.
+fn mongo_write(t: &Target, options: &str, script: &str, args: &[&str]) -> (Option<i32>, Value) {
+    mongo_write_through(t, t.port, options, script, args)
+}
+
+/// [`mongo_write`], through `port` of this machine.
+fn mongo_write_through(
+    t: &Target,
+    port: u16,
+    options: &str,
+    script: &str,
+    args: &[&str],
+) -> (Option<i32>, Value) {
+    let home = Home::new("");
+    let url = mongo_url(t, port, options);
+    let mut all = vec!["query", "--url", &url, "--not-production", "--write"];
+    all.extend(args);
+    all.push(script);
+    let o = home.run(&all, &[("DATABASETUI_PASSWORD", PASSWORD)]);
+    (o.status.code(), json(&o))
+}
+
+#[test]
+fn mongo_cli_writes_say_whether_they_were_atomic() {
+    for t in mongo_targets() {
+        let scratch = Scratch::new(&t, "cli_atomic");
+        let in_tx = t.name == MONGO_RS;
+        for (script, atomic, affected) in [
+            (
+                "$c.insertMany([{_id: 1}, {_id: 2}]); $c.updateMany({}, {$set: {a: 1}})",
+                json!(in_tx),
+                json!(4),
+            ),
+            ("$c.insertOne({_id: 3}); $c.find()", json!(in_tx), json!(1)),
+            // Outside a transaction on every server.
+            ("$c.createIndex({a: 1})", json!(false), Value::Null),
+            (
+                "$c.insertOne({_id: 4}); $c.dropIndexes(); $c.deleteOne({_id: 4})",
+                json!(false),
+                json!(2),
+            ),
+            // Nothing written, nothing to say.
+            ("$c.find()", Value::Null, Value::Null),
+        ] {
+            let script = script.replace("$c", &format!("db.{}", scratch.name()));
+            let (code, v) = mongo_write(&t, "", &script, &[]);
+            assert_eq!(code, Some(0), "{}: {v}", t.name);
+            assert_eq!(v["atomic"], atomic, "{}: {script}: {v}", t.name);
+            assert_eq!(v["rows_affected"], affected, "{}: {script}: {v}", t.name);
+        }
+        let left = block_on(ids(&t, scratch.name()));
+        assert_eq!(left, [1.into(), 2.into(), 3.into()], "{}", t.name);
+    }
+}
+
+#[test]
+fn mongo_cli_a_failed_script_says_what_stayed() {
+    for t in mongo_targets() {
+        let scratch = Scratch::new(&t, "cli_failed");
+        let name = scratch.name();
+        let in_tx = t.name == MONGO_RS;
+        // What each server keeps, and in how many operations.
+        for (script, atomic, left) in [
+            (
+                "$c.insertOne({_id: 1}); print('on'); $c.insertOne({_id: 1})",
+                in_tx,
+                usize::from(!in_tx),
+            ),
+            // What came before the index is committed with it.
+            (
+                "$c.insertOne({_id: 1}); $c.createIndex({a: 1}); $c.insertOne({_id: 1})",
+                false,
+                1,
+            ),
+        ] {
+            let collection = format!("db.{name}");
+            let script = script.replace("$c", &collection);
+            let (code, v) = mongo_write(&t, "", &script, &[]);
+            let what = format!("{}: {script}: {v}", t.name);
+            assert_eq!(code, Some(1), "{what}");
+            assert_eq!(v["error"]["code"], "database", "{what}");
+            let message = v["error"]["message"].as_str().unwrap();
+            assert!(message.contains("E11000"), "{what}");
+            assert_eq!(v["error"]["atomic"], atomic, "{what}");
+            assert_eq!(block_on(ids(&t, name)).len(), left, "{what}");
+            let last = v["error"]["log"].as_array().unwrap().last().unwrap();
+            let done = 1 + script.matches("createIndex").count();
+            let kept = trf(Msg::MongoWritesKept, &[("n", &done)]);
+            assert_eq!(last == kept.as_str(), left > 0, "{what}");
+            let (code, v) = mongo_write(&t, "", &format!("{collection}.drop()"), &[]);
+            assert_eq!(code, Some(0), "{v}");
+        }
+    }
+}
+
+#[test]
+fn mongo_cli_production_rules() {
+    for t in mongo_targets() {
+        let scratch = Scratch::new(&t, "cli_production");
+        let name = scratch.name();
+        block_on(seed(&t, DB, name, vec![doc! {"_id": 1}]));
+        let home = Home::new(&saved("prod-m", &t, true));
+        let run = |script: &str, flags: &[&str]| {
+            let script = script.replace("$c", &format!("db.{name}"));
+            let mut args = vec!["query", "-c", "prod-m"];
+            args.extend(flags);
+            args.push(&script);
+            home.run(&args, &[("DATABASETUI_PASSWORD_PROD_M", PASSWORD)])
+        };
+        let write: &[&str] = &["--write"];
+        let allowed: &[&str] = &["--write", "--allow-production"];
+        for (script, flags, code) in [
+            ("$c.insertOne({_id: 2})", write, "production"),
+            ("$c.deleteMany({})", allowed, "destructive"),
+            ("$c.updateMany({}, {$set: {a: 1}})", allowed, "destructive"),
+            ("$c.drop()", allowed, "destructive"),
+            ("$c.renameCollection('other')", allowed, "destructive"),
+            ("db.dropDatabase()", allowed, "destructive"),
+            ("db.runCommand({drop: 'x'})", allowed, "rejected"),
+            (
+                "db.getSiblingDB('admin').x.insertOne({})",
+                allowed,
+                "rejected",
+            ),
+        ] {
+            // The refusal cannot be caught.
+            let script = format!("try {{ {script} }} catch (e) {{}}");
+            let o = run(&script, flags);
+            let v = json(&o);
+            assert_eq!(o.status.code(), Some(3), "{}: {script}: {v}", t.name);
+            assert_eq!(v["error"]["code"], code, "{}: {script}: {v}", t.name);
+        }
+        assert_eq!(block_on(docs(&t, name)), [doc! {"_id": 1}], "{}", t.name);
+        // What came before a refusal goes as the server can.
+        let o = run("$c.insertOne({_id: 2}); $c.deleteMany({})", allowed);
+        let v = json(&o);
+        let in_tx = t.name == MONGO_RS;
+        assert_eq!(v["error"]["code"], "destructive", "{}: {v}", t.name);
+        assert_eq!(v["error"]["atomic"], in_tx, "{}: {v}", t.name);
+        let left = 1 + usize::from(!in_tx);
+        assert_eq!(block_on(ids(&t, name)).len(), left, "{}", t.name);
+        let v = ok(&run("$c.deleteMany({_id: {$gt: 0}})", allowed));
+        assert_eq!(v["rows_affected"], left, "{}: {v}", t.name);
+    }
+}
+
+/// A script that runs out of time in the middle of an operation, with the pool's only
+/// connection busy or not, ends soon and leaves no transaction behind.
+#[test]
+fn mongo_cli_a_timeout_undoes_the_script() {
+    std::thread::scope(|scope| {
+        for t in mongo_targets() {
+            for writes in [false, true] {
+                for pool_of_one in [false, true] {
+                    scope.spawn(move || timed_out(&t, writes, pool_of_one));
+                }
+            }
+        }
+    });
+}
+
+/// Runs a script on `t` whose second statement, a write or not, does not end in time, with
+/// one connection in the pool or as many as it takes.
+fn timed_out(t: &Target, writes: bool, pool_of_one: bool) {
+    let what = format!("{} writes={writes} pool_of_one={pool_of_one}", t.name);
+    let scratch = Scratch::new(t, &format!("cli_timeout_{writes}_{pool_of_one}"));
+    let name = scratch.name();
+    let slow = doc! {"_id": 2, "slow": true};
+    block_on(seed(t, DB, name, vec![doc! {"_id": 1}, slow.clone()]));
+    let busy = busy_filter();
+    let last = if writes {
+        format!("updateMany({busy}, {{$set: {{k: 1}}}})")
+    } else {
+        format!("find({busy})")
+    };
+    let script = format!("db.{name}.insertOne({{_id: 3}}); db.{name}.{last}");
+    let options = if pool_of_one { "maxPoolSize=1" } else { "" };
+    let started = Instant::now();
+    let (code, v) = mongo_write(t, options, &script, &["--timeout", "5"]);
+    let took = started.elapsed();
+    // The time limit, and one grace for the cancel and another for the rollback.
+    assert!(took < Duration::from_secs(25), "{what}: {took:?}");
+    assert_eq!(code, Some(4), "{what}: {v}");
+    assert_eq!(v["error"]["code"], "timeout", "{what}: {v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    let left = block_on(docs(t, name));
+    if t.name == MONGO_RS {
+        assert_eq!(v["error"]["atomic"], true, "{what}: {v}");
+        assert_eq!(message, "Timed out.", "{what}");
+        assert_eq!(left, [doc! {"_id": 1}, slow], "{what}");
+        block_on(assert_no_transaction_left(t, name));
+        return;
+    }
+    assert_eq!(v["error"]["atomic"], false, "{what}: {v}");
+    let stayed = if writes {
+        Msg::MongoCancelledInFlight
+    } else {
+        Msg::MongoCancelledAfterWrites
+    };
+    assert!(
+        message.ends_with(&trf(stayed, &[("n", &1)])),
+        "{what}: {message}"
+    );
+    assert_eq!(left.len(), 3, "{what}: {left:?}");
+    assert_eq!(left[0].contains_key("k"), writes, "{what}: {left:?}");
+}
+
+/// The time runs out while the commit waits for an answer that never comes. Nobody knows
+/// whether it was applied: the error says so and does not say `atomic`, and a transaction the
+/// commit did not reach is not left open.
+#[test]
+fn mongo_cli_a_commit_without_an_answer_is_unknown() {
+    let Some(t) = mongo_targets().into_iter().find(|t| t.name == MONGO_RS) else {
+        return;
+    };
+    for delivered in [true, false] {
+        let scratch = Scratch::new(&t, "cli_commit_unknown");
+        let name = scratch.name();
+        let network = LostAnswer::start(&t, "commitTransaction", delivered);
+        let (code, v) = mongo_write_through(
+            &t,
+            network.port,
+            "directConnection=true",
+            &format!("db.{name}.insertOne({{_id: 1}})"),
+            &["--timeout", "5"],
+        );
+        assert_eq!(code, Some(4), "{v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.ends_with(tr(Msg::MongoCommitUnknown)), "{v}");
+        assert_eq!(v["error"].get("atomic"), None, "{v}");
+        let left = block_on(ids(&t, name)).len();
+        assert_eq!(left, usize::from(delivered), "{v}");
+        block_on(assert_no_transaction_left(&t, name));
+    }
 }

@@ -1,15 +1,24 @@
 //! The MongoDB servers of `compose.yaml` seen from the tests: the test's own
 //! driver client (to seed and check data), the [`Scratch`] collections and
-//! databases dropped at the end of a test, and the saved connection the CLI and
-//! the MCP server read ([`mongo_toml`]).
+//! databases dropped at the end of a test, the saved connection the CLI and the
+//! MCP server read ([`mongo_toml`]), and what a test needs to check a write from
+//! outside: the documents that stayed, a filter that keeps the server busy
+//! ([`busy_filter`]), whether a transaction was left open, and a network that loses
+//! the answer to an operation ([`LostAnswer`]).
 
-use bson::Document;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bson::{doc, Bson, Document};
 use mongodb::options::{ClientOptions, Credential, ServerAddress};
 use mongodb::Client;
 
 use databasetui::config::connections::ConnectionParams;
 
-use super::net::{config, Target, MONGO_NO_AUTH, PASSWORD};
+use super::net::{config, Target, MONGO_AUTH, PASSWORD};
 
 /// The database every test works in.
 pub const DB: &str = "dbtui";
@@ -131,18 +140,18 @@ pub async fn seed(t: &Target, db: &str, name: &str, docs: Vec<Document>) {
 }
 
 /// A `[[connection]]` of `connections.toml` with id `id` and name `name` to `t`, database
-/// `dbtui`, without TLS. On `mongo60` (no authentication) there is no user and no password;
-/// on `mongo80` the user is `dbtui`, defined in `admin`, with the password from the keyring
-/// (which the CLI and the MCP server find in the environment first).
+/// `dbtui`, without TLS. On `mongo80` the user is `dbtui`, defined in `admin`, with the
+/// password from the keyring (which the CLI and the MCP server find in the environment
+/// first); on the servers without authentication there is no user and no password.
 pub fn mongo_toml(id: &str, name: &str, t: &Target, production: bool) -> String {
-    let (user, password, mongo) = if t.name == MONGO_NO_AUTH {
-        ("", "none", "")
-    } else {
+    let (user, password, mongo) = if t.name == MONGO_AUTH {
         (
             "dbtui",
             "keyring",
             "\n[connection.mongo]\nauth_source = \"admin\"\n",
         )
+    } else {
+        ("", "none", "")
     };
     format!(
         "[[connection]]\nid = \"{id}\"\nname = \"{name}\"\nkind = \"mongodb\"\n\
@@ -150,4 +159,156 @@ pub fn mongo_toml(id: &str, name: &str, t: &Target, production: bool) -> String 
          database = \"{DB}\"\npassword = \"{password}\"\ntls = \"disable\"\n{mongo}\n",
         t.port
     )
+}
+
+/// The documents of collection `name` of database [`DB`] on `t`, by `_id`.
+pub async fn docs(t: &Target, name: &str) -> Vec<Document> {
+    let coll = client(t).database(DB).collection::<Document>(name);
+    let mut cursor = coll.find(doc! {}).sort(doc! {"_id": 1}).await.unwrap();
+    let mut out = Vec::new();
+    while cursor.advance().await.unwrap() {
+        out.push(cursor.deserialize_current().unwrap());
+    }
+    out
+}
+
+/// The `_id`s of [`docs`].
+pub async fn ids(t: &Target, name: &str) -> Vec<Bson> {
+    let docs = docs(t, name).await;
+    docs.into_iter()
+        .map(|mut d| d.remove("_id").unwrap())
+        .collect()
+}
+
+/// A filter, as JavaScript source, that matches every document and keeps the server busy for
+/// 30 s at each one that has `slow: true`. `$where` works the same on 6.0 and 8.0, for reads
+/// and writes, in a transaction or not, and `killOp` stops it. The server goes through a small
+/// new collection in the order of insertion, so the documents before a slow one are done.
+pub fn busy_filter() -> &'static str {
+    "{$where: \"function() { const t = Date.now(); \
+     while (this.slow && Date.now() - t < 30000) {} return true }\"}"
+}
+
+/// The transactions open on `t`, each by its session and number, whether an operation of it
+/// runs now or not.
+async fn open_transactions(client: &Client) -> Vec<Document> {
+    let pipeline = [
+        doc! {"$currentOp": {"allUsers": true, "idleSessions": true}},
+        doc! {"$match": {"transaction.parameters.autocommit": false}},
+        doc! {"$project": {
+            "session": "$lsid.id",
+            "number": "$transaction.parameters.txnNumber",
+        }},
+    ];
+    let mut cursor = client.database("admin").aggregate(pipeline).await.unwrap();
+    let mut out = Vec::new();
+    while cursor.advance().await.unwrap() {
+        out.push(cursor.deserialize_current().unwrap());
+    }
+    out
+}
+
+/// Checks that whoever wrote to `name` on `t` left no transaction behind: another client
+/// changes every document at once, and each transaction open now ends well before the 60 s
+/// after which the server ends it by itself. It waits, because the tests that run meanwhile
+/// have theirs.
+pub async fn assert_no_transaction_left(t: &Target, name: &str) {
+    let client = client(t);
+    let left = open_transactions(&client).await;
+    let coll = client.database(DB).collection::<Document>(name);
+    let touch = coll.update_many(doc! {}, doc! {"$inc": {"touched": 1}});
+    tokio::time::timeout(Duration::from_secs(5), async move { touch.await })
+        .await
+        .unwrap_or_else(|_| panic!("{}: {name} is still locked", t.name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let open = open_transactions(&client).await;
+        let still: Vec<&Document> = left.iter().filter(|tx| open.contains(tx)).collect();
+        if still.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}: transactions left open: {still:?}",
+            t.name
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The URL of `t`'s database for the CLI, through `port` of this machine, with `options`
+/// (`a=1&b=2`) in its query string. The password goes in `DATABASETUI_PASSWORD`.
+pub fn mongo_url(t: &Target, port: u16, options: &str) -> String {
+    let (user, auth) = if t.name == MONGO_AUTH {
+        ("dbtui@", "authSource=admin&")
+    } else {
+        ("", "")
+    };
+    format!("mongodb://{user}localhost:{port}/{DB}?{auth}{options}")
+}
+
+/// A port that leads to a server until a client sends a given word: from there on, that
+/// connection never gets another byte. Only for a connection with `directConnection=true`, or
+/// the driver goes on to the address the replica set gives.
+pub struct LostAnswer {
+    /// The port, on this machine.
+    pub port: u16,
+    /// Whether the server answered and the answer was lost.
+    lost: Arc<AtomicBool>,
+}
+
+impl LostAnswer {
+    /// One before `t`, for what holds `word`; `delivered` is whether that reaches the server,
+    /// so that only its answer is lost. It lasts until the process ends.
+    pub fn start(t: &Target, word: &'static str, delivered: bool) -> LostAnswer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = ("127.0.0.1", t.port);
+        let lost = Arc::new(AtomicBool::new(false));
+        let any_lost = lost.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let server = TcpStream::connect(server).unwrap();
+                // Of this connection: the word went by.
+                let cut = Arc::new(AtomicBool::new(false));
+                let (from, to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                let (cutting, any_lost) = (cut.clone(), any_lost.clone());
+                std::thread::spawn(move || {
+                    copy(from, to, |bytes| {
+                        if bytes.windows(word.len()).any(|w| w == word.as_bytes()) {
+                            cutting.store(true, Ordering::SeqCst);
+                        }
+                        delivered || !cutting.load(Ordering::SeqCst)
+                    })
+                });
+                std::thread::spawn(move || {
+                    copy(server, client, |_| {
+                        let cut = cut.load(Ordering::SeqCst);
+                        any_lost.fetch_or(cut, Ordering::SeqCst);
+                        !cut
+                    })
+                });
+            }
+        });
+        LostAnswer { port, lost }
+    }
+
+    /// Whether an answer was lost: what it answered has run.
+    pub fn has_lost_one(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+}
+
+/// Copies what `from` sends to `to`, but what `passes` refuses, until either closes; then
+/// closes both.
+fn copy(mut from: TcpStream, mut to: TcpStream, passes: impl Fn(&[u8]) -> bool) {
+    let mut buffer = [0; 64 * 1024];
+    while let Ok(n @ 1..) = from.read(&mut buffer) {
+        if passes(&buffer[..n]) && to.write_all(&buffer[..n]).is_err() {
+            break;
+        }
+    }
+    let _ = from.shutdown(Shutdown::Both);
+    let _ = to.shutdown(Shutdown::Both);
 }
