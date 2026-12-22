@@ -2,6 +2,7 @@
 //! order and records every request it receives.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -11,7 +12,7 @@ use tokio::sync::Notify;
 
 use super::provider::{ChatRequest, Provider, ProviderFactory};
 use super::types::{AssistantTurn, Delta, ProviderError, Reply, StopReason, ToolCall, Usage};
-use crate::config::settings::ProviderSettings;
+use crate::config::settings::{LadderRung, ProviderSettings};
 use crate::secrets::Secret;
 
 /// One scripted answer.
@@ -32,6 +33,11 @@ pub enum FakeStep {
 pub struct FakeProvider {
     script: Mutex<VecDeque<FakeStep>>,
     requests: Mutex<Vec<ChatRequest>>,
+    /// Whether it stands for an agent with tools of its own
+    /// ([`Provider::has_own_tools`]).
+    own_tools: AtomicBool,
+    /// Its ladder and the index of its step in use, if any.
+    ladder: Mutex<(Vec<LadderRung>, Option<usize>)>,
 }
 
 impl FakeProvider {
@@ -40,6 +46,8 @@ impl FakeProvider {
         Arc::new(FakeProvider {
             script: Mutex::new(script.into()),
             requests: Mutex::new(Vec::new()),
+            own_tools: AtomicBool::new(false),
+            ladder: Mutex::new((Vec::new(), None)),
         })
     }
 
@@ -50,12 +58,64 @@ impl FakeProvider {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    /// Makes it an agent with tools of its own (an ACP provider).
+    pub fn set_own_tools(&self, yes: bool) {
+        self.own_tools.store(yes, Ordering::Relaxed);
+    }
+
+    /// Gives it a ladder; its step in use is the first one whose model and
+    /// effort are the ones asked for, else none.
+    pub fn set_ladder(&self, rungs: Vec<LadderRung>) {
+        *self.ladder.lock().unwrap_or_else(|e| e.into_inner()) = (rungs, None);
+    }
+
+    /// The name of its step in use.
+    pub fn current_rung(&self) -> Option<String> {
+        let (rungs, step) = &*self.ladder.lock().unwrap_or_else(|e| e.into_inner());
+        step.and_then(|i| rungs.get(i)).map(|r| r.name.clone())
+    }
 }
 
 #[async_trait]
 impl Provider for FakeProvider {
     fn label(&self) -> String {
-        "fake".to_string()
+        let (rungs, step) = &*self.ladder.lock().unwrap_or_else(|e| e.into_inner());
+        match step.and_then(|i| rungs.get(i)) {
+            Some(r) => format!("fake · {}", r.model),
+            None => "fake".to_string(),
+        }
+    }
+
+    /// The ladder it was given.
+    fn ladder(&self) -> Vec<LadderRung> {
+        self.ladder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone()
+    }
+
+    /// The name of its step in use.
+    fn rung(&self) -> Option<String> {
+        self.current_rung()
+    }
+
+    /// Steps to the rung named `name`.
+    fn set_rung(&self, name: &str) -> bool {
+        let mut ladder = self.ladder.lock().unwrap_or_else(|e| e.into_inner());
+        match ladder.0.iter().position(|r| r.name == name) {
+            Some(i) => {
+                ladder.1 = Some(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether it was made an agent with tools of its own.
+    fn has_own_tools(&self) -> bool {
+        self.own_tools.load(Ordering::Relaxed)
     }
 
     async fn send(
@@ -143,6 +203,7 @@ mod tests {
             system: "sys".into(),
             tools: vec![],
             turns: vec![Turn::User(msg.into())],
+            conversation: 0,
         }
     }
 

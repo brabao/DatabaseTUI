@@ -99,6 +99,9 @@ pub struct TurnSpec {
     pub history: Vec<Turn>,
     /// Maximum number of tool calls for this question.
     pub max_steps: usize,
+    /// Which conversation the question belongs to (see
+    /// [`ChatRequest::conversation`]).
+    pub conversation: u64,
 }
 
 /// Runs the agent loop for one question on `rt`. Only
@@ -124,6 +127,7 @@ async fn run(spec: TurnSpec, emit: impl Fn(AgentEvent) -> bool) {
         system,
         mut history,
         max_steps,
+        conversation,
     } = spec;
     let tools = specs();
     let mut usage = Usage::default();
@@ -133,6 +137,7 @@ async fn run(spec: TurnSpec, emit: impl Fn(AgentEvent) -> bool) {
             system: system.clone(),
             tools: tools.clone(),
             turns: history.clone(),
+            conversation,
         };
         let (dtx, mut drx) = unbounded_channel();
         let result = {
@@ -220,6 +225,7 @@ mod tests {
             system: "sys".into(),
             history: vec![Turn::User("q".into())],
             max_steps,
+            conversation: 7,
         }
     }
 

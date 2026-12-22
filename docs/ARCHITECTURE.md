@@ -15,7 +15,7 @@ section numbers below refer to it.
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`) and the transaction tracker (`db::tx`) |
-| `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the key and notice) |
+| `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::acp` (an external agent over ACP as the provider; see below), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the key and notice) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys), with generations and per-schema load state, and the indexed read-only `Catalog` view autocomplete queries |
@@ -320,7 +320,8 @@ future channels are in [RELEASING.md](RELEASING.md).
 
 `ai` has no I/O of its own besides the HTTP call and never touches the UI. The loop
 (`ai::agent`) runs as one tokio task per question, started by `spawn_turn(rt, id, spec,
-events)`. It asks the `Provider` (Anthropic over streaming HTTP; a scripted fake in tests),
+events)`. It asks the `Provider` (Anthropic over streaming HTTP, an ACP agent, or a scripted
+fake in tests),
 and reports back through `AppEvent::Agent(ConversationId, AgentEvent)` on the same channel
 as every other event: `Delta`s of the reply, the complete `Assistant` message, `ToolCall`,
 `ToolResults`, and the end (`Finished`, `StepLimit` or `Failed`, with the token usage).
@@ -348,6 +349,36 @@ of that conversation has focus). `F7`/`F8` with the AI tab focused send `Commit`
 editor's (`TxTarget::Agent`). A statement past `[ai.agent] query_timeout` is cancelled by
 `poll_timers`; a session whose transaction is lost reports it (`TxLost`) and tells the
 model.
+
+### The ACP provider (`ai::acp`)
+
+`ProviderKind::Acp` (`kind = "acp"`) puts an external agent where the model API would be:
+one spoken to over the Agent Client Protocol (ACP) on stdio, such as `opencode acp`. It
+brings its own tools and keeps the conversation's context, so the agent loop above runs one
+round per question and none of the app's tools are involved.
+
+- **Process and sessions.** `AcpProvider` starts `command` with `args` in the SQL
+  workspace and speaks newline-delimited JSON-RPC with it (`AcpAgent`): a reader task routes
+  every answer, request and notification; a writer task owns the child's stdin. One ACP
+  session per conversation, keyed by `ChatRequest::conversation` (the id of the
+  conversation's first question, kept by `AiConv::key`); the first question carries the
+  `acp_system_prompt` (the connection named, so the agent's tools may serve it) and the
+  question, the later ones only the notes and the question after what was sent.
+- **A question** is one `session/prompt`: `agent_message_chunk` and `agent_thought_chunk`
+  become `Delta`s, `tool_call` titles and the answers to permission requests become trace
+  lines in the thinking, the reply has no calls and `usage` counts thoughts as output.
+  Dropping the `send` future (the loop's cancel) sends `session/cancel` (`CancelOnDrop`).
+- **Agent requests** are answered on the reader task, without the UI: `session/request_permission`
+  is granted unless the tool kind is `edit`, and `fs/*` and `terminal/*` are refused (the
+  client declares neither capability).
+- **Failure.** A process that cannot start, exits or stops answering fails the question
+  with `ProviderError::Agent`; the next question starts it again with the whole conversation
+  as text. An agent that dies under a question is retried once.
+- **The app** asks no key, notice or keyring lookup for this kind (`App::ai_is_acp`). Its
+  ladder (`[ai.providers.<name>.ladder]`) is walked by the mode key: `App::ai_cycle_rung`
+  moves the entry's `model` and `effort` (the cached provider follows, so its sessions live
+  on) and the live session is told at its next question. `App::ai_rung` names the step in
+  use; the AI tab's header and mode button show it in place of the mode.
 
 ## Driver trait (spec §7.4)
 

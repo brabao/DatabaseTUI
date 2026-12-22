@@ -45,12 +45,12 @@ use super::tx::AfterTx;
 use super::App;
 use crate::ai::agent::{spawn_turn, AgentEvent, ConversationId, ToolReply, TurnSpec};
 use crate::ai::conversation::{CallNote, CallStatus, Conversation, TX_ROLLED_BACK};
-use crate::ai::prompt::{system_prompt, PromptContext};
+use crate::ai::prompt::{acp_system_prompt, system_prompt, PromptContext};
 use crate::ai::provider::{DefaultProviders, Provider, ProviderFactory};
 use crate::ai::tools::ToolInput;
 use crate::ai::types::ProviderError;
 use crate::clipboard::CopyResult;
-use crate::config::settings::{AiSettings, ProviderSettings};
+use crate::config::settings::{AiSettings, ProviderKind, ProviderSettings};
 use crate::db::types::{
     Column, ForeignKey, SchemaInfo, StatementKind, TableDetail, TableInfo, TxState, Value,
 };
@@ -153,6 +153,10 @@ pub(super) struct AiConv {
     /// The id of the conversation's current (or last) question; events of
     /// any other id are stale.
     id: ConversationId,
+    /// Which conversation this is, for the provider: the id of its first
+    /// question, kept for its whole life (a conversation started over gets
+    /// another).
+    key: ConversationId,
     /// The connection the conversation is about.
     connection_id: String,
     /// The conversation.
@@ -186,6 +190,7 @@ impl AiConv {
     fn new(id: ConversationId, connection_id: String) -> AiConv {
         AiConv {
             id,
+            key: id,
             connection_id,
             conv: Conversation::new(),
             task: None,
@@ -468,7 +473,13 @@ impl App {
                 name: self.ai.settings.provider.clone(),
             });
         }
-        if !self.ai_has_key() {
+        // An agent with tools of its own needs no key.
+        let needs_key = self
+            .ai
+            .settings
+            .active()
+            .is_some_and(|(_, cfg)| cfg.kind != ProviderKind::Acp);
+        if needs_key && !self.ai_has_key() {
             // Not "no key" until the keyring said so.
             return Some(if self.ai.key_lookup == KeyLookup::Done {
                 AiBlocker::NoKey
@@ -513,6 +524,7 @@ impl App {
                 .or_else(|| conn.map(|c| c.kind.product()))
                 .map_or_else(String::new, |p| p.name().to_string()),
             version: reported.map_or_else(String::new, |v| v.version.clone()),
+            connection: conn.map_or_else(String::new, |c| c.name.clone()),
             database,
             search_path,
             tables,
@@ -576,10 +588,17 @@ impl App {
         if std::mem::take(&mut entry.tx_note) {
             entry.conv.note = Some(add_note(entry.conv.note.take(), TX_ROLLED_BACK));
         }
+        // An agent with tools of its own gets the prompt that leaves the
+        // tools to it.
+        let own_tools = provider.has_own_tools();
         let system = match &entry.system {
             Some(s) => s.clone(),
             None => {
-                let s = system_prompt(&cx);
+                let s = if own_tools {
+                    acp_system_prompt(&cx)
+                } else {
+                    system_prompt(&cx)
+                };
                 entry.prompt_db.clone_from(&cx.database);
                 entry.system = Some(s.clone());
                 s
@@ -597,6 +616,7 @@ impl App {
             system,
             history: entry.conv.turns.clone(),
             max_steps,
+            conversation: entry.key,
         };
         entry.task = Some(spawn_turn(&self.rt, id, spec, self.events.clone()));
         self.ai.input.text.clear();
@@ -607,7 +627,17 @@ impl App {
     /// entry or a key, which `ai_blocker` reports). Making one is cheap
     /// (the HTTP client is built by its first request, off this thread).
     fn ai_provider(&mut self) -> Option<Arc<dyn Provider>> {
-        let key = self.ai_key()?;
+        // An agent needs no key: nothing is read from the keyring for it.
+        let key = if self
+            .ai
+            .settings
+            .active()
+            .is_some_and(|(_, cfg)| cfg.kind == ProviderKind::Acp)
+        {
+            Secret::new(String::new())
+        } else {
+            self.ai_key()?
+        };
         let ai = &mut self.ai;
         let (name, cfg) = ai.settings.active()?;
         if let Some(c) = &ai.provider {
@@ -823,6 +853,27 @@ impl App {
         self.ai_conversation().is_none_or(|c| c.selected.is_none())
     }
 
+    /// Whether the provider in use is an agent with tools of its own (an
+    /// ACP provider): it needs no key, has no Read-only / Free mode and
+    /// queries outside the app.
+    pub(super) fn ai_is_acp(&self) -> bool {
+        self.ai
+            .settings
+            .active()
+            .is_some_and(|(_, cfg)| cfg.kind == ProviderKind::Acp)
+    }
+
+    /// The ladder's step in use: the step of the configured entry whose
+    /// model and effort are its `model` and `effort`.
+    #[doc(hidden)]
+    pub fn ai_rung(&self) -> Option<String> {
+        let (_, cfg) = self.ai.settings.active()?;
+        cfg.ladder
+            .iter()
+            .find(|r| r.model == cfg.model && r.effort == cfg.effort)
+            .map(|r| r.name.clone())
+    }
+
     /// A key in the focused AI tab, before the action table. While typing,
     /// characters and `Backspace` go to the input line (so `Space`, `y`
     /// and `o` type), `↑`/`↓` with the input empty select a call and
@@ -917,9 +968,11 @@ impl App {
                     p.model.as_str()
                 }),
         };
+        // The ladder's step in use (an ACP provider).
         AiPanel {
             conv: conv.map(|c| &c.conv),
             model,
+            rung: self.ai_rung(),
             show_mode: !self.buttons_on(),
             waiting_confirm: conv.is_some_and(|c| c.confirm.is_some()),
             blocker: self.ai_blocker(),

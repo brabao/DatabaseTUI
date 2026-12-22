@@ -41,7 +41,13 @@ fn expected_keys() -> Keys {
     // here; `ai.providers.<name>` stands for any provider entry.
     for (section, names) in [
         ("ai", &["provider"][..]),
-        ("ai.providers.<name>", &["kind", "model", "effort"]),
+        (
+            "ai.providers.<name>",
+            &[
+                "kind", "model", "effort", "command", "args", "mode", "ladder",
+            ],
+        ),
+        ("ai.providers.<name>.ladder.<step>", &["model", "effort"]),
         ("ai.agent", &["max_rows", "max_steps", "query_timeout"]),
     ] {
         for k in names {
@@ -76,7 +82,11 @@ fn section_of(heading: &str) -> Option<String> {
         return Some(String::new());
     }
     let inner = heading.strip_prefix("`[")?.strip_suffix("]`")?;
-    Some(inner.replace("<nome>", "<name>"))
+    Some(
+        inner
+            .replace("<nome>", "<name>")
+            .replace("<degrau>", "<step>"),
+    )
 }
 
 /// The keys documented in the page: first cell of each table row under a
@@ -192,6 +202,14 @@ fn complete_example_is_valid() {
             } else if section == "ai.providers.<name>" {
                 value["ai"]["providers"]
                     .as_table()
+                    .and_then(|t| t.values().next())
+            } else if section == "ai.providers.<name>.ladder.<step>" {
+                // The first step of the first provider's ladder.
+                value["ai"]["providers"]
+                    .as_table()
+                    .and_then(|t| t.values().next())
+                    .and_then(|p| p.get("ladder"))
+                    .and_then(|l| l.as_table())
                     .and_then(|t| t.values().next())
             } else {
                 section.split('.').try_fold(&value, |v, part| v.get(part))

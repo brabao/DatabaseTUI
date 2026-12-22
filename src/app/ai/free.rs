@@ -165,9 +165,14 @@ impl App {
     /// Switches the active tab's agent between Read-only and Free mode
     /// (the conversation starts here if needed). Refused while a question
     /// runs; going back to Read-only with a transaction open asks about it
-    /// first.
+    /// first. For a provider with a ladder (an ACP agent, which has no
+    /// modes), the same key walks the ladder instead.
     pub(in crate::app) fn ai_toggle_mode(&mut self) {
         self.focus_ai();
+        if self.ai_is_acp() {
+            self.ai_cycle_rung();
+            return;
+        }
         let tab = self.tabs.active();
         let tab_id = tab.id;
         let Some(conn_id) = tab
@@ -198,6 +203,53 @@ impl App {
             }
             AgentMode::Free => self.ai_set_mode(tab_id, AgentMode::ReadOnly),
         }
+    }
+
+    /// `toggle_mode` for an ACP provider: steps to the next rung of its
+    /// ladder (the last one back to the first). Refused while a question
+    /// runs; a provider without a ladder says so. The agent's session
+    /// lives on: the new rung reaches it with the next question.
+    fn ai_cycle_rung(&mut self) {
+        let tab_id = self.tabs.active().id;
+        if self.ai.convs.get(&tab_id).is_some_and(|c| c.task.is_some()) {
+            let key = self.bindings.key_hint(Action::Cancel);
+            self.set_status(trf(Msg::AiBusy, &[("key", &key)]), MessageLevel::Warning);
+            return;
+        }
+        let Some(provider) = self.ai_provider() else {
+            return;
+        };
+        let ladder = provider.ladder();
+        if ladder.is_empty() {
+            self.set_status(tr(Msg::AiNoLadder), MessageLevel::Warning);
+            return;
+        }
+        let current = self.ai_rung();
+        let next = current
+            .as_ref()
+            .and_then(|name| ladder.iter().position(|r| &r.name == name))
+            .map_or(0, |p| (p + 1) % ladder.len());
+        let rung = ladder[next].clone();
+        provider.set_rung(&rung.name);
+        let label = provider.label();
+        // The provider stays cached (so its sessions live on): what it was
+        // made from, and the setting, follow the rung.
+        if let Some(cached) = self.ai.provider.as_mut() {
+            cached.cfg.model = rung.model.clone();
+            cached.cfg.effort = rung.effort;
+        }
+        let entry = self.ai.settings.provider.clone();
+        if let Some(cfg) = self.ai.settings.providers.get_mut(&entry) {
+            cfg.model = rung.model.clone();
+            cfg.effort = rung.effort;
+        }
+        if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            c.label = label;
+        }
+        self.set_status(
+            trf(Msg::AiRung, &[("name", &rung.name)]),
+            MessageLevel::Info,
+        );
     }
 
     /// Puts tab `tab_id`'s agent back in Read-only mode (its transaction

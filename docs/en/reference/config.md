@@ -120,7 +120,7 @@ from 0 to 255 (a palette index). The defaults below are the truecolor values of 
 ## `[ai]`
 
 The AI tab's provider and the limits of the agent (see the [AI agent guide](../guides/ai-agent.md)). The API key is never in the
-file: it comes from `ANTHROPIC_API_KEY` or the system keyring. A bad value shows a warning and
+file: it comes from `ANTHROPIC_API_KEY` or the system keyring (an `acp` provider needs no key). A bad value shows a warning and
 keeps its default.
 
 | Key | Type | Default | Values | Meaning |
@@ -133,9 +133,47 @@ One table per provider; `anthropic` exists without being written. Any name works
 
 | Key | Type | Default | Values | Meaning |
 |---|---|---|---|---|
-| `kind` | string | `"anthropic"` | `"anthropic"` (`"openai-compatible"` is recognized but not supported yet) | Which API the entry talks to |
+| `kind` | string | `"anthropic"` | `"anthropic"`, `"acp"` (`"openai-compatible"` is recognized but not supported yet) | Which API the entry talks to. `"acp"`: an agent spoken to over the Agent Client Protocol on stdio, such as `opencode acp`, which brings its own tools and needs no API key |
 | `model` | string | `"claude-opus-5-5"` | a model id | The model |
-| `effort` | string | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | How much reasoning effort the model spends |
+| `effort` | string | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | How much reasoning effort the model spends (an `acp` agent hears `low`, `default`, `high` or `max`) |
+| `command` | string | `"opencode"` | an executable | `acp`: the agent's executable |
+| `args` | array of strings | `["acp"]` | | `acp`: its arguments |
+| `mode` | string | `"build"` | `"build"`, `"plan"` | `acp`: the agent's session mode; `plan` is its read-only agent, when it has one |
+| `ladder` | table or array | none | see below | `acp`: the named steps (model and effort) the AI tab's mode key walks through |
+
+An `acp` provider needs no API key, asks no first-use notice, and has no Read-only / Free mode: its
+agent runs the statements itself, with its own tools (an MCP server of the user's, for
+instance, which may serve the same connections by name). The AI tab's mode key (`Ctrl+L`)
+steps through the ladder instead, and the header shows the step in use.
+
+## `[ai.providers.<name>.ladder.<step>]`
+
+One table per step, named by its key (the steps come in alphabetical order), or an array of
+tables with a `name` each (in the order written):
+
+```toml
+[ai]
+provider = "opencode"
+
+[ai.providers.opencode]
+kind = "acp"
+mode = "build"                               # read-only agent: "plan"
+model = "zhipuai-coding-plan/glm-5.3-flash"  # the step in use
+effort = "low"
+
+[ai.providers.opencode.ladder.fast]
+model = "zhipuai-coding-plan/glm-5.3-flash"
+effort = "low"
+
+[ai.providers.opencode.ladder.thinking]
+model = "zhipuai-coding-plan/glm-5.4"
+effort = "high"
+```
+
+| Key | Type | Default | Values | Meaning |
+|---|---|---|---|---|
+| `model` | string | required | a model id | The step's model |
+| `effort` | string | the entry's | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | The step's effort |
 
 ## `[ai.agent]`
 
@@ -213,12 +251,19 @@ keyword = "#7aa2f7"
 string = 114
 
 [ai]
-provider = "anthropic"
+provider = "opencode"
 
-[ai.providers.anthropic]
-kind = "anthropic"
-model = "claude-sonnet-5-5"
-effort = "medium"
+[ai.providers.opencode]
+kind = "acp"
+command = "opencode"
+args = ["acp"]
+mode = "build"
+model = "zhipuai-coding-plan/glm-5.3-flash"
+effort = "low"
+
+[ai.providers.opencode.ladder.fast]
+model = "zhipuai-coding-plan/glm-5.3-flash"
+effort = "low"
 
 [ai.agent]
 max_rows = 100

@@ -18,7 +18,7 @@ use databasetui::app::keys::Action;
 use databasetui::app::layout::{BottomTab, Focus};
 use databasetui::app::tx::{AfterTx, TxTarget};
 use databasetui::app::{App, Control};
-use databasetui::config::settings::{ProviderSettings, Settings};
+use databasetui::config::settings::{Effort, LadderRung, ProviderKind, ProviderSettings, Settings};
 use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec};
 use databasetui::db::types::{DriverKind, Product, StatementKind, Value};
 use databasetui::db::DbError;
@@ -26,6 +26,7 @@ use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::{RunSource, RunStatus};
 use databasetui::secrets::{Secret, SecretStore};
 use databasetui::sql::safety::DestructiveReason;
+use databasetui::ui::icons::Icon;
 use databasetui::ui::modal::{AiConfirmKind, Modal};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -2250,4 +2251,156 @@ fn agent_tx_segment_shows_count_and_keys() {
         status.trim_end().ends_with(tr(Msg::KeyRollback)),
         "{status}"
     );
+}
+
+// ---- An ACP provider: an agent with tools of its own (ai::acp) ----
+
+/// The ladder of the `opencode` entry of [`acp_app`].
+fn acp_ladder() -> Vec<LadderRung> {
+    vec![
+        LadderRung {
+            name: "fast".into(),
+            model: "zhipuai-coding-plan/glm-5.3-flash".into(),
+            effort: Effort::Low,
+        },
+        LadderRung {
+            name: "thinking".into(),
+            model: "zhipuai-coding-plan/glm-5.4".into(),
+            effort: Effort::High,
+        },
+    ]
+}
+
+/// An app whose `[ai]` provider is an ACP agent answered by `script`: no
+/// API key anywhere, the connection yet to accept the notice, the fixture
+/// connection picked and the AI tab focused. `ladder`: the entry has one.
+fn acp_app_with(script: Vec<FakeStep>, ladder: bool) -> (TestApp, Arc<FakeProvider>) {
+    let mut t = TestApp::with_extra_and_settings("ai_notice_accepted = false\n", |s| {
+        s.ai.provider = "opencode".to_string();
+        s.ai.providers.insert(
+            "opencode".to_string(),
+            ProviderSettings {
+                kind: ProviderKind::Acp,
+                model: "zhipuai-coding-plan/glm-5.3-flash".into(),
+                effort: Effort::Low,
+                ladder: if ladder { acp_ladder() } else { Vec::new() },
+                ..ProviderSettings::default()
+            },
+        );
+    });
+    let fake = FakeProvider::new(script);
+    fake.set_own_tools(true);
+    if ladder {
+        fake.set_ladder(acp_ladder());
+    }
+    t.app
+        .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+    t.pick_connection();
+    alt5(&mut t);
+    (t, fake)
+}
+
+fn acp_app(script: Vec<FakeStep>) -> (TestApp, Arc<FakeProvider>) {
+    acp_app_with(script, true)
+}
+
+#[test]
+fn an_acp_provider_asks_without_a_key_or_the_notice_and_leaves_the_tools_to_the_agent() {
+    let (mut t, fake) = acp_app(vec![
+        FakeStep::Deltas(vec![Delta::Text("he".into())], text("hello")),
+        FakeStep::Reply(text("again")),
+    ]);
+    ask(&mut t, "quantas conversas por dia?");
+    t.pump_until("the answer", TIMEOUT, done);
+    // No key dialog and no notice came between the question and its answer.
+    assert!(t.app.modal().is_none());
+    {
+        let conv = t.app.ai_conversation().unwrap();
+        assert!(matches!(conv.status, Status::Idle));
+    }
+    // One round: the reply asked for no tool call of the app's.
+    assert_eq!(turn_kinds(&t.app), ["user", "assistant"]);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    let system = &requests[0].system;
+    assert!(system.contains("Connection name: fixture"), "{system}");
+    assert!(system.contains("look the structure up with your tools"));
+    for own in ["list_tables", "run_sql", "Read-only mode"] {
+        assert!(!system.contains(own), "{own} is the app's, not the agent's");
+    }
+    let conversation = requests[0].conversation;
+    assert_ne!(conversation, 0);
+    // A follow-up is the same conversation.
+    ask(&mut t, "e por semana?");
+    t.pump_until("the second answer", TIMEOUT, |a| {
+        done(a) && fake.requests().len() == 2
+    });
+    let requests = fake.requests();
+    assert_eq!(requests[1].conversation, conversation);
+    assert_eq!(requests[1].system, requests[0].system);
+    assert_eq!(
+        turn_kinds(&t.app),
+        ["user", "assistant", "user", "assistant"]
+    );
+}
+
+#[test]
+fn the_mode_key_walks_the_ladder_of_an_acp_provider() {
+    let (mut t, fake) = acp_app(vec![
+        FakeStep::Reply(text("one")),
+        FakeStep::Reply(text("two")),
+    ]);
+    assert_eq!(t.app.ai_rung().as_deref(), Some("fast"));
+    // The mode button names the step, and is no lock: the agent has no modes.
+    let mode_button = |t: &TestApp| {
+        t.app
+            .dock_buttons(BottomTab::Ai)
+            .into_iter()
+            .find(|b| matches!(b.label.as_str(), "fast" | "thinking"))
+            .expect("the mode button")
+    };
+    assert_eq!(mode_button(&t).icon, Icon::ModeRung);
+    assert_ne!(mode_button(&t).icon, Icon::ModeReadOnly);
+    toggle_mode(&mut t);
+    assert_eq!(t.app.ai_rung().as_deref(), Some("thinking"));
+    let said = trf(Msg::AiRung, &[("name", &"thinking")]);
+    assert!(status_is(&t.app, &said), "{:?}", t.app.status_message());
+    // No mode of the app's was touched: the conversation is still to start.
+    assert!(t.app.ai_conversation().is_none());
+    ask(&mut t, "primeira");
+    t.pump_until("the answer", TIMEOUT, done);
+    let screen = t.screen();
+    let header = format!("{}: ● thinking", tr(Msg::AiRungLabel));
+    assert!(screen.contains(&header), "{screen}");
+    assert!(
+        !screen.contains(&format!("{}: ●", tr(Msg::AiModeLabel))),
+        "{screen}"
+    );
+    assert!(fake.requests()[0]
+        .system
+        .contains("Connection name: fixture"));
+    // Back to the first step, and the conversation goes on.
+    toggle_mode(&mut t);
+    assert_eq!(t.app.ai_rung().as_deref(), Some("fast"));
+    ask(&mut t, "segunda");
+    t.pump_until("the second answer", TIMEOUT, |a| {
+        done(a) && fake.requests().len() == 2
+    });
+    assert_eq!(
+        turn_kinds(&t.app),
+        ["user", "assistant", "user", "assistant"]
+    );
+}
+
+#[test]
+fn an_acp_provider_without_a_ladder_says_so_on_the_mode_key() {
+    let (mut t, fake) = acp_app_with(vec![FakeStep::Reply(text("ok"))], false);
+    toggle_mode(&mut t);
+    assert!(status_is(&t.app, tr(Msg::AiNoLadder)));
+    assert_eq!(t.app.ai_rung(), None);
+    // Not while a question runs.
+    ask(&mut t, "oi");
+    t.pump_until("the answer", TIMEOUT, done);
+    assert_eq!(fake.requests().len(), 1);
+    assert!(t.app.modal().is_none());
 }

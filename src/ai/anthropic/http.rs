@@ -372,6 +372,7 @@ mod tests {
             system: "s".into(),
             tools: vec![],
             turns: vec![Turn::User("hi".into())],
+            conversation: 0,
         };
         p.send(&req, &tx).await
     }

@@ -295,14 +295,60 @@ impl Effort {
             Effort::Max => "max",
         }
     }
+
+    /// The value set as the `effort` option of an ACP session.
+    pub fn acp_value(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "default",
+            Effort::High => "high",
+            Effort::Xhigh | Effort::Max => "max",
+        }
+    }
 }
 
-/// The API a provider entry talks to (`kind`).
+/// The API or agent a provider entry talks to (`kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
     /// The Anthropic Messages API.
     Anthropic,
+    /// An ACP agent spoken to over stdio (`ai::acp`), such as
+    /// `opencode acp`: it brings its own tools and needs no API key.
+    Acp,
+}
+
+/// The session mode asked of an ACP agent (`mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AcpMode {
+    /// The agent's default mode: it runs its tools under its own
+    /// permission configuration.
+    #[default]
+    Build,
+    /// The agent's read-only mode, when it has one.
+    Plan,
+}
+
+impl AcpMode {
+    /// The value set as the `mode` option of an ACP session.
+    pub fn value(self) -> &'static str {
+        match self {
+            AcpMode::Build => "build",
+            AcpMode::Plan => "plan",
+        }
+    }
+}
+
+/// One named step of an ACP provider's ladder: a model and an effort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LadderRung {
+    /// Its name, as shown in the AI tab.
+    pub name: String,
+    /// The model of the step.
+    pub model: String,
+    /// The effort of the step.
+    pub effort: Effort,
 }
 
 /// One `[ai.providers.<name>]` entry.
@@ -314,6 +360,14 @@ pub struct ProviderSettings {
     pub model: String,
     /// The reasoning effort.
     pub effort: Effort,
+    /// ACP: the agent's executable.
+    pub command: String,
+    /// ACP: its arguments.
+    pub args: Vec<String>,
+    /// ACP: the session mode.
+    pub mode: AcpMode,
+    /// ACP: the named steps `toggle_mode` cycles through, in order.
+    pub ladder: Vec<LadderRung>,
 }
 
 impl Default for ProviderSettings {
@@ -322,12 +376,19 @@ impl Default for ProviderSettings {
             kind: ProviderKind::Anthropic,
             model: DEFAULT_AI_MODEL.to_string(),
             effort: Effort::High,
+            command: DEFAULT_ACP_COMMAND.to_string(),
+            args: vec!["acp".to_string()],
+            mode: AcpMode::Build,
+            ladder: Vec::new(),
         }
     }
 }
 
 /// Default model of a provider.
 pub const DEFAULT_AI_MODEL: &str = "claude-opus-5-5";
+
+/// Default executable of an ACP provider.
+pub const DEFAULT_ACP_COMMAND: &str = "opencode";
 
 /// Name of the provider entry that exists without any configuration.
 pub const DEFAULT_AI_PROVIDER: &str = "anthropic";
@@ -495,6 +556,7 @@ fn parse_provider(
         let key = format!("ai.providers.{name}.kind");
         match v.as_str() {
             Some("anthropic") => out.kind = ProviderKind::Anthropic,
+            Some("acp") => out.kind = ProviderKind::Acp,
             Some("openai-compatible") => {
                 warnings.push(trf(
                     Msg::AiProviderUnsupported,
@@ -516,7 +578,102 @@ fn parse_provider(
             Err(_) => warnings.push(ai_invalid(&format!("ai.providers.{name}.effort"), v)),
         }
     }
+    if let Some(v) = table.get("command") {
+        match v.as_str() {
+            Some(c) if !c.trim().is_empty() => out.command = c.trim().to_string(),
+            _ => warnings.push(ai_invalid(&format!("ai.providers.{name}.command"), v)),
+        }
+    }
+    if let Some(v) = table.get("args") {
+        match v.as_array() {
+            Some(args) if args.iter().all(|a| a.is_str()) => {
+                out.args = args
+                    .iter()
+                    .filter_map(|a| a.as_str().map(str::to_owned))
+                    .collect()
+            }
+            _ => warnings.push(ai_invalid(&format!("ai.providers.{name}.args"), v)),
+        }
+    }
+    if let Some(v) = table.get("mode") {
+        match v.clone().try_into::<AcpMode>() {
+            Ok(m) => out.mode = m,
+            Err(_) => warnings.push(ai_invalid(&format!("ai.providers.{name}.mode"), v)),
+        }
+    }
+    if let Some(v) = table.get("ladder") {
+        parse_ladder(name, v, &mut out, warnings);
+    }
     out
+}
+
+/// Reads `ladder`: an array of tables in order, or a table whose keys name
+/// the steps (in alphabetical order). Each step has a `model` and an
+/// `effort`; a name that comes twice keeps its first step.
+fn parse_ladder(
+    name: &str,
+    v: &toml::Value,
+    out: &mut ProviderSettings,
+    warnings: &mut Vec<String>,
+) {
+    let key = format!("ai.providers.{name}.ladder");
+    let rungs: Vec<(String, &toml::Value)> = match v {
+        toml::Value::Array(items) => {
+            let mut rungs = Vec::new();
+            for item in items {
+                match item.get("name").and_then(toml::Value::as_str) {
+                    Some(step) if !step.trim().is_empty() => {
+                        rungs.push((step.trim().to_string(), item))
+                    }
+                    _ => warnings.push(ai_invalid(&key, item)),
+                }
+            }
+            rungs
+        }
+        toml::Value::Table(table) => table
+            .iter()
+            .filter(|(_, step)| step.is_table())
+            .map(|(step, item)| (step.clone(), item))
+            .collect(),
+        _ => {
+            warnings.push(ai_invalid(&key, v));
+            return;
+        }
+    };
+    let mut ladder = Vec::new();
+    for (step, item) in rungs {
+        let step_key = format!("{key}.{step}");
+        let model = match item.get("model").and_then(toml::Value::as_str) {
+            Some(m) if !m.trim().is_empty() => m.to_string(),
+            _ => {
+                warnings.push(ai_invalid(&format!("{step_key}.model"), item));
+                continue;
+            }
+        };
+        let effort = match item.get("effort") {
+            None => out.effort,
+            Some(e) => match e.clone().try_into::<Effort>() {
+                Ok(effort) => effort,
+                Err(_) => {
+                    warnings.push(ai_invalid(&format!("{step_key}.effort"), e));
+                    continue;
+                }
+            },
+        };
+        if ladder.iter().any(|r: &LadderRung| r.name == step) {
+            warnings.push(trf(
+                Msg::AiLadderDuplicate,
+                &[("key", &step_key), ("name", &step)],
+            ));
+            continue;
+        }
+        ladder.push(LadderRung {
+            name: step,
+            model,
+            effort,
+        });
+    }
+    out.ladder = ladder;
 }
 
 /// Default of [`Settings::connect_timeout`].
@@ -1136,6 +1293,69 @@ mod tests {
         let (s, warn) = ai_load("ai = 3\nkeymap = \"vim\"\n");
         assert!(warn.is_some());
         assert_eq!((s.ai, s.keymap), (AiSettings::default(), Keymap::Vim));
+    }
+
+    #[test]
+    fn an_acp_provider_reads_its_agent_and_its_ladder() {
+        let (s, warn) = ai_load(
+            "[ai]\nprovider = \"opencode\"\n\
+             [ai.providers.opencode]\nkind = \"acp\"\n\
+             model = \"zhipuai-coding-plan/glm-5.3-flash\"\n\
+             effort = \"low\"\n\
+             mode = \"plan\"\n\
+             command = \"/opt/homebrew/bin/opencode\"\n\
+             args = [\"acp\", \"--standalone\"]\n\
+             [ai.providers.opencode.ladder.fast]\nmodel = \"zhipuai-coding-plan/glm-5.3-flash\"\neffort = \"low\"\n\
+             [ai.providers.opencode.ladder.thinking]\nmodel = \"zhipuai-coding-plan/glm-5.4\"\n",
+        );
+        assert!(warn.is_none(), "{warn:?}");
+        assert_eq!(s.ai.provider, "opencode");
+        let (name, p) = s.ai.active().unwrap();
+        assert_eq!(name, "opencode");
+        assert_eq!(p.kind, ProviderKind::Acp);
+        assert_eq!(p.mode, AcpMode::Plan);
+        assert_eq!(p.command, "/opt/homebrew/bin/opencode");
+        assert_eq!(p.args, ["acp", "--standalone"]);
+        assert_eq!(p.effort, Effort::Low);
+        // The steps of a table come in alphabetical order; one without an
+        // effort takes the entry's.
+        let rungs: Vec<(&str, &str, Effort)> = p
+            .ladder
+            .iter()
+            .map(|r| (r.name.as_str(), r.model.as_str(), r.effort))
+            .collect();
+        assert_eq!(
+            rungs,
+            vec![
+                ("fast", "zhipuai-coding-plan/glm-5.3-flash", Effort::Low),
+                ("thinking", "zhipuai-coding-plan/glm-5.4", Effort::Low),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_acp_ladder_as_an_array_keeps_its_order_and_its_bad_steps_warn() {
+        let (s, warn) = ai_load(
+            "[ai]\nprovider = \"a\"\n\
+             [ai.providers.a]\nkind = \"acp\"\n\
+             ladder = [\n  { name = \"thinking\", model = \"p/big\", effort = \"max\" },\n  { name = \"fast\", model = \"p/flash\" },\n  { name = \"fast\", model = \"p/other\" },\n  { name = \"\", model = \"p/x\" },\n  { name = \"broken\" },\n]\n\
+             mode = \"sideways\"\n\
+             args = \"acp\"\n",
+        );
+        let warn = warn.unwrap();
+        for needle in ["ladder.fast", "ladder.broken", "mode", "args"] {
+            assert!(warn.contains(needle), "{needle} missing from {warn}");
+        }
+        let (_, p) = s.ai.active().unwrap();
+        let names: Vec<&str> = p.ladder.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["thinking", "fast"]);
+        assert_eq!(p.ladder[1].effort, p.effort);
+        assert_eq!(p.ladder[0].effort, Effort::Max);
+        // A bad value keeps the default.
+        assert_eq!(
+            (p.mode, p.args.clone()),
+            (AcpMode::Build, vec!["acp".to_string()])
+        );
     }
 
     #[test]

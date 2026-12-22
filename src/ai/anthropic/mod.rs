@@ -106,6 +106,7 @@ mod tests {
                 schema: json!({"type":"object","properties":{"sql":{"type":"string"}}}),
             }],
             turns,
+            conversation: 0,
         }
     }
 
