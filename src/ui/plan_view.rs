@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::app::keys::{Action, Bindings};
 use crate::i18n::{tr, trf, Msg};
-use crate::plan::{PlanNode, PlanNote};
+use crate::plan::{PlanNode, PlanNote, Shares};
 use crate::result::{fit, text_width, PlanTab};
 use crate::ui::hit::{HitMap, Target};
 use crate::ui::modal::TextViewState;
@@ -198,20 +198,26 @@ impl Cells {
 /// The cells of every node of the plan, collapsed or not, in tree order:
 /// the columns and their widths come from all of them, so the table does not
 /// reflow while the tree scrolls or folds.
-fn all_cells(tab: &PlanTab) -> Vec<Cells> {
-    fn walk(tab: &PlanTab, nodes: &[PlanNode], depth: usize, out: &mut Vec<Cells>) {
+fn all_cells(tab: &PlanTab, shares: Shares) -> Vec<Cells> {
+    fn walk(shares: Shares, nodes: &[PlanNode], depth: usize, out: &mut Vec<Cells>) {
         for node in nodes {
-            out.push(cells_of(tab, node, depth, !node.children.is_empty(), false));
-            walk(tab, &node.children, depth + 1, out);
+            out.push(cells_of(
+                shares,
+                node,
+                depth,
+                !node.children.is_empty(),
+                false,
+            ));
+            walk(shares, &node.children, depth + 1, out);
         }
     }
     let mut out = Vec::new();
-    walk(tab, &tab.plan.roots, 0, &mut out);
+    walk(shares, &tab.plan.roots, 0, &mut out);
     out
 }
 
 fn cells_of(
-    tab: &PlanTab,
+    shares: Shares,
     node: &PlanNode,
     depth: usize,
     has_children: bool,
@@ -242,9 +248,8 @@ fn cells_of(
             .and_then(|a| a.total_ms)
             .map(|ms| format!("{} ms", fmt_num(ms)))
             .unwrap_or_default(),
-        share: tab
-            .plan
-            .share(node)
+        share: shares
+            .of(node)
             .map(|s| format!("{:.0}%", s * 100.0))
             .unwrap_or_default(),
         misestimated: node.misestimated(),
@@ -469,6 +474,7 @@ fn draw_tree(
     }
     tab.scroll = tab.scroll.min(rows.len().saturating_sub(height));
     let hottest = tab.plan.hottest();
+    let shares = tab.plan.shares();
     let visible: Vec<_> = rows
         .iter()
         .enumerate()
@@ -479,12 +485,12 @@ fn draw_tree(
         .iter()
         .filter_map(|(_, r)| {
             let node = tab.plan.node(&r.path)?;
-            Some(cells_of(tab, node, r.depth, r.has_children, r.collapsed))
+            Some(cells_of(shares, node, r.depth, r.has_children, r.collapsed))
         })
         .collect();
     // Widths and columns from every node of the plan, not only those in
     // view: the table does not reflow while scrolling or folding.
-    let (columns, operation_width) = columns(tab, &all_cells(tab), usize::from(body.width));
+    let (columns, operation_width) = columns(tab, &all_cells(tab, shares), usize::from(body.width));
     let draw_line = |buf: &mut Buffer,
                      y: u16,
                      style: Style,
@@ -547,6 +553,7 @@ mod tests {
     use crate::i18n::{init, Locale};
     use crate::plan::{Actual, Cost, Plan, PlanFormat, RawPlan};
     use crate::ui::modal::{Modal, ModalView};
+    use crossterm::event::{KeyCode, KeyEvent};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -881,7 +888,7 @@ mod tests {
             .unwrap()
             .loops = 3;
         let tab = PlanTab::new(plan);
-        let cells = all_cells(&tab);
+        let cells = all_cells(&tab, tab.plan.shares());
         let names = |w: usize| -> Vec<String> {
             columns(&tab, &cells, w)
                 .0
@@ -1105,5 +1112,64 @@ mod tests {
         tab.end();
         draw(&mut tab, 80, 10);
         assert_eq!(tab.cursor, 999);
+    }
+
+    /// Drawing is linear in the nodes: with the square of them this takes
+    /// minutes, not a fraction of a second.
+    #[test]
+    fn a_plan_with_many_nodes_is_drawn_in_time() {
+        let scans = vec![measured(node("IXSCAN", None), 1.0, 1, 1.0); 30_000];
+        let or = measured(node("OR", None), 1.0, 1, 60_000.0);
+        let mut tab = PlanTab::new(plan(vec![with(or, scans)], true));
+        let started = std::time::Instant::now();
+        let term = draw(&mut tab, 80, 10);
+        let took = started.elapsed();
+        assert!(line(&term, 2).contains("50%"), "{}", line(&term, 2));
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    /// What a stage of a pipeline does may be long: it wraps, and scrolls.
+    #[test]
+    fn a_long_stage_is_read_whole_in_the_details() {
+        init(Locale::PtBr);
+        let fields: Vec<_> = (0..200).map(|i| format!("\"field{i}\":1")).collect();
+        let text = format!(r#"{{"stages":[{{"$project":{{{}}}}}]}}"#, fields.join(","));
+        let plan = crate::plan::parse(RawPlan {
+            format: PlanFormat::MongoJson,
+            text,
+            analyzed: false,
+            notes: Vec::new(),
+        });
+        let mut modal = Modal::TextView(details_view(&plan.roots[0]));
+        let mut seen = String::new();
+        for _ in 0..200 {
+            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            term.draw(|f| {
+                f.render_widget(
+                    ModalView {
+                        modal: &modal,
+                        connections: &[],
+                        theme: &Theme::default(),
+                        bindings: &Bindings::defaults(),
+                        buttons: false,
+                        icons: crate::ui::icons::IconSet::default(),
+                    },
+                    f.area(),
+                )
+            })
+            .unwrap();
+            // The text joined back, without the borders.
+            for y in 0..24 {
+                let line = line(&term, y);
+                if let Some((_, rest)) = line.split_once('│') {
+                    seen.push_str(rest.rsplit_once('│').map_or(rest, |(text, _)| text).trim());
+                }
+            }
+            modal.handle_key(KeyEvent::from(KeyCode::PageDown), 0);
+        }
+        assert!(seen.starts_with("$project: {"), "{seen}");
+        for i in [0, 100, 199] {
+            assert!(seen.contains(&format!("\"field{i}\":1")), "{i}: {seen}");
+        }
     }
 }

@@ -1,9 +1,11 @@
 # EXPLAIN fixtures
 
-Real `EXPLAIN` outputs from the server matrix of `compose.yaml` (MongoDB's
-apart, see [MongoDB](#mongodb)), used by the plan converter tests. Each file is exactly the text a driver receives: the
-single result cell for PostgreSQL, MySQL and MariaDB (without its final
-newline), and `id|parent|detail` lines for SQLite.
+Real `EXPLAIN` outputs, used by the plan converter tests. Those of the SQL
+databases come from the server matrix of `compose.yaml`, and each file is
+exactly the text a driver receives: the single result cell for PostgreSQL,
+MySQL and MariaDB (without its final newline), and `id|parent|detail` lines
+for SQLite. Those of MongoDB come from other servers and were edited: see
+[MongoDB](#mongodb).
 
 | Folder | Server (`SELECT version()`) | Estimate | Analyze |
 | --- | --- | --- | --- |
@@ -53,7 +55,7 @@ or query.
 Each file is the text the MongoDB session returns: the reply of the `explain`
 command (`queryPlanner` for the estimate, `executionStats` for analyze) in
 relaxed Extended JSON, indented, without its `$clusterTime` and
-`operationTime`. The queries:
+`operationTime`. The queries (the cluster has only `index_sort` and `group`):
 
 | Query | Statement |
 | --- | --- |
@@ -61,9 +63,10 @@ relaxed Extended JSON, indented, without its `$clusterTime` and
 | `index_sort` | `db.orders.find({status: 'paid', customer_id: {$lte: 100}}).sort({total: -1})` |
 | `group` | `db.orders.aggregate([{$match: {total: {$gt: 500}}}, {$group: {_id: '$status', total: {$sum: '$total'}}}])` |
 | `lookup_facet` | `db.orders.aggregate([{$match: {status: 'paid'}}, {$lookup: {from: 'customers', localField: 'customer_id', foreignField: '_id', as: 'customer'}}, {$facet: {by_city: [{$sortByCount: '$customer.city'}], top: [{$sort: {total: -1}}, {$limit: 3}]}}])` |
+| `time_series` (8.0 only) | `db.readings.aggregate([{$match: {v: {$gt: 50}}}, {$group: {_id: '$m', total: {$sum: '$v'}}}])` |
 
-The slot-based engine runs `group` and the `$lookup` of `lookup_facet` in 8.0,
-and the classic one everything else.
+In 8.0 the slot-based engine runs `group`, `time_series` (by blocks of values)
+and the `$lookup` of `lookup_facet`. The classic one runs everything else.
 
 **The files were edited after the capture**, so that they hold nothing of the
 machine they came from: `serverInfo` keeps only the version (the host is
@@ -92,4 +95,8 @@ db.customers.insertMany(Array.from({length: 200}, (_, i) => (
 db.orders.insertMany(Array.from({length: 600}, (_, i) => (
   {_id: i + 1, customer_id: i % 200 + 1, status: status[i % 4], total: (i * 37) % 1000})));
 db.orders.createIndex({status: 1, customer_id: 1});
+// For `time_series`.
+db.createCollection('readings', {timeseries: {timeField: 't', metaField: 'm'}});
+db.readings.insertMany(Array.from({length: 20000}, (_, i) => (
+  {t: new Date(1700000000000 + i * 1000), m: 'm' + i % 4, v: i % 100})));
 ```

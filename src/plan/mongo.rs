@@ -14,7 +14,11 @@
 //! with the numbers of each stage. The slot-based engine (SBE, where the plan
 //! is in `queryPlan`) measures other, smaller stages instead: each names in
 //! `planNodeId` the stage of the plan it works for, which gets the numbers of
-//! the first one, from the outside in.
+//! the first one, from the outside in. Between `ts_bucket_to_cellblock` and
+//! `block_to_row` those stages count blocks of values, not documents: a stage
+//! of the plan measured there has no numbers.
+//!
+//! What a stage of a pipeline does is an attribute named after it.
 //!
 //! The server gives no cost and no estimated rows. A stage ran once
 //! ([`Actual::loops`] is 1), and its time includes that of the stages below.
@@ -50,7 +54,13 @@ const PROPS: &[&str] = &[
 const TOTALS: &[&str] = &["totalKeysExamined", "totalDocsExamined"];
 
 /// The stages that read documents of the collection the plan is about.
-const READS_COLLECTION: &[&str] = &["COLLSCAN", "FETCH"];
+const READS_COLLECTION: &[&str] = &[
+    "COLLSCAN",
+    "FETCH",
+    "IDHACK",
+    "CLUSTERED_IXSCAN",
+    "EXPRESS_CLUSTERED_IXSCAN",
+];
 
 /// The deepest tree converted: more stages than a server takes in a pipeline
 /// (1000), and few enough for the recursive walks of a plan.
@@ -90,10 +100,16 @@ fn reply_tree(reply: &Object) -> Option<PlanNode> {
             object(reply, "executionStats"),
         ))
     });
-    Some(PlanNode {
-        children: children.collect::<Option<_>>()?,
-        ..named("SHARDS")
-    })
+    let mut root = named("SHARDS");
+    root.children = children.collect::<Option<_>>()?;
+    push_prop(&mut root, "mergeType", reply.get("mergeType"));
+    let split = object(reply, "splitPipeline");
+    push_prop(
+        &mut root,
+        "mergerPart",
+        split.and_then(|s| s.get("mergerPart")),
+    );
+    Some(root)
 }
 
 /// The tree of one plan: `planner` has its `winningPlan`, and `stats` what
@@ -105,7 +121,7 @@ fn planned(planner: &Object, stats: Option<&Object>) -> Option<PlanNode> {
     let mut root = if let Some(plan) = object(winning, "queryPlan") {
         let mut by_id = HashMap::new();
         if let Some(measured) = measured {
-            slot_stages(measured, &mut by_id);
+            slot_stages(measured, false, &mut by_id);
         }
         stage(plan, namespace, &Numbers::ByPlanNode(by_id))?
     } else {
@@ -153,7 +169,14 @@ enum Numbers<'a> {
     Own,
     /// In the stages of the slot-based engine, by their `planNodeId` and from
     /// the outside in.
-    ByPlanNode(HashMap<u64, Vec<&'a Object>>),
+    ByPlanNode(HashMap<u64, Vec<SlotStage<'a>>>),
+}
+
+/// A stage of the slot-based engine.
+struct SlotStage<'a> {
+    stage: &'a Object,
+    /// Whether what it counts is blocks, not documents.
+    in_blocks: bool,
 }
 
 /// Converts a stage of a plan and what it reads. `None` without a name.
@@ -179,13 +202,13 @@ fn stage(plan: &Object, namespace: &str, numbers: &Numbers) -> Option<PlanNode> 
             let stages = id.and_then(|id| stages.get(&id));
             let stages = stages.map_or(&[][..], Vec::as_slice);
             let first = stages.first();
-            node.actual = first.and_then(|s| actual(s));
+            node.actual = first.filter(|s| !s.in_blocks).and_then(|s| actual(s.stage));
             // Said by the one that spills, which may not be the first.
-            let spilled = stages.iter().filter_map(|s| s.get("usedDisk"));
+            let spilled = stages.iter().filter_map(|s| s.stage.get("usedDisk"));
             let spilled = spilled.max_by_key(|used| used.as_bool());
             add_props(&mut node, |key| match key {
                 "usedDisk" => spilled,
-                "keysExamined" | "docsExamined" => first.and_then(|s| s.get(key)),
+                "keysExamined" | "docsExamined" => first.and_then(|s| s.stage.get(key)),
                 _ => plan.get(key),
             });
         }
@@ -200,11 +223,25 @@ fn stage(plan: &Object, namespace: &str, numbers: &Numbers) -> Option<PlanNode> 
 }
 
 /// Adds the stages of the slot-based engine under `from`, itself first, to
-/// the ones of the stage of the plan each works for.
-fn slot_stages<'a>(from: &'a Object, by_id: &mut HashMap<u64, Vec<&'a Object>>) {
+/// the ones of the stage of the plan each works for. `in_blocks`: what reads
+/// from it takes blocks.
+fn slot_stages<'a>(
+    from: &'a Object,
+    in_blocks: bool,
+    by_id: &mut HashMap<u64, Vec<SlotStage<'a>>>,
+) {
     if let Some(id) = from.get("planNodeId").and_then(Value::as_u64) {
-        by_id.entry(id).or_default().push(from);
+        let stages = by_id.entry(id).or_default();
+        stages.push(SlotStage {
+            stage: from,
+            in_blocks,
+        });
     }
+    let in_blocks = match text(from, "stage") {
+        Some("block_to_row") => true,
+        Some("ts_bucket_to_cellblock") => false,
+        _ => in_blocks,
+    };
     // `inputStage`, `outerStage`, `thenStage`...: what names a stage is one.
     for value in from.values() {
         let list = value
@@ -212,7 +249,7 @@ fn slot_stages<'a>(from: &'a Object, by_id: &mut HashMap<u64, Vec<&'a Object>>) 
             .map_or(std::slice::from_ref(value), Vec::as_slice);
         let stages = list.iter().filter_map(Value::as_object);
         for inner in stages.filter(|s| text(s, "stage").is_some()) {
-            slot_stages(inner, by_id);
+            slot_stages(inner, in_blocks, by_id);
         }
     }
 }
@@ -226,11 +263,22 @@ fn pipeline(stages: &[Value]) -> Option<PlanNode> {
     for stage in stages {
         let stage = stage.as_object()?;
         // Its name is the key with what it does; the others are its numbers.
-        let (name, does) = stage.iter().find(|(key, _)| key.starts_with('$'))?;
-        let does = does.as_object();
+        let (name, content) = stage.iter().find(|(key, _)| key.starts_with('$'))?;
+        let does = content.as_object();
         let mut node = named(name);
         node.actual = actual(stage);
-        // Only this one: the keys inside the others may be the user's fields.
+        // Only of these: the keys inside the others may be the user's fields.
+        let reads = match name.as_str() {
+            "$lookup" | "$graphLookup" => "from",
+            "$unionWith" => "coll",
+            _ => "",
+        };
+        node.object = does.and_then(|d| text(d, reads)).map(str::to_owned);
+        // The first stage may be a plan: its child, not an attribute.
+        let plan = does.filter(|d| tree.is_none() && d.contains_key("queryPlanner"));
+        if plan.is_none() {
+            push_prop(&mut node, name, Some(content));
+        }
         let lookup = does.filter(|_| name == "$lookup");
         add_props(&mut node, |key| match key {
             "localField" | "foreignField" => lookup?.get(key),
@@ -241,8 +289,8 @@ fn pipeline(stages: &[Value]) -> Option<PlanNode> {
         }
         if let Some(before) = tree {
             node.children.push(before);
-        } else if let Some(read) = does.filter(|d| d.contains_key("queryPlanner")) {
-            node.children.push(reply_tree(read)?);
+        } else if let Some(plan) = plan {
+            node.children.push(reply_tree(plan)?);
         }
         tree = Some(node);
     }
@@ -399,6 +447,13 @@ mod tests {
         props.map(|(k, v)| (k.as_str(), v.as_str())).collect()
     }
 
+    /// The time of each node, in the order of [`outline`].
+    fn times(node: &PlanNode) -> Vec<f64> {
+        let own = node.actual.and_then(|a| a.total_ms);
+        let below = node.children.iter().flat_map(times);
+        own.into_iter().chain(below).collect()
+    }
+
     /// The first node named `operation`, from the root down.
     fn find<'a>(node: &'a PlanNode, operation: &str) -> &'a PlanNode {
         fn go<'a>(node: &'a PlanNode, operation: &str) -> Option<&'a PlanNode> {
@@ -506,6 +561,24 @@ mod tests {
         );
     }
 
+    /// Stages that work on blocks count blocks: 9800 documents match here.
+    #[test]
+    fn blocks_are_not_rows() {
+        check(
+            "time_series",
+            both!("mongo80/time_series"),
+            &[
+                "GROUP 4",
+                "  UNPACK_TS_BUCKET",
+                // The buckets are read one by one.
+                "    COLLSCAN [system.buckets.readings] 24",
+            ],
+        );
+        let group = root(fixture!("mongo80/time_series.analyze"));
+        // What is not a number of rows stays.
+        assert!(props(&group).contains(&("usedDisk", "false")), "{group:?}");
+    }
+
     #[test]
     fn pipeline_stages_nest() {
         check(
@@ -519,7 +592,15 @@ mod tests {
             ],
         );
         let group = root(fixture!("mongo60/group.analyze"));
-        assert_eq!(props(&group), [("usedDisk", "false")]);
+        assert_eq!(
+            props(&group),
+            [
+                ("$group", r#"{"_id":"$status","total":{"$sum":"$total"}}"#),
+                ("usedDisk", "false"),
+            ]
+        );
+        // Its content is the plan below.
+        assert_eq!(props(&group.children[0]), []);
         let projection = find(&group, "PROJECTION_SIMPLE");
         assert_eq!(
             props(projection)[0],
@@ -533,7 +614,7 @@ mod tests {
             both!("mongo60/lookup_facet"),
             &[
                 "$facet 1",
-                "  $lookup 150",
+                "  $lookup [customers] 150",
                 "    $cursor 150",
                 "      FETCH [orders] 150",
                 "        IXSCAN [status_1_customer_id_1] 150",
@@ -543,12 +624,25 @@ mod tests {
         assert_eq!(
             props(find(&lookup, "$lookup")),
             [
+                (
+                    "$lookup",
+                    concat!(
+                        r#"{"from":"customers","as":"customer","#,
+                        r#""localField":"customer_id","foreignField":"_id"}"#
+                    )
+                ),
                 ("localField", "customer_id"),
                 ("foreignField", "_id"),
                 ("totalKeysExamined", "150"),
                 ("totalDocsExamined", "150"),
             ]
         );
+
+        // The server's time of a stage includes that of the ones before.
+        assert_eq!(times(&lookup), [3.0, 3.0, 0.0, 0.0, 0.0]);
+        let facet = props(&lookup)[0];
+        assert_eq!(facet.0, "$facet");
+        assert!(facet.1.contains(r#""top":[{"#), "{}", facet.1);
 
         // The first stage is the leaf, whatever it is.
         let reply = json!({"stages": [
@@ -559,7 +653,29 @@ mod tests {
         assert_eq!(outline(&matched), ["$match 1", "  $indexStats 2"]);
         assert_eq!(matched.self_ms(), Some(2.0));
         // A field of the user's is no attribute of the stage.
-        assert_eq!(props(&matched), []);
+        assert_eq!(props(&matched), [("$match", r#"{"filter":{"a":1}}"#)]);
+        assert_eq!(props(&matched.children[0]), [("$indexStats", "{}")]);
+
+        // The other collection a stage reads.
+        let reply = json!({"stages": [
+            {"$queue": []},
+            {"$graphLookup": {"from": "a", "as": "x"}},
+            {"$unionWith": {"coll": "b", "pipeline": []}},
+            {"$lookup": {"from": {"db": "d", "coll": "c"}, "as": "x"}},
+            {"$group": {"_id": null, "from": "$from", "coll": "$coll", "queryPlanner": "$a"}},
+        ]});
+        let group = root(&reply.to_string());
+        assert_eq!(
+            outline(&group),
+            [
+                "$group",
+                "  $lookup",
+                "    $unionWith [b]",
+                "      $graphLookup [a]",
+                "        $queue"
+            ]
+        );
+        assert_eq!(props(&group)[0].0, "$group");
     }
 
     #[test]
@@ -634,6 +750,15 @@ mod tests {
                 "        COLLSCAN [orders] 150",
             ],
         );
+        // What the cluster does with their results.
+        for text in both!("mongo80/cluster_group") {
+            let shards = root(text);
+            let [("mergeType", "mongos"), ("mergerPart", merger)] = props(&shards)[..] else {
+                panic!("{:?}", shards.props);
+            };
+            assert!(merger.starts_with(r#"[{"$mergeCursors":"#), "{merger}");
+            assert!(merger.contains(r#""$doingMerge":true"#), "{merger}");
+        }
     }
 
     /// The stages that read are under `outerStage` and `innerStage`.
@@ -711,6 +836,15 @@ mod tests {
             ["EQ_LOOKUP [c]", "  COLLSCAN [a.b]"]
         );
         assert_eq!(outline(&root(&reply("e.c")))[0], "EQ_LOOKUP [e.c]");
+    }
+
+    #[test]
+    fn a_scan_by_id_names_the_collection() {
+        for stage in ["IDHACK", "CLUSTERED_IXSCAN", "EXPRESS_CLUSTERED_IXSCAN"] {
+            let plan = json!({"namespace": "d.c", "winningPlan": {"stage": stage}});
+            let scan = root(&json!({"queryPlanner": plan}).to_string());
+            assert_eq!(outline(&scan), [format!("{stage} [c]")]);
+        }
     }
 
     #[test]
