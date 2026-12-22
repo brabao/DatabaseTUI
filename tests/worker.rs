@@ -931,6 +931,15 @@ fn busy_database_is_query_error() {
 // ---------------------------------------------------------------------------
 // Scripted sessions (see `common::fake_session`).
 
+/// How the session of an editor tab starts, in `mode`.
+fn tab_start(mode: TxMode) -> Start {
+    Start {
+        mode,
+        agent: false,
+        timeout: Duration::from_secs(10),
+    }
+}
+
 /// Spawns a worker on `fake`, opened in `mode`.
 fn spawn_fake(
     rt: &tokio::runtime::Handle,
@@ -942,7 +951,7 @@ fn spawn_fake(
         move || -> futures_util::future::BoxFuture<'static, Result<Box<dyn Session>, DbError>> {
             Box::pin(async move { Ok(Box::new(fake) as Box<dyn Session>) })
         };
-    let h = spawn_session_with(rt, ID, open, mode, false, tx);
+    let h = spawn_session_with(rt, ID, open, tab_start(mode), tx);
     (h, rx)
 }
 
@@ -2157,7 +2166,7 @@ fn spawn_connecting(
                 Ok(Box::new(fake) as Box<dyn Session>)
             })
         };
-    let h = spawn_session_with(rt.handle(), ID, open, TxMode::Auto, false, tx);
+    let h = spawn_session_with(rt.handle(), ID, open, tab_start(TxMode::Auto), tx);
     (h, rx, release)
 }
 
@@ -2786,17 +2795,69 @@ fn a_tab_on_a_replica_set_opens_in_the_mode_asked_for() {
     }
 }
 
-/// Not knowing is not a no: a tab that asked for manual mode does not write at once instead.
-#[test]
-fn a_tab_that_cannot_ask_about_transactions_does_not_open() {
-    let rt = Runtime::new().unwrap();
-    let host = "fake://worker-mongo-no-answer";
-    let why = DbError::ConnectionLost("gone".into());
-    register_fake_docs(FakeDocs::new(host).fail_tx_support(why.clone()));
+/// Spawns a worker on `spec`, whose session does not open; why.
+fn open_fails(rt: &Runtime, spec: SessionSpec) -> DbError {
     let (tx, rx) = mpsc::channel();
-    let spec = mongo_tab(host, TxMode::Manual);
     let _h = spawn_session(rt.handle(), ID, spec, tx);
-    assert_eq!(wait_stopped(&rx), [SessionEvent::ConnectFailed(why)]);
+    let mut evs = wait_stopped(&rx);
+    match (evs.pop(), &evs[..]) {
+        (Some(SessionEvent::ConnectFailed(e)), []) => e,
+        (last, before) => panic!("{before:?} {last:?}"),
+    }
+}
+
+/// A server that does not know the question (MongoDB before 4.4.2 has no `hello`) opens a tab in
+/// autocommit, which does not need the answer. One that asked for manual mode does not write at
+/// once instead: not knowing is not a no.
+#[test]
+fn a_tab_opens_without_the_answer_about_transactions_only_in_autocommit() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-no-hello";
+    let unknown = DbError::Query {
+        message: "no such command: 'hello'".into(),
+        position: None,
+    };
+    register_fake_docs(FakeDocs::new(host).fail_tx_support(unknown.clone()));
+    let (h, rx, evs) = open_spec(&rt, mongo_tab(host, TxMode::Auto));
+    assert_eq!(evs, mongo_opened(false, TxMode::Auto));
+    exec(&h, 1, &["db.c.insertOne({_id: 1})"]);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(is_done(evs.last().unwrap(), 1), "{evs:?}");
+    assert_eq!(open_fails(&rt, mongo_tab(host, TxMode::Manual)), unknown);
+    assert_eq!(open_fails(&rt, mongo_agent(host, false)), unknown);
+
+    // A lost connection is lost for both.
+    let host = "fake://worker-mongo-lost-hello";
+    let lost = DbError::ConnectionLost("gone".into());
+    register_fake_docs(FakeDocs::new(host).fail_tx_support(lost.clone()));
+    for mode in [TxMode::Auto, TxMode::Manual] {
+        assert_eq!(open_fails(&rt, mongo_tab(host, mode)), lost);
+    }
+}
+
+/// The question waits for as long as a connection does, and then counts as failed.
+#[test]
+fn the_question_about_transactions_has_the_connect_timeout() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-held-hello";
+    register_fake_docs(FakeDocs::new(host).hold_tx_support());
+    let held = |mode, timeout| SessionSpec {
+        timeout,
+        ..mongo_tab(host, mode)
+    };
+    let short = Duration::from_millis(200);
+    let (_h, _rx, evs) = open_spec(&rt, held(TxMode::Auto, short));
+    assert_eq!(evs, mongo_opened(false, TxMode::Auto));
+    let failed = open_fails(&rt, held(TxMode::Manual, short));
+    assert_eq!(failed, DbError::Timeout);
+    // A cancel gives it up at once.
+    let (tx, rx) = mpsc::channel();
+    let spec = held(TxMode::Manual, Duration::from_secs(60));
+    let h = spawn_session(rt.handle(), ID, spec, tx);
+    assert_quiet(&rx);
+    h.send(SessionCommand::Cancel);
+    let cancelled = SessionEvent::ConnectFailed(DbError::Cancelled);
+    assert_eq!(wait_stopped(&rx), [cancelled]);
 }
 
 #[test]
@@ -2911,6 +2972,41 @@ fn releasing_a_page_leaves_the_transaction_open() {
     collect_until(&rx, is_commit, TIMEOUT);
     assert_eq!(server.docs("test", "c").len(), 2);
     assert!(server.killed().is_empty());
+}
+
+/// With no transaction open, manual mode has nothing to lose: a page is released by a cancel,
+/// which reaches only its own statement.
+#[test]
+fn a_page_outside_a_transaction_is_cancelled_in_manual_mode() {
+    let rt = Runtime::new().unwrap();
+    let insert = SessionCommand::Execute {
+        run_id: 2,
+        statements: vec!["db.c.insertOne({_id: 1})".into()],
+    };
+    let releases = [SessionCommand::Cancel, insert, SessionCommand::Commit];
+    for (i, release) in releases.into_iter().enumerate() {
+        let (server, h, rx) = mongo_manual(&rt, &format!("fake://worker-mongo-outside-{i}"));
+        mongo_page(&h, &rx, &["db.big.find()"]);
+        let page = server.comments();
+        let inserts = matches!(release, SessionCommand::Execute { .. });
+        h.send(release);
+        let mut evs = Vec::new();
+        if inserts {
+            evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+        }
+        // The transaction that comes right after it is whole.
+        h.send(SessionCommand::Commit);
+        evs.extend(collect_until(&rx, is_commit, TIMEOUT));
+        let committed = SessionEvent::TxDone {
+            op: TxOp::Commit,
+            result: Ok(()),
+        };
+        assert_eq!(evs.last(), Some(&committed), "{evs:?}");
+        let draining = |e: &SessionEvent| matches!(e, SessionEvent::Draining { .. });
+        assert!(!evs.iter().any(draining), "{evs:?}");
+        assert_eq!(server.killed(), page);
+        assert_eq!(server.docs("test", "c").len(), usize::from(inserts));
+    }
 }
 
 /// A rollback does not wait for the page: it cancels, and nothing is kept.

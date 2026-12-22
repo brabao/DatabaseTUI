@@ -42,9 +42,10 @@
 //! that fails, a cancel included, undoes the transaction it opened; in any other the first
 //! operation does, and only the caller ends it ([`OpensOn`]). One that something failed in, a
 //! cancelled operation included, or that a cancelled statement of a tab or of the agent wrote
-//! in, is [`TxState::Failed`] until then. So a pending result is released without a cancel
-//! ([`Release::DrainOnly`]). The session's own operations (the listings and the sample) are
-//! never in it.
+//! in, is [`TxState::Failed`] until then. So with one open a pending result is released
+//! without a cancel ([`Release::DrainOnly`]), even when its own statement opened it
+//! ([`Session::release_handle`]). The session's own operations (the listings and the sample)
+//! are never in it.
 //!
 //! **Questions.** On a production connection somebody attends, the engine asks before a
 //! destructive or administrative operation and waits for the answer. While a statement runs
@@ -100,7 +101,7 @@ use crate::db::types::{
     SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
     WriteCounts,
 };
-use crate::db::{CancelHandle, ConnectTarget, DbError, Release, Session};
+use crate::db::{CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, Session};
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{parse, ShellCommand};
 use crate::plan::RawPlan;
@@ -570,14 +571,22 @@ impl Session for MongoSession {
         true
     }
 
-    fn release_policy(&self, _sql: &str) -> Release {
-        if self.tx.is_active() {
-            // A cancel may find a batch being read, which would end the transaction. Nothing
-            // is drained: `send_docs` stops once nobody takes the rows.
-            Release::DrainOnly
-        } else {
-            Release::CancelThenDrain
-        }
+    fn release_policy(&self, sql: &str) -> Release {
+        self.release_handle(sql).now()
+    }
+
+    fn release_handle(&self, _sql: &str) -> ReleaseHandle {
+        let tx = self.tx.clone();
+        ReleaseHandle::new(move || {
+            if tx.is_open() {
+                // A cancel may find a batch being read, which would end the transaction.
+                // `send_docs` stops once nobody takes the rows, after reading at most the
+                // [`BATCH`] documents it is on, which may take the server several `getMore`.
+                Release::DrainOnly
+            } else {
+                Release::CancelThenDrain
+            }
+        })
     }
 
     fn server_version(&self) -> &ServerVersion {
@@ -2161,14 +2170,68 @@ mod tests {
         ));
     }
 
-    /// The worker gets the commit while the server still reads the batch after the page, on a
-    /// server slow enough for that: stopping the read would end the transaction.
-    #[test]
-    fn a_commit_during_the_batch_after_a_page_commits() {
+    /// Runs `scripts` as the runs 1, 2, ... of a tab in manual mode on a replica set at `host`
+    /// that takes 100 ms per batch, each as soon as the one before ended or filled its page:
+    /// then the server is reading the next batch of `test.big`, of 1200 documents. Commits right
+    /// after the last; the answer to that, and the server.
+    fn commit_after_pages(host: &str, scripts: &[&str]) -> (Result<(), DbError>, FakeDocsServer) {
         use crate::db::worker::{
-            spawn_session_with, OpenFuture, SessionCommand, SessionEvent, TxOp, PAGE_SIZE,
+            spawn_session_with, OpenFuture, SessionCommand, SessionEvent, Start, TxOp, PAGE_SIZE,
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
+        let big = (0..1200).map(|i| doc! {"_id": i}).collect();
+        let docs = FakeDocs::new(host).replica_set();
+        let server = register_fake_docs(docs.collection("test", "big", big));
+        let slow = Arc::new(CountingBackend::new(
+            fake_docs_backend(host).unwrap(),
+            Duration::from_millis(100),
+        ));
+        let target = ConnectTarget {
+            attended: true,
+            ..target(host)
+        };
+        let open = move || -> OpenFuture {
+            let session = MongoSession::new(slow, &target, "8.0.4".into());
+            Box::pin(async move { Ok(Box::new(session) as Box<dyn Session>) })
+        };
+        let (tx, events) = std::sync::mpsc::channel();
+        let start = Start {
+            mode: TxMode::Manual,
+            agent: false,
+            timeout: Duration::from_secs(10),
+        };
+        let handle = spawn_session_with(rt.handle(), 1, open, start, tx);
+        let next = || events.recv_timeout(Duration::from_secs(10)).unwrap().1;
+        for (run, script) in (1..).zip(scripts) {
+            handle.send(SessionCommand::Execute {
+                run_id: run,
+                statements: vec![script.to_string()],
+            });
+            let (mut page, mut done) = (0, false);
+            while page < PAGE_SIZE && !done {
+                match next() {
+                    SessionEvent::Rows { run_id, rows, .. } if run_id == run => page += rows.len(),
+                    SessionEvent::Done { run_id, .. } => done = run_id == run,
+                    SessionEvent::Failed { run_id, error, .. } if run_id == run => {
+                        panic!("{error:?}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        handle.send(SessionCommand::Commit);
+        let result = loop {
+            if let SessionEvent::TxDone { op, result } = next() {
+                assert_eq!(op, TxOp::Commit);
+                break result;
+            }
+        };
+        (result, server)
+    }
+
+    /// Stopping the read of the batch after the page would end the transaction.
+    #[test]
+    fn a_commit_during_the_batch_after_a_page_commits() {
         // An earlier statement opened the transaction, or the one with the page did.
         let scripts: [&[&str]; 2] = [
             &["db.c.insertOne({_id: 1})", "db.big.find()"],
@@ -2176,51 +2239,22 @@ mod tests {
         ];
         for (i, scripts) in scripts.into_iter().enumerate() {
             let host = format!("fake://sess-page-commit-{i}");
-            let big = (0..1200).map(|i| doc! {"_id": i}).collect();
-            let docs = FakeDocs::new(&host).replica_set();
-            let server = register_fake_docs(docs.collection("test", "big", big));
-            let slow = Arc::new(CountingBackend::new(
-                fake_docs_backend(&host).unwrap(),
-                Duration::from_millis(100),
-            ));
-            let target = ConnectTarget {
-                attended: true,
-                ..target(&host)
-            };
-            let open = move || -> OpenFuture {
-                let session = MongoSession::new(slow, &target, "8.0.4".into());
-                Box::pin(async move { Ok(Box::new(session) as Box<dyn Session>) })
-            };
-            let (tx, events) = std::sync::mpsc::channel();
-            let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Manual, false, tx);
-            for (run_id, script) in (1..).zip(scripts) {
-                handle.send(SessionCommand::Execute {
-                    run_id,
-                    statements: vec![script.to_string()],
-                });
-                let (mut rows, mut done) = (0, false);
-                while rows < PAGE_SIZE && !done {
-                    match events.recv_timeout(Duration::from_secs(10)).unwrap().1 {
-                        SessionEvent::Rows { rows: r, .. } => rows += r.len(),
-                        // The insert alone; the page is full before the other ends.
-                        SessionEvent::Done { .. } => done = true,
-                        SessionEvent::Failed { error, .. } => panic!("{error:?}"),
-                        _ => {}
-                    }
-                }
-            }
-            handle.send(SessionCommand::Commit);
-            let result = loop {
-                let event = events.recv_timeout(Duration::from_secs(10)).unwrap().1;
-                if let SessionEvent::TxDone { op, result } = event {
-                    assert_eq!(op, TxOp::Commit);
-                    break result;
-                }
-            };
+            let (result, server) = commit_after_pages(&host, scripts);
             assert_eq!(result, Ok(()), "{scripts:?}");
             assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
             assert!(server.killed().is_empty());
         }
+    }
+
+    /// The read outside a transaction is stopped, and that does not reach the one opened next.
+    #[test]
+    fn a_cancelled_page_outside_leaves_the_next_transaction_alone() {
+        let scripts = ["db.big.find()", "db.c.insertOne({_id: 1})"];
+        let (result, server) = commit_after_pages("fake://sess-page-outside", &scripts);
+        assert_eq!(result, Ok(()));
+        assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+        // The insert has another comment.
+        assert_eq!(server.killed(), server.comments()[..1]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

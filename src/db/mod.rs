@@ -358,6 +358,22 @@ pub enum Release {
     DrainOnly,
 }
 
+/// Says how to free a session while a statement runs in it.
+#[derive(Clone)]
+pub struct ReleaseHandle(Arc<dyn Fn() -> Release + Send + Sync>);
+
+impl ReleaseHandle {
+    /// Answers what `f` does when asked.
+    pub fn new(f: impl Fn() -> Release + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// How to free the session now.
+    pub fn now(&self) -> Release {
+        (self.0)()
+    }
+}
+
 /// A database engine driver; creates sessions.
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -529,13 +545,22 @@ pub trait Session: Send {
     async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
         Ok(SyncedState::default())
     }
-    /// How to free this session while the result of `sql` is pending. The
-    /// worker asks right before it runs `sql`, so the answer must describe
+    /// How to free this session while the result of `sql` is pending. It is
+    /// asked right before `sql` runs, so the answer must describe
     /// the state `sql` will run in (including a transaction the session
     /// itself opens for it in manual mode) and may depend on what `sql` is.
     fn release_policy(&self, sql: &str) -> Release {
         let _ = sql;
         Release::CancelThenDrain
+    }
+    /// [`Session::release_policy`] for the worker to ask when it frees the
+    /// session, not before `sql` runs. By default the answer is the one of
+    /// before; a session whose statement may open a transaction that nobody
+    /// could tell from its text (a MongoDB script) answers with the state of
+    /// that moment. The worker only asks once rows of `sql` came.
+    fn release_handle(&self, sql: &str) -> ReleaseHandle {
+        let policy = self.release_policy(sql);
+        ReleaseHandle::new(move || policy)
     }
     /// Lists databases.
     ///

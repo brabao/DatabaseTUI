@@ -16,7 +16,7 @@ use super::types::{
     ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState, TableColumns,
     TableDetail, TableInfo, TxMode, TxState, Value, WriteCounts,
 };
-use super::{CancelHandle, ConnectTarget, DbError, Release, Session};
+use super::{CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, Session};
 use crate::plan::RawPlan;
 use crate::secrets::Secret;
 use crate::sql::{tokenize, Dialect, TokenKind};
@@ -671,6 +671,9 @@ impl Session for Tunneled {
     fn release_policy(&self, sql: &str) -> Release {
         self.inner.release_policy(sql)
     }
+    fn release_handle(&self, sql: &str) -> ReleaseHandle {
+        self.inner.release_handle(sql)
+    }
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
         let res = self.inner.list_databases().await;
         lost_through(res, &self.lease).await
@@ -1008,6 +1011,25 @@ mod tests {
         let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
         // Without the forward: the trait's default, which has it.
         assert_eq!(s.manual_tx().await, Ok(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunneled_session_is_released_by_the_state_of_the_moment() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-release";
+        register_fake_docs(FakeDocs::new(host).replica_set());
+        let target = target(fake_mongo_config(host));
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        s.set_tx_mode(TxMode::Manual).await.unwrap();
+        let js = "db.c.insertOne({_id: 1})";
+        let release = s.release_handle(js);
+        assert_eq!(release.now(), Release::CancelThenDrain);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(s.execute(js, tx).await.is_ok());
+        // Without the forward: still the answer of before the statement.
+        assert_eq!(release.now(), Release::DrainOnly);
     }
 
     #[test]

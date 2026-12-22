@@ -20,6 +20,11 @@
 //! `TxState` says. The AI agent's session never does: what it writes waits
 //! for a person to commit it, so it is a `ConnectFailed` with the reason.
 //!
+//! The question has the connect timeout, after which it failed. A session
+//! that asked for autocommit does not need the answer, and opens without the
+//! manual mode; one that asked for manual is a `ConnectFailed`, since not
+//! knowing is not a no. A lost connection is one for both.
+//!
 //! Connecting can be given up: a `Cancel` or `Close` received meanwhile (or
 //! every handle dropped) abandons the attempt at once and reports
 //! `ConnectFailed(Cancelled)`. The other commands received meanwhile wait
@@ -188,19 +193,21 @@
 //! A pending result is released (its remaining rows read and dropped by the
 //! driver) by a new run, a `Cancel`, a transaction command (`Commit`,
 //! `Rollback`, `SetTxMode`, `UseDatabase`) and the first-page cut above. How
-//! depends on [`Session::release_policy`], read when the statement started:
+//! depends on [`Session::release_handle`], asked at that moment:
 //!
 //! - [`Release::CancelThenDrain`], or a `Rollback`: the statement is cancelled
 //!   (and the cancel awaited, as above), then drained;
 //! - [`Release::DrainOnly`] (cancelling would abort the open transaction, on
 //!   PostgreSQL and MongoDB): the worker emits `Draining { run_id }` and
-//!   drains without cancelling. A MongoDB session stops at the first batch
-//!   nobody takes, so there it is over once the batch being read arrives. A
-//!   `Cancel` while draining cancels nothing: the worker emits `Draining`
-//!   again and cancels only on [`SessionCommand::ConfirmAbortTx`]. If the
-//!   drain completes before any confirmation, the run still ends as the
-//!   user asked: the statement reports `Failed { error: Cancelled }` (its
-//!   remaining rows were dropped) while the transaction stays open.
+//!   drains without cancelling. A MongoDB session does not read to the end:
+//!   it stops once it sees that nobody takes the rows, after at most the 100
+//!   documents it was reading, which the server may send over several
+//!   `getMore`. A `Cancel` while draining cancels nothing: the worker emits
+//!   `Draining` again and cancels only on
+//!   [`SessionCommand::ConfirmAbortTx`]. If the drain completes before any
+//!   confirmation, the run still ends as the user asked: the statement
+//!   reports `Failed { error: Cancelled }` (its remaining rows were dropped)
+//!   while the transaction stays open.
 //!
 //! A query released for a transaction command (or cut at its first page)
 //! reports `Done` with the rows delivered (and what the statement wrote, when
@@ -252,7 +259,7 @@ use super::types::{
 };
 use super::{
     open_agent_session, open_session, side_session_reads_only, CancelHandle, ConnectContext,
-    DbError, Release, Session,
+    DbError, Release, ReleaseHandle, Session,
 };
 use crate::config::connections::ConnectionConfig;
 use crate::i18n::Msg;
@@ -744,23 +751,38 @@ pub fn spawn_session(
             }
         })
     };
-    spawn_session_with(rt, id, open, mode, agent, events)
+    let start = Start {
+        mode,
+        agent,
+        timeout,
+    };
+    spawn_session_with(rt, id, open, start, events)
 }
 
-/// [`spawn_session`] with the session opened by `open` (for tests); `mode` and
-/// `agent` are those of [`SessionSpec`].
+/// How a worker starts on the session it opened: these of its [`SessionSpec`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct Start {
+    /// [`SessionSpec::mode`].
+    pub mode: TxMode,
+    /// [`SessionSpec::agent`].
+    pub agent: bool,
+    /// [`SessionSpec::timeout`].
+    pub timeout: Duration,
+}
+
+/// [`spawn_session`] with the session opened by `open` (for tests).
 #[doc(hidden)]
 pub fn spawn_session_with(
     rt: &tokio::runtime::Handle,
     id: SessionId,
     open: impl FnOnce() -> OpenFuture + Send + 'static,
-    mode: TxMode,
-    agent: bool,
+    start: Start,
     events: Sender<(SessionId, SessionEvent)>,
 ) -> SessionHandle {
     let (tx, rx) = tmpsc::unbounded_channel();
     let watcher = Emitter::new(id, events.clone());
-    let worker = rt.spawn(run_worker(open, mode, agent, Emitter::new(id, events), rx));
+    let worker = rt.spawn(run_worker(open, start, Emitter::new(id, events), rx));
     // The panic watch: a worker that panicked tells the UI before going.
     rt.spawn(async move {
         if let Err(e) = worker.await {
@@ -880,14 +902,23 @@ fn language_of(product: Product) -> Language {
 
 async fn run_worker(
     open: impl FnOnce() -> OpenFuture,
-    mode: TxMode,
-    agent: bool,
+    start: Start,
     out: Emitter,
     mut cmds: UnboundedReceiver<SessionCommand>,
 ) {
+    let Start {
+        mode,
+        agent,
+        timeout,
+    } = start;
     let connect = async move {
         let mut session = open().await?;
-        let manual_tx = session.manual_tx().await?;
+        let asked = tokio::time::timeout(timeout, session.manual_tx()).await;
+        let manual_tx = match asked.unwrap_or(Err(DbError::Timeout)) {
+            // Autocommit does without the answer.
+            Err(e) if mode == TxMode::Auto && !matches!(e, DbError::ConnectionLost(_)) => false,
+            answer => answer?,
+        };
         // What the agent writes waits for a person: without the manual mode its
         // session fails, and says why.
         let mode = if manual_tx || agent {
@@ -1407,7 +1438,7 @@ impl<'a> Worker<'a> {
                         kind,
                         query_may_write: self.lang == Language::MongoShell,
                         writes_done_before_rows: session.writes_done_before_rows(),
-                        policy: session.release_policy(&sql),
+                        policy: session.release_handle(&sql),
                     };
                     stmt.run(session, &sql, &mut self.cmds, &mut self.queue, &mut cancels)
                         .await
@@ -1880,8 +1911,8 @@ struct Statement<'a> {
     query_may_write: bool,
     /// [`Session::writes_done_before_rows`] of the session.
     writes_done_before_rows: bool,
-    /// [`Session::release_policy`] when the statement started.
-    policy: Release,
+    /// [`Session::release_handle`] of the statement.
+    policy: ReleaseHandle,
 }
 
 /// The consumption state of a running statement.
@@ -1994,7 +2025,7 @@ impl Statement<'_> {
                 // Cancelling aborts the transaction: the UI asks first.
                 self.emit_draining();
             }
-        } else if release && self.policy == Release::DrainOnly {
+        } else if release && self.policy.now() == Release::DrainOnly {
             p.draining = true;
             self.emit_draining();
         } else {
@@ -2345,6 +2376,11 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(2);
     const QUIET: Duration = Duration::from_millis(300);
+    const AUTO: Start = Start {
+        mode: TxMode::Auto,
+        agent: false,
+        timeout: TIMEOUT,
+    };
 
     struct Fake {
         running: Arc<AtomicBool>,
@@ -3360,7 +3396,7 @@ mod tests {
         let open = move || -> OpenFuture {
             Box::pin(async move { open_session(&cfg, None, &ctx, TIMEOUT, false).await })
         };
-        let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Auto, false, etx);
+        let handle = spawn_session_with(rt.handle(), 1, open, AUTO, etx);
         handle.send(SessionCommand::Execute {
             run_id: 1,
             statements: vec!["find".into()],
@@ -3456,7 +3492,7 @@ mod tests {
         let open = move || -> OpenFuture {
             Box::pin(async move { open_session(&cfg, None, &ctx, TIMEOUT, false).await })
         };
-        let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Auto, false, etx);
+        let handle = spawn_session_with(rt.handle(), 1, open, AUTO, etx);
         handle.send(SessionCommand::Execute {
             run_id: 1,
             statements: vec!["find".into()],
