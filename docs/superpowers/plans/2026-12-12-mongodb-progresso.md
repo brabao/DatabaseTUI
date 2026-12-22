@@ -554,7 +554,7 @@ Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
 | 1. itens de abertura e a conexão de produção | concluída | `5574d9e` |
 | 2. `WriteOp` e o driver | concluída | `958cc12`, `cd94df9`, `831a6d9` |
 | 3. o servidor falso escreve | concluída | `0ad8b9e`, `5a1e4f7`, `dfc39a1` |
-| 4. políticas e recusas |  | |
+| 4. políticas e recusas | concluída | `252ec07` |
 | 5. escrita de documentos no motor |  | |
 | 6. `bulkWrite`, DDL, `$out`/`$merge` e `runCommand` |  | |
 | 7. a sessão escreve |  | |
