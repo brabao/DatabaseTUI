@@ -1,0 +1,91 @@
+//! What the tests of the engine share.
+
+use super::*;
+use crate::db::testing::{fake_docs_backend, register_fake_docs, FakeDocs};
+
+/// The configuration of an engine on the fake document server at `host`.
+fn config(
+    host: &str,
+    policy: Policy,
+    database: &str,
+    runtime: Handle,
+    limits: EngineLimits,
+) -> EngineConfig {
+    EngineConfig {
+        backend: fake_docs_backend(host).unwrap(),
+        policy,
+        database: database.into(),
+        tag: "t".into(),
+        runtime,
+        interrupter: Interrupter::new(),
+        limits,
+        writes: WriteLog::default(),
+    }
+}
+
+/// An engine on an empty fake document server registered at `host`.
+pub(super) fn engine(host: &str, policy: Policy) -> Engine {
+    register_fake_docs(FakeDocs::new(host));
+    start(host, policy, "test")
+}
+
+/// An engine on the fake document server already registered at `host`, with `db` on
+/// the database `loja`.
+pub(super) fn engine_on(host: &str, policy: Policy) -> Engine {
+    start(host, policy, "loja")
+}
+
+fn start(host: &str, policy: Policy, database: &str) -> Engine {
+    start_with(host, policy, database, EngineLimits::default())
+}
+
+fn start_with(host: &str, policy: Policy, database: &str, limits: EngineLimits) -> Engine {
+    Engine::start(config(host, policy, database, Handle::current(), limits)).unwrap()
+}
+
+/// Like [`engine_on`], with the log its writes are counted in.
+pub(super) fn engine_and_log(host: &str, policy: Policy) -> (Engine, WriteLog) {
+    let limits = EngineLimits::default();
+    let cfg = config(host, policy, "loja", Handle::current(), limits);
+    let writes = cfg.writes.clone();
+    (Engine::start(cfg).unwrap(), writes)
+}
+
+/// Like [`engine`] (a read-only engine on `test`), with `limits`.
+pub(super) fn engine_with_limits(host: &str, limits: EngineLimits) -> Engine {
+    register_fake_docs(FakeDocs::new(host));
+    start_with(host, Policy::ReadOnly, "test", limits)
+}
+
+/// Runs `f` in a fresh context with the host object and the prelude, on this thread
+/// (with no server: the shell API is there, its I/O is not).
+pub(in crate::db::mongo::engine) fn with_prelude<R>(f: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
+    const HOST: &str = "fake://with-prelude";
+    register_fake_docs(FakeDocs::new(HOST));
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let cfg = config(
+        HOST,
+        Policy::ReadOnly,
+        "test",
+        tokio.handle().clone(),
+        EngineLimits::default(),
+    );
+    let rt = Runtime::new().unwrap();
+    let ctx = Context::full(&rt).unwrap();
+    let shared = Rc::new(Shared::new(&cfg));
+    ctx.with(|ctx| {
+        install(&ctx, &shared, "test").unwrap();
+        f(ctx)
+    })
+}
+
+/// The scalar final value of `js`; panics on anything else.
+pub(super) async fn scalar(e: &Engine, js: &str, generation: u64) -> Bson {
+    match e.eval(js, generation).await.result {
+        Ok(Final::Scalar(b)) => b,
+        Ok(_) => panic!("{js}: not a scalar"),
+        Err(err) => panic!("{js}: {err}"),
+    }
+}

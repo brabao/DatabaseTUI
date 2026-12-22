@@ -1009,7 +1009,7 @@ mod tests {
     use bson::doc;
     use rquickjs::{Context, Runtime};
 
-    use super::super::test_support::with_prelude;
+    use super::super::tests::test_support::with_prelude;
     use super::*;
 
     #[test]
