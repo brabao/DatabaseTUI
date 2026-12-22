@@ -109,6 +109,10 @@ const NOT_ATOMIC: &str = "Note: not atomic: this server has no transactions, or 
 /// Said of one that also failed, after its error.
 const NOT_ATOMIC_ERROR: &str = "Some of what the script wrote before the error may have stayed.";
 
+/// Said, after its error, of one that its transaction undid (`atomic: true`): the replies of
+/// what it wrote were printed before.
+const UNDONE: &str = "Nothing the script wrote was kept.";
+
 /// The lines that describe a statement without a result set.
 fn write_lines(o: &QueryOutcome) -> Vec<String> {
     let mut lines = vec![match o.summary.rows_affected {
@@ -543,8 +547,10 @@ pub fn error(
     }
     write_log(err, &e.log)?;
     writeln!(err, "databasetui: {}", e.message)?;
-    if e.atomic == Some(false) {
-        writeln!(err, "{NOT_ATOMIC_ERROR}")?;
+    match e.atomic {
+        Some(false) => writeln!(err, "{NOT_ATOMIC_ERROR}")?,
+        Some(true) => writeln!(err, "{UNDONE}")?,
+        None => {}
     }
     if let Some(h) = &e.hint {
         writeln!(err, "{h}")?;
@@ -887,10 +893,11 @@ mod tests {
                     continue;
                 }
                 assert!(out.is_empty(), "{out:?}");
-                let note = if atomic == Some(false) {
-                    format!("{ERROR_NOTE}\n")
-                } else {
-                    String::new()
+                let note = match atomic {
+                    Some(false) => format!("{ERROR_NOTE}\n"),
+                    // The replies of what was undone are in the log above.
+                    Some(true) => "Nothing the script wrote was kept.\n".to_owned(),
+                    None => String::new(),
                 };
                 assert_eq!(
                     err,
