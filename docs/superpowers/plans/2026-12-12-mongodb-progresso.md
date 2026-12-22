@@ -545,7 +545,7 @@ operações destrutivas na TUI (etapa 3); explain, transações da TUI e o agent
 conexões Mongo (etapa 4). Sem etapa: resultados intermediários de um script, a chave de
 documento com ponto (`"a.b"`) e o `describe` de coleções `system.*`.
 
-## Etapa 3 — escrita: em andamento
+## Etapa 3 — escrita: concluída
 
 Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
 
@@ -569,6 +569,100 @@ Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
 
 Sobre as mensagens de `UriError`: elas são traduzidas, mas o CLI e o MCP rodam em inglês, e
 por isso saem em inglês lá. Nenhuma mudança de código.
+
+Revisão final da etapa 3 inteira, em duas partes (núcleo; app e linha de comando): pronta com
+correções, nenhum item crítico. A onda final `4f2c434`..`cd4f515` (15 commits) corrigiu:
+- uma falha de uma função assíncrona que ninguém espera (`await`) aparecia como sucesso, e o script
+  era confirmado; agora ela é o erro do statement;
+- fechar o cliente MCP no meio de uma escrita deixava a transação aberta; agora o fim da entrada
+  cancela o que roda e espera o rollback (vale também para SQL);
+- `drop()` respondia `false` num cluster com shards, depois de apagar a coleção;
+- a pergunta de produção não dizia o nome da conexão; o histórico e o painel Saída não diziam o que
+  um script que falhou deixou gravado; o status dizia "Executando" enquanto a pergunta esperava;
+- o cancelamento do resto de um resultado cortado podia atingir o statement seguinte da mesma sessão
+  MCP. Num PostgreSQL 16 real, 25 de 40 statements seguintes caíam; depois da correção, nenhum;
+- e mais: falta de memória sem texto de erro, `w=0` na URI, `Error: Error:`, a mensagem do F9
+  cortada, a frase do CLI para um script desfeito.
+A nova revisão deu tudo como resolvido, sem defeito novo crítico ou importante. Testes: 2970
+passando; integração com MongoDB 6.0, 8.0 e replica set 8.0 verde. **Não rodaram** nesta onda o MySQL,
+o MariaDB e a imagem de PostgreSQL do compose (limite de downloads do Docker Hub); a correção do
+cancelamento foi conferida neles só por leitura.
+
+Decisões do controlador na etapa 3, com o custo se erradas (as do plano estão no próprio plano):
+- o motor tira o `comment` da pessoa das opções e põe o da sessão — custo: nenhum;
+- `writeConcernError` na resposta do DDL do motor é erro; num `runCommand` da pessoa, a resposta sai
+  como o servidor a deu — custo: nenhum;
+- chaves desconhecidas dentro de `writeConcern` e `collation` são recusadas — custo: uma chave nova do
+  servidor precisa de uma entrada;
+- escrever em `admin`, `config`, `local` e `system.*` é da classe administrativa — custo: dados comuns
+  em `admin` não são escritos pelo CLI nem pelo MCP;
+- `undefined` num filtro de escrita, no `bulkWrite`, em `arrayFilters` e num `runCommand` que escreve é
+  erro; em outros lugares vira `null` — custo: um script que contava com isso falha;
+- um statement que falha depois de imprimir abre a visão de texto, com o erro no fim — custo: uma
+  janela a mais;
+- as sessões de exportação e de metadados do Mongo só leem — custo: nenhum;
+- cada pergunta tem um número, e uma resposta atrasada não vale para a seguinte — custo: nenhum;
+- a pergunta mostra `banco.coleção` inteiro, até o limite de 255 bytes do servidor; o corte de 200
+  caracteres vale só para o resto — custo: um diálogo mais alto;
+- o `y` só vale depois de 400 ms sem nenhuma tecla, e 1 s depois do último `y` no app; um clique fora é
+  "não" — custo: quem responde rápido repete a tecla;
+- no `bulkWrite` a pergunta mostra as contagens e o primeiro item destrutivo; a leitura antecipada
+  atrás de uma página cheia saiu; o tempo de um SQL cancelado não conta a pausa da página — custo:
+  nenhum;
+- qualquer falha de uma operação da transação do script a encerra, mesmo capturada — custo: um script
+  que tratava a falha precisa ser reescrito;
+- a nota de erro é "parte do que o script escreveu pode ter ficado", e no painel Saída a marca
+  "parcial: " vem antes — custo: um aviso a mais;
+- um `updateMany`, `deleteMany` ou `$merge` que falha fora de transação, sozinho ou num `bulkWrite`,
+  ganha a linha "pode ter alterado alguns documentos", só quando o statement termina em erro — custo:
+  uma linha a mais quando nada mudou.
+
+Limites aceitos na etapa 3, sem etapa marcada:
+- mais de 100 mil documentos num `insertMany`: um erro num lote posterior que não seja de escrita não
+  diz quantos entraram;
+- uma aba aberta mantém a política antiga se a marca de produção da conexão for editada;
+- uma falha capturada seguida de um cancelamento na TUI não mostra a linha de efeito parcial;
+- fechar a aba com uma página pendente deixa o histórico como leitura; a árvore não é recarregada
+  quando o statement falha depois do DDL dele;
+- o botão Executar espera 1 s depois de um `y` digitado; o instante da tecla é o do processamento;
+- a detecção de resposta desatualizada tem limite em agregações de banco e em usuário que só escreve;
+- não há cluster com shards no compose; o que é dele foi conferido em contêineres descartáveis;
+- `while (true);` numa linha é erro de sintaxe do divisor (documentado);
+- `docs/media/mongodb.gif` ainda mostra o app sem escrita;
+- fora do Mongo: o editor some com o texto depois de trocar uma linha muito longa (já existia).
+
+Passam para a etapa 4: num servidor standalone, uma escrita que falhou sem deixar nada entra no
+histórico do CLI e do MCP com "parcial: " (Task 5); o tempo informado de um resultado cortado inclui o
+do cancelamento (Task 5); o guia do MCP ainda não diz que fechar a entrada interrompe o que roda
+(Task 12).
+
+## Etapa 4 — transações, explain, agente e autocomplete: em andamento
+
+Plano `2026-12-22-mongodb-etapa-4.md` (12 tarefas), com a revisão independente já aplicada. Varredura de
+conflitos feita sobre `cd4f515`: os nomes que o plano cita existem, e cinco ambiguidades foram
+decididas:
+- a sessão desfaz a transação antes de contar o que ficou gravado — custo: um "ficou" falso;
+- na Task 2 a sessão de escrita do agente no Mongo ainda falha em qualquer servidor; a Task 7 a libera
+  no replica set — custo: nenhum, o app só chega nela na Task 8;
+- a Task 4 prova o diálogo do agente com uma sessão SQL; a Task 8, com Mongo — custo: nenhum;
+- `Policy::Explain` responde igual dentro e fora da transação — custo: nenhum;
+- `cursor.explain()` sempre roda fora da transação, não abre uma nem a encerra (o servidor o recusa
+  dentro, erro 263) — custo: o plano não vê o que o script escreveu.
+
+| Task | Estado | Commits |
+|---|---|---|
+| 1. a transação da TUI na sessão | pendente | |
+| 2. o worker e o modo manual | pendente | |
+| 3. a transação que o servidor encerra | pendente | |
+| 4. modo manual na TUI | pendente | |
+| 5. o comando `explain` | pendente | |
+| 6. o plano na tela | pendente | |
+| 7. a política do agente | pendente | |
+| 8. o agente numa conexão Mongo | pendente | |
+| 9. autocomplete dentro dos argumentos | pendente | |
+| 10. os campos no app | pendente | |
+| 11. servidor real | pendente | |
+| 12. documentação e verificação final | pendente | |
 
 ## Fork do driver
 
