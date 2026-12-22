@@ -56,8 +56,8 @@
    (`maxTimeMS`). Esperado: erro que lista as opções aceitas, nada enviado; toda opção aceita
    chega ao driver. Tasks 2 e 5.
 5. **Um laço de `drop` em produção, com a aba em segundo plano no meio.** Esperado: uma pergunta
-   por operação; a pergunta espera a aba voltar; `Esc` para o script ali; o que já foi confirmado
-   e rodou é contado. Tasks 8 e 9.
+   por operação; a pergunta espera a aba voltar; um `Enter` ou uma tecla que já vinha sendo digitada
+   nunca confirma; `Esc` para o script ali; o que já foi confirmado e rodou é contado. Tasks 8 e 9.
 
 ## Decisões deste plano
 
@@ -97,24 +97,32 @@ Cada uma com o motivo e o custo se estiver errada. As que mudam o spec entram ne
     `ConnectionConfig::initial_tx_mode` responde sempre `Auto` no Mongo: hoje uma conexão de
     produção pede `Manual`, que a sessão recusa, e a TUI **não conecta** (defeito da 2a,
     corrigido na Task 1).
-12. **Detecção pelo `hello`** (`setName` ou `msg: "isdbgrid"`), porque o driver decide pela versão
-    do protocolo e diz que um standalone tem transações. Custo: uma ida a mais na primeira escrita.
+12. **Detecção pelo `hello`** (`setName` → `ReplicaSet`, `msg: "isdbgrid"` → `Sharded`), porque o
+    driver decide pela versão do protocolo e diz que um standalone tem transações. Custo: uma ida a
+    mais na primeira escrita.
 13. **O que não roda em transação faz commit do que veio antes e roda fora** (DDL, `drop*`,
-    `renameCollection`, `$out`/`$merge`, bancos `admin`/`config`/`local`, coleções `system.*`), e
-    a resposta diz `atomic: false`. Precedente: o commit implícito de DDL no MySQL
+    `renameCollection`, `$out`/`$merge`, bancos `admin`/`config`/`local`, coleções `system.*`,
+    coleções time-series e capped, que o servidor recusa em transação com o erro 263), e a resposta
+    diz `atomic: false`. O tipo da coleção vem de um `listCollections` com filtro pelo nome, uma vez
+    por coleção e por script; sem permissão para ele, a coleção conta como comum. Um cursor aberto na
+    transação que terminou não lê mais (o servidor recusa o `getMore`): ele responde com mensagem
+    própria, que manda usar `toArray()` antes. Precedente: o commit implícito de DDL no MySQL
     (`implicit_commit`). Recusar o script tornaria `drop` impossível pelo CLI. Custo: um script que
     mistura inserts e um `drop` perde o tudo ou nada, e diz isso.
 14. **Leituras do script vão na mesma transação** quando o servidor deixa (`find`, `aggregate`,
-    `countDocuments`, `distinct`); as outras (`estimatedDocumentCount`, `getIndexes`, listagens,
-    stats, `aggregate` de database, primeiro estágio `$collStats`, `$indexStats` etc.) vão fora, sem
-    commit. Custo: a transação dura o script inteiro, e o servidor a aborta aos 60 s
+    `countDocuments`, e `distinct` fora de um cluster shardado); as outras (`runCommand` de leitura,
+    `estimatedDocumentCount`, `getIndexes`, listagens, stats, `aggregate` de database, primeiro estágio
+    `$collStats`, `$indexStats` etc.) vão fora, sem commit, e não veem o que o script ainda não
+    confirmou (documentado). A transação lê sempre do primário, qualquer que seja o `readPreference`
+    da URI: o driver recusa outro. Custo: a transação dura o script inteiro, e o servidor a aborta aos 60 s
     (`transactionLifetimeLimitSeconds`); documentado.
 15. **`atomic` só aparece quando o script tentou escrever**, no sucesso e no erro: `true` quando
-    tudo rodou na transação, `false` quando algo rodou fora dela. No erro, `false` quer dizer "o que
-    foi escrito antes fica". Só no Mongo: SQL não ganha o campo. Custo: quem consome precisa tratar
+    tudo rodou na transação, `false` quando algo rodou fora dela. No erro, `true` quer dizer "nada
+    ficou" e `false`, "algo ficou" (rodou fora, ou entrou num commit implícito). Só no Mongo: SQL não ganha o campo. Custo: quem consome precisa tratar
     a ausência.
-16. **Commit sem resposta** (rótulo `UnknownTransactionCommitResult`, ou o prazo no meio do commit)
-    tem mensagem própria ("pode ter sido aplicado") e sai sem `atomic`. Sem repetição automática
+16. **Commit sem resposta** (rótulo `UnknownTransactionCommitResult`, ou o prazo, o Ctrl+C ou o
+    cancelamento no meio de um commit, final ou implícito) tem mensagem própria ("pode ter sido
+    aplicado") e sai sem `atomic`. Sem repetição automática
     do script em erro transitório: a mensagem do servidor já diz para tentar de novo. Custo: o
     chamador repete.
 17. **Códigos de erro do CLI/MCP** para a recusa: `read_only` (sem `--write`, com a dica do
@@ -123,6 +131,16 @@ Cada uma com o motivo e o custo se estiver errada. As que mudam o spec entram ne
     `Msg::MongoWriteLater` saem.
 18. **Um orçamento de 16 MB por chamada** continua valendo para `insertMany` e `bulkWrite`. Custo:
     um lote maior precisa ser dividido pelo usuário; documentado em limitações.
+19. **A confirmação é `y`, nunca `Enter`**, e letras nos primeiros 400 ms do modal não contam. Ele
+    abre sozinho, no meio da digitação, ao contrário do `ConfirmDestructive`, que responde à tecla de
+    rodar do próprio usuário; o precedente é o `Modal::SshHostKey`. Custo: um gesto diferente entre as
+    duas confirmações de produção.
+20. **`abort` com uma operação interrompida também roda `killSessions`.** O driver só passa a
+    transação a "em andamento" quando a primeira operação termina; antes disso o `abort_transaction`
+    e o `Drop` não mandam nada, e a transação ficaria aberta, com travas, até os 60 s do servidor
+    (medido na revisão do plano). Custo: um comando a mais no cancelamento.
+21. **`aggregate(pipeline, opções)` passa a ler as opções**, por lista fechada; hoje as ignora em
+    silêncio. Custo: um script com opção desconhecida, que rodava, passa a dar erro.
 
 ## Pontos que o compilador não acusa
 
@@ -136,8 +154,14 @@ Cada uma com o motivo e o custo se estiver errada. As que mudam o spec entram ne
 - O driver relata suporte a transação num standalone (decisão 12).
 - `Shared::io` transforma `DbError::Query` em erro capturável e o resto em aborto: os erros de escrita
   precisam ser `Query`.
-- O `Drop` da `ClientSession` com transação em andamento aborta em segundo plano; o CLI sai do
-  processo logo depois, então o `rollback` precisa ser aguardado (com teto).
+- O `Drop` da `ClientSession` e o `abort_transaction` não fazem nada se a primeira operação não
+  terminou (decisão 20). Fora disso o `Drop` aborta em segundo plano; o CLI sai do processo logo
+  depois, então o `rollback` precisa ser aguardado (com teto).
+- `Tunneled` (`src/db/net.rs`) precisa encaminhar todo método de `Session`, os que têm padrão
+  inclusive: sem isso `write_counts` é sempre vazio por SSH.
+- `InsertManyOptions::write_concern` é `#[serde(skip)]` no driver.
+- `tests/net_*.rs` só rodam com `DBTUI_IT`, mas compilam sempre: um teste de lá que espera a recusa
+  de hoje (`the_barrier_holds_against_the_server`) passaria a escrever.
 
 ## Mapa de arquivos
 
@@ -178,7 +202,7 @@ Cada uma com o motivo e o custo se estiver errada. As que mudam o spec entram ne
 
 **Files:**
 - Create: `src/db/mongo/writes.rs`
-- Modify: `src/db/mongo/{mod,backend,client}.rs`, `src/db/testing.rs` (stub), `src/i18n.rs`
+- Modify: `src/db/mongo/{mod,backend,client}.rs`, `src/db/testing.rs` (stub), `src/db/mongo/session.rs` (`CountingBackend` dos testes), `src/i18n.rs`
 
 **Interfaces:**
 - Produces, em `writes.rs`:
@@ -195,7 +219,7 @@ pub enum WriteOp {
     Delete { ns: Ns, filter: Document, many: bool, options: Document },
     FindAndModify { ns: Ns, filter: Document, change: Change, options: Document },
     /// A pipeline that ends in `$out` or `$merge`; `coll: None` is `db.aggregate`.
-    Aggregate { db: String, coll: Option<String>, pipeline: Vec<Document> },
+    Aggregate { db: String, coll: Option<String>, pipeline: Vec<Document>, options: Document },
     Drop { ns: Ns },
     /// DDL and administrative commands, sent as they are plus the comment.
     Command { db: String, cmd: Document },
@@ -210,7 +234,8 @@ pub fn options_of(op: &WriteOp) -> &'static [&'static str];
 ```
 - `MongoBackend::write(&self, op: WriteOp, comment: &str) -> Result<WriteReply, DbError>`; a doc do trait e do módulo deixa de dizer que nada escreve.
 
-Opções aceitas (todas aceitam também `comment`, que é trocado pelo da sessão, e `writeConcern`):
+Opções aceitas (todas aceitam também `comment`, que é trocado pelo da sessão, e `writeConcern`;
+`options_of` traz as duas, então o teste abaixo cobre `writeConcern` em cada tipo):
 
 | Operação | Opções |
 |---|---|
@@ -222,6 +247,7 @@ Opções aceitas (todas aceitam também `comment`, que é trocado pelo da sessã
 | `FindAndModify` Update | `arrayFilters`, `bypassDocumentValidation`, `collation`, `hint`, `let`, `maxTimeMS`, `projection`, `returnDocument`, `returnNewDocument`, `sort`, `upsert` |
 | `FindAndModify` Replace | as de Update sem `arrayFilters` |
 | `FindAndModify` Delete | `collation`, `hint`, `let`, `maxTimeMS`, `projection`, `sort` |
+| `Aggregate` | `allowDiskUse`, `batchSize`, `bypassDocumentValidation`, `collation`, `hint`, `let`, `maxTimeMS` |
 
 `returnNewDocument: true` vale como `returnDocument: "after"` (e `false` como `"before"`).
 
@@ -230,7 +256,7 @@ Opções aceitas (todas aceitam também `comment`, que é trocado pelo da sessã
   - `a_badly_typed_option_is_a_query_error`: `{upsert: 1}` → `DbError::Query` com a mensagem do bson.
   - `write_errors_say_what_happened`, sobre `describe`: `WriteFailure::WriteError` → a mensagem do servidor; `WriteConcernError` → `trf(MongoWriteConcernFailed, error)`; `InsertMany` com `write_errors[0].index == 3` e `ordered` → `trf(MongoInsertManyFailed, error, n = 3)`. Se um tipo do driver não puder ser construído fora dele, desserializar de BSON; se nem isso, cobrir na Task 14 e dizer no relatório.
 - [ ] **Step 2:** `cargo test --lib -- db::mongo::client` → FAIL.
-- [ ] **Step 3:** implementar tipos, trait e `DriverBackend::write`. `Drop` usa o comando `drop` e responde `Dropped(false)` no erro 26 (`NamespaceNotFound`). `Aggregate` abre o cursor e o lê até o fim (`Ran`). `Command` insere `comment` e responde `Command(reply)`. Documentos sem `_id` recebem o do driver, que volta em `InsertedOne`/`InsertedMany` na ordem dos documentos. `count` de `InsertMany` com erro: `ordered` → índice do primeiro erro; senão total menos os erros. O falso responde `Err(fake_query("fake: unsupported write"))` até a Task 3.
+- [ ] **Step 3:** implementar tipos, trait e `DriverBackend::write`. `Drop` usa o comando `drop` e responde `Dropped(false)` no erro 26 (`NamespaceNotFound`, o 6.0) e numa resposta sem `ns` (o 8.0). `Aggregate` abre o cursor e o lê até o fim (`Ran`). `Command` insere `comment` e responde `Command(reply)`. Documentos sem `_id` recebem o do driver, que volta em `InsertedOne`/`InsertedMany` na ordem dos documentos. `count` de `InsertMany` com erro: `ordered` → índice do primeiro erro; senão total menos os erros. O falso responde `Err(fake_query("fake: unsupported write"))` até a Task 3.
 - [ ] **Step 4:** testes passam; nenhum caminho do motor chama `write` ainda.
 - [ ] **Step 5: Commit** `feat(mongo): write operations on the backend`
 
@@ -325,7 +351,7 @@ Respostas (documentos na ordem das chaves): `insertOne` `{acknowledged: true, in
   - `a_getter_is_read_once`: um objeto com getter que devolve `{}` na segunda leitura do filtro; o filtro classificado é o enviado.
   - `the_same_comment_goes_on_writes`: `options: {comment: "meu"}` → `comments()` só tem `op_comment`.
   - `a_final_write_reply_is_log_not_grid`: `db.c.insertOne({_id: 1})` como valor final → `Final::Nothing` e a resposta indentada como última linha de `log`; `[r]` ou `r.insertedId` continuam grade; a resposta de um statement anterior guardada em variável e devolvida depois também é log.
-- [ ] **Step 2:** FAIL. **Step 3:** implementar. `Shared::run` monta o `WriteOp` em `engine/writes.rs`, chama `backend.write` por `io` entre `start` e `done`/`failed`, e converte a resposta. O prelúdio ganha `shell.reply(obj)` (marca e devolve) e `shell.isReply(v)`, com `WeakSet` e métodos guardados antes do código do usuário. Filtro obrigatório em update, replace, delete e `findOneAnd*` (`MongoArgDocument`). Todo erro de `io` passa por `failed`; um aborto (cancelamento, conexão perdida) **não** conta como `ended`.
+- [ ] **Step 2:** FAIL. **Step 3:** implementar. `Shared::run` monta o `WriteOp` em `engine/writes.rs`, chama `backend.write` por `io` e converte a resposta. `start` roda **dentro** do future passado a `io`, na primeira vez que ele é consultado: uma operação cancelada antes de sair não conta. O prelúdio ganha `shell.reply(obj)` (marca e devolve) e `shell.isReply(v)`, com `WeakSet` e métodos guardados antes do código do usuário. Filtro obrigatório em update, replace, delete e `findOneAnd*` (`MongoArgDocument`). Todo erro de `io` passa por `failed`; um aborto (cancelamento, conexão perdida) **não** conta como `ended`.
 - [ ] **Step 4:** passam. **Step 5: Commit** `feat(mongo): document writes in the shell engine`
 
 Mensagem: `MongoUnknownOption` "{op}: unknown option {name} (it takes: {list})" / "{op}: opção desconhecida {name} (aceita: {list})".
@@ -336,7 +362,7 @@ Mensagem: `MongoUnknownOption` "{op}: unknown option {name} (it takes: {list})" 
 - Modify: `src/db/mongo/engine/{writes,shell,mod}.rs`, `src/db/mongo/writes.rs`, `src/i18n.rs`
 
 **Interfaces:**
-- Consumes: Task 5. Produces: todos os métodos de escrita de `src/mongo/methods.rs` rodam; `Shared::refuse` some.
+- Consumes: Task 5. Produces: `aggregate(pipeline, opções)` lê as opções da tabela da Task 2, em leituras (`CursorRequest::Aggregate` ganha `options: Document`; `batchSize`, `hint` e `maxTimeMS` vão para os campos que já existem) e em `$out`/`$merge`; todos os métodos de escrita de `src/mongo/methods.rs` rodam; `Shared::refuse` some.
 
 Comandos enviados: `createIndex(keys, opts)` → `createIndexes: coll, indexes: [{key, name, …opts}]` (nome padrão `a_1_b_-1`), responde o nome; `createIndexes([keys…], opts)` → a lista de nomes; `dropIndex(nome|chaves)` e `dropIndexes()` (`"*"`)/`dropIndexes(nome|chaves|lista)` → a resposta do servidor; `renameCollection(novo, dropTarget?)` em `admin`, com `db.a` e `db.novo` → `{ok: 1}`; `createCollection(nome, opts)` → `{ok: 1}`; `createView(nome, origem, pipeline, opts)` → `{ok: 1}`; `drop()` → booleano; `dropDatabase()` → `{ok: 1, dropped: db}`. Tipo `Ddl`; `runCommand`/`adminCommand` da classe `Admin` → `Other`; `$out`/`$merge` → `Insert`, `affected` sem valor.
 
@@ -347,7 +373,8 @@ Comandos enviados: `createIndex(keys, opts)` → `createIndexes: coll, indexes: 
   - `bulk_write_is_checked_whole_first`: o terceiro item com opção desconhecida ou nome desconhecido → erro com a posição do item, `ops()` vazio.
   - `bulk_write_stops_or_goes_on`: a segunda operação falha (`fail_write`); `ordered` (padrão) para e a mensagem é `trf(MongoBulkFailed, error, done: 1, total: 3)`; `{ordered: false}` roda as três e termina no mesmo erro com `done: 2`.
   - `ddl_sends_the_commands`: cada método e o documento de comando exato.
-  - `out_runs_even_when_nobody_reads_the_cursor` (Review Focus 3): o valor devolvido é um cursor já esgotado; `toArray()` dá `[]`; `explain`/`sort` nele é o erro de cursor usado.
+  - `out_runs_even_when_nobody_reads_the_cursor` (Review Focus 3): o valor devolvido é um cursor já esgotado; `toArray()` dá `[]`; `batchSize(5)` nele é o erro de cursor usado.
+  - `aggregate_options_reach_the_server`: `{allowDiskUse: true, maxTimeMS: 5}` aparece em `cursor_requests()`; `{alowDiskUse: true}` → `MongoUnknownOption`.
   - `admin_commands_run_only_when_free`: `db.runCommand({fakeAdmin: 1})` roda em `Free` com `kind == Other`, recusado em `Unattended`.
 - [ ] **Step 2:** FAIL. **Step 3:** implementar. Num `bulkWrite`, cada operação enviada passa por `start`/`done`. **Step 4:** passam; o teste adversarial de scripts (`getSiblingDB`, `apply`, índice) continua verde em `ReadOnly`, agora sem a segunda guarda.
 - [ ] **Step 5: Commit** `feat(mongo): bulk writes, indexes, collections and $out`
@@ -357,8 +384,8 @@ Mensagem: `MongoBulkFailed` "{error} (operations completed: {done} of {total})" 
 ### Task 7: a sessão escreve
 
 **Files:**
-- Modify: `src/db/mongo/session.rs`, `src/db/mongo/barrier.rs` (sai `ReadsOnly`), `src/db/mod.rs`, `src/db/worker.rs`, `src/app/exec.rs`, `src/app/ai/session.rs`, `src/app/results.rs`, `src/i18n.rs` (sai `MongoWriteLater`), `CHANGELOG.md`
-- Test: `session.rs`, `worker.rs`, `tests/mongo_flow.rs`
+- Modify: `src/db/mongo/session.rs`, `src/db/mongo/barrier.rs` (sai `ReadsOnly`), `src/db/{mod,net}.rs`, `src/headless/{error,run}.rs`, `src/db/worker.rs`, `src/app/exec.rs`, `src/app/ai/session.rs`, `src/app/results.rs`, `src/i18n.rs` (sai `MongoWriteLater`), `CHANGELOG.md`
+- Test: `session.rs`, `worker.rs`, `net.rs`, `tests/mongo_flow.rs`, `tests/net_mongo.rs` (`the_barrier_holds_against_the_server` abre a sessão com `read_only = true`)
 
 **Interfaces:**
 - Produces:
@@ -375,9 +402,10 @@ Session::write_counts(&self) -> WriteCounts            // padrão: vazio; soma d
   - `an_error_after_writes_says_what_stays`: insert, depois erro → `Log(trf(MongoWritesKept, n: 1))` como última linha e o erro original.
   - `mongo_cancel_after_writes_says_how_many`: `hold_write` na segunda escrita, cancelar → `CancelledAfterWrites { done: 1, in_flight: true, .. }`; o motor perdido pelo cão de guarda dá o mesmo; sem escrita, `Cancelled`.
   - `production_asks_and_metadata_does_not`: sessão `Ask`, `describe_table` funciona.
-  - worker: `a_cut_page_of_a_writing_statement_is_done`: a sessão falsa devolve `CancelledAfterWrites` num corte de primeira página → `Done` com o `kind` e o `affected` do erro, não `Failed`.
+  - `net.rs`: `a_tunneled_session_reports_its_writes` (`Tunneled` encaminha `write_counts`).
+  - worker: `a_cancel_after_writes_keeps_its_counts` (o `Failed` leva o `CancelledAfterWrites` da sessão, igual); `a_cut_page_of_a_writing_statement_is_done`: a sessão falsa devolve `CancelledAfterWrites` num corte de primeira página → `Done` com o `kind` e o `affected` do erro, não `Failed`.
   - `tests/mongo_flow.rs`: `f5_writes_and_shows_the_reply` (a resposta em texto, "1" no resumo) e `a_cancelled_write_is_history_cancelled`.
-- [ ] **Step 2:** FAIL. **Step 3:** implementar. `Policy::for_target` escolhe a política. O embrulho do cancelamento fica em `execute`, depois de `statement`. Trocar por `is_cancelled()` as comparações de `Report::interrupted`, `Statement::aborted`, `app/exec.rs` (`Failed`), `app/ai/session.rs` e `app/results.rs`; `ConnectFailed(Cancelled)` fica. O status mostra `localized()` do erro quando há escritas.
+- [ ] **Step 2:** FAIL. **Step 3:** implementar. `Policy::for_target` escolhe a política. O embrulho do cancelamento fica em `execute`, depois de `statement`. Trocar por `is_cancelled()` as comparações de `Report::interrupted`, `Statement::aborted`, `app/exec.rs` (`Failed`), `app/ai/session.rs` e `app/results.rs`; `ConnectFailed(Cancelled)` fica. `Report::interrupted` **reemite o erro recebido** quando ele é `is_cancelled()`; só um `Ok` vira `Cancelled`. `lose_engine` soma as contagens do statement e dá um `WriteLog` novo ao próximo motor, para que o abandonado não mexa mais nelas. `CliError::from_db`: `CancelledAfterWrites` → `Interrupted`. O status mostra `localized()` do erro quando há escritas.
 - [ ] **Step 4:** passam. **Step 5: Commit** `feat(mongo): write from the editor`
 
 Mensagens: `MongoWritesKept` "Write operations completed before the error: {n}. What they wrote stays." / "Operações de escrita completadas antes do erro: {n}. O que elas gravaram fica."; `MongoCancelledAfterWrites` "Cancelled. Write operations completed: {n}; what they wrote stays." / "Cancelado. Operações de escrita completadas: {n}; o que elas gravaram fica."; `MongoCancelledInFlight` "Cancelled. Write operations completed: {n}; one more was running and may have been applied." / "Cancelado. Operações de escrita completadas: {n}; mais uma estava em andamento e pode ter sido aplicada.".
@@ -385,7 +413,7 @@ Mensagens: `MongoWritesKept` "Write operations completed before the error: {n}. 
 ### Task 8: a pergunta, do motor ao worker
 
 **Files:**
-- Modify: `src/db/types.rs`, `src/db/mongo/engine/{mod,shell}.rs`, `src/db/mongo/session.rs`, `src/db/worker.rs`, `src/headless/run.rs`, `src/export/job.rs`, `src/app/exec.rs` (braço vazio até a Task 9)
+- Modify: `src/db/types.rs`, `src/db/mongo/engine/{mod,shell}.rs`, `src/db/mongo/session.rs`, `src/db/worker.rs`, `src/headless/run.rs`, `src/export/job.rs`, `src/app/exec.rs` (até a Task 9 responde não), `tests/net_{pg,mysql,mongo}.rs` (`match` exaustivo de `SinkMsg`)
 
 **Interfaces:**
 - Produces:
@@ -402,9 +430,9 @@ EngineConfig::questions: tokio::sync::mpsc::UnboundedSender<OpQuestion>
 ```
   `detail` é a chamada como foi convertida: `loja.pedidos.deleteMany({})`, argumentos em Extended JSON relaxado separados por `, `, cortada em 200 caracteres com `…`.
 
-Regras: o motor espera a resposta em `block_on`, com `select!` `biased` (interrupção primeiro). "Não" guarda `OpDeclined` e aborta de forma não capturável. `MongoSession::eval` recebe as perguntas no seu `select!` e as repassa pelo sink; sink fechado é "não". O worker guarda a pergunta em `Progress`, emite `ConfirmOp` e para o relógio até a resposta. `Statement::stop` solta a pergunta **depois** de `cancels.send()`: solta antes, o motor veria um "não" e o statement terminaria em `OpDeclined` em vez de `Cancelled`. Uma resposta com outro `run_id`, sem pergunta pendente, entre runs ou durante a conexão é ignorada. O coletor do CLI/MCP e a exportação soltam a pergunta (não).
+Regras: o motor espera a resposta em `block_on`, com `select!` `biased` (interrupção primeiro). "Não" guarda `OpDeclined` e aborta de forma não capturável. `MongoSession::eval` recebe as perguntas no seu `select!` e as repassa pelo sink; sink fechado é "não". O worker guarda a pergunta em `Progress`, emite `ConfirmOp` e para o relógio até a resposta. `Statement::stop` solta a pergunta **e o `rx`** depois de `cancels.send()` (hoje `p.rx = None` vem primeiro, e uma pergunta ainda no canal morreria com ele): soltos antes, o motor veria um "não" e o statement terminaria em `OpDeclined` em vez de `Cancelled`. Uma resposta com outro `run_id`, sem pergunta pendente, entre runs ou durante a conexão é ignorada. O coletor do CLI/MCP e a exportação soltam a pergunta (não).
 
-- [ ] **Step 1: testes que falham:** engine `a_declined_operation_ends_the_script` (`try { db.c.drop() } catch {}; db.d.insertOne({})` com "não" → `OpDeclined`, `ops()` vazio) e `a_confirmed_operation_runs`; `cancelling_a_question_is_a_cancel`; sessão `production_questions_go_through_the_sink`; worker (sessão falsa que pergunta): `a_question_waits_and_its_time_does_not_count` (o `elapsed` do `Done` menor que a espera), `cancel_while_asking_is_cancelled`, `close_while_asking_answers_no`, `a_stray_answer_is_ignored` (não fecha a sessão), `two_questions_in_one_run`.
+- [ ] **Step 1: testes que falham:** engine `a_declined_operation_ends_the_script` (`try { db.c.drop() } catch {}; db.d.insertOne({})` com "não" → `OpDeclined`, `ops()` vazio) e `a_confirmed_operation_runs`; `cancelling_a_question_is_a_cancel`; sessão `production_questions_go_through_the_sink`; worker (sessão falsa que pergunta): `a_question_waits_and_its_time_does_not_count` (o `elapsed` do `Done` menor que a espera), `cancel_while_asking_is_cancelled`, `cancel_before_the_question_is_read_is_cancelled` (a pergunta ainda no canal), `close_while_asking_answers_no`, `a_stray_answer_is_ignored` (não fecha a sessão), `two_questions_in_one_run`.
 - [ ] **Step 2:** FAIL. **Step 3:** implementar; doc do módulo do worker ganha a seção "Questions". **Step 4:** passam.
 - [ ] **Step 5: Commit** `feat(mongo): ask before destructive operations on production`
 
@@ -412,15 +440,15 @@ Regras: o motor espera a resposta em `block_on`, com `select!` `biased` (interru
 
 **Files:**
 - Modify: `src/ui/modal.rs`, `src/app/{mod,exec,tabs}.rs` (onde fica `EditorTab`), `src/i18n.rs`, `CHANGELOG.md`
-- Test: `tests/mongo_flow.rs`, snapshot novo `mongo_flow__confirm_op_80x24`
+- Test: `tests/mongo_flow.rs`, snapshots novos `mongo_flow__confirm_op_80x24` (pt-BR) e `mongo_flow__confirm_op_en_80x24`
 
 **Interfaces:**
 - Consumes: `ConfirmOp`, `ConfirmOpAnswer`.
-- Produces: `Modal::ConfirmOp { tab: u64, detail: String, class: OpClass }`; `EditorTab::question: Option<TabQuestion>` com `TabQuestion { run_id, op, class, detail }`; `App::sync_op_question()`, chamada depois de cada evento.
+- Produces: `Modal::ConfirmOp { tab: u64, detail: String, class: OpClass, opened: Instant }`; `modal::CONFIRM_OP_GRACE: Duration` (400 ms); `EditorTab::question: Option<TabQuestion>` com `TabQuestion { run_id, op, class, detail }`; `App::sync_op_question()`, chamada depois de cada evento.
 
-Regras: `sync_op_question` abre o modal quando não há modal aberto e a aba ativa tem pergunta; fecha o `Modal::ConfirmOp` cuja aba não tem mais pergunta. Uma pergunta numa aba em segundo plano mostra no status `trf(MongoQuestionWaiting, title)`. `Enter` responde sim, `Esc` e clique fora respondem não. A pergunta sai da aba quando é respondida, em `Done`/`Failed` do run, e quando a sessão acaba. O modal usa o título e as cores de `ConfirmDestructive` (título de produção, `detail`, `class.localized()` em cor de aviso) e a linha `tr(MongoConfirmOp)`.
+Regras: `sync_op_question` abre o modal quando não há modal aberto e a aba ativa tem pergunta; fecha o `Modal::ConfirmOp` cuja aba não tem mais pergunta. Uma pergunta numa aba em segundo plano mostra no status `trf(MongoQuestionWaiting, title)`. `y` responde sim e `n` não, ambos ignorados até `CONFIRM_OP_GRACE` depois de `opened`; `Esc` responde não na hora; `Enter` e o resto não fazem nada; o rodapé e os botões seguem o `Modal::SshHostKey`. Os testes esperam o prazo com um helper. A pergunta sai da aba quando é respondida, em `Done`/`Failed` do run, e quando a sessão acaba. O modal usa o título e as cores de `ConfirmDestructive` (título de produção, `detail`, `class.localized()` em cor de aviso) e a linha `tr(MongoConfirmOp)`.
 
-- [ ] **Step 1: testes que falham:** `production_drop_asks_and_enter_runs_it`, `esc_stops_the_script_there` (a operação seguinte não roda; o erro é `OpDeclined`), `a_loop_of_drops_asks_each_time`, `a_question_waits_for_its_tab` (muda de aba durante o script; o modal só abre ao voltar), `another_modal_first` (com a paleta ou outro modal aberto, a pergunta abre quando ele fecha), `a_common_connection_never_asks`, e o snapshot.
+- [ ] **Step 1: testes que falham:** `production_drop_asks_and_y_runs_it`, `enter_does_not_confirm`, `a_key_already_being_typed_does_not_confirm` (um `y` logo que o modal abre), `esc_stops_the_script_there` (a operação seguinte não roda; o erro é `OpDeclined`), `a_loop_of_drops_asks_each_time`, `a_question_waits_for_its_tab` (muda de aba durante o script; o modal só abre ao voltar), `another_modal_first` (com a paleta ou outro modal aberto, a pergunta abre quando ele fecha), `a_common_connection_never_asks`, e os dois snapshots.
 - [ ] **Step 2:** FAIL. **Step 3:** implementar. **Step 4:** passam. **Step 5: Commit** `feat(ui): confirm MongoDB operations on production`
 
 Mensagens: `MongoConfirmOp` "The script is waiting. Run this operation?" / "O script está esperando. Rodar esta operação?"; `MongoQuestionWaiting` "{title}: an operation is waiting for your confirmation" / "{title}: uma operação espera a sua confirmação".
@@ -436,7 +464,9 @@ Mensagens: `MongoConfirmOp` "The script is waiting. Run this operation?" / "O sc
 
 ```rust
 // backend
-async fn has_transactions(&self) -> Result<bool, DbError>;
+async fn tx_support(&self) -> Result<TxSupport, DbError>;   // enum TxSupport { None, ReplicaSet, Sharded }
+/// Whether the server takes writes to this collection in a transaction (not time-series nor capped).
+async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError>;
 async fn begin_tx(&self) -> Result<(), DbError>;
 async fn commit_tx(&self) -> Result<(), DbError>;   // sem transação aberta: Ok
 async fn abort_tx(&self) -> Result<(), DbError>;    // idem
@@ -453,30 +483,33 @@ impl TxControl {
 }
 /// Whether the server takes this read in a transaction.
 pub fn reads_in_tx(req: &CursorRequest) -> bool;
-impl WriteOp { pub fn in_tx(&self) -> bool; }
-WriteCounts::outside: u64   // escritas começadas fora de uma transação
-FakeDocs::replica_set(self); FakeDocs::fail_commit(self, error: DbError)
+impl WriteOp { pub fn in_tx(&self) -> bool; }   // pela operação e pelo nome, sem perguntar ao servidor
+WriteCounts::outside: u64          // escritas começadas fora de uma transação
+WriteCounts::kept: u64             // completadas e permanentes: as de fora e as de cada commit que deu certo
+WriteCounts::commit_unknown: bool  // um commit foi enviado e não teve resposta definitiva
+FakeDocs::replica_set(self); FakeDocs::sharded(self); FakeDocs::capped(self, db, coll)
+FakeDocs::fail_commit(self, nth: usize, error: DbError); FakeDocs::hold_commit(self, nth: usize)
 ```
   `EngineConfig` troca `writes` por `tx: TxControl`. `ops()` do falso ganha `begin`, `commit`, `abort`; uma escrita que falha dentro da transação a aborta, e a operação seguinte nela falha com `Transaction was aborted`.
 
-Regras: decisões 11 a 14. No modo automático nada muda (`outside` conta tudo). `set_tx_mode(Manual)`: `has_transactions` → senão `Unsupported("transactions on a standalone MongoDB server")`; em `ReadOnly` sempre `Unsupported`, como nos outros drivers. Uma escrita com `in_tx() == false` no modo manual faz `commit_tx` se há transação aberta, roda fora e soma `outside`. `tx_state()` é `Open` com transação aberta. `reset_context` zera a soma e volta ao modo automático sem transação (a de um chamador que esqueceu é largada). `MongoWritesKept` e `CancelledAfterWrites` só quando `outside > 0`, contando só as de fora.
+Regras: decisões 11 a 14. No modo automático nada muda (`outside` conta tudo). `set_tx_mode(Manual)`: `tx_support` → em `None`, `Unsupported("transactions on a standalone MongoDB server")`; em `ReadOnly` sempre `Unsupported`, como nos outros drivers. Uma escrita com `in_tx() == false`, ou numa coleção em que `takes_tx_writes` é falso (guardado por coleção até `reset_context`), faz no modo manual `commit_tx` se há transação aberta, roda fora e soma `outside`. `commit_unknown` liga antes de enviar um commit e desliga com sucesso ou com um erro definitivo. `tx_state()` é `Open` com transação aberta. `reset_context` zera a soma e volta ao modo automático sem transação (a de um chamador que esqueceu é largada). `MongoWritesKept` e `CancelledAfterWrites` só quando `kept > 0` (ou uma escrita de fora está em voo), contando `kept`. Dentro da transação, `MongoInsertManyFailed` e `MongoBulkFailed` não aparecem: sai só o erro do servidor, porque o rollback desfaz o que a contagem diria.
 
-No driver: `Arc<tokio::sync::Mutex<Option<ClientSession>>>`; as leituras com `tx` usam `SessionCursor`, travando por lote; `kill_ops` e `buildInfo` nunca travam. `hello` uma vez, guardado em `OnceCell`. Commit com o rótulo `UnknownTransactionCommitResult` → `DbError::Query` com `tr(MongoCommitUnknown)`.
+No driver: `Arc<tokio::sync::Mutex<Option<ClientSession>>>`; as leituras com `tx` usam `SessionCursor`, travando por lote; `kill_ops` e `buildInfo` nunca travam. `begin_tx` passa `selection_criteria` = primário. Uma marca, ligada antes de cada operação da transação e desligada quando ela termina, diz ao `abort_tx` que houve uma interrompida: aí, além do `abort_transaction`, ele roda `killSessions: [session.id()]` em `admin` pelo cliente, sem a sessão, e a descarta. Um cursor guarda o número da transação em que abriu; se ela terminou, `next_batch` responde `tr(MongoCursorTxEnded)`. `hello` uma vez, guardado em `OnceCell`. Commit com o rótulo `UnknownTransactionCommitResult` → `DbError::Query` com `tr(MongoCommitUnknown)`.
 
-- [ ] **Step 1: testes que falham:** tx.rs/sessão com o falso `replica_set()`: `a_script_commits_once` (`ops()`: `begin, find, insertOne, updateOne, commit`), `rollback_undoes_everything` (`server.docs` intacto), `ddl_commits_what_came_before` (`begin, insertOne, commit, drop, begin, insertOne`; `outside == 1`), `reads_the_server_refuses_go_outside` (tabela de `reads_in_tx`: `admin.x`, `system.views`, `$collStats` e `$indexStats` primeiro, `aggregate` de database → false; `find`, `$match` → true), `a_standalone_has_no_manual_mode`, `read_only_has_no_manual_mode`, `cancel_leaves_the_transaction_to_the_caller`, `commit_without_operations_talks_to_nobody`.
+- [ ] **Step 1: testes que falham:** tx.rs/sessão com o falso `replica_set()`: `a_script_commits_once` (`ops()`: `begin, find, insertOne, updateOne, commit`), `rollback_undoes_everything` (`server.docs` intacto), `ddl_commits_what_came_before` (`begin, insertOne, commit, drop, begin, insertOne`; `outside == 1`), `reads_the_server_refuses_go_outside` (tabela de `reads_in_tx`: `admin.x`, `system.views`, `$collStats` e `$indexStats` primeiro, `aggregate` de database → false; `find`, `$match` → true), `distinct_goes_outside_on_a_cluster`, `a_capped_collection_is_written_outside` (uma consulta por coleção), `a_cursor_ends_with_its_transaction`, `a_failed_implicit_commit_keeps_nothing` e `an_unanswered_implicit_commit_is_unknown` (cancelado no meio), `ddl_after_an_insert_keeps_both` (`insertOne; drop; erro` → `kept == 2`), `a_standalone_has_no_manual_mode`, `read_only_has_no_manual_mode`, `cancel_leaves_the_transaction_to_the_caller`, `commit_without_operations_talks_to_nobody`.
 - [ ] **Step 2:** FAIL. **Step 3:** implementar. **Step 4:** passam. **Step 5: Commit** `feat(mongo): run a session's operations in a transaction`
 
-Mensagem: `MongoCommitUnknown` "The server did not confirm the commit: the script may have been applied. Check the data before you run it again." / "O servidor não confirmou o commit: o script pode ter sido aplicado. Confira os dados antes de rodar de novo.".
+Mensagens: `MongoCursorTxEnded` "This cursor was read in a transaction that ended; read it whole first, with toArray()." / "Este cursor era lido numa transação que terminou; leia-o inteiro antes, com toArray()."; `MongoCommitUnknown` "The server did not confirm the commit: the script may have been applied. Check the data before you run it again." / "O servidor não confirmou o commit: o script pode ter sido aplicado. Confira os dados antes de rodar de novo.".
 
 ### Task 11: escrita sem interface
 
 **Files:**
-- Modify: `src/headless/{access,run,error}.rs`
+- Modify: `src/headless/{access,run,error}.rs`, `src/mcp/access.rs` (até a Task 13, `plan` devolve `ReadOnly` para o Mongo em `execute` também), `src/mcp/server.rs` (o teste que cita `MONGO_WRITES_LATER`), `tests/net_cli.rs` (idem)
 
 **Interfaces:**
 - Produces: `decide_in` no Mongo: `Plan::Write { implicit_commit: false }` com `write` e (fora de produção ou `allow_production`), senão `Plan::ReadOnly`; `QueryOutcome::atomic: Option<bool>`; `CliError::atomic: Option<bool>` com `with_atomic`; `access::refused(e: CliError, production: bool, flags: WriteFlags) -> CliError`, que troca uma recusa `ReadOnly` do Mongo por `Production` quando `flags.write && production && !flags.allow_production`, com as mesmas dicas do `decide`. Saem `opens_read_only`, `MONGO_WRITES_LATER`.
 
-Algoritmo de `run_script` com escrita: `reset_context`; `set_tx_mode(Manual)` dentro do prazo (`Unsupported` → segue sem transação; outro erro sai); statements; no sucesso `commit` dentro do prazo (prazo estourado → `Timeout` com o texto de `MongoCommitUnknown` e sem `atomic`); no erro `rollback` com teto de `STOP_GRACE`; lê `write_counts()`; `atomic = (started > 0).then_some(outside == 0)`; `reset_context`. O `summary` do sucesso, quando houve escrita, tem o `kind` mais forte e a soma de `affected` do script inteiro; sem escrita, o do último statement.
+Algoritmo de `run_script` com escrita: `reset_context`; `set_tx_mode(Manual)` dentro do prazo (`Unsupported` → segue sem transação; outro erro sai); statements; no sucesso `commit` dentro do prazo (prazo estourado → `Timeout`, Ctrl+C → `Interrupted`, com o texto de `MongoCommitUnknown` e sem `atomic`); no erro `rollback` com teto de `STOP_GRACE`; lê `write_counts()`; `atomic` é `None` com `started == 0` ou `commit_unknown`, senão `outside == 0` no sucesso e, no erro, `kept == 0` e nenhuma escrita de fora em voo; `reset_context`. Num plano de escrita `run_one` recebe `read_only = false`: passar do limite de linhas não cancela nada (a sessão para de ler quando o receptor some), porque interromper um `getMore` pode abortar a transação. `stop` junta à mensagem o texto de um `CancelledAfterWrites` que a sessão devolver. O `summary` do sucesso, quando houve escrita, tem o `kind` mais forte e a soma de `affected` do script inteiro; sem escrita, o do último statement.
 
 - [ ] **Step 1: testes que falham** (falso `replica_set()` salvo quando dito):
   - `mongo_writes_commit_and_say_atomic`: dois statements → `atomic == Some(true)`, `rows_affected` somado, as duas respostas em `log`.
@@ -484,7 +517,9 @@ Algoritmo de `run_script` com escrita: `reset_context`; `set_tx_mode(Manual)` de
   - `mongo_a_caught_write_error_still_undoes_everything` (Review Focus 1).
   - `mongo_standalone_says_not_atomic`: sucesso e erro com `Some(false)`; o que foi escrito fica.
   - `mongo_drop_in_a_script_is_not_atomic`; `mongo_a_reading_script_has_no_atomic`: `None`.
-  - `mongo_timeout_rolls_back`; `mongo_commit_failures_are_errors` (com `fail_commit`).
+  - `mongo_timeout_rolls_back`; `mongo_commit_failures_are_errors` (com `fail_commit`); `mongo_a_held_commit_is_unknown` (prazo e interrupção).
+  - `mongo_a_truncated_result_still_commits`, em replica set e em standalone (limite 1 sobre 500 documentos: sucesso, `truncated`, escrita gravada).
+  - `mongo_a_standalone_timeout_counts_what_stayed`: a mensagem contém `trf(MongoCancelledAfterWrites…)` ou `MongoCancelledInFlight`.
   - `mongo_refusals_have_the_sql_codes`: sem flag → `read_only` com "--write" na dica; `--write` em produção → `production`; com as duas, `drop` → `destructive`, `runCommand({fakeAdmin: 1})` → `rejected`; leituras rodam em todos.
   - O teste `mongo_writes_are_refused_by_every_route` passa a cobrir só as rotas sem permissão.
 - [ ] **Step 2:** FAIL. **Step 3:** implementar. **Step 4:** passam. **Step 5: Commit** `feat(mongo): write scripts from the CLI and the MCP server`
@@ -504,7 +539,7 @@ Algoritmo de `run_script` com escrita: `reset_context`; `set_tx_mode(Manual)` de
 **Files:**
 - Modify: `src/mcp/{access,server,tools,reply}.rs`, `docs/{en,pt-BR}/guides/mcp.md`, `CHANGELOG.md`, snapshot `tools_snapshot`
 
-- [ ] **Step 1: testes que falham:** `access(Mongodb, …)` segue `write`/`allow_production` como no SQL; `query` recusa escrita com a dica do `execute` (ou "started without --write"); `mcp_mongo_execute_writes` (o `insertOne` chega, `atomic: true`, `log` com a resposta); `mcp_mongo_execute_on_production` (sem `--allow-production` → `production`, com as dicas do servidor); a chamada `query` seguinte à escrita vê o documento; `atomic` na resposta de erro. As dicas do MCP saem de uma função só, usada pela recusa do `plan` e pela da barreira.
+- [ ] **Step 1: testes que falham** (`mongo_runs_read_only_from_either_tool` e `mcp_mongo_execute_only_reads` dão lugar a estes): `access(Mongodb, …)` segue `write`/`allow_production` como no SQL; `query` recusa escrita com a dica do `execute` (ou "started without --write"); `mcp_mongo_execute_writes` (o `insertOne` chega, `atomic: true`, `log` com a resposta); `mcp_mongo_execute_on_production` (sem `--allow-production` → `production`, com as dicas do servidor); a chamada `query` seguinte à escrita vê o documento; `atomic` na resposta de erro. As dicas do MCP saem de uma função só, usada pela recusa do `plan` e pela da barreira.
 - [ ] **Step 2:** FAIL. **Step 3:** implementar. A descrição de `execute` diz: num MongoDB roda um script inteiro, numa transação em replica set ou cluster, e num servidor sem transações responde `atomic: false` e o que foi escrito antes de uma falha fica; comandos administrativos não rodam. As instruções deixam de dizer "and only reads". **Step 4:** passam, snapshot conferido.
 - [ ] **Step 5: Commit** `feat(mcp): execute writes to MongoDB`
 
@@ -515,7 +550,7 @@ Algoritmo de `run_script` com escrita: `reset_context`; `set_tx_mode(Manual)` de
 
 Serviço `mongo80-rs`: `mongo:8.0`, `command: ["--replSet", "rs0", "--bind_ip_all", "--port", "27081"]`, `ports: ["27081:27081"]`, sem autenticação; o healthcheck inicia o replica set com o membro `localhost:27081` e só fica saudável com `db.hello().isWritablePrimary`. `CONTRIBUTING.md`: linha na tabela, "sem autenticação" também para ele e para que serve.
 
-- [ ] **Step 1: testes** (coleções do `Scratch`), cada um nos três servidores salvo quando dito: CRUD com toda opção de uma linha da tabela da Task 2 que o servidor 6.0 aceita; `bulkWrite`; índices, `renameCollection`, `createView`, `drop` de coleção inexistente; `$out`; erro de `_id` duplicado em `insertMany` ordenado e não ordenado (a contagem da mensagem confere com o banco); cancelar um `updateMany` lento (`$where` com `sleep` não: usar `$function` ou um volume que demore, com o cancelamento verificado pelo tempo); `has_transactions` false em `mongo60` e `mongo80`, true em `mongo80-rs`, também com `directConnection=true`. Só `mongo80-rs`: commit, rollback, erro capturado, `drop` no meio, cursor de leitura na transação com mais de um lote, cancelamento com rollback sem deixar transação aberta (`$currentOp` com `idleSessions`). CLI e MCP: escrita com `atomic` nos três e as recusas de produção.
+- [ ] **Step 1: testes** (coleções do `Scratch`), cada um nos três servidores salvo quando dito: CRUD com toda opção de uma linha da tabela da Task 2 que o servidor 6.0 aceita; `bulkWrite`; índices, `renameCollection`, `createView`, `drop` de coleção inexistente; `$out`; erro de `_id` duplicado em `insertMany` ordenado e não ordenado (a contagem da mensagem confere com o banco); cancelar um `updateMany` lento (`$where` com `sleep` não: usar `$function` ou um volume que demore, com o cancelamento verificado pelo tempo); `tx_support` `None` em `mongo60` e `mongo80`, `ReplicaSet` em `mongo80-rs`, também com `directConnection=true`. Só `mongo80-rs`: commit, rollback, erro capturado, `drop` no meio, cursor de leitura na transação com mais de um lote, cancelamento da **primeira** operação da transação, uma curta e uma demorada, seguido de rollback, sem deixar transação aberta (`$currentOp` com `idleSessions`) nem trava (outro cliente escreve no mesmo documento em menos de 5 s); coleções capped e time-series; `readPreference=secondaryPreferred` na URI; um cursor de mais de um lote atravessando um `drop` (a mensagem de `MongoCursorTxEnded`). CLI e MCP: escrita com `atomic` nos três e as recusas de produção.
 - [ ] **Step 2:** `DBTUI_IT=1 scripts/it.sh mongo60 mongo80 mongo80-rs` → tudo passa. Um defeito achado aqui volta para o arquivo da task dona, com teste.
 - [ ] **Step 3: Commit** `test(mongo): writes against real servers, with a replica set`
 
@@ -525,8 +560,8 @@ Serviço `mongo80-rs`: `mongo:8.0`, `command: ["--replSet", "rs0", "--bind_ip_al
 - Modify: `README.md`, `docs/{en,pt-BR}/guides/mongodb.md`, `docs/{en,pt-BR}/reference/limitations.md`, visão geral, `docs/ARCHITECTURE.md`, `CONTRIBUTING.md` (o parágrafo do driver que não fala SQL), o site (`features.ts`, `landing.ts` onde dizem "só leitura"), `CHANGELOG.md`, spec (Status, §7.5, §7.8, §7.10, §7.11, §12), progresso
 
 - [ ] **Step 1:** `grep -rniE "read-only|only read|somente leitura|só lê|só leitura" README.md docs site src/i18n.rs` e corrigir o que ficou falso; o que continua verdade (padrão do CLI, agente, usuário com papel `read`) fica.
-- [ ] **Step 2:** o guia ganha "Writing"/"Escrita": o que roda, a tabela de §7.8, a confirmação, onde aparece a resposta, transação no CLI/MCP, `atomic`, 60 s, 16 MB por chamada, o que cancelar deixa. Limitações: sem F7/F8 ainda, `insertOne` não põe o `_id` gerado no objeto do script.
-- [ ] **Step 3:** spec: emendas da etapa 3 com as decisões 3, 6, 8, 9, 10, 13, 14, 15 e 16.
+- [ ] **Step 2:** o guia ganha "Writing"/"Escrita": o que roda, a tabela de §7.8, a confirmação, onde aparece a resposta, transação no CLI/MCP, `atomic`, 60 s, 16 MB por chamada, o que cancelar deixa, o cursor que não atravessa um `drop`, as leituras que ficam fora da transação, `writeConcern` numa operação (o servidor o recusa dentro da transação do CLI). Limitações: o terceiro argumento de `find` é ignorado; sem F7/F8 ainda, `insertOne` não põe o `_id` gerado no objeto do script.
+- [ ] **Step 3:** spec: emendas da etapa 3 com as decisões 3, 6, 8, 9, 10, 13, 14, 15, 16, 19, 20 e 21.
 - [ ] **Step 4:** todos os comandos dos Global Constraints e a integração da Task 14.
 - [ ] **Step 5: Commit** `docs(mongo): writing to MongoDB`
 
@@ -547,3 +582,25 @@ Serviço `mongo80-rs`: `mongo:8.0`, `command: ["--replSet", "rs0", "--bind_ip_al
   `WriteLog`/`WriteCounts` (5 → 6, 7, 10, 11), `is_cancelled` (7), `OpQuestion` (8 → 9),
   `atomic` (11 → 12, 13).
 - **Review Focus:** 1 → 11 e 14; 2 → 7; 3 → 6; 4 → 2 e 5; 5 → 8 e 9.
+
+## Revisão independente do plano
+
+Uma revisão independente do commit `a9216d3` deu "pronto, com correções": 2 críticos, 9
+importantes, 11 menores, vários medidos contra MongoDB 6.0 e 8.0 reais. Todos foram aceitos e estão
+no texto acima:
+
+- **Críticos:** a transação que ficava aberta quando a primeira operação era cancelada (decisão 20);
+  o `Enter` reflexo que confirmaria um `drop` em produção (decisão 19).
+- **Importantes:** arquivos do MCP e de integração que a Task 11 quebrava; `Tunneled` sem
+  `write_counts`; `kept` e `commit_unknown` no lugar de só `outside`; o corte por limite de linhas que
+  cancelava um script de escrita; o cursor que não atravessa um commit; `readPreference`; coleções
+  capped e time-series e `distinct` em cluster; a pergunta ainda no canal ao cancelar;
+  `Report::interrupted` e o `stop` do CLI, que perdiam a contagem.
+- **Menores:** listas de arquivos (Tasks 2, 7, 8), `batchSize` no teste do `$out`, opções de
+  `aggregate` (decisão 21), `writeConcern`, `drop` por versão, `start` dentro do future, contagens
+  omitidas dentro da transação, `runCommand` de leitura, o teste de integração da barreira, o
+  snapshot em inglês e o Ctrl+C durante o commit.
+
+Onde a revisão deixava escolha, a decisão foi: consultar o tipo da coleção em vez de só documentar o
+erro 263, porque todo Atlas é replica set e a escrita ficaria impossível pelo CLI; e mensagem própria
+para o cursor de uma transação encerrada, em vez de ler tudo antes do commit, que não tem teto.
