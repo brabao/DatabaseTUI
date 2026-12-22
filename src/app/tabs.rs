@@ -34,6 +34,11 @@ pub struct PendingStatement {
     pub at: Option<Timestamp>,
     /// Monotonic start, set together with `at`.
     pub started: Option<Instant>,
+    /// How long it waited for answers to its questions, not counted as its
+    /// own time.
+    pub waited: Duration,
+    /// When the question it waits on now was asked.
+    pub asked: Option<Instant>,
     /// Whether its history entry was already produced (each statement is
     /// recorded exactly once).
     pub recorded: bool,
@@ -43,6 +48,14 @@ pub struct PendingStatement {
     /// The statement as written, when its parameters were filled in: the
     /// editor holds that text, so an error's position maps back to it.
     pub origin: Option<crate::sql::params::Origin>,
+}
+
+impl PendingStatement {
+    /// How long it has waited for answers, the one it waits for now
+    /// included.
+    fn waiting(&self) -> Duration {
+        self.waited + self.asked.map_or(Duration::ZERO, |t| t.elapsed())
+    }
 }
 
 /// How a statement ended, for its history entry.
@@ -122,6 +135,8 @@ impl PendingRun {
                     offset: *offset,
                     at: None,
                     started: None,
+                    waited: Duration::ZERO,
+                    asked: None,
                     recorded: false,
                     entry_key: None,
                     origin: None,
@@ -169,12 +184,40 @@ impl PendingRun {
         self.statements.get_mut(index)?.entry_key.take()
     }
 
-    /// Time since statement `index` started (zero if it has not).
+    /// Time since statement `index` started (zero if it has not), without
+    /// what it waited for answers.
     pub fn elapsed(&self, index: usize) -> Duration {
-        self.statements
-            .get(index)
-            .and_then(|s| s.started)
+        self.statements.get(index).map_or(Duration::ZERO, |s| {
+            s.started
+                .map_or(Duration::ZERO, |t| t.elapsed())
+                .saturating_sub(s.waiting())
+        })
+    }
+
+    /// Time since the run's first statement started (zero if it has not),
+    /// without what its statements waited for answers.
+    pub fn running_time(&self) -> Duration {
+        let started = self.statements.first().and_then(|s| s.started);
+        let waited = self.statements.iter().map(PendingStatement::waiting);
+        started
             .map_or(Duration::ZERO, |t| t.elapsed())
+            .saturating_sub(waited.sum())
+    }
+
+    /// The current statement asked something, and waits.
+    pub fn asks(&mut self) {
+        self.goes_on();
+        if let Some(s) = self.current.and_then(|i| self.statements.get_mut(i)) {
+            s.asked = Some(Instant::now());
+        }
+    }
+
+    /// The question of the current statement was answered, or is gone.
+    pub fn goes_on(&mut self) {
+        if let Some(s) = self.current.and_then(|i| self.statements.get_mut(i)) {
+            s.waited = s.waiting();
+            s.asked = None;
+        }
     }
 
     /// Classification of statement `index`: [`StatementKind::Explain`]
@@ -608,6 +651,15 @@ impl EditorTab {
         self.fetching = false;
         self.question = None;
         entries
+    }
+
+    /// Takes the tab's question away: it was answered, or its run stops.
+    pub fn take_question(&mut self) -> Option<TabQuestion> {
+        let asked = self.question.take()?;
+        if let Some(run) = self.pending.as_mut() {
+            run.goes_on();
+        }
+        Some(asked)
     }
 
     /// Whether the session is draining a result of one of the tab's runs

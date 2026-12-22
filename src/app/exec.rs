@@ -585,7 +585,7 @@ impl App {
             return;
         };
         s.send(SessionCommand::Cancel);
-        tab.question = None;
+        tab.take_question();
         if let Some(run) = tab.pending.as_mut() {
             run.cancel_requested = true;
         }
@@ -655,7 +655,10 @@ impl App {
         let Some(tab) = self.tabs.get_mut(tab) else {
             return;
         };
-        let asked = tab.question.take_if(|q| q.question == question);
+        let asks = tab.question.as_ref().map(|q| q.question);
+        let asked = (asks == Some(question))
+            .then(|| tab.take_question())
+            .flatten();
         if let (Some(q), Some(s)) = (asked, &tab.session) {
             s.send(SessionCommand::ConfirmOpAnswer {
                 run_id: q.run_id,
@@ -1077,7 +1080,7 @@ impl App {
         if let Some((msg, level)) = status {
             self.set_status(msg, level);
         }
-        if asks && self.tabs.active().id != tab_id {
+        if asks {
             // The status bar says that it waits (`App::status_main`), which
             // an older message would hide.
             self.status = None;
@@ -1369,6 +1372,9 @@ fn session_event(
         } => {
             let stopping = tab.pending.as_ref().is_some_and(|r| r.cancel_requested);
             if !stopping {
+                if let Some(run) = tab.pending.as_mut() {
+                    run.asks();
+                }
                 tab.question = Some(TabQuestion {
                     run_id,
                     question,
@@ -1564,6 +1570,8 @@ fn statement_event(
                 if let Some(st) = run.statements.get_mut(index) {
                     st.at = Some(Timestamp::now());
                     st.started = Some(Instant::now());
+                    st.waited = Duration::ZERO;
+                    st.asked = None;
                 }
             }
             if current(tab, run_id) {
@@ -2429,6 +2437,47 @@ mod tests {
             assert_eq!(shown(tab), Some((5, 11)));
             on(tab, ended);
             assert_eq!(shown(tab), None);
+        }
+    }
+
+    /// The time a question waits is left out of the duration of a statement whose session is
+    /// closed, before the answer too.
+    #[test]
+    fn a_question_takes_no_time() {
+        use crate::db::mongo::barrier::OpClass;
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let sql = "db.c.drop()".to_string();
+        for answered in [true, false] {
+            tab.pending = Some(run(1, &sql));
+            tab.running = Some(1);
+            let started = SessionEvent::Started {
+                run_id: 1,
+                index: 0,
+                sql: sql.clone(),
+            };
+            let asks = SessionEvent::ConfirmOp {
+                run_id: 1,
+                question: 1,
+                op: "db.c.drop".into(),
+                class: OpClass::Destructive,
+                detail: sql.clone(),
+            };
+            let _ = on_tab_event(tab, started, &mut 0);
+            let _ = on_tab_event(tab, asks, &mut 0);
+            std::thread::sleep(Duration::from_millis(300));
+            if answered {
+                assert!(tab.take_question().is_some());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let entry = tab.pending.as_mut().unwrap().interrupted().unwrap();
+            let took = entry.duration_ms;
+            assert!(
+                (if answered { 50 } else { 0 }..250).contains(&took),
+                "{took} ms"
+            );
+            tab.question = None;
         }
     }
 

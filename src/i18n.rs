@@ -1054,6 +1054,8 @@ pub enum Msg {
     /// Status: the script of a tab in the background waits for a
     /// confirmation (`{title}`: the tab).
     MongoQuestionWaiting,
+    /// Status: the active tab's script waits for the answer to its question.
+    MongoWaiting,
     /// The question about a long `bulkWrite`: its operations (`{n}`), the destructive ones
     /// (`{k}`) and the position of the first of these (`{i}`), which follows.
     MongoBulkDestructive,
@@ -3215,6 +3217,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoQuestionWaiting) => {
             "{title}: uma operação espera a sua confirmação"
         }
+        (Locale::En, Msg::MongoWaiting) => "Waiting for confirmation",
+        (Locale::PtBr, Msg::MongoWaiting) => "Esperando confirmação",
         (Locale::En, Msg::MongoBulkDestructive) => {
             "{n} operations, {k} destructive; first is [{i}]: "
         }

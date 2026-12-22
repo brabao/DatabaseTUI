@@ -1174,22 +1174,12 @@ fn a_common_connection_never_asks() {
     assert_eq!(outcome(&mut t), (RunStatus::Ok, None));
 }
 
-/// `screen` with the seconds the statement has been running as 0.
-fn without_running_time(screen: &str) -> String {
-    let running = format!("{} ", tr(Msg::ResultRunning));
-    let Some(at) = screen.rfind(&running).map(|i| i + running.len()) else {
-        panic!("nothing runs:\n{screen}");
-    };
-    let rest = screen[at..].trim_start_matches(|c: char| c.is_ascii_digit());
-    format!("{}0{rest}", &screen[..at])
-}
-
 #[test]
 fn confirm_op_snapshot() {
     let english = english_run(ENGLISH_RUN);
     let (mut t, _server) = production("mongo-flow-ask-snapshot");
     run_until_asked(&mut t, "db.c.deleteMany({})", "test.c.deleteMany({})");
-    let screen = without_running_time(&t.screen_sized(80, 24));
+    let screen = t.screen_sized(80, 24);
     if english {
         insta::assert_snapshot!("confirm_op_en_80x24", screen);
         return;
@@ -1546,4 +1536,25 @@ fn the_error_prefix_is_not_repeated() {
     run(&mut t, "{ print('a'); db.c.insertOne({_id: 1}) }");
     let s = t.screen();
     assert!(text_view(&t).is_some() && s.contains(&want), "{s}");
+}
+
+/// A script that waits for an answer is not running, whatever is in front of its question.
+#[test]
+fn the_status_says_that_the_script_waits() {
+    let (mut t, _server) = production("mongo-flow-ask-status");
+    t.type_str("db.c.drop()");
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.pump_until("the question", TIMEOUT, first_tab_asks);
+    for front in ["palette", "question"] {
+        let line = t.status_line();
+        assert!(line.contains(tr(Msg::MongoWaiting)), "{front}: {line}");
+        assert!(!line.contains(tr(Msg::ResultRunning)), "{front}: {line}");
+        if front == "palette" {
+            t.plain(KeyCode::Esc);
+            assert_eq!(asked(&t.app), Some("test.c.drop()"));
+        }
+    }
+    answer(&mut t, 'y');
+    until_idle(&mut t);
 }
