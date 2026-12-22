@@ -1363,3 +1363,21 @@ async fn a_use_in_a_read_only_session_is_checked_not_run() {
     );
     assert_eq!(session.current_database(), Some("amazon"));
 }
+
+#[tokio::test]
+async fn a_statement_the_server_killed_is_a_cancel() {
+    // Someone else's `KILL QUERY`, or a `max_execution_time` of the server:
+    // the answer is the server's, and the statement was cancelled.
+    let server = Server::start(vec![refused(
+        394,
+        "Code: 394. DB::Exception: Query was cancelled. (QUERY_WAS_CANCELLED) (version 23.8.9.54 \
+         (official build))",
+    )]);
+    let mut session = open(&target(server.addr, None, false, false)).await;
+    let (tx, rx) = sink();
+    assert_eq!(
+        session.execute("SELECT sleep(10)", tx).await,
+        Err(DbError::Cancelled)
+    );
+    assert!(drained(rx).await.is_empty());
+}

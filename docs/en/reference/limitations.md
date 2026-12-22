@@ -68,6 +68,10 @@ Things databasetui does not do, or does differently from what you might expect, 
   with every request, and the read-only mode of the AI agent is the server's own `readonly`
   setting (it refuses every write and every change of a setting, a `USE` included: there the
   name is checked instead).
+- Cancelling is `KILL QUERY WHERE query_id = …`, which needs the right to read
+  `system.processes`: without it (`F9` then says *Cancel request failed: … Not enough privileges*), the
+  tab is freed but the query runs to its end on the server; closing the connection does not
+  stop it.
 - There are no transactions: a tab is always in autocommit, commit and rollback do nothing,
   and `Alt+E` on a statement that writes is refused (nothing would undo it).
 - `EXPLAIN ANALYZE` in JSON is asked for once per session; a server without it (23.8 to 25.3,

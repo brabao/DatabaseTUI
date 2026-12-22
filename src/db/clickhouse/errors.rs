@@ -9,9 +9,10 @@ use crate::db::DbError;
 
 /// `X-ClickHouse-Exception-Code` of refused credentials.
 pub(super) const AUTHENTICATION_FAILED: u16 = 516;
-/// The code of a statement the server cancelled (or that a
-/// `max_execution_time` ended).
-pub(super) const QUERY_CANCELLED: u16 = 159;
+/// The code of a statement the server cancelled (`QUERY_WAS_CANCELLED`,
+/// what `KILL QUERY` ends it with). A `max_execution_time` is `159`,
+/// `TIMEOUT_EXCEEDED`: an error like any other.
+pub(super) const QUERY_CANCELLED: u16 = 394;
 
 /// What the server says of a request it refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,11 +230,36 @@ mod tests {
                     .into()
             )
         );
+        // What a 23.8 server answers the request of a killed query.
         let killed = ServerError::parse(
-            "Code: 159. DB::Exception: Query was cancelled (UNKNOWN_TABLE)",
+            "Code: 394. DB::Exception: Query was cancelled. (QUERY_WAS_CANCELLED) \
+             (version 23.8.9.54 (official build))\n",
+            Some(394),
+        );
+        assert_eq!(killed.code, Some(394));
+        assert_eq!(killed.error(), DbError::Cancelled);
+        // The same from a 24.9 server, in the request's JSON format, with
+        // the code read from the body.
+        let killed = ServerError::parse(
+            "{\n\t\"meta\":\n\t[\n\t\t{\n\t\t\t\"name\": \"sleep(2)\",\n\t\t\t\"type\": \"UInt8\"\n\t\t}\n\t],\n\n\t\"data\":\n\t[\n\n\t],\n\n\t\"rows\": 0,\n\n\t\"exception\": \"Code: 394. DB::Exception: Query was cancelled. (QUERY_WAS_CANCELLED) (version 24.9.2.42 (official build))\"\n}\n",
+            None,
+        );
+        assert_eq!(killed.code, Some(394));
+        assert_eq!(killed.error(), DbError::Cancelled);
+        // A query a `max_execution_time` ended is an error, not a cancel.
+        let slow = ServerError::parse(
+            "Code: 159. DB::Exception: Timeout exceeded: elapsed 1.003 seconds, maximum: 1. \
+             (TIMEOUT_EXCEEDED) (version 23.8.9.54 (official build))",
             Some(159),
         );
-        assert_eq!(killed.error(), DbError::Cancelled);
+        assert_eq!(
+            slow.error(),
+            DbError::Query {
+                message: "Timeout exceeded: elapsed 1.003 seconds, maximum: 1. (TIMEOUT_EXCEEDED)"
+                    .into(),
+                position: None,
+            }
+        );
     }
 
     #[test]

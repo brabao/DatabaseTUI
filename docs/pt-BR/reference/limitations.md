@@ -69,6 +69,9 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   pedido, e o modo somente leitura do agente de IA é a própria configuração `readonly` do
   servidor (ela recusa toda escrita e toda mudança de configuração, um `USE` incluso: aí o
   nome é conferido no lugar).
+- Cancelar é `KILL QUERY WHERE query_id = …`, que exige o direito de ler `system.processes`:
+  sem ele (o `F9` então diz *Falha ao pedir o cancelamento: … Not enough privileges*), a aba fica livre, mas
+  a consulta roda até o fim no servidor; fechar a conexão não a para.
 - Não há transações: uma aba está sempre em autocommit, commit e rollback não fazem nada, e
   `Alt+E` num statement que escreve é recusado (nada o desfaria).
 - O `EXPLAIN ANALYZE` em JSON é pedido uma vez por sessão; um servidor que não o tem (do 23.8
