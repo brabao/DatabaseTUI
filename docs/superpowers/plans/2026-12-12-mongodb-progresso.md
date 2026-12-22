@@ -559,7 +559,7 @@ Plano `2026-12-22-mongodb-etapa-3.md` (15 tarefas).
 | 6. `bulkWrite`, DDL, `$out`/`$merge` e `runCommand` | concluída | `2a544b1`, `fa7e213`, `84a75bc`, `341ce9f` |
 | 7. a sessão escreve | concluída | `df0ed93`, `c79c358`, `bbf35bf` |
 | 8. a pergunta, do motor ao worker | concluída | `98edb63`, `8692d1a`, `d71272c` |
-| 9. a confirmação na TUI |  | |
+| 9. a confirmação na TUI | concluída | `9b343e4`, `34dfae7`, `954e904`, `948b233` |
 | 10. transações na sessão |  | |
 | 11. escrita sem interface |  | |
 | 12. o CLI |  | |

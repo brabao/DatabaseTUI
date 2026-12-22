@@ -132,10 +132,13 @@ Cada uma com o motivo e o custo se estiver errada. As que mudam o spec entram ne
     `Msg::MongoWriteLater` saem.
 18. **Um orçamento de 16 MB por chamada** continua valendo para `insertMany` e `bulkWrite`. Custo:
     um lote maior precisa ser dividido pelo usuário; documentado em limitações.
-19. **A confirmação é `y`, nunca `Enter`**, e letras nos primeiros 400 ms do modal não contam. Ele
-    abre sozinho, no meio da digitação, ao contrário do `ConfirmDestructive`, que responde à tecla de
-    rodar do próprio usuário; o precedente é o `Modal::SshHostKey`. Custo: um gesto diferente entre as
-    duas confirmações de produção.
+19. **A confirmação é `y`, nunca `Enter`, e só depois de 400 ms sem nenhuma tecla e de 1 s desde o
+    último `y`**, onde quer que ele tenha caído: uma tecla segurada leva até cerca de um segundo para
+    repetir, e o terminal manda a repetição como uma tecla nova. Um prazo fixo desde a abertura não
+    basta: quem continua digitando passa por ele. O modal abre sozinho, no meio da digitação, ao
+    contrário do `ConfirmDestructive`, que responde à tecla de rodar do próprio usuário; o precedente é
+    o `Modal::SshHostKey`. Custo: um gesto diferente entre as duas confirmações de produção, e quem
+    aperta `y` cedo demais espera um segundo.
 20. **`abort` com uma operação interrompida também roda `killSessions`.** O driver só passa a
     transação a "em andamento" quando a primeira operação termina; antes disso o `abort_transaction`
     e o `Drop` não mandam nada, e a transação ficaria aberta, com travas, até os 60 s do servidor
@@ -460,9 +463,9 @@ Regras: o motor espera a resposta em `block_on`, com `select!` `biased` (interru
 
 **Interfaces:**
 - Consumes: `ConfirmOp`, `ConfirmOpAnswer`.
-- Produces: `Modal::ConfirmOp { tab: u64, detail: String, class: OpClass, opened: Instant }`; `modal::CONFIRM_OP_GRACE: Duration` (400 ms); `EditorTab::question: Option<TabQuestion>` com `TabQuestion { run_id, question, op, class, detail }` (o id volta na resposta: uma segunda resposta atrasada não pode valer para a pergunta seguinte); `App::sync_op_question()`, chamada depois de cada evento.
+- Produces: `Modal::ConfirmOp { tab: u64, detail: String, class: OpClass, question: u64, scroll: usize, .. }`; `modal::CONFIRM_OP_GRACE: Duration` (400 ms); `EditorTab::question: Option<TabQuestion>` com `TabQuestion { run_id, question, op, class, detail }` (o id volta na resposta: uma segunda resposta atrasada não pode valer para a pergunta seguinte); `App::sync_op_question()`, chamada depois de cada evento.
 
-Regras: `sync_op_question` abre o modal quando não há modal aberto e a aba ativa tem pergunta; fecha o `Modal::ConfirmOp` cuja aba não tem mais pergunta. Uma pergunta numa aba em segundo plano mostra no status `trf(MongoQuestionWaiting, title)`. `y` responde sim e `n` não, ambos ignorados até `CONFIRM_OP_GRACE` depois de `opened`; `Esc` responde não na hora; `Enter` e o resto não fazem nada; o rodapé e os botões seguem o `Modal::SshHostKey`. Os testes esperam o prazo com um helper. A pergunta sai da aba quando é respondida, em `Done`/`Failed` do run, e quando a sessão acaba. O modal usa o título e as cores de `ConfirmDestructive` (título de produção, `detail`, `class.localized()` em cor de aviso) e a linha `tr(MongoConfirmOp)`.
+Regras: `sync_op_question` abre o modal quando não há modal aberto e a aba ativa tem pergunta; fecha o `Modal::ConfirmOp` cuja aba não tem mais pergunta. Uma pergunta numa aba em segundo plano mostra no status `trf(MongoQuestionWaiting, title)`. `y` responde sim e `n` não, só depois do silêncio da decisão 19 (`CONFIRM_OP_GRACE`, 400 ms; `CONFIRM_OP_Y_GRACE`, 1 s), que cada tecla ignorada reinicia; `Esc` responde não na hora; `Enter` e o resto não fazem nada; o rodapé e os botões seguem o `Modal::SshHostKey`. Os testes esperam o prazo com um helper. A pergunta sai da aba quando é respondida, em `Done`/`Failed` do run, e quando a sessão acaba. O modal usa o título e as cores de `ConfirmDestructive` (título de produção, `detail`, `class.localized()` em cor de aviso) e a linha `tr(MongoConfirmOp)`.
 
 - [ ] **Step 1: testes que falham:** `production_drop_asks_and_y_runs_it`, `enter_does_not_confirm`, `a_key_already_being_typed_does_not_confirm` (um `y` logo que o modal abre), `esc_stops_the_script_there` (a operação seguinte não roda; o erro é `OpDeclined`), `a_loop_of_drops_asks_each_time`, `a_question_waits_for_its_tab` (muda de aba durante o script; o modal só abre ao voltar), `another_modal_first` (com a paleta ou outro modal aberto, a pergunta abre quando ele fecha), `a_common_connection_never_asks`, e os dois snapshots.
 - [ ] **Step 2:** FAIL. **Step 3:** implementar. **Step 4:** passam. **Step 5: Commit** `feat(ui): confirm MongoDB operations on production`
