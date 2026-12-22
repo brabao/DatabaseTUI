@@ -152,6 +152,18 @@ async fn ddl_answers_that_are_scalars() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_does_not_say_that_there_was_nothing_to_drop() {
+    let host = "fake://ddl-drop-cluster";
+    let fake = FakeDocs::new(host).collection("loja", "c", vec![doc! {"_id": 1}]);
+    register_fake_docs(fake.sharded());
+    let (e, _) = engine_and_log(host, Policy::Free);
+    // Its answer is the same for the second one.
+    for _ in 0..2 {
+        assert_eq!(scalar(&e, "db.c.drop()", 1).await, Bson::Boolean(true));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ddl_arguments_are_never_coerced() {
     let server = register_fake_docs(FakeDocs::new("fake://ddl-args"));
     for policy in [Policy::Free, Policy::Ask] {

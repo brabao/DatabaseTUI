@@ -239,7 +239,8 @@ impl FakeDocs {
         self
     }
 
-    /// Makes the server a sharded cluster, which has transactions without `distinct`.
+    /// Makes the server a sharded cluster, which has transactions without `distinct` and does
+    /// not say whether the collection of a `drop` existed.
     pub fn sharded(mut self) -> Self {
         self.tx_support = TxSupport::Sharded;
         self
@@ -1066,6 +1067,13 @@ impl FakeDocsBackend {
             data.revision += u64::from(!tx);
             data.write(op, oversample)
         })?;
+        let reply = match reply {
+            // A mongos does not say that there was none.
+            WriteReply::Dropped(false) => {
+                WriteReply::Dropped(self.state.spec.tx_support == TxSupport::Sharded)
+            }
+            reply => reply,
+        };
         if concern_fails {
             let late = "waiting for replication timed out";
             // The driver reads the reply of a command to nobody: the error stays in it.

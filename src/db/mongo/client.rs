@@ -449,8 +449,15 @@ impl DriverBackend {
             }
             WriteOp::Drop { ns } => {
                 let cmd = doc! {"drop": ns.coll, "comment": comment};
-                dropped(self.client.database(&ns.db).run_command(cmd).await)
-                    .map(WriteReply::Dropped)
+                match dropped(self.client.database(&ns.db).run_command(cmd).await) {
+                    Ok(Some(existed)) => Ok(WriteReply::Dropped(existed)),
+                    // The collection is gone: a lookup that fails is not an error of the drop.
+                    Ok(None) => {
+                        let support = self.tx_support().await.ok();
+                        Ok(WriteReply::Dropped(existed_in_silence(support)))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             WriteOp::Command { db, cmd } => self
                 .client
@@ -1010,15 +1017,16 @@ fn updated(r: UpdateResult) -> WriteReply {
     }
 }
 
-/// Whether the collection of a `drop` existed, from the server's answer. For one that does
-/// not exist, 6.0 fails with `NamespaceNotFound` and 8.0 leaves `ns` out of the reply.
+/// Whether the collection of a `drop` existed, from the server's answer; `None` when that does
+/// not say. For one that does not exist, 6.0 fails with `NamespaceNotFound` and 8.0 leaves `ns`
+/// out of the reply; a mongos never sends `ns`, whether or not there was one.
 /// A write concern that failed is an error, as the driver makes it for other writes.
-fn dropped(answer: Result<Document, Error>) -> Result<bool, Error> {
+fn dropped(answer: Result<Document, Error>) -> Result<Option<bool>, Error> {
     let reply = match answer {
         Ok(reply) => reply,
         Err(e) => {
             return match e.kind.as_ref() {
-                ErrorKind::Command(c) if c.code == NAMESPACE_NOT_FOUND => Ok(false),
+                ErrorKind::Command(c) if c.code == NAMESPACE_NOT_FOUND => Ok(Some(false)),
                 _ => Err(e),
             }
         }
@@ -1027,7 +1035,14 @@ fn dropped(answer: Result<Document, Error>) -> Result<bool, Error> {
         let concern = bson::deserialize_from_document(concern.clone())?;
         return Err(ErrorKind::Write(WriteFailure::WriteConcernError(concern)).into());
     }
-    Ok(reply.contains_key("ns"))
+    Ok(reply.contains_key("ns").then_some(true))
+}
+
+/// Whether to say that a collection existed when the reply to its `drop` does not
+/// ([`dropped`]), on a server with the transactions of `support` (`None` when it is not known).
+/// Only a server that is not a mongos means by that that there was none.
+fn existed_in_silence(support: Option<TxSupport>) -> bool {
+    !matches!(support, Some(TxSupport::ReplicaSet | TxSupport::None))
 }
 
 impl From<UpdateSpec> for UpdateModifications {
@@ -2008,14 +2023,25 @@ mod tests {
     #[test]
     fn a_drop_says_whether_the_collection_existed() {
         let existed = doc! {"nIndexesWas": 1, "ns": "shop.orders", "ok": 1.0};
-        assert!(dropped(Ok(existed)).unwrap());
-        // For a collection that is not there 8.0 answers `ok`, without `ns`; 6.0 fails.
-        assert!(!dropped(Ok(doc! {"ok": 1.0})).unwrap());
+        assert_eq!(dropped(Ok(existed)).unwrap(), Some(true));
+        // `ok` alone: 8.0 for a collection that is not there, a mongos always. 6.0 fails.
+        assert_eq!(dropped(Ok(doc! {"ok": 1.0})).unwrap(), None);
+        for (support, existed) in [
+            (Some(TxSupport::None), false),
+            (Some(TxSupport::ReplicaSet), false),
+            (Some(TxSupport::Sharded), true),
+            (None, true),
+        ] {
+            assert_eq!(existed_in_silence(support), existed, "{support:?}");
+        }
         let command = |code: i32| {
             let error = doc! {"code": code, "errmsg": "ns not found"};
             Error::from(ErrorKind::Command(driver_error(error)))
         };
-        assert!(!dropped(Err(command(NAMESPACE_NOT_FOUND))).unwrap());
+        assert_eq!(
+            dropped(Err(command(NAMESPACE_NOT_FOUND))).unwrap(),
+            Some(false)
+        );
         assert!(dropped(Err(command(UNAUTHORIZED))).is_err());
         let failed =
             doc! {"ns": "shop.orders", "writeConcernError": {"code": 64, "errmsg": "late"}};
