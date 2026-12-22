@@ -17,11 +17,12 @@
 //! plain Rust functions the prelude (`prelude.js`) wraps into the shell API. User code can
 //! replace anything the prelude defines; it cannot get past the Rust functions, which are
 //! where every check lives: the barrier of the shell API is in `__dbtui.call`
-//! (`engine/shell.rs`), which classifies every operation and refuses whatever is not a read
-//! before any I/O. The prelude also hangs on it, read-only, the record of the BSON types
+//! (`engine/shell.rs`), which classifies every operation and refuses what the policy does not
+//! let through before any I/O (the writes are in `engine/writes.rs`). The prelude also hangs on it, read-only, the record of the BSON types
 //! (`__dbtui.types`: the prototypes of `ObjectId`, `NumberLong`, ... and helpers over
 //! builtins saved before any user code ran), which the conversions in [`convert`] read, and
-//! the constructor of `db` (`__dbtui.shell`). The prelude is evaluated as `prelude.js`, so
+//! the constructor of `db` and the mark of the replies of writes (`__dbtui.shell`). A script
+//! can call these too: marking a value of its own only sends it to the log. The prelude is evaluated as `prelude.js`, so
 //! an error's position (the first `eval_script` frame of its stack) is always in the
 //! statement.
 //!
@@ -56,6 +57,7 @@
 
 pub mod convert;
 mod shell;
+mod writes;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -69,11 +71,12 @@ use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
 use self::convert::{construct, to_bson, ConvertError, Limits};
-use self::shell::{point_db, shell_name, Cursors};
+use self::shell::{is_reply, point_db, shell_name, Cursors};
 use crate::config::settings::MongoSettings;
 use crate::db::mongo::backend::{CursorRequest, DocStream, MongoBackend};
 use crate::db::mongo::barrier::Policy;
 use crate::db::mongo::convert::relaxed_json;
+use crate::db::mongo::writes::WriteLog;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{rewrite_declarations, Rewritten};
@@ -121,7 +124,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 
 /// What an engine needs from its session.
 pub struct EngineConfig {
-    /// Where the shell API's reads go.
+    /// Where the shell API's operations go.
     pub backend: Arc<dyn MongoBackend>,
     /// What the barrier lets through.
     pub policy: Policy,
@@ -135,12 +138,14 @@ pub struct EngineConfig {
     pub interrupter: Interrupter,
     /// The heap and stack limits.
     pub limits: EngineLimits,
+    /// Where the writes of each statement are counted; the session takes the counts.
+    pub writes: WriteLog,
 }
 
 /// The statement's final value (plan decision 23).
 #[allow(clippy::large_enum_variant)] // One per statement, moved once; boxing buys nothing.
 pub enum Final {
-    /// `undefined`: no result.
+    /// `undefined`, or the reply of a write, which is the last line of the log: no result.
     Nothing,
     /// A cursor, read page by page.
     Cursor(PendingCursor),
@@ -173,7 +178,8 @@ pub enum CursorSource {
 
 /// What one statement produced: its printed lines, then its result.
 pub struct Evaluated {
-    /// One entry per `print`/`printjson` call, capped at [`LOG_LIMIT`] bytes.
+    /// One entry per `print`/`printjson` call, then the reply of a write the statement ended
+    /// with, capped at [`LOG_LIMIT`] bytes.
     pub log: Vec<String>,
     /// The final value, or why the statement failed.
     pub result: Result<Final, DbError>,
@@ -401,10 +407,12 @@ struct Shared {
     log: RefCell<Log>,
     /// The error that aborts the running statement whatever JavaScript does (plan decision 7).
     kept: RefCell<Option<DbError>>,
-    /// Where the shell API's reads go.
+    /// Where the shell API's operations go.
     backend: Arc<dyn MongoBackend>,
     /// What the barrier lets through.
     policy: Policy,
+    /// Where writes are counted.
+    writes: WriteLog,
     /// The session's tag in operation comments.
     tag: String,
     /// The runtime of the backend calls.
@@ -434,6 +442,7 @@ impl Shared {
             kept: RefCell::default(),
             backend: cfg.backend.clone(),
             policy: cfg.policy,
+            writes: cfg.writes.clone(),
             tag: cfg.tag.clone(),
             runtime: cfg.runtime.clone(),
             cursors: RefCell::default(),
@@ -612,7 +621,7 @@ impl Shared {
             return Ok(());
         }
         let text = match self.to_bson(ctx, v)? {
-            Some(b) => crate::export::pretty_json(&relaxed_json(&b)),
+            Some(b) => pretty(&b),
             None => "undefined".to_string(),
         };
         self.log.borrow_mut().push(text);
@@ -733,7 +742,13 @@ impl Worker {
         if let Some(name) = shell_name(&value).map_err(|e| self.error(ctx, stmt, e))? {
             return Ok(Final::Scalar(Bson::String(name)));
         }
+        let reply = is_reply(&value).map_err(|e| self.error(ctx, stmt, e))?;
         match to_bson(&value, &mut self.shared.limits()) {
+            // The reply of a write is text, not rows (spec §7.5).
+            Ok(Some(b)) if reply => {
+                self.shared.log.borrow_mut().push(pretty(&b));
+                Ok(Final::Nothing)
+            }
             Ok(Some(b)) => Ok(classify(b)),
             Ok(None) => Ok(Final::Nothing),
             Err(e) => Err(failed(e)),
@@ -893,6 +908,11 @@ fn out_of_memory(ctx: &Ctx<'_>, memory: usize) -> DbError {
     }
 }
 
+/// `b` as indented relaxed Extended JSON.
+fn pretty(b: &Bson) -> String {
+    crate::export::pretty_json(&relaxed_json(b))
+}
+
 /// The statement's final value as a result (plan decision 23, by BSON type).
 fn classify(b: Bson) -> Final {
     match b {
@@ -957,6 +977,7 @@ mod test_support {
             runtime,
             interrupter: Interrupter::new(),
             limits,
+            writes: WriteLog::default(),
         }
     }
 
@@ -978,6 +999,14 @@ mod test_support {
 
     fn start_with(host: &str, policy: Policy, database: &str, limits: EngineLimits) -> Engine {
         Engine::start(config(host, policy, database, Handle::current(), limits)).unwrap()
+    }
+
+    /// Like [`engine_on`], with the log its writes are counted in.
+    pub(super) fn engine_and_log(host: &str, policy: Policy) -> (Engine, WriteLog) {
+        let limits = EngineLimits::default();
+        let cfg = config(host, policy, "loja", Handle::current(), limits);
+        let writes = cfg.writes.clone();
+        (Engine::start(cfg).unwrap(), writes)
     }
 
     /// Like [`engine`] (a read-only engine on `test`), with `limits`.
@@ -2166,7 +2195,24 @@ mod shell_tests {
     async fn nothing_is_written_yet_even_when_the_policy_lets_it() {
         let server = pedidos("fake://shell-free");
         let e = engine_on("fake://shell-free", Policy::Free);
-        for js in ["db.pedidos.insertOne({})", "db.pedidos.drop()"] {
+        for js in [
+            "db.pedidos.bulkWrite([{insertOne: {document: {}}}])",
+            "db.pedidos.createIndex({a: 1})",
+            "db.pedidos.createIndexes([{a: 1}])",
+            "db.pedidos.dropIndex('a_1')",
+            "db.pedidos.dropIndexes()",
+            "db.pedidos.drop()",
+            "db.pedidos.renameCollection('x')",
+            "db.createCollection('x')",
+            "db.createView('x', 'pedidos', [])",
+            "db.dropDatabase()",
+            "db.pedidos.aggregate([{$out: 'x'}])",
+            "db.pedidos.aggregate([{$merge: {into: 'x'}}]).toArray()",
+            "db.aggregate([{$documents: []}, {$out: 'x'}])",
+            "db.runCommand({insert: 'pedidos', documents: [{}]})",
+            "db.adminCommand({killOp: 1, op: 5})",
+            "__dbtui.call('eval', 'loja', null, [])",
+        ] {
             let got = e.eval(js, 1).await.result.err();
             assert!(
                 matches!(
@@ -2569,5 +2615,464 @@ mod shell_tests {
             .err()
             .unwrap();
         assert!(matches!(err, DbError::Query { .. }), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use bson::doc;
+
+    use super::test_support::{engine_and_log, engine_on, scalar};
+    use super::*;
+    use crate::db::mongo::barrier::OpClass;
+    use crate::db::mongo::writes::WriteCounts;
+    use crate::db::testing::{register_fake_docs, FakeDocs};
+    use crate::db::types::StatementKind;
+
+    /// The document `js` ends with, seen from a variable: a final reply goes to the log.
+    async fn reply(e: &Engine, js: &str) -> Document {
+        match e.eval(&format!("[{js}]"), 1).await.result {
+            Ok(Final::Docs(mut docs)) if docs.len() == 1 => docs.remove(0),
+            Ok(_) => panic!("{js}: not a document"),
+            Err(err) => panic!("{js}: {err}"),
+        }
+    }
+
+    /// The message of the error `js` ends with.
+    async fn failure(e: &Engine, js: &str) -> String {
+        match e.eval(js, 1).await.result {
+            Err(DbError::Query { message, .. }) => message,
+            Err(other) => panic!("{js}: {other:?}"),
+            Ok(_) => panic!("{js}: no error"),
+        }
+    }
+
+    fn unknown_option(op: &str, name: &str, list: &str) -> String {
+        trf(
+            Msg::MongoUnknownOption,
+            &[("op", &op), ("name", &name), ("list", &list)],
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crud_replies_have_the_shell_shape() {
+        let server = register_fake_docs(FakeDocs::new("fake://write-shape"));
+        let e = engine_on("fake://write-shape", Policy::Free);
+        let updated = |matched: i32, modified: i32| {
+            doc! {
+                "acknowledged": true, "insertedId": null, "matchedCount": matched,
+                "modifiedCount": modified, "upsertedCount": 0,
+            }
+        };
+        for (js, want) in [
+            (
+                "db.c.insertOne({_id: 1, n: 1})",
+                doc! {"acknowledged": true, "insertedId": 1},
+            ),
+            (
+                "db.c.insertMany([{_id: 'b', n: 2}, {_id: NumberLong(3), n: 2}])",
+                doc! {"acknowledged": true, "insertedIds": {"0": "b", "1": 3_i64}},
+            ),
+            ("db.c.updateOne({n: 2}, {$set: {n: 5}})", updated(1, 1)),
+            ("db.c.updateMany({}, {$set: {n: 5}})", updated(3, 2)),
+            (
+                "db.c.updateOne({_id: 9}, {$set: {n: 9}}, {upsert: true})",
+                doc! {
+                    "acknowledged": true, "insertedId": 9, "matchedCount": 0,
+                    "modifiedCount": 0, "upsertedCount": 1,
+                },
+            ),
+            ("db.c.replaceOne({_id: 9}, {m: 1})", updated(1, 1)),
+            (
+                "db.c.findOneAndUpdate({_id: 9}, {$inc: {m: 1}}, {returnDocument: 'after'})",
+                doc! {"_id": 9, "m": 2},
+            ),
+            (
+                "db.c.findOneAndReplace({_id: 9}, {m: 7})",
+                doc! {"_id": 9, "m": 2},
+            ),
+            ("db.c.findOneAndDelete({_id: 9})", doc! {"_id": 9, "m": 7}),
+            (
+                "db.c.deleteOne({n: 5})",
+                doc! {"acknowledged": true, "deletedCount": 1},
+            ),
+        ] {
+            assert_eq!(reply(&e, js).await, want, "{js}");
+        }
+        assert_eq!(
+            server.docs("loja", "c"),
+            [doc! {"_id": "b", "n": 5}, doc! {"_id": 3_i64, "n": 5}]
+        );
+        assert_eq!(
+            reply(&e, "db.c.deleteMany({})").await,
+            doc! {"acknowledged": true, "deletedCount": 2}
+        );
+        assert!(server.docs("loja", "c").is_empty());
+        for js in [
+            "db.c.findOneAndUpdate({_id: 9}, {$set: {a: 1}})",
+            "db.c.findOneAndReplace({_id: 9}, {a: 1})",
+            "db.c.findOneAndDelete({_id: 9})",
+        ] {
+            assert_eq!(scalar(&e, js, 1).await, Bson::Null, "{js}");
+        }
+        // Counts are JavaScript numbers; a generated `_id` is an `ObjectId`.
+        assert_eq!(
+            scalar(
+                &e,
+                "const r = db.c.insertOne({}); \
+                 [typeof db.c.deleteMany({}).deletedCount, r.insertedId instanceof ObjectId] + ''",
+                1
+            )
+            .await,
+            Bson::String("number,true".into())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn counts_add_up() {
+        register_fake_docs(FakeDocs::new("fake://write-counts"));
+        let (e, log) = engine_and_log("fake://write-counts", Policy::Free);
+        let js = "db.c.insertMany([{_id: 1, n: 1}, {_id: 2, n: 1}, {_id: 3, n: 2}]); \
+                  db.c.updateMany({n: 1}, {$set: {n: 5}}); db.c.deleteOne({_id: 1})";
+        assert!(e.eval(js, 1).await.result.is_ok());
+        assert_eq!(
+            log.take(),
+            WriteCounts {
+                kind: Some(StatementKind::Delete),
+                affected: Some(6),
+                started: 3,
+                done: 3,
+                ended: 3,
+            }
+        );
+        // An upsert is a document, and so is the one a `findOneAnd*` answers; reads are none.
+        for (js, kind, affected) in [
+            (
+                "db.c.updateOne({_id: 7}, {$set: {n: 1}}, {upsert: true})",
+                Some(StatementKind::Update),
+                Some(1),
+            ),
+            (
+                "db.c.findOneAndReplace({_id: 7}, {n: 2})",
+                Some(StatementKind::Update),
+                Some(1),
+            ),
+            (
+                "db.c.findOneAndDelete({_id: 7})",
+                Some(StatementKind::Delete),
+                Some(1),
+            ),
+            (
+                "db.c.findOneAndDelete({_id: 7})",
+                Some(StatementKind::Delete),
+                Some(0),
+            ),
+            ("db.c.find().toArray()", None, None),
+        ] {
+            assert!(e.eval(js, 1).await.result.is_ok(), "{js}");
+            let counts = log.take();
+            assert_eq!((counts.kind, counts.affected), (kind, affected), "{js}");
+        }
+        // The documents of an `insertMany` that went in before it failed count.
+        let message = failure(
+            &e,
+            "db.c.insertMany([{_id: 8}, {_id: 9}, {_id: 8}, {_id: 10}])",
+        )
+        .await;
+        assert!(message.contains("E11000"), "{message}");
+        let tail = trf(Msg::MongoInsertManyFailed, &[("error", &""), ("n", &2)]);
+        assert!(message.ends_with(&tail), "{message}");
+        let counts = log.take();
+        assert_eq!(
+            (counts.affected, counts.done, counts.ended),
+            (Some(2), 1, 1)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_write_wins_over_bad_arguments() {
+        let server = register_fake_docs(FakeDocs::new("fake://write-args"));
+        let e = engine_on("fake://write-args", Policy::ReadOnly);
+        assert_eq!(
+            e.eval("db.c.updateOne()", 1).await.result.err(),
+            Some(DbError::OpRefused {
+                op: "db.c.updateOne".into(),
+                class: OpClass::Write,
+                policy: Policy::ReadOnly,
+            })
+        );
+        // Bad arguments win over the question: nobody confirms a malformed call.
+        for policy in [Policy::Free, Policy::Ask] {
+            let (e, log) = engine_and_log("fake://write-args", policy);
+            for (call, msg, n) in [
+                ("insertOne()", Msg::MongoArgDocument, 1),
+                ("insertOne([{}])", Msg::MongoArgDocument, 1),
+                ("insertMany({})", Msg::MongoArgDocuments, 1),
+                ("insertMany([{}, 1])", Msg::MongoArgDocuments, 1),
+                ("updateOne()", Msg::MongoArgDocument, 1),
+                ("updateOne(null, {$set: {a: 1}})", Msg::MongoArgDocument, 1),
+                ("updateOne({})", Msg::MongoArgDocument, 2),
+                ("updateMany(1, {$set: {a: 1}})", Msg::MongoArgDocument, 1),
+                ("updateMany({}, 'x')", Msg::MongoArgDocument, 2),
+                ("updateMany({}, [1])", Msg::MongoArgDocuments, 2),
+                (
+                    "updateMany({}, {$set: {a: 1}}, 1)",
+                    Msg::MongoArgDocument,
+                    3,
+                ),
+                ("replaceOne({})", Msg::MongoArgDocument, 2),
+                ("replaceOne({}, [{a: 1}])", Msg::MongoArgDocument, 2),
+                ("deleteOne()", Msg::MongoArgDocument, 1),
+                ("deleteMany()", Msg::MongoArgDocument, 1),
+                ("deleteMany([])", Msg::MongoArgDocument, 1),
+                ("deleteMany({}, true)", Msg::MongoArgDocument, 2),
+                ("findOneAndUpdate()", Msg::MongoArgDocument, 1),
+                ("findOneAndReplace({})", Msg::MongoArgDocument, 2),
+                ("findOneAndDelete()", Msg::MongoArgDocument, 1),
+            ] {
+                let op = format!("db.c.{}", &call[..call.find('(').unwrap()]);
+                let text = trf(msg, &[("op", &op), ("n", &n)]);
+                assert_eq!(
+                    failure(&e, &format!("db.c.{call}")).await,
+                    format!("TypeError: {text}"),
+                    "{policy:?} {call}"
+                );
+            }
+            assert_eq!(log.take(), WriteCounts::default());
+        }
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_option_is_refused_before_the_server() {
+        let server = register_fake_docs(FakeDocs::new("fake://write-options"));
+        let e = engine_on("fake://write-options", Policy::Free);
+        let update = "arrayFilters, bypassDocumentValidation, collation, comment, hint, let, \
+                      upsert, writeConcern";
+        let concern = "j, w, wtimeout, wtimeoutMS";
+        let collation = "alternate, backwards, caseFirst, caseLevel, locale, maxVariable, \
+                         normalization, numericOrdering, strength";
+        for (call, name, list) in [
+            (
+                "updateOne({}, {$set: {a: 1}}, {upsret: true})",
+                "upsret",
+                update,
+            ),
+            (
+                "updateOne({}, {$set: {a: 1}}, {comment: 1, maxTimeMS: 5})",
+                "maxTimeMS",
+                update,
+            ),
+            (
+                "insertOne({}, {writeConcern: {w: 1, journal: true}})",
+                "writeConcern.journal",
+                concern,
+            ),
+            (
+                "deleteMany({}, {collation: {locale: 'pt', strenght: 1}})",
+                "collation.strenght",
+                collation,
+            ),
+        ] {
+            let op = format!("db.c.{}", &call[..call.find('(').unwrap()]);
+            let js = format!("let m; try {{ db.c.{call} }} catch (e) {{ m = e.message }}; m");
+            assert_eq!(
+                scalar(&e, &js, 1).await,
+                Bson::String(unknown_option(&op, name, list)),
+                "{call}"
+            );
+        }
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+        // The accepted ones pass.
+        reply(
+            &e,
+            "db.c.insertOne({}, {writeConcern: {w: 1, j: true, wtimeout: 5}})",
+        )
+        .await;
+        assert_eq!(server.ops(), ["insertOne loja.c"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_error_is_catchable() {
+        let server = register_fake_docs(FakeDocs::new("fake://write-error").collection(
+            "loja",
+            "c",
+            vec![doc! {"_id": 1}],
+        ));
+        let (e, log) = engine_and_log("fake://write-error", Policy::Free);
+        let js =
+            "let hit = ''; try { db.c.insertOne({_id: 1}) } catch (e) { hit = e.message }; hit";
+        let Bson::String(message) = scalar(&e, js, 1).await else {
+            panic!("not a string")
+        };
+        assert!(message.contains("E11000"), "{message}");
+        assert_eq!(
+            log.take(),
+            WriteCounts {
+                kind: Some(StatementKind::Insert),
+                affected: None,
+                started: 1,
+                done: 0,
+                ended: 1,
+            }
+        );
+        assert_eq!(server.docs("loja", "c"), [doc! {"_id": 1}]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operation_without_an_answer_stays_in_flight() {
+        let server = register_fake_docs(
+            FakeDocs::new("fake://write-hold")
+                .hold_write("loja", "c", 2)
+                .fail_write("loja", "d", 1, DbError::ConnectionLost("gone".into())),
+        );
+        let (e, log) = engine_and_log("fake://write-hold", Policy::Free);
+        let stop = e.interrupter();
+        let js = "db.c.insertOne({_id: 1}); try { db.c.insertOne({_id: 2}) } catch (e) {} \
+                  db.c.insertOne({_id: 3})";
+        let cancel = async {
+            // Bounded: with no second write the checks below fail instead of this waiting.
+            for _ in 0..1000 {
+                if server.ops().len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            stop.interrupt(1);
+        };
+        let (out, ()) = tokio::join!(e.eval(js, 1), cancel);
+        assert_eq!(out.result.err(), Some(DbError::Cancelled));
+        let counts = log.take();
+        assert_eq!((counts.started, counts.done, counts.ended), (2, 1, 1));
+        assert!(counts.in_flight());
+        // Cancelled before it left: not even started.
+        let out = e.eval("db.c.insertOne({_id: 4})", 1).await;
+        assert_eq!(out.result.err(), Some(DbError::Cancelled));
+        assert_eq!(log.take(), WriteCounts::default());
+        // A lost connection says nothing of the operation either, and ends the statement.
+        let out = e
+            .eval(
+                "try { db.d.insertOne({}) } catch (e) {} db.d.insertOne({})",
+                2,
+            )
+            .await;
+        assert_eq!(
+            out.result.err(),
+            Some(DbError::ConnectionLost("gone".into()))
+        );
+        let counts = log.take();
+        assert_eq!((counts.started, counts.done, counts.ended), (1, 0, 0));
+        assert_eq!(server.docs("loja", "c"), [doc! {"_id": 1}]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_getter_is_read_once() {
+        let server = register_fake_docs(FakeDocs::new("fake://write-getter").collection(
+            "loja",
+            "c",
+            vec![doc! {"_id": 1}, doc! {"_id": 2}],
+        ));
+        // Destructive (no filter) is refused here: the first read is what is judged and sent.
+        let e = engine_on("fake://write-getter", Policy::UnattendedProduction);
+        let js = "let n = 0; const args = [{}]; \
+                  Object.defineProperty(args, 0, {get() { return n++ ? {} : {_id: 1} }}); \
+                  [__dbtui.call('deleteMany', 'loja', 'c', args).deletedCount, n] + ''";
+        assert_eq!(scalar(&e, js, 1).await, Bson::String("1,1".into()));
+        assert_eq!(server.docs("loja", "c"), [doc! {"_id": 2}]);
+        let js = "let k = 0; const f = {get _id() { return k++ ? {$gt: 0} : 7 }}; \
+                  [db.c.deleteMany(f).deletedCount, k] + ''";
+        assert_eq!(scalar(&e, js, 1).await, Bson::String("0,1".into()));
+        assert_eq!(server.docs("loja", "c"), [doc! {"_id": 2}]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_inside_a_getter_stops_the_write_around_it() {
+        let server = register_fake_docs(FakeDocs::new("fake://write-nested"));
+        let e = engine_on("fake://write-nested", Policy::UnattendedProduction);
+        // A `Promise` executor drops the uncatchable error of the refusal.
+        let js = "db.c.insertOne({get a() { new Promise(() => db.c.deleteMany({})); return 1 }})";
+        assert_eq!(
+            e.eval(js, 1).await.result.err(),
+            Some(DbError::OpRefused {
+                op: "db.c.deleteMany".into(),
+                class: OpClass::Destructive,
+                policy: Policy::UnattendedProduction,
+            })
+        );
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_same_comment_goes_on_writes() {
+        let server = register_fake_docs(FakeDocs::new("fake://write-comment"));
+        let e = engine_on("fake://write-comment", Policy::Free);
+        for (n, js) in [
+            "db.c.insertOne({_id: 1}, {comment: 'meu'})",
+            "db.c.insertMany([{_id: 2}], {comment: {a: 1}})",
+            "db.c.updateMany({_id: 1}, {$set: {a: 1}}, {comment: 'meu'})",
+            "db.c.replaceOne({_id: 1}, {a: 1}, {comment: 'meu'})",
+            "db.c.findOneAndDelete({_id: 1}, {comment: 'meu'})",
+            "db.c.deleteMany({_id: 2}, {comment: 'meu'})",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let generation = n as u64 + 1;
+            assert!(e.eval(js, generation).await.result.is_ok(), "{js}");
+            assert_eq!(
+                server.comments().last(),
+                Some(&op_comment("t", generation)),
+                "{js}"
+            );
+        }
+        assert_eq!(server.comments().len(), 6);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_final_write_reply_is_log_not_grid() {
+        register_fake_docs(FakeDocs::new("fake://write-final"));
+        let e = engine_on("fake://write-final", Policy::Free);
+        let shown = |id: i32| format!("{{\n  \"acknowledged\": true,\n  \"insertedId\": {id}\n}}");
+        let logged = |out: Evaluated, log: &[String]| {
+            assert!(matches!(out.result, Ok(Final::Nothing)));
+            assert_eq!(out.log, log);
+        };
+        logged(e.eval("db.c.insertOne({_id: 1})", 1).await, &[shown(1)]);
+        logged(
+            e.eval("print('a'); r = db.c.insertOne({_id: 2})", 2).await,
+            &["a".to_string(), shown(2)],
+        );
+        // The reply of an earlier statement, and one out of a promise.
+        logged(e.eval("r", 3).await, &[shown(2)]);
+        logged(
+            e.eval("(async () => db.c.insertOne({_id: 3}))()", 4).await,
+            &[shown(3)],
+        );
+        for (js, want) in [
+            ("[r]", doc! {"acknowledged": true, "insertedId": 2}),
+            ("({...r})", doc! {"acknowledged": true, "insertedId": 2}),
+            ("db.c.findOneAndDelete({_id: 3})", doc! {"_id": 3}),
+        ] {
+            let out = e.eval(js, 5).await;
+            assert!(out.log.is_empty(), "{js}: {:?}", out.log);
+            match out.result {
+                Ok(Final::Docs(docs)) => assert_eq!(docs, [want], "{js}"),
+                _ => panic!("{js}: not a document"),
+            }
+        }
+        assert_eq!(scalar(&e, "r.insertedId", 6).await, Bson::Int32(2));
+        // Tampering with the builtins neither breaks the mark nor makes one.
+        let js = "WeakSet.prototype.add = () => {}; WeakSet.prototype.has = () => true; \
+                  WeakSet = null; Reflect.apply = () => true; JSON.stringify = JSON.parse = () => '{}'; \
+                  Object.defineProperty(Array.prototype, 0, {set(v) { hit = 1 }, get() { hit = 1 }, configurable: true}); \
+                  Array.prototype[Symbol.iterator] = () => { hit = 1 }; \
+                  Object.prototype.toJSON = () => 'x'; db.c.insertOne({_id: 4})";
+        logged(e.eval(js, 7).await, &[shown(4)]);
+        assert_eq!(
+            scalar(&e, "typeof hit", 8).await,
+            Bson::String("undefined".into())
+        );
+        let out = e.eval("({acknowledged: true, insertedId: 1})", 9).await;
+        assert!(matches!(out.result, Ok(Final::Docs(_))) && out.log.is_empty());
     }
 }

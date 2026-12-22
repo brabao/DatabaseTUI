@@ -3,10 +3,15 @@
 //! The engine turns a shell call into one [`WriteOp`], asks the session's policy about it and
 //! hands that same value to [`MongoBackend::write`](super::backend::MongoBackend::write), so
 //! what was judged is what is sent. The `options` of an operation are the user's, under the
-//! server's names; [`options_of`] is the closed list of the ones each operation takes.
+//! server's names; [`options_of`] is the closed list of the ones each operation takes, and
+//! [`keys_of`] the one of the keys inside an option. [`WriteLog`] counts what the writes of a
+//! statement did.
+
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bson::{Bson, Document};
 
+use crate::db::types::StatementKind;
 use crate::db::DbError;
 
 /// A collection in its database.
@@ -207,6 +212,12 @@ pub struct WriteError {
     /// they are `false` here.
     pub applied: bool,
     /// How many documents of an [`WriteOp::InsertMany`] were inserted; 0 for the others.
+    ///
+    /// The driver splits an `insertMany` over 100,000 documents, or past the message size, in
+    /// batches, and does not say which one failed. The count is then a guess: too high when an
+    /// ordered batch fails only its write concern (the batches after it were never sent), and
+    /// too low when a batch after the first fails with another kind of error (the ones before
+    /// it went in).
     pub inserted: u64,
 }
 
@@ -304,5 +315,184 @@ pub fn options_of(op: &WriteOp) -> &'static [&'static str] {
             "writeConcern",
         ],
         WriteOp::Drop { .. } | WriteOp::Command { .. } => &[],
+    }
+}
+
+/// The keys the document of option `name` takes, sorted, for the options whose unknown keys
+/// the driver would ignore in silence; `None` for any other option.
+pub fn keys_of(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "writeConcern" => Some(&["j", "w", "wtimeout", "wtimeoutMS"]),
+        "collation" => Some(&[
+            "alternate",
+            "backwards",
+            "caseFirst",
+            "caseLevel",
+            "locale",
+            "maxVariable",
+            "normalization",
+            "numericOrdering",
+            "strength",
+        ]),
+        _ => None,
+    }
+}
+
+/// What the writes of a statement did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteCounts {
+    /// The strongest kind among the operations started: `Ddl`, then `Delete`, `Update`,
+    /// `Insert` and any other.
+    pub kind: Option<StatementKind>,
+    /// The documents inserted, modified, upserted and deleted; `None` until an operation that
+    /// counts documents.
+    pub affected: Option<u64>,
+    /// The operations sent.
+    pub started: u64,
+    /// The operations known to have changed the server, or to have run to their end.
+    pub done: u64,
+    /// The operations that got an answer, good or bad.
+    pub ended: u64,
+}
+
+impl WriteCounts {
+    /// Whether an operation was sent and never answered: it may have been applied.
+    pub fn in_flight(&self) -> bool {
+        self.started > self.ended
+    }
+
+    /// Adds the counts of `other`.
+    pub fn add(&mut self, other: WriteCounts) {
+        if let Some(kind) = other.kind {
+            self.note(kind);
+        }
+        self.count(other.affected);
+        self.started += other.started;
+        self.done += other.done;
+        self.ended += other.ended;
+    }
+
+    /// Keeps `kind` if it is stronger than the one there.
+    fn note(&mut self, kind: StatementKind) {
+        if self.kind.is_none_or(|k| strength(kind) > strength(k)) {
+            self.kind = Some(kind);
+        }
+    }
+
+    fn count(&mut self, affected: Option<u64>) {
+        if let Some(n) = affected {
+            *self.affected.get_or_insert(0) += n;
+        }
+    }
+}
+
+/// How strong a kind of write is, for [`WriteCounts::kind`].
+fn strength(kind: StatementKind) -> u8 {
+    match kind {
+        StatementKind::Ddl => 4,
+        StatementKind::Delete => 3,
+        StatementKind::Update => 2,
+        StatementKind::Insert => 1,
+        StatementKind::Select
+        | StatementKind::Transaction
+        | StatementKind::Explain
+        | StatementKind::Other => 0,
+    }
+}
+
+/// What the writes of the running statement did, shared by the engine and its session: it
+/// survives an engine the watchdog gave up.
+#[derive(Debug, Clone, Default)]
+pub struct WriteLog(Arc<Mutex<WriteCounts>>);
+
+impl WriteLog {
+    /// An operation of `kind` is about to be sent.
+    pub fn start(&self, kind: StatementKind) {
+        let mut counts = self.lock();
+        counts.note(kind);
+        counts.started += 1;
+    }
+
+    /// The operation sent last changed the server; `affected` is how many documents, `None`
+    /// when it does not count them.
+    pub fn done(&self, affected: Option<u64>) {
+        let mut counts = self.lock();
+        counts.count(affected);
+        counts.done += 1;
+        counts.ended += 1;
+    }
+
+    /// The operation sent last failed, having changed `affected` documents.
+    pub fn failed(&self, affected: u64) {
+        let mut counts = self.lock();
+        counts.count((affected > 0).then_some(affected));
+        counts.ended += 1;
+    }
+
+    /// The counts so far, which start again from nothing.
+    pub fn take(&self) -> WriteCounts {
+        std::mem::take(&mut *self.lock())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, WriteCounts> {
+        // Plain counters: valid after any panic.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_counts_what_was_sent_and_answered() {
+        let log = WriteLog::default();
+        assert_eq!(log.take(), WriteCounts::default());
+        log.start(StatementKind::Other);
+        log.done(None);
+        log.start(StatementKind::Delete);
+        log.failed(0);
+        let shared = log.clone();
+        let counts = shared.take();
+        assert_eq!(
+            counts,
+            WriteCounts {
+                kind: Some(StatementKind::Delete),
+                affected: None,
+                started: 2,
+                done: 1,
+                ended: 2,
+            }
+        );
+        assert!(!counts.in_flight());
+        assert_eq!(log.take(), WriteCounts::default(), "taken");
+        log.start(StatementKind::Insert);
+        assert!(log.take().in_flight());
+    }
+
+    #[test]
+    fn counts_add_and_keep_the_strongest_kind() {
+        use StatementKind::*;
+        let of = |kind, affected| WriteCounts {
+            kind,
+            affected,
+            started: 2,
+            done: 1,
+            ended: 1,
+        };
+        let mut sum = WriteCounts::default();
+        for (more, kind, affected) in [
+            (of(None, None), None, None),
+            (of(Some(Other), Some(0)), Some(Other), Some(0)),
+            (of(Some(Insert), Some(3)), Some(Insert), Some(3)),
+            (of(Some(Delete), None), Some(Delete), Some(3)),
+            (of(Some(Update), Some(2)), Some(Delete), Some(5)),
+            (of(Some(Ddl), None), Some(Ddl), Some(5)),
+            (of(Some(Delete), Some(1)), Some(Ddl), Some(6)),
+        ] {
+            sum.add(more);
+            assert_eq!((sum.kind, sum.affected), (kind, affected), "{more:?}");
+        }
+        assert_eq!((sum.started, sum.done, sum.ended), (14, 7, 7));
     }
 }

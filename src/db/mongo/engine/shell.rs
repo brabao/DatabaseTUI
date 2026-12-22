@@ -9,10 +9,17 @@
 //! then uses the same BSON:
 //! a getter that answers differently on a second read never gets one. The operation's name
 //! comes from JavaScript but only picks which [`Op`] to build: an unknown name, or a
-//! collection method without a collection, is administrative (refused); the backend has no
-//! write method; and `runCommand` reaches the server only when
+//! collection method without a collection, is administrative and never runs; and
+//! `runCommand` reaches the server only when
 //! [`command_class`](crate::db::mongo::barrier::command_class) said `Read`, with the
 //! session's operation comment in place of any the user gave.
+//!
+//! **Writes.** An operation that is not a read goes to `Shared::write` (`engine/writes.rs`),
+//! never to [`Shared::run`]. There the order is: the refusal, the check of the arguments, the
+//! question ([`Verdict::Ask`]), the I/O. So a session that may not write always answers its
+//! refusal, and nobody confirms a malformed call. The writes with no path yet (`bulkWrite`,
+//! indexes, collections, `$out`/`$merge` and administrative commands) are refused whatever
+//! the policy.
 //!
 //! **Cursors.** `find` and `aggregate` only classify: their request goes to a table here and
 //! JavaScript gets a cursor object made by the prelude around its id, which closes the
@@ -196,7 +203,7 @@ fn bson_size(b: &Bson) -> usize {
 
 /// An operation of `db` or of a collection (the name `__dbtui.call` gets).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Method {
+pub(super) enum Method {
     Find,
     FindOne,
     Aggregate,
@@ -318,14 +325,14 @@ impl Method {
 /// other item is refused before it runs), and a command is a document or a command name
 /// (`db.runCommand("ping")`). The items are borrowed from the arguments; only the
 /// documents of `list` are copied.
-struct Shape<'a> {
+pub(super) struct Shape<'a> {
     filter: Document,
     /// The first argument's items, when it is an array (else empty).
     items: &'a [Bson],
     /// Copies of the documents among `items`.
-    list: Vec<Document>,
+    pub(super) list: Vec<Document>,
     /// Whether the first argument is an array of documents only (`list` is all of it).
-    whole_list: bool,
+    pub(super) whole_list: bool,
     command: Option<Document>,
 }
 
@@ -360,17 +367,17 @@ impl<'a> Shape<'a> {
 
 /// One call of `__dbtui.call`, past the barrier: the operation's name (for messages), its
 /// class, where it goes and its converted arguments (borrowed, as [`Shape`] borrows them).
-struct Call<'a> {
-    op: String,
-    class: OpClass,
-    db: String,
-    coll: Option<String>,
+pub(super) struct Call<'a> {
+    pub(super) op: String,
+    pub(super) class: OpClass,
+    pub(super) db: String,
+    pub(super) coll: Option<String>,
     values: &'a [Option<Bson>],
 }
 
 impl Call<'_> {
     /// Argument `i`; `None` when missing, `undefined` or `null`.
-    fn get(&self, i: usize) -> Option<&Bson> {
+    pub(super) fn get(&self, i: usize) -> Option<&Bson> {
         self.values
             .get(i)
             .and_then(Option::as_ref)
@@ -378,18 +385,26 @@ impl Call<'_> {
     }
 
     /// Optional document argument `i`.
-    fn doc(&self, i: usize) -> Result<Option<Document>, String> {
+    pub(super) fn doc(&self, i: usize) -> Result<Option<Document>, String> {
         optional_doc(self.get(i), &self.op, i + 1)
+    }
+
+    /// Document argument `i`, which must be there.
+    pub(super) fn required_doc(&self, i: usize) -> Result<Document, String> {
+        self.doc(i)?
+            .ok_or_else(|| self.bad_arg(Msg::MongoArgDocument, i))
+    }
+
+    /// The message `msg` about argument `i`.
+    pub(super) fn bad_arg(&self, msg: Msg, i: usize) -> String {
+        trf(msg, &[("op", &self.op), ("n", &(i + 1))])
     }
 
     /// String argument `i`.
     fn string(&self, i: usize) -> Result<String, String> {
         match self.get(i) {
             Some(Bson::String(s)) => Ok(s.clone()),
-            _ => Err(trf(
-                Msg::MongoArgString,
-                &[("op", &self.op), ("n", &(i + 1))],
-            )),
+            _ => Err(self.bad_arg(Msg::MongoArgString, i)),
         }
     }
 }
@@ -496,7 +511,8 @@ fn cursor_id(v: &Value<'_>) -> Option<u64> {
 }
 
 impl Shared {
-    /// `__dbtui.call(op, db, coll, args)`: classifies, checks the barrier, then runs a read.
+    /// `__dbtui.call(op, db, coll, args)`: classifies, checks the barrier, then runs a read
+    /// or a write.
     pub(super) fn call<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -530,7 +546,7 @@ impl Shared {
         let class = method
             .and_then(|m| m.op(&shape))
             .map_or(OpClass::Admin, class_of);
-        self.check(ctx, &op, class)?;
+        let verdict = self.check(ctx, &op, class)?;
         let call = Call {
             op,
             class,
@@ -539,25 +555,40 @@ impl Shared {
             values: &values,
         };
         match method {
-            Some(method) => self.run(ctx, method, shape, call),
-            // Unreachable: an unknown name is administrative, and the check refused it.
-            None => Err(self.refuse(ctx, &call)),
+            Some(method) if class == OpClass::Read => {
+                self.confirm(ctx, &call.op, verdict)?;
+                self.run(ctx, method, shape, call)
+            }
+            method => self.write(ctx, method, shape, &call, verdict),
         }
     }
 
-    /// The barrier: `Ok` for an operation the policy lets through, else the refusal, kept.
-    /// Nobody can be asked yet, so a question is answered "no".
-    fn check(&self, ctx: &Ctx<'_>, op: &str, class: OpClass) -> rquickjs::Result<()> {
-        match self.policy.check(op, class) {
-            Ok(Verdict::Ask) => Err(self.abort(ctx, DbError::OpDeclined { op: op.to_string() })),
-            Ok(_) => Ok(()),
-            Err(refusal) => Err(self.abort(ctx, refusal)),
+    /// The barrier: what the policy says of an operation it does not refuse, else the
+    /// refusal, kept. The operation runs only past [`Shared::confirm`].
+    fn check(&self, ctx: &Ctx<'_>, op: &str, class: OpClass) -> rquickjs::Result<Verdict> {
+        self.policy
+            .check(op, class)
+            .map_err(|refusal| self.abort(ctx, refusal))
+    }
+
+    /// Asks about an operation whose `verdict` is a question: `Ok` when it may run. Nobody
+    /// can be asked yet, so the answer is "no", kept like a refusal.
+    pub(super) fn confirm(
+        &self,
+        ctx: &Ctx<'_>,
+        op: &str,
+        verdict: Verdict,
+    ) -> rquickjs::Result<()> {
+        match verdict {
+            Verdict::Run => Ok(()),
+            Verdict::Ask | Verdict::Refuse => {
+                Err(self.abort(ctx, DbError::OpDeclined { op: op.to_string() }))
+            }
         }
     }
 
-    /// The refusal of a write that got past the check (none does with the policies sessions
-    /// use today, which refuse every class but `Read`): there is no write path yet.
-    fn refuse(&self, ctx: &Ctx<'_>, call: &Call<'_>) -> rquickjs::Error {
+    /// The refusal of a write that has no path yet, whatever the policy.
+    pub(super) fn refuse(&self, ctx: &Ctx<'_>, call: &Call<'_>) -> rquickjs::Error {
         self.abort(
             ctx,
             DbError::OpRefused {
@@ -568,7 +599,9 @@ impl Shared {
         )
     }
 
-    /// Converts the argument list once, with one budget for all of it.
+    /// Converts the argument list once, with one budget for all of it. This is the last user
+    /// code (getters, `toJSON`, proxies) of a call; an error it kept without stopping (a
+    /// refusal inside a `Promise` executor) ends the call here, before any I/O.
     fn convert_args<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -589,18 +622,19 @@ impl Shared {
             // Not a list: the one argument.
             None => out.push(to_bson(list, &mut limits).map_err(|e| self.throw(ctx, e))?),
         }
+        self.rethrow_kept(ctx)?;
         Ok(out)
     }
 
     /// The comment of every operation of the running statement.
-    fn comment(&self) -> String {
+    pub(super) fn comment(&self) -> String {
         op_comment(&self.tag, self.generation.get())
     }
 
     /// Runs a backend call on the session's runtime, raced against the interrupter. A
     /// server error becomes a catchable `Error`; anything else (a cancel, a lost
     /// connection) aborts the statement.
-    fn io<T>(
+    pub(super) fn io<T>(
         &self,
         ctx: &Ctx<'_>,
         fut: impl Future<Output = Result<T, DbError>>,
@@ -625,7 +659,7 @@ impl Shared {
     }
 
     /// A BSON value as JavaScript, within the statement's budget.
-    fn js<'js>(&self, ctx: &Ctx<'js>, b: &Bson) -> rquickjs::Result<Value<'js>> {
+    pub(super) fn js<'js>(&self, ctx: &Ctx<'js>, b: &Bson) -> rquickjs::Result<Value<'js>> {
         to_js(ctx, b, &mut self.limits()).map_err(|e| self.throw(ctx, e))
     }
 
@@ -637,7 +671,7 @@ impl Shared {
         )
     }
 
-    /// Runs read `method` (the barrier let it through).
+    /// Runs read `method` (the barrier let it through); refuses any other.
     fn run<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -779,6 +813,7 @@ impl Shared {
                 let reply = self.io(ctx, backend.run_command(on, cmd))?;
                 self.js(ctx, &Bson::Document(reply))
             }
+            // Not reads: `call` sends them to `write`.
             InsertOne | InsertMany | UpdateOne | UpdateMany | ReplaceOne | DeleteOne
             | DeleteMany | FindOneAndUpdate | FindOneAndReplace | FindOneAndDelete | BulkWrite
             | CreateIndex | DropIndex | Drop | RenameCollection | CreateCollection | CreateView
@@ -1047,7 +1082,8 @@ impl Shared {
             None => return Ok(number(ctx, 0)),
         };
         let op = format!("db.{coll}.countDocuments");
-        self.check(ctx, &op, class_of(Op::Count))?;
+        let verdict = self.check(ctx, &op, class_of(Op::Count))?;
+        self.confirm(ctx, &op, verdict)?;
         let comment = self.comment();
         let n = self.io(
             ctx,
@@ -1131,7 +1167,7 @@ impl Shared {
 /// message is defined, not assigned, so no setter on `Error.prototype` runs (the prelude
 /// fixes `Error.prepareStackTrace` and `Error.stackTraceLimit`, the other hooks of making
 /// an error).
-fn throw_error(ctx: &Ctx<'_>, type_error: bool, message: &str) -> rquickjs::Error {
+pub(super) fn throw_error(ctx: &Ctx<'_>, type_error: bool, message: &str) -> rquickjs::Error {
     let raw = ctx.as_raw().as_ptr();
     // SAFETY: what `Exception::throw_type` does: a live context, a `%s` format and a
     // NUL-terminated argument; the thrown value stays pending in the context.
@@ -1175,9 +1211,20 @@ pub(super) fn shell_name(v: &Value<'_>) -> rquickjs::Result<Option<String>> {
     shell_fn(v.ctx(), "name")?.call((v.clone(),))
 }
 
+/// Whether `v` is the reply of a write, marked by the prelude when it was made.
+pub(super) fn is_reply(v: &Value<'_>) -> rquickjs::Result<bool> {
+    if !v.is_object() {
+        return Ok(false);
+    }
+    shell_fn(v.ctx(), "isReply")?.call((v.clone(),))
+}
+
 /// The function `name` of the prelude's frozen `__dbtui.shell` (which user code cannot
 /// replace: `__dbtui` is a non-writable, non-configurable global).
-fn shell_fn<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<rquickjs::Function<'js>> {
+pub(super) fn shell_fn<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+) -> rquickjs::Result<rquickjs::Function<'js>> {
     let host: Object = ctx.globals().get("__dbtui")?;
     let shell: Object = host.get("shell")?;
     shell.get(name)

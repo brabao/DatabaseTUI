@@ -36,6 +36,10 @@
   const NativeWeakMap = WeakMap;
   const weakGet = WeakMap.prototype.get;
   const weakSet = WeakMap.prototype.set;
+  // The replies of writes (`shell.reply` below).
+  const replies = new WeakSet();
+  const replyAdd = WeakSet.prototype.add;
+  const replyHas = WeakSet.prototype.has;
   const NativeFinalizationRegistry = FinalizationRegistry;
   const registerFinalizer = FinalizationRegistry.prototype.register;
   const hasOwn = Object.prototype.hasOwnProperty;
@@ -352,7 +356,7 @@
     return proxy;
   }
 
-  // Collections. The write methods exist only for the barrier, which refuses them.
+  // Collections.
   const collectionMethods = table(
     operations(
       {
@@ -456,7 +460,9 @@
   }
 
   // What the engine calls: the `db` of a database, for the start and for `use`; the name a
-  // statement that ends with `db` or a collection shows; and the object of a new cursor.
+  // statement that ends with `db` or a collection shows; the object of a new cursor; and
+  // the mark of a write's reply, which goes to the log and not to the grid when a statement
+  // ends with it.
   function name(v) {
     const rec = recordOf(v);
     return rec === undefined || rec.kind === "cursor" ? undefined : rec.label;
@@ -466,8 +472,15 @@
       ? cursor(id, findCursorMethods, findCursorNames)
       : cursor(id, aggregateCursorMethods, aggregateCursorNames);
   }
+  function reply(v) {
+    apply(replyAdd, replies, [v]);
+    return v;
+  }
+  function isReply(v) {
+    return apply(replyHas, replies, [v]);
+  }
   defineProperty(host, "shell", {
-    value: freeze({ __proto__: null, database, name, cursor: newCursor }),
+    value: freeze({ __proto__: null, database, name, cursor: newCursor, reply, isReply }),
     writable: false,
     enumerable: false,
     configurable: false,

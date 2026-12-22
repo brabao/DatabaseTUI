@@ -1082,6 +1082,8 @@ pub enum Msg {
     MongoNotBound,
     /// MongoDB shell: argument `{n}` of `{op}` is not a document.
     MongoArgDocument,
+    /// MongoDB shell: argument `{n}` of `{op}` is not an array of documents.
+    MongoArgDocuments,
     /// MongoDB shell: argument `{n}` of `{op}` is not a string.
     MongoArgString,
     /// MongoDB shell: argument `{n}` of `{op}` is not a whole number in range.
@@ -3196,6 +3198,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::MongoArgDocument) => "{op}: argument {n} must be a document.",
         (Locale::PtBr, Msg::MongoArgDocument) => {
             "{op}: o argumento {n} precisa ser um documento."
+        }
+        (Locale::En, Msg::MongoArgDocuments) => {
+            "{op}: argument {n} must be an array of documents."
+        }
+        (Locale::PtBr, Msg::MongoArgDocuments) => {
+            "{op}: o argumento {n} precisa ser um array de documentos."
         }
         (Locale::En, Msg::MongoArgString) => "{op}: argument {n} must be a string.",
         (Locale::PtBr, Msg::MongoArgString) => "{op}: o argumento {n} precisa ser uma string.",

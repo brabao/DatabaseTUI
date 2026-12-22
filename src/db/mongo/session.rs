@@ -63,6 +63,7 @@ use super::engine::{
     PendingCursor,
 };
 use super::structure::{self, sample_pipeline, Inference};
+use super::writes::WriteLog;
 use super::DEFAULT_DATABASE;
 use crate::config::connections::ConnectionParams;
 use crate::db::types::{
@@ -305,6 +306,7 @@ impl MongoSession {
                     runtime: Handle::current(),
                     interrupter: self.interrupter(),
                     limits: self.limits,
+                    writes: WriteLog::default(),
                 };
                 // `Engine::start` waits for the thread to have the prelude ready.
                 tokio::task::spawn_blocking(move || Engine::start(cfg))
