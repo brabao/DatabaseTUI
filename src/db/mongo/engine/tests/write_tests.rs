@@ -643,3 +643,64 @@ async fn a_final_write_reply_is_log_not_grid() {
     let out = e.eval("({acknowledged: true, insertedId: 1})", 9).await;
     assert!(matches!(out.result, Ok(Final::Docs(_))) && out.log.is_empty());
 }
+
+/// An argument past the ones a method takes would be dropped in silence, whatever it asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_refuses_more_arguments_than_it_takes() {
+    let server = register_fake_docs(FakeDocs::new("fake://write-extra"));
+    let calls = [
+        ("c.insertOne({}, {}", 2),
+        ("c.insertMany([{}], {}", 2),
+        ("c.updateOne({}, {$set: {a: 1}}, {}", 3),
+        ("c.updateMany({}, {$set: {a: 1}}, {}", 3),
+        ("c.replaceOne({}, {}, {}", 3),
+        ("c.deleteOne({}, {}", 2),
+        ("c.deleteMany({}, {}", 2),
+        ("c.findOneAndUpdate({}, {$set: {a: 1}}, {}", 3),
+        ("c.findOneAndReplace({}, {}, {}", 3),
+        ("c.findOneAndDelete({}, {}", 2),
+        ("c.bulkWrite([{insertOne: {document: {}}}], {}", 2),
+        ("c.aggregate([{$out: 'x'}], {}", 2),
+        ("aggregate([{$documents: []}, {$out: 'x'}], {}", 2),
+        ("c.createIndex({a: 1}, {}", 2),
+        ("c.createIndexes([{a: 1}], {}", 2),
+        ("c.dropIndex('a_1'", 1),
+        ("c.dropIndexes('a_1'", 1),
+        ("c.renameCollection('x', true", 2),
+        ("c.drop(", 0),
+        ("createCollection('x', {}", 2),
+        ("createView('x', 'c', [], {}", 4),
+        ("dropDatabase(", 0),
+        ("runCommand({fakeAdmin: 1}", 1),
+        ("adminCommand({fakeAdmin: 1}", 1),
+    ];
+    for policy in [Policy::Free, Policy::Ask] {
+        let (e, log) = engine_and_log("fake://write-extra", policy);
+        for (call, max) in calls {
+            let op = format!("db.{}", &call[..call.find('(').unwrap()]);
+            let want = trf(Msg::MongoTooManyArguments, &[("op", &op), ("max", &max)]);
+            // One given as `undefined` counts: what comes after it would be lost too.
+            for extra in [
+                "{w: 1}",
+                "undefined",
+                "undefined, {w: 1}",
+                "1, 2, 3, 4, 5, 6, 7, 8, 9",
+            ] {
+                let comma = if max == 0 { "" } else { ", " };
+                let js = format!("db.{call}{comma}{extra})");
+                assert_eq!(failure(&e, &js).await, format!("TypeError: {want}"), "{js}");
+            }
+        }
+        assert_eq!(log.take(), WriteCounts::default());
+    }
+    assert!(server.ops().is_empty(), "{:?}", server.ops());
+    // The refusal still comes first, and a read ignores them as ever.
+    let e = engine_on("fake://write-extra", Policy::ReadOnly);
+    assert!(matches!(
+        e.eval("db.c.drop(1)", 1).await.result,
+        Err(DbError::OpRefused { .. })
+    ));
+    let js = "db.c.find({}, {}, 1).toArray(); db.c.aggregate([], {}, 1).toArray(); \
+              db.runCommand({ping: 1}, 1); 1";
+    assert_eq!(scalar(&e, js, 1).await, Bson::Int32(1));
+}

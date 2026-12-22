@@ -73,7 +73,8 @@ const MAX_CURSORS: usize = 1000;
 /// new cursor or a read past it is an error.
 const CURSOR_BYTES: usize = 64 << 20;
 
-/// The most arguments `__dbtui.call` converts: no shell method takes more than three.
+/// The most arguments `__dbtui.call` converts. No shell method takes more than four
+/// (`createView`), so one too many is still seen ([`Method::max_write_args`]).
 const MAX_ARGS: usize = 8;
 
 /// The cursor operations `__dbtui.cursor` knows, listed when it gets another name.
@@ -294,6 +295,23 @@ impl Method {
         })
     }
 
+    /// The most arguments the method takes when it writes: one more, which nothing would
+    /// read, is an error. `None` for the methods that only read, which ignore it.
+    pub(super) fn max_write_args(self) -> Option<usize> {
+        use Method::*;
+        Some(match self {
+            Drop | DropDatabase => 0,
+            DropIndex | DropIndexes | RunCommand | AdminCommand => 1,
+            InsertOne | InsertMany | DeleteOne | DeleteMany | FindOneAndDelete | BulkWrite
+            | Aggregate | DbAggregate | CreateIndex | CreateIndexes | RenameCollection
+            | CreateCollection => 2,
+            UpdateOne | UpdateMany | ReplaceOne | FindOneAndUpdate | FindOneAndReplace => 3,
+            CreateView => 4,
+            Find | FindOne | CountDocuments | Count | EstimatedCount | Distinct | GetIndexes
+            | CollStats | DbStats | CollectionNames | CollectionInfos => return None,
+        })
+    }
+
     /// Whether the first argument is the name of a collection the operation makes. The
     /// barrier only sees it when it is a string, so nothing else may ever be taken for one.
     fn makes_named_collection(self) -> bool {
@@ -405,9 +423,17 @@ pub(super) struct Call<'a> {
 }
 
 impl Call<'_> {
-    /// Whether argument `i` was given, `undefined` and `null` included.
-    pub(super) fn has(&self, i: usize) -> bool {
-        self.values.len() > i
+    /// How many arguments were given, `undefined` and `null` included.
+    pub(super) fn count(&self) -> usize {
+        self.values.len()
+    }
+
+    /// The message of a method that is not one here, for the paths the barrier never takes.
+    pub(super) fn not_a_method(&self) -> String {
+        // No method has a dot in its name.
+        let name = self.op.rsplit('.').next().unwrap_or(&self.op);
+        let (kind, names) = methods_of(self.coll.is_some());
+        no_method_text(kind, name, names)
     }
 
     /// Argument `i`; `None` when missing, `undefined` or `null`.
@@ -594,10 +620,7 @@ impl Shared {
             .map_or(OpClass::Admin, |op| class_at(op, &db, &colls));
         let verdict = self.check(ctx, &op, class)?;
         let Some(method) = method else {
-            let (kind, names) = match coll {
-                Some(_) => ("collection", methods::COLLECTION),
-                None => ("database", methods::DATABASE),
-            };
+            let (kind, names) = methods_of(coll.is_some());
             return Err(self.no_method(ctx, kind, &name, names));
         };
         let call = Call {
@@ -887,7 +910,7 @@ impl Shared {
             InsertOne | InsertMany | UpdateOne | UpdateMany | ReplaceOne | DeleteOne
             | DeleteMany | FindOneAndUpdate | FindOneAndReplace | FindOneAndDelete | BulkWrite
             | CreateIndex | CreateIndexes | DropIndex | DropIndexes | Drop | RenameCollection
-            | CreateCollection | CreateView | DropDatabase => Err(bad(args.op)),
+            | CreateCollection | CreateView | DropDatabase => Err(bad(args.not_a_method())),
         }
     }
 
@@ -1200,17 +1223,7 @@ impl Shared {
         if let Err(kept) = self.rethrow_kept(ctx) {
             return kept;
         }
-        let mut names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-        names.sort_unstable();
-        let message = trf(
-            Msg::MongoNoMethod,
-            &[
-                ("name", &name),
-                ("kind", &kind_text(kind)),
-                ("list", &names.join(", ")),
-            ],
-        );
-        throw_error(ctx, true, &message)
+        throw_error(ctx, true, &no_method_text(kind, name, names))
     }
 
     /// `__dbtui.notBound(kind, name)`: the `TypeError` of a shell method called on
@@ -1281,6 +1294,31 @@ pub(super) fn throw_error(ctx: &Ctx<'_>, type_error: bool, message: &str) -> rqu
         }
     }
     ctx.throw(error)
+}
+
+/// The kind of object the methods of a collection (`collection`) or of a database are of,
+/// and their names.
+fn methods_of(collection: bool) -> (&'static str, &'static [&'static str]) {
+    if collection {
+        ("collection", methods::COLLECTION)
+    } else {
+        ("database", methods::DATABASE)
+    }
+}
+
+/// The message of a method `name` that an object of `kind`, whose methods are `names`, does
+/// not have.
+fn no_method_text<S: AsRef<str>>(kind: &str, name: &str, names: &[S]) -> String {
+    let mut names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    names.sort_unstable();
+    trf(
+        Msg::MongoNoMethod,
+        &[
+            ("name", &name),
+            ("kind", &kind_text(kind)),
+            ("list", &names.join(", ")),
+        ],
+    )
 }
 
 /// The message of a cursor past [`CURSOR_BYTES`].

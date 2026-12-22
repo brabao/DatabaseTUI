@@ -100,9 +100,10 @@ enum Fault {
 /// - Commands: `create` (also a view, which the fake cannot read: every read of it is
 ///   `fake: unsupported view read`, unlike a view declared with [`FakeDocs::view`], which is
 ///   empty; and with `capped` and `size`, which `listCollections` reports: a write that would
-///   make the server delete the oldest documents is unsupported), `createIndexes`, `dropIndexes`, `renameCollection` (on `admin`, `dropTarget`),
-///   `dropDatabase`, and any `fakeAdmin...`, which does nothing; each answers `{ok: 1.0}`, with
-///   a `writeConcernError` when its write concern fails ([`FakeDocs::fail_write_concern`]).
+///   make the server delete the oldest documents is unsupported), `createIndexes`,
+///   `dropIndexes`, `renameCollection` (on `admin`, `dropTarget`), `dropDatabase`, and any
+///   `fakeAdmin...`, which does nothing; each answers `{ok: 1.0}`, with a `writeConcernError`
+///   when its write concern fails ([`FakeDocs::fail_write_concern`]).
 ///
 /// Filters are the ones reads take. The options `hint`, `maxTimeMS`, `writeConcern`,
 /// `bypassDocumentValidation`, `allowDiskUse`, `batchSize` and `comment` change nothing here;

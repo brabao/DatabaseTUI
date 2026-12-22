@@ -297,6 +297,12 @@ pub(super) fn undefined_at(method: Method, args: &[Option<Bson>]) -> Option<Stri
 /// What the call of `method` sends, from its converted arguments, or the message of what is
 /// wrong with them.
 fn plan(method: Method, shape: Shape<'_>, call: &Call<'_>) -> Result<Plan, String> {
+    if let Some(max) = method.max_write_args().filter(|max| call.count() > *max) {
+        return Err(trf(
+            Msg::MongoTooManyArguments,
+            &[("op", &call.op), ("max", &max)],
+        ));
+    }
     if let Some(path) = &call.undefined_at {
         let msg = match method {
             Method::RunCommand | Method::AdminCommand => Msg::MongoUndefinedInCommand,
@@ -386,10 +392,7 @@ fn build(method: Method, shape: Shape<'_>, call: &Call<'_>) -> Result<(WriteOp, 
                 options,
             }
         }
-        Drop => {
-            no_arguments(call)?;
-            WriteOp::Drop { ns }
-        }
+        Drop => WriteOp::Drop { ns },
         RunCommand | AdminCommand => {
             let db = match method {
                 AdminCommand => "admin".to_string(),
@@ -410,7 +413,7 @@ fn build(method: Method, shape: Shape<'_>, call: &Call<'_>) -> Result<(WriteOp, 
         // Reads: the barrier sends them elsewhere. `bulkWrite` is not one operation.
         Find | FindOne | CountDocuments | Count | EstimatedCount | Distinct | GetIndexes
         | CollStats | DbStats | CollectionNames | CollectionInfos | BulkWrite => {
-            return Err(call.op.clone())
+            return Err(call.not_a_method())
         }
     };
     Ok((op, Answer::Server))
@@ -469,14 +472,6 @@ fn options(call: &Call<'_>, i: usize) -> Result<Document, String> {
     let mut options = call.doc(i)?.unwrap_or_default();
     options.remove("comment");
     Ok(options)
-}
-
-/// Refuses a call with an argument, which would be ignored: a `writeConcern`, most likely.
-fn no_arguments(call: &Call<'_>) -> Result<(), String> {
-    match call.get(0) {
-        None => Ok(()),
-        Some(_) => Err(trf(Msg::MongoNoArguments, &[("op", &call.op)])),
-    }
 }
 
 /// Argument `i` as the options of a DDL command, which the server checks. The ones in `taken`
@@ -547,7 +542,7 @@ fn index_name(keys: &Document) -> String {
 /// means every index: not one that got `undefined`, nor a `dropIndex("*")`.
 fn index_to_drop(method: Method, call: &Call<'_>) -> Result<Bson, String> {
     let many = method == Method::DropIndexes;
-    if many && !call.has(0) {
+    if many && call.count() == 0 {
         return Ok("*".into());
     }
     match call.get(0) {
@@ -593,16 +588,15 @@ fn change_collections(method: Method, call: &Call<'_>) -> Result<(WriteOp, Answe
             (ns.db, cmd)
         }
         Method::DropDatabase => {
-            no_arguments(call)?;
             reply.insert("dropped", ns.db.clone());
             (ns.db, doc! {"dropDatabase": 1})
         }
-        // `createCollection`.
-        _ => {
+        Method::CreateCollection => {
             let mut cmd = doc! {"create": call.string(0)?};
             cmd.extend(ddl_options(call, 1, &["create"])?);
             (ns.db, cmd)
         }
+        _ => return Err(call.not_a_method()),
     };
     Ok((WriteOp::Command { db, cmd }, Answer::Reply(reply.into())))
 }

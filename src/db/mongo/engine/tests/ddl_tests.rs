@@ -196,8 +196,6 @@ async fn ddl_arguments_are_never_coerced() {
             ("c.dropIndexes(null)", Msg::MongoArgIndex, 1),
             ("c.dropIndexes(1)", Msg::MongoArgIndex, 1),
             ("c.dropIndexes(['a_1', undefined])", Msg::MongoArgIndex, 1),
-            ("c.drop({writeConcern: {w: 1}})", Msg::MongoNoArguments, 1),
-            ("dropDatabase({w: 1})", Msg::MongoNoArguments, 1),
             ("c.aggregate({$out: 'x'})", Msg::MongoArgPipeline, 1),
             ("c.aggregate([{$out: 'x'}, 1])", Msg::MongoArgPipeline, 1),
             ("runCommand()", Msg::MongoArgDocument, 1),

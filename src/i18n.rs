@@ -1140,8 +1140,8 @@ pub enum Msg {
     MongoArgIndex,
     /// MongoDB DDL: `{op}` got as an option (`{name}`) what is not one of its options.
     MongoNotAnOption,
-    /// MongoDB DDL: `{op}` got an argument, and takes none.
-    MongoNoArguments,
+    /// MongoDB write: `{op}` got more than the `{max}` arguments it takes.
+    MongoTooManyArguments,
     /// MongoDB `findOneAnd*`: `returnDocument` and `returnNewDocument` ask for opposite things.
     MongoReturnDocumentConflict,
     /// SSH resolution line: the agent is used.
@@ -3358,8 +3358,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::MongoNotAnOption) => "{op}: {name} is not accepted as an option.",
         (Locale::PtBr, Msg::MongoNotAnOption) => "{op}: {name} não é aceito como opção.",
-        (Locale::En, Msg::MongoNoArguments) => "{op} takes no arguments.",
-        (Locale::PtBr, Msg::MongoNoArguments) => "{op} não recebe argumentos.",
+        (Locale::En, Msg::MongoTooManyArguments) => "{op}: too many arguments (at most {max}).",
+        (Locale::PtBr, Msg::MongoTooManyArguments) => "{op}: argumentos demais (no máximo {max}).",
         (Locale::En, Msg::MongoReturnDocumentConflict) => {
             "returnDocument and returnNewDocument disagree; use only one of them."
         }
