@@ -4,7 +4,9 @@
 //! what that server registers. Names an older server does not have are offered too: its
 //! own error says so.
 
-/// The stages of an aggregation pipeline.
+/// The stages of an aggregation pipeline that a single server or a replica set runs. The ones
+/// that exist only in Atlas (`$search`, `$vectorSearch`) or only on a sharded cluster
+/// (`$shardedDataDistribution`) are not offered: written by hand, they are sent as they are.
 pub const STAGES: &[&str] = &[
     "$addFields",
     "$bucket",
@@ -25,7 +27,6 @@ pub const STAGES: &[&str] = &[
     "$limit",
     "$listLocalSessions",
     "$listSampledQueries",
-    "$listSearchIndexes",
     "$listSessions",
     "$lookup",
     "$match",
@@ -39,18 +40,14 @@ pub const STAGES: &[&str] = &[
     "$replaceRoot",
     "$replaceWith",
     "$sample",
-    "$search",
-    "$searchMeta",
     "$set",
     "$setWindowFields",
-    "$shardedDataDistribution",
     "$skip",
     "$sort",
     "$sortByCount",
     "$unionWith",
     "$unset",
     "$unwind",
-    "$vectorSearch",
 ];
 
 /// The operators of the condition of one field in a filter (`{field: {$gt: 1}}`).
@@ -379,6 +376,19 @@ pub fn modifiers(operator: &str) -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_of_atlas_or_of_a_cluster_are_not_offered() {
+        for stage in [
+            "$listSearchIndexes",
+            "$search",
+            "$searchMeta",
+            "$shardedDataDistribution",
+            "$vectorSearch",
+        ] {
+            assert!(!STAGES.contains(&stage), "{stage}");
+        }
+    }
 
     #[test]
     fn operator_lists_are_sorted() {
