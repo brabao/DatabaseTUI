@@ -6,8 +6,9 @@
 //! channel nobody reads are [`DbError::OpDeclined`], which ends the statement like a refusal;
 //! an interrupt is a cancel, whatever the answer was.
 //!
-//! The question of the AI agent's session also says what becomes of the transaction
-//! ([`Leaving`]), which is decided before the question and is where the operation then runs.
+//! Where there is a transaction, or the next write would open one, the question also says what
+//! becomes of it ([`Leaving`]), which is decided before the question and is where the operation
+//! then runs.
 //!
 //! What the question shows ([`question`]) comes from the arguments as they were converted, which
 //! are what is sent, and never from the script. Nobody approves what they do not see, so nothing

@@ -644,7 +644,9 @@ impl App {
                 OpNotes {
                     no_tx: self.lacks_manual_mode(tab),
                     capped: q.capped,
-                    ..OpNotes::default()
+                    production: false,
+                    leaves_tx: q.leaves_tx,
+                    saves_earlier: q.saves_earlier,
                 },
             ));
         }
@@ -1500,9 +1502,8 @@ fn session_event(
             op,
             class,
             detail,
-            // For the agent's dialog.
-            leaves_tx: _,
-            saves_earlier: _,
+            leaves_tx,
+            saves_earlier,
             capped,
         } => {
             let stopping = tab.pending.as_ref().is_some_and(|r| r.cancel_requested);
@@ -1517,6 +1518,8 @@ fn session_event(
                     class,
                     detail,
                     capped,
+                    leaves_tx,
+                    saves_earlier,
                 });
             } else if let Some(s) = &tab.session {
                 // `F9` came first: never a question, and a script the cancel

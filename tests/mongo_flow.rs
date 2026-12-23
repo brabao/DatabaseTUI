@@ -2898,3 +2898,62 @@ fn closing_a_vim_tab_does_not_hide_that_the_work_was_saved() {
     );
     assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
 }
+
+/// In a production tab nothing saves the work that waits for `F7` without a yes: the dialog
+/// says that the operation does, whatever its class. A no leaves the work where it was.
+#[test]
+fn a_production_tab_asks_before_an_operation_that_saves_the_work() {
+    let docs = FakeDocs::new("fake://mongo-flow-ask-saves")
+        .collection("test", "old", vec![doc! {"_id": 1}])
+        .replica_set();
+    let (mut t, server) = tx_app(docs, "production = true\n");
+    wait(&mut t, 0);
+    let says = |t: &mut TestApp, msg| t.screen_sized(80, 24).contains(tr(msg));
+    let leaves = Msg::MongoConfirmLeavesTx;
+    let saves = Msg::MongoConfirmSavesEarlier;
+    let index = "db.c.createIndex({a: 1})";
+    let detail = r#"test.c.createIndex({"a":1})"#;
+
+    // With nothing to save it only asks what it always did.
+    t.type_str(index);
+    t.plain(KeyCode::F(5));
+    until_idle(&mut t);
+    retype(&mut t, "");
+    run_until_asked(&mut t, "db.old.drop()", "test.old.drop()");
+    assert!(says(&mut t, leaves) && !says(&mut t, saves));
+    answer(&mut t, 'n');
+    until_idle(&mut t);
+
+    for (js, detail) in [(index, detail), ("db.old.drop()", "test.old.drop()")] {
+        retype(&mut t, "db.c.insertOne({_id: 1})");
+        run_to(&mut t, TxState::Open);
+        retype(&mut t, "");
+        run_until_asked(&mut t, js, detail);
+        assert!(says(&mut t, leaves) && says(&mut t, saves), "{js}");
+        assert!(!says(&mut t, Msg::AiConfirmSavesEarlier));
+        answer(&mut t, 'n');
+        until_idle(&mut t);
+        assert_eq!(t.app.tabs().active().tx, TxState::Open);
+        assert!(server.docs("test", "c").is_empty(), "{js}");
+        t.plain(KeyCode::F(8));
+        until_status(&mut t, tr(Msg::TxRolledBack));
+        until_tx(&mut t, TxState::Idle);
+    }
+    until_warnings(&mut t, &[]);
+
+    // Inside the transaction there is nothing to add.
+    retype(&mut t, "db.c.insertOne({_id: 1})");
+    run_to(&mut t, TxState::Open);
+    retype(&mut t, "");
+    run_until_asked(&mut t, "db.old.deleteMany({})", "test.old.deleteMany({})");
+    assert!(!says(&mut t, leaves) && !says(&mut t, saves));
+    answer(&mut t, 'n');
+    until_idle(&mut t);
+
+    retype(&mut t, "");
+    run_until_asked(&mut t, index, detail);
+    answer(&mut t, 'y');
+    until_tx(&mut t, TxState::Idle);
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+    until_warnings(&mut t, &[saved_by("db.c.createIndex")]);
+}

@@ -1,5 +1,6 @@
-//! The dialog of a script that waits for a yes: a destructive or
-//! administrative MongoDB operation on a production connection.
+//! The dialog of a script that waits for a yes: on a production connection,
+//! a destructive or administrative MongoDB operation, or one that saves what
+//! the transaction holds.
 //!
 //! It opens by itself, maybe while the user types in the editor, so a
 //! reflex must not confirm it: `Enter` does nothing, and `y`, `n` and the
@@ -87,30 +88,31 @@ pub struct OpNotes {
     pub capped: bool,
     /// It runs on a production connection, which the title does not say.
     pub production: bool,
-    /// It runs outside the agent's transaction.
+    /// It runs outside the transaction.
     pub leaves_tx: bool,
-    /// It commits what the agent wrote before it.
+    /// It commits what the agent, or the person, wrote before it.
     pub saves_earlier: bool,
 }
 
 impl OpNotes {
-    fn messages(self) -> impl Iterator<Item = Msg> {
+    /// The lines, in the dialog about an operation of the `agent` or of the
+    /// person.
+    fn messages(self, agent: bool) -> impl Iterator<Item = Msg> {
+        let earlier = if agent {
+            Msg::AiConfirmSavesEarlier
+        } else {
+            Msg::MongoConfirmSavesEarlier
+        };
         [
             (self.no_tx, Msg::MongoStandaloneNoTx),
             (self.production, Msg::ProductionTitle),
             (self.capped, Msg::MongoConfirmCapped),
-            (self.leaves_tx, Msg::AiConfirmLeavesTx),
-            (self.saves_earlier, Msg::AiConfirmSavesEarlier),
+            (self.leaves_tx, Msg::MongoConfirmLeavesTx),
+            (self.saves_earlier, earlier),
         ]
         .into_iter()
         .filter_map(|(says, msg)| says.then_some(msg))
     }
-}
-
-/// The rows below the operation, always in view: its class, `notes`, a
-/// blank line and the question.
-fn foot_rows(notes: OpNotes) -> u16 {
-    3 + notes.messages().map(|_| 1).sum::<u16>()
 }
 
 impl Modal {
@@ -306,18 +308,24 @@ impl AskedOp<'_> {
         })
     }
 
+    /// The rows below the operation, always in view: its class, the notes, a
+    /// blank line and the question.
+    fn foot_rows(self) -> u16 {
+        3 + self.notes.messages(self.agent).map(|_| 1).sum::<u16>()
+    }
+
     /// The rectangle of the dialog in `area`.
     pub(super) fn rect(self, area: Rect) -> Rect {
         let rows = u16::try_from(detail_rows(area, self.detail).len()).unwrap_or(u16::MAX);
         // The borders.
-        let height = rows.saturating_add(foot_rows(self.notes) + 2);
+        let height = rows.saturating_add(self.foot_rows() + 2);
         centered(area, CONFIRM_WIDTH, height)
     }
 
     /// How many rows of the operation a dialog on `area` shows at a time.
     fn shown_rows(self, area: Rect) -> usize {
         let height = self.rect(area).height;
-        usize::from(height.saturating_sub(foot_rows(self.notes) + 2).max(1))
+        usize::from(height.saturating_sub(self.foot_rows() + 2).max(1))
     }
 
     /// Largest useful scroll of the dialog on `area`: 0 when the whole
@@ -340,7 +348,7 @@ impl AskedOp<'_> {
             .collect();
         let warning = Style::default().fg(t.warning);
         lines.push(Line::styled(self.class.localized(), warning));
-        let notes = self.notes.messages();
+        let notes = self.notes.messages(self.agent);
         lines.extend(notes.map(|msg| Line::styled(tr(msg), warning)));
         lines.push(Line::default());
         let question = if self.agent {

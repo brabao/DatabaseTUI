@@ -19,7 +19,7 @@ use super::ddl::{change_collections, create_indexes, index_to_drop};
 use super::question::Leaving;
 use super::shell::{shell_fn, throw_error, Call, Method, Shape};
 use super::Shared;
-use crate::db::mongo::barrier::writing_stage;
+use crate::db::mongo::barrier::{writing_stage, OpClass, Verdict};
 use crate::db::mongo::client::validate;
 use crate::db::mongo::writes::{Change, Ns, UpdateSpec, WriteError, WriteOp, WriteReply};
 use crate::db::types::StatementKind;
@@ -75,7 +75,8 @@ impl Shared {
             _ => None,
         };
         self.rethrow_kept(ctx)?;
-        let inside = self.place(&plan).map_err(|e| self.throw_db(ctx, e))?;
+        let inside = self.place(&plan, call.class);
+        let inside = inside.map_err(|e| self.throw_db(ctx, e))?;
         let leaves_tx = inside == Some(false);
         let capped = |op: &WriteOp| self.tx.is_capped(op);
         let leaving = Leaving {
@@ -83,7 +84,11 @@ impl Shared {
             saves_earlier: leaves_tx && self.tx.is_open(),
             capped: leaves_tx && plan.placed_by().is_some_and(capped),
         };
-        let verdict = self.policy.get().verdict(call.class, inside != Some(true));
+        let policy = self.policy.get();
+        let verdict = match policy.verdict(call.class, inside != Some(true)) {
+            Verdict::Run if leaving.saves_earlier && policy.asks_before_saving() => Verdict::Ask,
+            verdict => verdict,
+        };
         self.confirm(ctx, call, verdict, leaving)?;
         let (op, answer) = match plan {
             Plan::One(op, answer) => (op, answer),
@@ -98,11 +103,16 @@ impl Shared {
         }
     }
 
-    /// Whether `plan` runs in the transaction. Only decided for the agent, whose verdict and
-    /// question depend on it; for any other session it is `None`, and is known as the write is
-    /// sent.
-    fn place(&self, plan: &Plan) -> Result<Option<bool>, DbError> {
-        if !self.policy.get().is_free_agent() {
+    /// Whether `plan`, an operation of `class`, runs in the transaction, when the verdict or the
+    /// question depends on it: always for the agent and, for a person who is asked, when there is
+    /// something to save or the operation asks anyway. Else it is `None`, as in autocommit, and
+    /// is known as the write is sent.
+    fn place(&self, plan: &Plan, class: OpClass) -> Result<Option<bool>, DbError> {
+        let policy = self.policy.get();
+        let asks = || policy.verdict(class, true) == Verdict::Ask;
+        let tells =
+            policy.asks_before_saving() && (self.tx.is_open() || self.tx.is_active() && asks());
+        if !tells && !policy.is_free_agent() {
             return Ok(None);
         }
         let Some(op) = plan.placed_by() else {
@@ -130,7 +140,10 @@ impl Shared {
                     "bulkWrite" => format!("bulkWrite {}", op.name()),
                     method => method.to_owned(),
                 };
-                self.raced(self.tx.write_at(op, kind, inside, &method, &comment))
+                self.raced(
+                    self.tx
+                        .write_at(op, kind, inside, &call.op, &method, &comment),
+                )
             }
             None => self.raced(self.tx.write(op, kind, &call.op, &comment)),
         }

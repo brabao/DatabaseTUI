@@ -4705,6 +4705,19 @@ mod tests {
                 },
                 vec![Msg::MongoStandaloneNoTx, Msg::MongoConfirmCapped],
             ),
+            (
+                OpNotes {
+                    capped,
+                    leaves_tx: true,
+                    saves_earlier: true,
+                    ..none
+                },
+                vec![
+                    Msg::MongoConfirmCapped,
+                    Msg::MongoConfirmLeavesTx,
+                    Msg::MongoConfirmSavesEarlier,
+                ],
+            ),
         ] {
             for detail in ["loja.c.drop()".to_string(), "abcdefghij".repeat(300)] {
                 confirm_op_shows(&detail, notes, &says);

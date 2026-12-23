@@ -24,9 +24,9 @@
 //!   common, and it changes nothing inside. Nor does an argument refused before anything is
 //!   sent.
 //!
-//! The AI agent is asked before a write runs outside, so it is decided before it is sent:
-//! [`TxControl::stays_inside`] says where it goes, and [`TxControl::write_at`] sends it there or
-//! fails, whatever changed meanwhile.
+//! The AI agent, and a person on production, are asked before a write that runs outside and saves
+//! earlier work, so where it goes is decided before it is sent: [`TxControl::stays_inside`] says
+//! where, and [`TxControl::write_at`] sends it there or fails, whatever changed meanwhile.
 //!
 //! With [`OpensOn::Write`] the statements come one at a time, and [`TxControl::end_statement`]
 //! undoes the transaction as soon as the statement that opened it fails: there is nothing else
@@ -558,19 +558,21 @@ impl TxControl {
         ns.is_some_and(|ns| self.lock().takes_writes.get(ns) == Some(&TxWrites::Capped))
     }
 
-    /// [`TxControl::write`] where [`TxControl::stays_inside`] or [`TxControl::place`] said: `inside` the transaction,
-    /// where the server fails it if it no longer takes it, or outside, after committing the
-    /// open one. `method` is what the script called, for the log ([`WriteOp::written`]).
+    /// [`TxControl::write`] where [`TxControl::stays_inside`] or [`TxControl::place`] said:
+    /// `inside` the transaction, where the server fails it if it no longer takes it, or outside,
+    /// after committing the open one. `called` is what the script called, as in
+    /// [`TxControl::place`], and `method` its name in the log ([`WriteOp::written`]).
     pub async fn write_at(
         &self,
         op: WriteOp,
         kind: StatementKind,
         inside: bool,
+        called: &str,
         method: &str,
         comment: &str,
     ) -> Result<WriteReply, WriteError> {
         self.leftover_undone().await;
-        self.put(&op, inside, method).await?;
+        self.put(&op, inside, called).await?;
         self.send(op, kind, inside, method, comment).await
     }
 
@@ -737,7 +739,7 @@ impl TxControl {
     }
 
     /// Whether operations go in a transaction: in manual mode, or while one is open.
-    fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         let state = self.lock();
         state.manual || state.is_open()
     }

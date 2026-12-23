@@ -2742,7 +2742,7 @@ fn mongo_agent_question_declined() {
     let screen = t.screen_sized(80, 24);
     for msg in [
         Msg::AiConfirmTitle,
-        Msg::AiConfirmLeavesTx,
+        Msg::MongoConfirmLeavesTx,
         Msg::AiConfirmSavesEarlier,
         Msg::AiConfirmOp,
         Msg::AiConfirmOpHint,
@@ -2862,7 +2862,7 @@ fn production_asks_the_agent_about_a_destructive_write() {
     until_agent_asks(&mut t, "test.c.deleteMany({})");
     let screen = t.screen_sized(80, 24);
     assert!(screen.contains(tr(Msg::ProductionTitle)), "{screen}");
-    assert!(!screen.contains(tr(Msg::AiConfirmLeavesTx)), "{screen}");
+    assert!(!screen.contains(tr(Msg::MongoConfirmLeavesTx)), "{screen}");
     insta::assert_snapshot!(screen);
     answer_op(&mut t, 'y');
     until_done(&mut t);
@@ -2999,7 +2999,7 @@ fn an_outside_write_leaves_no_agent_transaction() {
     ask_free(&mut t);
     until_agent_asks(&mut t, ASKS_INDEX);
     let screen = t.screen_sized(80, 24);
-    assert!(screen.contains(tr(Msg::AiConfirmLeavesTx)), "{screen}");
+    assert!(screen.contains(tr(Msg::MongoConfirmLeavesTx)), "{screen}");
     assert!(!screen.contains(tr(Msg::AiConfirmSavesEarlier)), "{screen}");
     answer_op(&mut t, 'y');
     until_done(&mut t);
@@ -4023,7 +4023,7 @@ fn a_long_operation_of_the_agent_scrolls() {
         for msg in [
             Msg::AiConfirmOp,
             Msg::AiConfirmOpScrollHint,
-            Msg::AiConfirmLeavesTx,
+            Msg::MongoConfirmLeavesTx,
         ] {
             assert!(screen.contains(tr(msg)), "{msg:?}: {screen}");
         }

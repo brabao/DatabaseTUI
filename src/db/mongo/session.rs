@@ -53,7 +53,8 @@
 //! and a tab or the agent may leave it open for longer.
 //!
 //! **Questions.** On a production connection somebody attends, the engine asks before a
-//! destructive or administrative operation and waits for the answer. For the AI agent's Free mode
+//! destructive or administrative operation, and before any that would save what the open
+//! transaction holds, and waits for the answer. For the AI agent's Free mode
 //! it does so on any connection, before an administrative operation and any write that would run
 //! outside the transaction, which nobody could undo; on production before a destructive one in it
 //! too ([`Policy::Agent`]). While a statement runs

@@ -236,7 +236,9 @@ pub enum Policy {
     ReadOnly,
     /// The TUI outside production: everything runs.
     Free,
-    /// The TUI on production: destructive and administrative operations are asked first.
+    /// The TUI on production: destructive and administrative operations are asked first, and
+    /// so is what would save the earlier writes of the transaction
+    /// ([`Policy::asks_before_saving`]).
     Ask,
     /// CLI and MCP with writes, outside production: everything but administrative.
     Unattended,
@@ -290,6 +292,14 @@ impl Policy {
     /// runs.
     pub fn is_free_agent(self) -> bool {
         matches!(self, Policy::Agent | Policy::AgentProduction)
+    }
+
+    /// Whether an operation that would save the earlier writes of the transaction, which waits
+    /// for a person, is asked about whatever its class: on the production connection of a person,
+    /// whose manual mode promises that nothing is saved without a yes. The agent's policies ask
+    /// about everything outside the transaction, this included.
+    pub fn asks_before_saving(self) -> bool {
+        self == Policy::Ask || self.is_free_agent()
     }
 
     /// `Ok` with the verdict when `class` may run, at once ([`Verdict::Run`]) or once

@@ -1064,8 +1064,10 @@ pub enum Msg {
     AiConfirmOpHint,
     /// Key hint of the confirmation of the agent's MongoDB operation when it scrolls.
     AiConfirmOpScrollHint,
-    /// Confirmation of the agent's MongoDB operation: no rollback undoes it.
-    AiConfirmLeavesTx,
+    /// Confirmation of a MongoDB operation, a tab's or the agent's: no rollback undoes it.
+    MongoConfirmLeavesTx,
+    /// Confirmation of a MongoDB operation of a tab: it commits the tab's transaction first.
+    MongoConfirmSavesEarlier,
     /// Confirmation of the agent's MongoDB operation: it commits the agent's transaction first.
     AiConfirmSavesEarlier,
     /// A list in the AI tab: the writes of the agent's MongoDB script that were saved.
@@ -1212,8 +1214,8 @@ pub enum Msg {
     MongoTxExpired,
     /// MongoDB: the open transaction, looked at between two statements, had failed.
     MongoTxCheckFailed,
-    /// MongoDB tab, a line of the Output: operation `{op}`, which no transaction takes, committed
-    /// the open one.
+    /// MongoDB tab, a line of the Output, and the status when a dialog about the transaction
+    /// waited: operation `{op}`, which no transaction takes, committed the open one.
     MongoTxSavedBy,
     /// MongoDB shell: a shell method (`{name}`) called on something that is not `{kind}`.
     MongoNotBound,
@@ -3343,12 +3345,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiConfirmOpHint) => "y roda · n/Esc recusa",
         (Locale::En, Msg::AiConfirmOpScrollHint) => "y run · n/Esc decline · ↑↓ scroll",
         (Locale::PtBr, Msg::AiConfirmOpScrollHint) => "y roda · n/Esc recusa · ↑↓ rola",
-        (Locale::En, Msg::AiConfirmLeavesTx) => {
+        (Locale::En, Msg::MongoConfirmLeavesTx) => {
             "This runs outside the transaction and cannot be rolled back."
         }
-        (Locale::PtBr, Msg::AiConfirmLeavesTx) => {
+        (Locale::PtBr, Msg::MongoConfirmLeavesTx) => {
             "Isto roda fora da transação e não pode ser desfeito."
         }
+        (Locale::En, Msg::MongoConfirmSavesEarlier) => "It also saves what you wrote before it.",
+        (Locale::PtBr, Msg::MongoConfirmSavesEarlier) => "Também salva o que você escreveu antes.",
         (Locale::En, Msg::AiConfirmSavesEarlier) => "It also saves what the agent wrote before it.",
         (Locale::PtBr, Msg::AiConfirmSavesEarlier) => "Também salva o que o agente escreveu antes.",
         (Locale::En, Msg::AiWritesSaved) => "Saved",
@@ -3585,10 +3589,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "A transação falhou e foi desfeita: nada dela foi salvo."
         }
         (Locale::En, Msg::MongoTxSavedBy) => {
-            "{op} cannot run in a transaction: what was written before it is now committed."
+            "{op} saved what was written before it: it cannot run in a transaction."
         }
         (Locale::PtBr, Msg::MongoTxSavedBy) => {
-            "{op} não pode rodar em uma transação: o que foi escrito antes já está salvo."
+            "{op} salvou o que foi escrito antes: não pode rodar em uma transação."
         }
         (Locale::En, Msg::MongoNotBound) => "'{name}' must be called on {kind}.",
         (Locale::PtBr, Msg::MongoNotBound) => "'{name}' precisa ser chamado em {kind}.",

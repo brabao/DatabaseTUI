@@ -746,8 +746,20 @@ async fn a_tab_is_told_which_operation_saved_its_work() {
         assert_eq!(told(&insert), [""; 0], "{js}");
         tab.is_now(TxState::Open);
         assert_eq!(ids(&t, &name).await.len(), i, "{js}");
-        tab.run(js);
-        let events = tab.connected();
+        // Told as soon as there is a result to show, or once the statement is over.
+        tab.send(js);
+        let (mut done, mut idle) = (false, false);
+        let events = tab.until(|e| {
+            done |= matches!(e, SessionEvent::Done { .. });
+            idle |= matches!(
+                e,
+                SessionEvent::TxState {
+                    state: TxState::Idle,
+                    ..
+                }
+            );
+            done && idle
+        });
         assert_eq!(told(&events), [format!("db.{coll}.{method}")], "{js}");
         assert_eq!(ids(&t, &name).await.len(), i + 1, "{js}");
         assert_eq!(tab.end(SessionCommand::Rollback), Ok(()), "{js}");
@@ -756,6 +768,82 @@ async fn a_tab_is_told_which_operation_saved_its_work() {
     // With nothing open there is nothing to tell.
     let events = tab.run(&format!("db.{name}.createIndex({{b: 1}})"));
     assert_eq!(told(&events), [""; 0]);
+    assert_no_transaction_left(&t, &name).await;
+}
+
+/// On a production connection a tab is asked before an operation that saves what it wrote, and
+/// told where a destructive one goes. A no leaves the transaction open; the same operation asks
+/// nothing when there is nothing to save.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_production_tab_saves_its_work_only_with_a_yes() {
+    let Some(t) = replica_set() else { return };
+    let _life = long_life().await;
+    let mut scratch = Scratch::new(&t, "tui_asks");
+    let name = scratch.name().to_owned();
+    let log = scratch.also(format!("{name}_log")).to_owned();
+    create(&t, &log, doc! {"capped": true, "size": 4096}).await;
+    create(&t, &name, doc! {}).await;
+    let mut cfg = config(&t);
+    cfg.production = true;
+    let mut s = open_with(&cfg, None, &attended(), false).await;
+    s.set_tx_mode(TxMode::Manual).await.unwrap();
+    let mut asked = async |js: &str, allow: bool| {
+        let mut questions = Vec::new();
+        let decide = async |q: &OpQuestion| {
+            questions.push((q.leaves_tx, q.saves_earlier, q.capped));
+            allow
+        };
+        let (_, ended) = run_deciding(&mut s, js, decide).await;
+        (questions, ended, s.tx_state())
+    };
+    let index = format!("db.{name}.createIndex({{a: 1}})");
+    let to_log = format!("db.{log}.insertOne({{_id: 1}})");
+    let empty_log = format!("db.{log}.deleteMany({{}})");
+    let drop_log = format!("db.{log}.drop()");
+
+    // With nothing to save, only what is destructive asks.
+    for (js, want) in [
+        (&index, vec![]),
+        (&to_log, vec![]),
+        (&empty_log, vec![(true, false, true)]),
+    ] {
+        let (questions, ended, state) = asked(js, true).await;
+        assert_eq!((questions, state), (want, TxState::Idle), "{js}");
+        ended.unwrap_or_else(|e| panic!("{js}: {e}"));
+    }
+    assert!(has_index(&t, &name, "a_1").await);
+    assert!(ids(&t, &log).await.is_empty());
+
+    for (i, (js, capped)) in [
+        (&index, false),
+        (&to_log, true),
+        (&empty_log, true),
+        (&drop_log, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let insert = format!("db.{name}.insertOne({{_id: {i}}})");
+        let (questions, ended, state) = asked(&insert, false).await;
+        assert_eq!((questions, state), (vec![], TxState::Open), "{js}");
+        ended.unwrap();
+        // One in the transaction has nothing to add.
+        let inside = format!("db.{name}.deleteMany({{}})");
+        let (questions, ..) = asked(&inside, false).await;
+        assert_eq!(questions, [(false, false, false)], "{js}");
+
+        let (questions, ended, state) = asked(js, false).await;
+        assert_eq!(questions, [(true, true, capped)], "{js}");
+        assert!(matches!(ended, Err(DbError::OpDeclined { .. })), "{js}");
+        assert_eq!(state, TxState::Open, "{js}");
+        assert_eq!(ids(&t, &name).await.len(), i, "{js}");
+
+        let (questions, ended, state) = asked(js, true).await;
+        assert_eq!(questions, [(true, true, capped)], "{js}");
+        ended.unwrap_or_else(|e| panic!("{js}: {e}"));
+        assert_eq!(state, TxState::Idle, "{js}");
+        assert_eq!(ids(&t, &name).await.len(), i + 1, "{js}");
+    }
     assert_no_transaction_left(&t, &name).await;
 }
 

@@ -1,4 +1,5 @@
-//! What the AI agent's session runs, asks about and refuses.
+//! What the AI agent's session runs, asks about and refuses, and what a tab's asks before it leaves
+//! the transaction.
 
 use std::path::Path;
 
@@ -872,42 +873,153 @@ async fn an_explain_asks_nothing_but_what_it_writes() {
     ));
 }
 
-/// A tab and the CLI go on as they were: what leaves the transaction is no question by itself.
+/// A session in manual mode on the server of `docs`, a replica set where `test.log` is capped:
+/// of a tab (`attended`) or of the CLI.
+async fn manual(
+    host: &str,
+    docs: FakeDocs,
+    attended: bool,
+    production: bool,
+) -> (FakeDocsServer, Box<dyn Session>) {
+    let server = register_fake_docs(docs.capped("test", "log").replica_set());
+    let mut cfg = fake_mongo_config(host);
+    cfg.production = production;
+    let mut s = open_session(&cfg, None, &ctx(attended), TIMEOUT, false)
+        .await
+        .unwrap();
+    s.set_tx_mode(TxMode::Manual).await.unwrap();
+    (server, s)
+}
+
+/// Outside production, and with nobody there, what leaves the transaction is no question.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_the_agent_is_asked_about_leaving_the_transaction() {
-    for (i, (attended, production)) in [(true, false), (true, true), (false, false), (false, true)]
+async fn a_session_that_asks_nothing_is_not_asked_about_leaving_the_transaction() {
+    for (i, (attended, production)) in [(true, false), (false, false), (false, true)]
         .into_iter()
         .enumerate()
     {
         let host = format!("fake://agent-not-{i}");
-        let docs = FakeDocs::new(&host).capped("test", "log").replica_set();
-        let server = register_fake_docs(docs);
-        let mut cfg = fake_mongo_config(&host);
-        cfg.production = production;
-        let mut s = open_session(&cfg, None, &ctx(attended), TIMEOUT, false)
-            .await
-            .unwrap();
-        s.set_tx_mode(TxMode::Manual).await.unwrap();
+        let (server, mut s) = manual(&host, FakeDocs::new(&host), attended, production).await;
         for js in [
             "db.c.insertOne({_id: 1})",
             "db.c.createIndex({a: 1})",
+            "db.c.insertOne({_id: 2})",
             "db.log.insertOne({_id: 1})",
+            "db.c.insertOne({_id: 3})",
             "db.c.aggregate([{$out: 'x'}])",
         ] {
             runs(&mut s, &server, js).await;
         }
-        if attended && production {
-            // The type of a collection is not asked before the answer.
-            let js = "db.y.deleteMany({})";
-            let (questions, ended) = run_as(&mut s, &server, js, || false).await;
-            assert_eq!((questions.len(), ended), (1, declined("db.y.deleteMany")));
-            let lookups = server.tx_lookups();
-            assert!(
-                !lookups.iter().any(|l| l.ends_with("test.y")),
-                "{lookups:?}"
-            );
+    }
+}
+
+/// Manual mode, the default of production, promises that nothing is saved without a yes: what
+/// would save the earlier writes asks, whatever it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_production_tab_asks_before_saving_the_earlier_writes() {
+    for (i, (js, op)) in OUTSIDE.into_iter().enumerate() {
+        let host = format!("fake://tab-saves-{i}");
+        let docs = FakeDocs::new(&host).collection("test", "c", vec![doc! {"_id": 0}]);
+        let (server, mut s) = manual(&host, docs, true, true).await;
+        // With nothing to save only what asks everywhere.
+        let (questions, ended) = run_as(&mut s, &server, js, || true).await;
+        let asks = js.contains("drop") || js.contains("admin");
+        let alone = asked(op, (true, false), &[]);
+        assert_eq!(questions, Vec::from_iter(asks.then_some(alone)), "{js}");
+        ended.unwrap();
+
+        runs(&mut s, &server, "db.c.insertOne({_id: 9})").await;
+        let before = sent(&server);
+        let before: Vec<&str> = before.iter().map(String::as_str).collect();
+        let question = || asked(op, (true, true), &before);
+        let (questions, ended) = run_as(&mut s, &server, js, || false).await;
+        assert_eq!((questions, ended), (vec![question()], declined(op)), "{js}");
+        // The earlier work still waits for `F7` or `F8`.
+        assert_eq!(sent(&server), before, "{js}");
+        assert_eq!(s.tx_state(), TxState::Open, "{js}");
+        assert_eq!(s.saved_by().take(), None);
+
+        // The indexes and documents of the first time are there: how it ends is no matter.
+        let (questions, _) = run_as(&mut s, &server, js, || true).await;
+        assert_eq!(questions, [question()], "{js}");
+        assert_eq!(s.tx_state(), TxState::Idle, "{js}");
+        assert_eq!(sent(&server)[before.len()], "commit", "{js}");
+        let saved = s.saved_by().take().unwrap();
+        assert_eq!(saved.op, op);
+    }
+}
+
+/// Runs `js`, which asks one question; the question.
+async fn one_question(s: &mut Box<dyn Session>, js: &str, allow: bool) -> OpQuestion {
+    let (tx, mut rx) = channel(1);
+    let person = async {
+        let mut questions = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            if let SinkMsg::Confirm(q) = msg {
+                q.answer(allow);
+                questions.push(q);
+            }
+        }
+        questions
+    };
+    let (ended, mut questions) = tokio::join!(s.execute(js, tx), person);
+    assert_eq!((questions.len(), ended.is_ok()), (1, allow), "{js}");
+    questions.remove(0)
+}
+
+/// A question that a production tab asks anyway says where the operation goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_production_question_says_where_the_operation_goes() {
+    let host = "fake://tab-where";
+    let lookup = query("not authorized");
+    let docs = FakeDocs::new(host).fail_tx_lookup("test", "hidden", lookup.clone());
+    let (server, mut s) = manual(host, docs, true, true).await;
+    let says = |q: &OpQuestion| (q.leaves_tx, q.saves_earlier, q.capped);
+    let mixed = "db.log.bulkWrite([{deleteMany: {filter: {}}}, \
+                 {updateOne: {filter: {_id: 1}, update: {$set: {a: 1}}}}])";
+    for open in [false, true] {
+        for (js, want) in [
+            ("db.c.deleteMany({})", (false, false, false)),
+            ("db.log.deleteMany({})", (true, open, true)),
+            (mixed, (true, open, true)),
+            ("db.c.drop()", (true, open, false)),
+        ] {
+            let q = one_question(&mut s, js, false).await;
+            assert_eq!(says(&q), want, "{js}, open: {open}");
+            if js == mixed {
+                // All of it, not only what is destructive.
+                assert!(q.detail.contains("updateOne\":{"), "{}", q.detail);
+            }
+        }
+        if !open {
+            // Where it goes cannot be known: not that a rollback undoes it.
+            let q = one_question(&mut s, "db.hidden.deleteMany({})", false).await;
+            assert_eq!(says(&q), (true, false, false));
+            assert_eq!(s.tx_state(), TxState::Idle);
+            runs(&mut s, &server, "db.c.insertOne({_id: 1})").await;
         }
     }
+    // With work to lose nobody is asked: the write fails, as any whose place is not known.
+    let js = "db.hidden.deleteMany({})";
+    let (questions, ended) = run_as(&mut s, &server, js, || true).await;
+    assert_eq!(questions, []);
+    assert!(ended.is_err());
+    assert_eq!(s.tx_state(), TxState::Failed);
+
+    // What was confirmed goes where the question said, which is asked once.
+    s.rollback().await.unwrap();
+    let before = server.tx_lookups().len();
+    one_question(&mut s, "db.log.deleteMany({})", true).await;
+    assert_eq!(server.tx_lookups().len(), before + 1);
+    assert_eq!(s.tx_state(), TxState::Idle);
+
+    // In autocommit there is no transaction to speak of, nor a collection to look up.
+    s.set_tx_mode(TxMode::Auto).await.unwrap();
+    for js in ["db.log.deleteMany({})", "db.c.drop()"] {
+        let q = one_question(&mut s, js, false).await;
+        assert_eq!(says(&q), (false, false, false), "{js}");
+    }
+    assert_eq!(server.tx_lookups().len(), before + 1);
 }
 
 /// A log in short: the fate of each transaction (`+` before the one found open), then each group

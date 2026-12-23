@@ -328,6 +328,12 @@ pub struct TabQuestion {
     /// Its collection is capped
     /// ([`OpQuestion::capped`](crate::db::types::OpQuestion::capped)).
     pub capped: bool,
+    /// It runs outside the transaction
+    /// ([`OpQuestion::leaves_tx`](crate::db::types::OpQuestion::leaves_tx)).
+    pub leaves_tx: bool,
+    /// It saves what the transaction holds
+    /// ([`OpQuestion::saves_earlier`](crate::db::types::OpQuestion::saves_earlier)).
+    pub saves_earlier: bool,
 }
 
 /// An editor tab.

@@ -280,8 +280,8 @@ pub struct OpQuestion {
     /// this is only a part.
     pub detail: String,
     /// Whether the operation runs outside the session's transaction, where
-    /// no rollback undoes it. Only found out in the AI agent's session,
-    /// whose questions may be about nothing else; `false` in any other.
+    /// no rollback undoes it, or it could not be found out that it stays
+    /// there. `false` in autocommit, where there is none.
     pub leaves_tx: bool,
     /// Whether a transaction with earlier work is open, which running the
     /// operation commits first. Only with [`OpQuestion::leaves_tx`].
