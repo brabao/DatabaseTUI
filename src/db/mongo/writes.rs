@@ -183,6 +183,28 @@ impl WriteOp {
         }
     }
 
+    /// The database and the collection it names, for whoever tells what it did: the one an
+    /// aggregate reads, and none for a command on a whole database.
+    pub fn target(&self) -> (&str, Option<&str>) {
+        if let Some(Ns { db, coll }) = self.documents_of() {
+            return (db, Some(coll));
+        }
+        match self {
+            WriteOp::Aggregate { db, coll, .. } => (db, coll.as_deref()),
+            WriteOp::Drop { ns } => (&ns.db, Some(&ns.coll)),
+            WriteOp::Command { db, cmd } => {
+                let named = cmd.values().next().and_then(Bson::as_str);
+                // This one is sent to `admin` and names `db.coll`.
+                match named.and_then(|ns| ns.split_once('.')) {
+                    Some((db, coll)) if self.name() == "renameCollection" => (db, Some(coll)),
+                    _ => (db, named),
+                }
+            }
+            // The ones that change documents, answered above.
+            _ => ("", None),
+        }
+    }
+
     /// Whether the server takes it in a transaction, by the operation and the name it writes
     /// to: not `$out`, `$merge`, `drop` nor any command, and nothing in a database or a
     /// collection of the server's own. The type of the collection may still forbid it

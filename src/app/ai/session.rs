@@ -496,7 +496,7 @@ impl App {
             SessionEvent::TxNotice(msg) => self.set_status(tr(msg), MessageLevel::Warning),
             ev @ SessionEvent::ConfirmOp { .. } => self.ai_op_asked(tab_id, ev),
             // Kept for the end of the statement (`App::ai_mongo_event`).
-            SessionEvent::TxStep { .. } => {}
+            SessionEvent::TxStep { .. } | SessionEvent::Writes { .. } => {}
             SessionEvent::Connecting { .. }
             | SessionEvent::Started { .. }
             | SessionEvent::Plan { .. }

@@ -31,6 +31,7 @@ use crate::secrets::{Secret, Secrets};
 use crate::ssh::prompt::DenyPrompter;
 use crate::ssh::tunnel::LeaseRequest;
 use crate::ssh::{ConnectStage, Prompter, SshError, TunnelLease, Tunnels};
+use journal::WriteJournal;
 use types::{
     DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, StatementKind,
     SyncedState, TableColumns, TableDetail, TableInfo, TxMode, TxState, TxStep, WriteCounts,
@@ -597,6 +598,12 @@ pub trait Session: Send {
     fn release_handle(&self, sql: &str) -> ReleaseHandle {
         let policy = self.release_policy(sql);
         ReleaseHandle::new(move || policy)
+    }
+    /// The log that the next statement ([`Session::execute`]) will write
+    /// ([`WriteJournal`]); `None` when nobody has to be told what became of
+    /// each write.
+    fn write_journal(&mut self) -> Option<WriteJournal> {
+        None
     }
     /// Where the session reports, from now on, what its statements do to its
     /// transaction ([`TxStep`]); `None` when there is nothing that the state

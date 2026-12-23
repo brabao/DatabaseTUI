@@ -124,9 +124,13 @@ impl Shared {
         let comment = self.comment();
         match inside {
             Some(inside) => {
-                // Without the collection, whose name may be data.
+                // Without the collection, which is told apart: its name may be data.
                 let method = call.op.rsplit('.').next().unwrap_or_default();
-                self.raced(self.tx.write_at(op, kind, inside, method, &comment))
+                let method = match method {
+                    "bulkWrite" => format!("bulkWrite {}", op.name()),
+                    method => method.to_owned(),
+                };
+                self.raced(self.tx.write_at(op, kind, inside, &method, &comment))
             }
             None => self.raced(self.tx.write(op, kind, &comment)),
         }

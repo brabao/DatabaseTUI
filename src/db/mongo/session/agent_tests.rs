@@ -5,6 +5,7 @@ use std::path::Path;
 use bson::doc;
 
 use super::*;
+use crate::db::journal::{StatementWrites, WriteName};
 use crate::db::mongo::writes::{Ns, WriteOp};
 use crate::db::testing::{
     fake_docs_backend, fake_mongo_config, register_fake_docs, FakeDocs, FakeDocsServer,
@@ -901,4 +902,130 @@ async fn only_the_agent_is_asked_about_leaving_the_transaction() {
             );
         }
     }
+}
+
+/// A log in short: the fate of each transaction (`+` before the one found open), then each group
+/// of writes with its transaction (`-` outside).
+fn short(log: &StatementWrites) -> String {
+    let mut said: Vec<String> = Vec::new();
+    for (i, fate) in log.txs.iter().enumerate() {
+        let found = if log.held && i == 0 { "+" } else { "" };
+        said.push(format!("{found}{fate:?}"));
+    }
+    for w in &log.writes {
+        let WriteName { method, db, coll } = &w.name;
+        let coll = coll.as_deref().unwrap_or("*");
+        let tx = w.tx.map_or("-".to_string(), |tx| tx.to_string());
+        let (outcome, times) = (w.outcome, w.times);
+        said.push(format!("{tx} {method} {db}.{coll} {outcome:?} {times}"));
+    }
+    said.join("; ")
+}
+
+/// Each statement of the agent has a log of its writes: where they ran and what became of each
+/// transaction, however it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agents_statements_log_their_writes() {
+    let insert = "db.c.insertOne({_id: 1})";
+    let refused = || query("no commit");
+    #[rustfmt::skip]
+    let table: &[(&str, &str, &str)] = &[
+        ("read", "db.c.find()", ""),
+        ("open", "for (let i = 0; i < 3; i++) db.c.insertOne({})", "Open; 0 insertOne test.c Done 3"),
+        ("thrown", "db.c.insertOne({}); throw new Error('x')", "Undone; 0 insertOne test.c Done 1"),
+        ("failed", "db.c.insertOne({_id: 1}); db.c.insertOne({_id: 1})",
+         "Undone; 0 insertOne test.c Done 1; 0 insertOne test.c Failed 1"),
+        ("outside", "db.log.insertOne({}); db.c.insertOne({}); throw new Error('x')",
+         "Undone; - insertOne test.log Done 1; 0 insertOne test.c Done 1"),
+        ("twice", "db.c.insertOne({}); db.c.createIndex({a: 1}); db.log.insertOne({}); \
+                   db.c.insertOne({}); throw new Error('x')",
+         "Committed; Undone; 0 insertOne test.c Done 1; - createIndex test.c Done 1; \
+          - insertOne test.log Done 1; 1 insertOne test.c Done 1"),
+        ("caught", "db.c.insertOne({}); db.c.createIndex({a: 1}); \
+                    try { db.log.insertMany([{_id: 1}, {_id: 1}]) } catch (e) {}",
+         "Committed; 0 insertOne test.c Done 1; - createIndex test.c Done 1; \
+          - insertMany test.log Partial 1"),
+        ("bulk", "db.log.bulkWrite([{insertOne: {document: {}}}, {deleteOne: {filter: {}}}])",
+         "- bulkWrite insertOne test.log Done 1; - bulkWrite deleteOne test.log Done 1"),
+        ("refused", "db.c.insertOne({}); db.c.createIndex({a: 1})",
+         "Undone; 0 insertOne test.c Done 1"),
+        ("unanswered", "db.c.insertOne({}); db.c.createIndex({a: 1})",
+         "Unknown; 0 insertOne test.c Done 1"),
+    ];
+    for (name, js, want) in table {
+        let host = format!("fake://agent-log-{name}");
+        let mut docs = FakeDocs::new(&host);
+        match *name {
+            "refused" => docs = docs.fail_commit(1, refused()),
+            "unanswered" => docs = docs.lose_commit(1),
+            _ => {}
+        }
+        let (server, mut s) = agent(&host, docs, false).await;
+        let log = s.write_journal().unwrap();
+        let _ = run_as(&mut s, &server, js, || true).await;
+        assert_eq!(short(&log.read()), *want, "{name}");
+        // What comes later is not its own.
+        let _ = s.rollback().await;
+        assert_eq!(short(&log.read()), *want, "{name}");
+    }
+    // One found open, and a second statement that commits it and expires in its own.
+    let host = "fake://agent-log-held";
+    let (server, mut s) = agent(host, FakeDocs::new(host), false).await;
+    runs(&mut s, &server, insert).await;
+    let log = s.write_journal().unwrap();
+    runs(&mut s, &server, "db.c.countDocuments()").await;
+    assert_eq!(short(&log.read()), "+Open");
+    let log = s.write_journal().unwrap();
+    let js = "db.c.createIndex({a: 1}); db.c.insertOne({}); db.c.createIndex({b: 1})";
+    let mut asked = 0;
+    let _ = run_as(&mut s, &server, js, || {
+        asked += 1;
+        if asked == 2 {
+            server.expire_tx();
+        }
+        true
+    })
+    .await;
+    let log = log.read();
+    let want = "+Committed; Undone; - createIndex test.c Done 1; 1 insertOne test.c Done 1";
+    assert_eq!((short(&log).as_str(), log.expired), (want, true));
+}
+
+/// The log is there while the statement runs, and stays when it never ends: the commit was
+/// accepted, and the operation after it has no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_can_be_read_while_the_statement_hangs() {
+    let host = "fake://agent-log-hangs";
+    let docs = FakeDocs::new(host).hold_write("test", "c", 2);
+    let (server, mut s) = agent(host, docs, false).await;
+    let log = s.write_journal().unwrap();
+    let js = "db.c.insertOne({}); db.c.createIndex({a: 1})";
+    let hangs = async {
+        while server.commands().is_empty() && !short(&log.read()).contains("createIndex") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        ended = run_as(&mut s, &server, js, || true) => panic!("{ended:?}"),
+        () = hangs => {}
+    }
+    drop(s);
+    let want = "Committed; 0 insertOne test.c Done 1; - createIndex test.c Unanswered 1";
+    assert_eq!(short(&log.read()), want);
+}
+
+/// Only the agent's writing session has somebody to tell.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_session_logs_its_writes() {
+    let host = "fake://agent-log-editor";
+    register_fake_docs(FakeDocs::new(host).replica_set());
+    let cfg = fake_mongo_config(host);
+    let mut tab = open_session(&cfg, None, &ctx(true), TIMEOUT, false)
+        .await
+        .unwrap();
+    assert!(tab.write_journal().is_none());
+    let mut reads = open_agent_session(&cfg, None, &ctx(true), TIMEOUT, true)
+        .await
+        .unwrap();
+    assert!(reads.write_journal().is_none());
 }

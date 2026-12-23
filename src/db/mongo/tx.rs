@@ -42,7 +42,10 @@
 //! Whatever finds that the server ended the transaction says [`Msg::MongoTxExpired`]; with
 //! [`OpensOn::AnyOperation`], what the server said.
 //!
-//! It counts the writes as it sends them, in the session's [`WriteLog`]. With
+//! It counts the writes as it sends them, in the session's [`WriteLog`]. After
+//! [`TxControl::journal_statement`] it also keeps the log of the next statement: each write, where
+//! it ran, and what became of each transaction. [`TxControl::end_statement`] closes it: what the
+//! caller does later with the transaction is not in it. With
 //! [`TxControl::reporting_to`] it also says, as it happens, that a transaction was opened, what
 //! became of each commit that made way for a write from outside, and that the server had ended
 //! the transaction ([`TxStep`]). A statement may do all of that more than once, and the state
@@ -64,6 +67,7 @@ use super::backend::{
 use super::barrier::is_reserved;
 use super::client::validate_read;
 use super::writes::{Ns, WriteError, WriteLog, WriteOp, WriteReply};
+use crate::db::journal::{Outcome, TxFate, WriteJournal, WriteName};
 use crate::db::types::{StatementKind, TxState, TxStep};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -138,6 +142,8 @@ struct State {
     takes_writes: HashMap<Ns, TxWrites>,
     /// Closes once the transaction [`TxControl::reset`] left behind is undone.
     leftover: Option<watch::Receiver<()>>,
+    /// The log of the statement that is running, or of the next one, if anybody wants it.
+    journal: Option<WriteJournal>,
 }
 
 /// The transaction a statement finds when it begins, while it is the same one.
@@ -237,6 +243,41 @@ impl TxControl {
         if let Some(steps) = &self.steps {
             // Nobody listens any more: nothing to do.
             let _ = steps.send(step);
+        }
+    }
+
+    /// The log of the statement that begins next, which this writes until the statement ends.
+    pub fn journal_statement(&self) -> WriteJournal {
+        let mut state = self.lock();
+        let found = match state.ended() {
+            Some(End::CommitUnknown) => Some(TxFate::Unknown),
+            Some(End::Failed(_)) => Some(TxFate::Undone),
+            None => state.open.then_some(TxFate::Open),
+        };
+        let journal = WriteJournal::begin(found);
+        state.journal = Some(journal.clone());
+        journal
+    }
+
+    fn journal(&self) -> Option<WriteJournal> {
+        self.lock().journal.clone()
+    }
+
+    /// The statement ended: its log says how it left the transaction, and nothing more.
+    fn close_journal(&self) {
+        let mut state = self.lock();
+        let Some(journal) = state.journal.take() else {
+            return;
+        };
+        let fate = match state.ended() {
+            Some(End::CommitUnknown) => TxFate::Unknown,
+            Some(End::Failed(_)) => TxFate::Undone,
+            None if state.open => return,
+            // The statement's own, undone with it.
+            None => TxFate::Undone,
+        };
+        if journal.read().open_tx().is_some() {
+            journal.now(fate);
         }
     }
 
@@ -361,6 +402,12 @@ impl TxControl {
     /// A commit whose outcome nobody knows is left for the caller to see, and so is the
     /// transaction of a lost connection, which goes with it.
     pub async fn end_statement<T>(&self, result: Result<T, DbError>) -> Result<T, DbError> {
+        let result = self.settle_statement(result).await;
+        self.close_journal();
+        result
+    }
+
+    async fn settle_statement<T>(&self, result: Result<T, DbError>) -> Result<T, DbError> {
         if self.opens_on == OpensOn::AnyOperation
             || matches!(result, Err(DbError::ConnectionLost(_)))
         {
@@ -478,7 +525,8 @@ impl TxControl {
         comment: &str,
     ) -> Result<WriteReply, WriteError> {
         let tx = self.place(&op, comment).await?;
-        self.send(op, kind, tx, comment).await
+        let method = op.name().to_owned();
+        self.send(op, kind, tx, &method, comment).await
     }
 
     /// Whether the transaction takes `op`, which may be the write that opens it: `false` when
@@ -525,7 +573,7 @@ impl TxControl {
     ) -> Result<WriteReply, WriteError> {
         self.leftover_undone().await;
         self.put(&op, inside, method).await?;
-        self.send(op, kind, inside, comment).await
+        self.send(op, kind, inside, method, comment).await
     }
 
     /// Sends one write, in the transaction when `tx`, and counts it.
@@ -534,10 +582,25 @@ impl TxControl {
         op: WriteOp,
         kind: StatementKind,
         tx: bool,
+        method: &str,
         comment: &str,
     ) -> Result<WriteReply, WriteError> {
         let one_document = matches!(op, WriteOp::InsertOne { .. });
         let halfway = op.may_fail_halfway();
+        let documents = match &op {
+            WriteOp::InsertMany { docs, .. } => docs.len() as u64,
+            _ => 1,
+        };
+        let journal = self.journal();
+        if let Some(journal) = &journal {
+            let (db, coll) = op.target();
+            let name = WriteName {
+                method: method.to_owned(),
+                db: db.to_owned(),
+                coll: coll.map(str::to_owned),
+            };
+            journal.sent(name, tx);
+        }
         self.writes.start(kind, tx);
         let sent = async {
             let answer = self.backend.write(op, tx, comment).await;
@@ -557,6 +620,13 @@ impl TxControl {
         match &answer {
             Ok(reply) => self.writes.done(affected(reply), tx),
             Err(e) => count_failure(&self.writes, one_document, halfway, e, tx),
+        }
+        let known = match &answer {
+            Ok(_) => Some(Outcome::Done),
+            Err(e) => outcome(e, documents, halfway && !tx),
+        };
+        if let (Some(journal), Some(known)) = (journal, known) {
+            journal.answered(known);
         }
         answer
     }
@@ -699,6 +769,9 @@ impl TxControl {
         if let Err(e) = &answer {
             if matches!(e, DbError::TxExpired(_)) {
                 self.report(TxStep::Expired);
+                if let Some(journal) = self.journal() {
+                    journal.expired();
+                }
             }
             if self.is_active() {
                 self.lock().end(End::Failed(e.clone()));
@@ -821,6 +894,9 @@ impl TxControl {
             let mut state = self.lock();
             state.open = true;
             state.opened = Some(Instant::now());
+            if let Some(journal) = &state.journal {
+                journal.opened();
+            }
             drop(state);
             self.report(TxStep::Opened);
         }
@@ -851,6 +927,9 @@ impl TxControl {
             let completed = state.completed;
             // What stands if nobody waits for the answer.
             state.end(End::CommitUnknown);
+            if let Some(journal) = &state.journal {
+                journal.now(TxFate::Unknown);
+            }
             completed
         };
         self.writes.committing();
@@ -859,14 +938,23 @@ impl TxControl {
         match answer {
             Ok(()) => {
                 state.close();
+                if let Some(journal) = &state.journal {
+                    journal.now(TxFate::Committed);
+                }
                 self.writes.committed(completed);
                 Ok(())
             }
             Err(CommitError::Unknown) => Err(End::CommitUnknown),
             Err(CommitError::Refused(why)) => {
                 self.writes.not_committed();
-                if matches!(why, DbError::TxExpired(_)) {
+                let expired = matches!(why, DbError::TxExpired(_));
+                if expired {
                     self.report(TxStep::Expired);
+                }
+                match &state.journal {
+                    Some(journal) if expired => journal.expired(),
+                    Some(journal) => journal.now(TxFate::Undone),
+                    None => {}
                 }
                 let end = End::Failed(self.own(why));
                 state.over = Some(end.clone());
@@ -1107,6 +1195,26 @@ fn count_failure(log: &WriteLog, one_document: bool, halfway: bool, e: &WriteErr
     } else if matches!(e.error, DbError::Query { .. }) {
         log.failed(e.inserted, halfway && !e.refused, tx);
     }
+}
+
+/// What is known of a write that failed with `e`, one of `documents` documents. `halfway` is as in
+/// [`count_failure`]. `None` when it got no answer.
+fn outcome(e: &WriteError, documents: u64, halfway: bool) -> Option<Outcome> {
+    if e.applied {
+        // All of it is there, and only its write concern failed, unless an `insertMany` stopped.
+        let some = e.inserted > 0 && e.inserted < documents;
+        return Some(if some {
+            Outcome::Partial
+        } else {
+            Outcome::Done
+        });
+    }
+    let answered = matches!(e.error, DbError::Query { .. });
+    answered.then_some(if halfway && !e.refused {
+        Outcome::Partial
+    } else {
+        Outcome::Failed
+    })
 }
 
 #[cfg(test)]

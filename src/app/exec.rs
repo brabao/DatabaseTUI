@@ -1624,6 +1624,7 @@ fn statement_event(
         | SessionEvent::TxDone { .. }
         | SessionEvent::TxNotice(_)
         | SessionEvent::TxStep { .. }
+        | SessionEvent::Writes { .. }
         | SessionEvent::Draining { .. }
         | SessionEvent::CancelFailed { .. }
         | SessionEvent::ConfirmOp { .. }

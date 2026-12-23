@@ -296,6 +296,7 @@ use tokio::sync::mpsc::{self as tmpsc, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
+use super::journal::WriteJournal;
 use super::mongo::barrier::OpClass;
 use super::types::{
     Column, ExecSummary, ForeignKey, OpQuestion, Product, SchemaInfo, ServerVersion, SinkMsg,
@@ -659,6 +660,15 @@ pub enum SessionEvent {
         saves_earlier: bool,
         /// Whether its collection is capped ([`OpQuestion::capped`]).
         capped: bool,
+    },
+    /// The statement is about to run, and the session keeps this log of what
+    /// it writes ([`Session::write_journal`], the AI agent's on MongoDB). It
+    /// can be read at any time, also once the session is gone.
+    Writes {
+        /// Run the statement belongs to.
+        run_id: u64,
+        /// The log.
+        log: WriteJournal,
     },
     /// What the running statement did to the session's transaction, as it
     /// happens (the AI agent's session on MongoDB, [`Session::tx_steps`]).
@@ -1608,6 +1618,10 @@ impl<'a> Worker<'a> {
                         writes_done_before_rows: session.writes_done_before_rows(),
                         policy: session.release_handle(&sql),
                     };
+                    // Before it can write: whatever stops it, the log is there.
+                    if let Some(log) = session.write_journal() {
+                        self.out.emit(SessionEvent::Writes { run_id, log });
+                    }
                     let inbox = Inboxes {
                         cmds: &mut self.cmds,
                         queue: &mut self.queue,

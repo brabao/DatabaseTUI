@@ -112,6 +112,7 @@ use super::tx::{OpensOn, TxControl};
 use super::writes::WriteLog;
 use super::DEFAULT_DATABASE;
 use crate::config::connections::ConnectionParams;
+use crate::db::journal::WriteJournal;
 use crate::db::net::READ_ONLY_MANUAL;
 use crate::db::types::{
     ColumnInfo, ExecSummary, ForeignKey, OpQuestion, Product, RowSink, SchemaInfo, ServerVersion,
@@ -681,6 +682,12 @@ impl Session for MongoSession {
                 Release::CancelThenDrain
             }
         })
+    }
+
+    /// Only in the AI agent's Free mode, whose model and user are told what became of each write.
+    fn write_journal(&mut self) -> Option<WriteJournal> {
+        let told = self.policy.is_free_agent();
+        told.then(|| self.tx.journal_statement())
     }
 
     /// Only in the AI agent's Free mode: its scripts are asked about one operation at a time, and

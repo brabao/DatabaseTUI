@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
 };
+use databasetui::db::journal::{Outcome, TxFate};
 use databasetui::db::testing::{
     fake_docs_backend, register_fake, register_fake_docs, register_fake_ssh, FakeBehaviour,
     FakeDocs, FakeDocsServer, FakePlan, FakeSsh,
@@ -3115,6 +3116,56 @@ fn the_agents_session_reports_each_step_of_its_transaction() {
     let (_, h, rx) = mongo_manual(&rt, "fake://worker-mongo-steps-editor");
     let steps = steps_of(&h, &rx, 1, "db.c.insertOne({_id: 1}); db.c.drop()");
     assert_eq!(steps, []);
+}
+
+/// The log of a statement's writes comes before it runs, so it is there when the session never
+/// says anything more: here the operation after an accepted commit hangs, and so does its cancel.
+#[test]
+fn the_log_of_the_writes_outlives_the_session() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-log";
+    let docs = FakeDocs::new(host)
+        .replica_set()
+        .hold_write("test", "c", 2)
+        .kill_ops_after("never");
+    register_fake_docs(docs);
+    let (h, rx, _) = open_spec(&rt, mongo_agent(host, false));
+    exec(
+        &h,
+        1,
+        &["db.c.insertOne({_id: 1}); db.c.createIndex({a: 1})"],
+    );
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::ConfirmOp { .. }),
+        TIMEOUT,
+    );
+    let Some(SessionEvent::Writes { run_id: 1, log }) = evs.get(1).cloned() else {
+        panic!("{evs:?}");
+    };
+    let Some(SessionEvent::ConfirmOp { question, .. }) = evs.last().cloned() else {
+        panic!("{evs:?}");
+    };
+    h.send(SessionCommand::ConfirmOpAnswer {
+        run_id: 1,
+        question,
+        allow: true,
+    });
+    let started = Instant::now();
+    while log.read().writes.len() < 2 {
+        assert!(started.elapsed() < TIMEOUT);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.send(SessionCommand::Cancel);
+    let gone = |e: &SessionEvent| matches!(e, SessionEvent::Disconnected { .. });
+    collect_until(&rx, gone, CANCEL_TIMEOUT + TIMEOUT);
+    let log = log.read();
+    assert_eq!(log.txs, [TxFate::Committed]);
+    let known: Vec<_> = log.writes.iter().map(|w| (w.tx, w.outcome)).collect();
+    assert_eq!(
+        known,
+        [(Some(0), Outcome::Done), (None, Outcome::Unanswered)]
+    );
 }
 
 /// An agent's session whose script `js` reads `test.big`, with the first 300 rows delivered and
