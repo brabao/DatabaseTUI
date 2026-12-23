@@ -572,6 +572,8 @@ async fn the_agents_session_leaves_the_transaction_only_with_a_yes() {
         assert_eq!(agent.s.tx_state(), TxState::Idle, "{js}");
         assert_eq!(ids(&t, &name).await, [1.into()], "{js}");
         assert!(ran().await, "{js}");
+        // Its user knew: nobody has to say it again.
+        assert_eq!(agent.s.saved_by(), None, "{js}");
         let saved = "Saved, do not write again: what earlier statements wrote, 1. ";
         assert!(yes.told.starts_with(saved), "{js}: {}", yes.told);
         assert_eq!(yes.told.lines().count(), 1, "{js}: {}", yes.told);
@@ -707,6 +709,53 @@ async fn a_collection_no_longer_capped_is_undone_by_a_rollback() {
         assert!(ids(&t, &other).await.is_empty(), "{options}");
         assert!(ids(&t, &name).await.is_empty(), "{options}");
     }
+    assert_no_transaction_left(&t, &name).await;
+}
+
+/// A tab is told when an operation commits what it wrote before, and which one it was: a
+/// rollback after it answers that it worked, and undoes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_is_told_which_operation_saved_its_work() {
+    let Some(t) = replica_set() else { return };
+    let _life = long_life().await;
+    let mut scratch = Scratch::new(&t, "tui_saved");
+    let name = scratch.name().to_owned();
+    let log = scratch.also(format!("{name}_log")).to_owned();
+    create(&t, &log, doc! {"capped": true, "size": 4096}).await;
+    create(&t, &name, doc! {}).await;
+    let mut tab = Tab::open(&t);
+    tab.connected();
+    let told = |events: &[SessionEvent]| -> Vec<String> {
+        let op = |e: &SessionEvent| match e {
+            SessionEvent::TxSavedBy { op } => Some(op.clone()),
+            _ => None,
+        };
+        events.iter().filter_map(op).collect()
+    };
+    let ops = [
+        (format!("db.{log}.insertOne({{_id: 1}})"), "insertOne", &log),
+        (
+            format!("db.{name}.createIndex({{a: 1}})"),
+            "createIndex",
+            &name,
+        ),
+        (format!("db.{log}.drop()"), "drop", &log),
+    ];
+    for (i, (js, method, coll)) in ops.iter().enumerate() {
+        let insert = tab.run(&format!("db.{name}.insertOne({{_id: {i}}})"));
+        assert_eq!(told(&insert), [""; 0], "{js}");
+        tab.is_now(TxState::Open);
+        assert_eq!(ids(&t, &name).await.len(), i, "{js}");
+        tab.run(js);
+        let events = tab.connected();
+        assert_eq!(told(&events), [format!("db.{coll}.{method}")], "{js}");
+        assert_eq!(ids(&t, &name).await.len(), i + 1, "{js}");
+        assert_eq!(tab.end(SessionCommand::Rollback), Ok(()), "{js}");
+        assert_eq!(ids(&t, &name).await.len(), i + 1, "{js}");
+    }
+    // With nothing open there is nothing to tell.
+    let events = tab.run(&format!("db.{name}.createIndex({{b: 1}})"));
+    assert_eq!(told(&events), [""; 0]);
     assert_no_transaction_left(&t, &name).await;
 }
 

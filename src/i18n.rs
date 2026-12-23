@@ -1212,6 +1212,9 @@ pub enum Msg {
     MongoTxExpired,
     /// MongoDB: the open transaction, looked at between two statements, had failed.
     MongoTxCheckFailed,
+    /// MongoDB tab, a line of the Output: operation `{op}`, which no transaction takes, committed
+    /// the open one.
+    MongoTxSavedBy,
     /// MongoDB shell: a shell method (`{name}`) called on something that is not `{kind}`.
     MongoNotBound,
     /// MongoDB shell: argument `{n}` of `{op}` is not a document.
@@ -3580,6 +3583,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::MongoTxCheckFailed) => {
             "A transação falhou e foi desfeita: nada dela foi salvo."
+        }
+        (Locale::En, Msg::MongoTxSavedBy) => {
+            "{op} cannot run in a transaction: what was written before it is now committed."
+        }
+        (Locale::PtBr, Msg::MongoTxSavedBy) => {
+            "{op} não pode rodar em uma transação: o que foi escrito antes já está salvo."
         }
         (Locale::En, Msg::MongoNotBound) => "'{name}' must be called on {kind}.",
         (Locale::PtBr, Msg::MongoNotBound) => "'{name}' precisa ser chamado em {kind}.",

@@ -1101,6 +1101,13 @@ impl App {
             }
             ev => ev,
         };
+        if let SessionEvent::TxSavedBy { op } = &ev {
+            let tab = self.tabs.get(tab_id);
+            if let Some(conn) = tab.and_then(|t| t.connection_id.clone()) {
+                self.record_notice(&conn, trf(Msg::MongoTxSavedBy, &[("op", op)]));
+            }
+            return Control::Continue;
+        }
         let done = match &ev {
             SessionEvent::TxDone { op, result } => Some((*op, result.clone())),
             _ => None,
@@ -1636,6 +1643,7 @@ fn statement_event(
         | SessionEvent::TxState { .. }
         | SessionEvent::TxDone { .. }
         | SessionEvent::TxNotice(_)
+        | SessionEvent::TxSavedBy { .. }
         | SessionEvent::Writes { .. }
         | SessionEvent::Draining { .. }
         | SessionEvent::CancelFailed { .. }

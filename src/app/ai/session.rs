@@ -394,6 +394,8 @@ impl App {
             // The agent's writes are told from their log
             // (`App::ai_mongo_event`).
             SessionEvent::Wrote { .. } => {}
+            // Never of this session, whose user is asked before.
+            SessionEvent::TxSavedBy { .. } => {}
             SessionEvent::MoreColumns { run_id, columns } => {
                 if let Some(run) = self.ai_run_mut(tab_id, run_id) {
                     // Rows kept so far have no value for the new columns.

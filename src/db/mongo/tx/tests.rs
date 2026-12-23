@@ -1276,7 +1276,7 @@ async fn undoing_keeps_the_reason_only_of_what_it_undid() {
         doc: doc! {"_id": 1},
         options: Document::new(),
     };
-    let write = || tx.write(insert(), StatementKind::Insert, "c");
+    let write = || tx.write(insert(), StatementKind::Insert, "db.c.insertOne", "c");
     // Nobody knows whether it was committed: it is closed, and never said to be saved nor
     // undone.
     write().await.unwrap();

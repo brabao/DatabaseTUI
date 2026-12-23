@@ -8,7 +8,8 @@
 //!
 //! - A write that a transaction does not take (DDL, `$out`, a capped or time-series
 //!   collection: [`WriteOp::in_tx`] and [`MongoBackend::takes_tx_writes`]) commits what came
-//!   before and runs outside. When that commit fails, it does not run.
+//!   before and runs outside. When that commit fails, it does not run. A person who runs
+//!   statements one at a time is told of it afterwards ([`TxControl::saved_by`]).
 //! - A read that a transaction does not take ([`reads_in_tx`]) runs outside, commits nothing
 //!   and may not see what the transaction wrote.
 //! - The transaction ends, for good, when anything that is or would be in it fails: a write or
@@ -138,6 +139,8 @@ struct State {
     leftover: Option<watch::Receiver<()>>,
     /// The log of the statement that is running, or of the next one, if anybody wants it.
     journal: Option<WriteJournal>,
+    /// The last operation of the statement that committed what was open ([`TxControl::saved_by`]).
+    saved_by: Option<String>,
 }
 
 /// The transaction a statement finds when it begins, while it is the same one.
@@ -355,6 +358,7 @@ impl TxControl {
     pub fn begin_statement(&self) {
         let mut state = self.lock();
         state.undone = None;
+        state.saved_by = None;
         state.found = match state.ended() {
             Some(_) => Found::Over,
             None if state.open => Found::Work {
@@ -362,6 +366,13 @@ impl TxControl {
             },
             None => Found::Nothing,
         };
+    }
+
+    /// The last operation of the statement that no transaction takes and that found writes in the
+    /// open one, which it committed: they, and those before any other such operation, are saved.
+    /// Said once, and only with [`OpensOn::Write`], where nobody asked for that commit.
+    pub fn saved_by(&self) -> Option<String> {
+        self.lock().saved_by.take()
     }
 
     /// The end of the statement that began last, given how it ended. It only does something with
@@ -494,14 +505,15 @@ impl TxControl {
 
     /// Sends one write of `kind` where it goes, and counts it. The counting is in this future:
     /// an operation cancelled before its first poll was never sent, and one cancelled later
-    /// has no end.
+    /// has no end. `called` is what the script called, as in [`TxControl::place`].
     pub async fn write(
         &self,
         op: WriteOp,
         kind: StatementKind,
+        called: &str,
         comment: &str,
     ) -> Result<WriteReply, WriteError> {
-        let tx = self.place(&op, comment).await?;
+        let tx = self.place(&op, called, comment).await?;
         let method = op.name().to_owned();
         self.send(op, kind, tx, &method, comment).await
     }
@@ -549,7 +561,7 @@ impl TxControl {
         comment: &str,
     ) -> Result<WriteReply, WriteError> {
         self.leftover_undone().await;
-        self.put(&op, inside).await?;
+        self.put(&op, inside, method).await?;
         self.send(op, kind, inside, method, comment).await
     }
 
@@ -813,8 +825,9 @@ impl TxControl {
 
     /// Whether `op` goes in the transaction, which is then open. Before one that does not, the
     /// transaction is committed. The operations of one call that write to one collection all go
-    /// where the first one does, with [`TxControl::write_at`].
-    pub async fn place(&self, op: &WriteOp, comment: &str) -> Result<bool, DbError> {
+    /// where the first one does, with [`TxControl::write_at`]. `called` is what the script called
+    /// (`db.c.createIndex`), for [`TxControl::saved_by`].
+    pub async fn place(&self, op: &WriteOp, called: &str, comment: &str) -> Result<bool, DbError> {
         self.leftover_undone().await;
         if !self.is_active() {
             return Ok(false);
@@ -824,12 +837,12 @@ impl TxControl {
             Some(ns) => self.takes_writes(ns, comment).await?,
             None => false,
         };
-        self.put(op, inside).await?;
+        self.put(op, inside, called).await?;
         Ok(inside)
     }
 
     /// Makes the transaction ready for `op`: open when it goes `inside`, else committed.
-    async fn put(&self, op: &WriteOp, inside: bool) -> Result<(), DbError> {
+    async fn put(&self, op: &WriteOp, inside: bool, called: &str) -> Result<(), DbError> {
         self.check_not_over()?;
         if inside {
             self.join().await?;
@@ -838,7 +851,11 @@ impl TxControl {
         }
         if self.lock().open {
             self.ready_to_commit().await?;
+            let wrote = self.lock().completed > 0;
             self.send_commit().await.map_err(|end| end.error())?;
+            if wrote && self.opens_on == OpensOn::Write {
+                self.lock().saved_by = Some(called.to_owned());
+            }
         }
         if op.documents_of().is_none() {
             // It may change the type of a collection.

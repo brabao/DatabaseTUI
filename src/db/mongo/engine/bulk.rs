@@ -107,7 +107,7 @@ impl Shared {
         let inside = match (inside, bulk.any_op()) {
             (None, Some(op)) => {
                 let comment = self.comment();
-                Some(self.io(ctx, self.tx.place(op, &comment))?)
+                Some(self.io(ctx, self.tx.place(op, &call.op, &comment))?)
             }
             (inside, _) => inside,
         };

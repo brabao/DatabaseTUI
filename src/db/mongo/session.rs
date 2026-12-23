@@ -719,6 +719,11 @@ impl Session for MongoSession {
         self.tx.lifetime()
     }
 
+    fn saved_by(&mut self) -> Option<String> {
+        // The agent's user said yes to each.
+        self.tx.saved_by().filter(|_| !self.policy.is_free_agent())
+    }
+
     fn tx_check_at(&self) -> Option<Instant> {
         self.tx.check_at()
     }

@@ -2575,3 +2575,129 @@ fn f7_and_f8_wait_for_the_statement_that_runs() {
         assert_eq!(server.docs("test", "c").len(), saved);
     }
 }
+
+/// The warnings in the Output, the oldest first.
+fn warnings(t: &TestApp) -> Vec<String> {
+    let entries = t.app.output().entries.iter().rev();
+    let warnings = entries.filter(|e| e.status == RunStatus::Warning);
+    warnings.map(|e| e.sql.clone()).collect()
+}
+
+/// What the Output says when `op` commits the open transaction.
+fn saved_by(op: &str) -> String {
+    trf(Msg::MongoTxSavedBy, &[("op", &op)])
+}
+
+/// An operation that no transaction takes commits the earlier work: the Output says so and
+/// which one did it, and `F8` does not say that it undid anything.
+#[test]
+fn the_output_says_which_operation_saved_the_transaction() {
+    for (i, (js, op)) in [
+        ("db.c.createIndex({a: 1})", "db.c.createIndex"),
+        ("db.old.drop()", "db.old.drop"),
+        ("db.log.insertOne({_id: 1})", "db.log.insertOne"),
+        (
+            "db.log.bulkWrite([{insertOne: {document: {_id: 1}}}])",
+            "db.log.bulkWrite",
+        ),
+        ("db.c.aggregate([{$out: 'copy'}])", "db.c.aggregate"),
+        // One line for a statement, with the last of them: all is saved until there.
+        (
+            "{ db.c.createIndex({a: 1}); db.c.insertOne({_id: 2}); db.old.drop() }",
+            "db.old.drop",
+        ),
+        // It says so also when the statement fails.
+        ("db.c.dropIndex('none')", "db.c.dropIndex"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let docs = FakeDocs::new(&format!("fake://mongo-flow-tx-saved-{i}"));
+        let docs = docs.capped("test", "log").collection("test", "old", vec![]);
+        let (mut t, server) = open_tx(docs);
+        assert_eq!(warnings(&t), [""; 0], "{js}");
+        retype(&mut t, js);
+        run_to(&mut t, TxState::Idle);
+        t.pump_until("the warning", TIMEOUT, |a| {
+            a.output()
+                .entries
+                .iter()
+                .any(|e| e.status == RunStatus::Warning)
+        });
+        assert_eq!(warnings(&t), [saved_by(op)], "{js}");
+        t.plain(KeyCode::F(8));
+        assert_eq!(status(&t).as_deref(), Some(tr(Msg::NoTransaction)), "{js}");
+        assert!(server.docs("test", "c").contains(&doc! {"_id": 1}), "{js}");
+        // With nothing before it, it saves nothing. The one that writes too fails this time:
+        // its document is there already.
+        run_to(&mut t, TxState::Idle);
+        t.pump_for(Duration::from_millis(100));
+        assert_eq!(warnings(&t).len(), 1, "{js}");
+    }
+}
+
+/// `F8` pressed while the operation that saves everything still runs: what it finds is that
+/// nothing is open, whatever an earlier `F8` left in the status bar.
+#[test]
+fn a_rollback_behind_an_operation_that_saved_says_nothing_was_open() {
+    let docs = FakeDocs::new("fake://mongo-flow-tx-saved-busy");
+    let (mut t, server) = open_tx(docs);
+    t.plain(KeyCode::F(8));
+    until_status(&mut t, tr(Msg::TxRolledBack));
+    until_tx(&mut t, TxState::Idle);
+    run_to(&mut t, TxState::Open);
+    retype(
+        &mut t,
+        "{ db.c.createIndex({a: 1}); const t = Date.now(); while (Date.now() - t < 400) {} }",
+    );
+    t.plain(KeyCode::F(5));
+    t.pump_until("the index", TIMEOUT, |_| {
+        server.ops().iter().any(|op| op.contains("commit"))
+    });
+    t.plain(KeyCode::F(8));
+    until_tx(&mut t, TxState::Idle);
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::NoTransaction)));
+    assert_eq!(warnings(&t), [saved_by("db.c.createIndex")]);
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+}
+
+/// A statement that is cancelled after it saved the transaction says so too.
+#[test]
+fn a_cancelled_statement_says_that_it_saved_the_transaction() {
+    let docs = FakeDocs::new("fake://mongo-flow-tx-saved-cancelled");
+    let (mut t, server) = open_tx(docs);
+    retype(&mut t, "{ db.c.createIndex({a: 1}); while (true) {} }");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the commit", TIMEOUT, |_| {
+        server.ops().iter().any(|op| op.contains("commit"))
+    });
+    wait(&mut t, 100);
+    t.plain(KeyCode::F(9));
+    t.pump_until("the warning", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.status == RunStatus::Warning)
+    });
+    assert_eq!(warnings(&t), [saved_by("db.c.createIndex")]);
+}
+
+/// So does one that loses the connection after it.
+#[test]
+fn a_lost_connection_does_not_hide_that_the_transaction_was_saved() {
+    let docs = FakeDocs::new("fake://mongo-flow-tx-saved-lost");
+    let lost = DbError::ConnectionLost("gone".into());
+    let (mut t, server) = open_tx(docs.fail_write("test", "x", 1, lost));
+    retype(&mut t, "{ db.c.createIndex({a: 1}); db.x.drop() }");
+    t.plain(KeyCode::F(5));
+    until_idle(&mut t);
+    t.pump_until("the end of the session", TIMEOUT, |a| {
+        a.tabs().active().session.is_none()
+    });
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(warnings(&t), [saved_by("db.c.createIndex")]);
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+    let said = status(&t).unwrap_or_default();
+    assert!(!said.contains(tr(Msg::TxLost)), "{said}");
+}

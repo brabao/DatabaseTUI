@@ -631,6 +631,14 @@ pub enum SessionEvent {
     /// for the status bar: a `Commit` of a failed transaction rolled it back
     /// ([`Msg::TxFailedRolledBack`]).
     TxNotice(Msg),
+    /// Operation `op` of the statement that just ended, however it did,
+    /// committed what the open transaction held ([`Session::saved_by`]). The
+    /// `TxState` follows, if it changed, also before the `Disconnected` of a
+    /// connection that the statement lost.
+    TxSavedBy {
+        /// The operation, e.g. `db.c.createIndex`.
+        op: String,
+    },
     /// The pending result of `run_id` is being read to its end and dropped,
     /// without cancelling it (which would abort the open transaction). Sent
     /// again when a `Cancel` arrives meanwhile: the UI asks, and
@@ -1601,6 +1609,12 @@ impl<'a> Worker<'a> {
                         .await
                 }
             };
+            if let Some(op) = session.saved_by() {
+                self.out.emit(SessionEvent::TxSavedBy { op });
+                // Before a lost connection is reported, too: that transaction is not lost with
+                // it.
+                self.report_state(session, None);
+            }
             if let StmtEnd::Stop(end @ (RunEnd::Close | RunEnd::Lost(_))) = end {
                 self.out.release_end();
                 return end;

@@ -604,6 +604,14 @@ pub trait Session: Send {
     fn write_journal(&mut self) -> Option<WriteJournal> {
         None
     }
+    /// The operation of the last statement that committed by itself what the
+    /// open transaction held, which nobody asked for, e.g. `db.c.createIndex`
+    /// (MongoDB runs no DDL in a transaction): the last one if they were many.
+    /// Taken once. `None` where a person was asked before (the AI agent's
+    /// session) or the server says nothing of it (the SQL engines).
+    fn saved_by(&mut self) -> Option<String> {
+        None
+    }
     /// Lists databases.
     ///
     /// This and the other metadata lookups below leave the transaction

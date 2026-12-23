@@ -132,7 +132,7 @@ impl Shared {
                 };
                 self.raced(self.tx.write_at(op, kind, inside, &method, &comment))
             }
-            None => self.raced(self.tx.write(op, kind, &comment)),
+            None => self.raced(self.tx.write(op, kind, &call.op, &comment)),
         }
     }
 
