@@ -768,9 +768,13 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
   leituras, sem perguntar (§7.12);
 - **a pergunta do agente usa o diálogo dele** (`Modal::AiConfirm`), com a regra de silêncio do `y`,
   e a espera não conta no limite de tempo do statement;
-- **nada da operação é cortado na pergunta**, em nenhuma sessão, menos os dados de um insert
-  comum (quantos documentos, o tamanho e o primeiro), porque qualquer corte é um lugar para
-  esconder um efeito. Acima de 4.000 caracteres a chamada do agente é recusada, e a aba, onde a
+- **nada do que a pergunta decide é cortado**, em nenhuma sessão, porque qualquer corte é um lugar
+  para esconder um efeito. Há duas exceções. Dos documentos de um insert comum aparecem quantos são,
+  o tamanho e o primeiro, com os textos cortados em 80 caracteres. E um `bulkWrite` que pergunta
+  por causa dos itens destrutivos mostra esses e a primeira inserção, e só conta os outros: eles
+  não precisam de pergunta e, na transação do agente, ainda podem ser desfeitos (fora da
+  transação, todos aparecem, menos as outras inserções). Custo da segunda: alguém aprova um lote
+  sem ler os itens comuns. Acima de 4.000 caracteres a chamada do agente é recusada, e a aba, onde a
   própria pessoa escreveu o script, mostra o começo e avisa que é uma parte. A pergunta também
   diz quando a coleção é capped, que os documentos mais antigos dela saem, e quando o servidor
   não tem transações. Custo: perguntas longas, e o agente não faz uma única operação muito longa
@@ -944,7 +948,8 @@ etapa 3, para o CLI e o MCP: `db::mongo::tx::TxControl`, por trás de
   de outro statement se perde. Com trabalho anterior nela, a falha de qualquer operação de dentro
   (leituras e falhas capturadas também), ou o cancelamento de um statement que escreveu, a deixa em
   `TxState::Failed`, e só a pessoa a termina. Um `throw`, uma pergunta recusada ou uma falha fora
-  dela a deixam aberta. Uma escrita que não casou com nada conta como escrita. Quando a sessão
+  dela deixam aberta a que já tinha trabalho anterior, e a que o próprio statement
+  abriu é desfeita. Uma escrita que não casou com nada conta como escrita. Quando a sessão
   desfaz por conta própria, o próximo commit responde com o motivo em vez de "confirmado". Custo:
   um rollback que ninguém pediu, sempre do que já não podia ser confirmado; cancelar um laço que
   escreve perde o trabalho anterior;
@@ -1012,7 +1017,8 @@ primeiro uso não muda.
   modelo, com o mesmo teto dos resultados;
 - **o modo Livre pede transações** (replica set ou cluster shardado). O que pergunta está na tabela
   da emenda 4 em §7.8. Sem savepoint, qualquer erro ou tempo esgotado desfaz tudo o que a pessoa
-  ainda não confirmou, e o prompt diz isso; uma pergunta recusada não desfaz nada;
+  ainda não confirmou, e o prompt diz isso; uma pergunta recusada mantém o que os
+  statements anteriores escreveram, e só desfaz a transação que o próprio statement recusado abriu;
 - **o modelo e a pessoa recebem o destino de cada escrita**: salva, não salva, ninguém sabe, ou à
   espera da pessoa. Uma única função monta a lista (`ai::fates`), a partir de um registro que a
   sessão faz enquanto tudo acontece (`db::journal`), e não de deduções do app: frases montadas a
@@ -1201,8 +1207,9 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
     (§7.9).
 43. **O explain é de uma leitura, roda fora da transação e não aplica nada** (§7.12).
 44. **O agente Livre escreve sem perguntar só no que a pessoa ainda pode desfazer** (§7.8).
-45. **Nada é cortado numa pergunta**, menos os dados de um insert comum; longa demais, a chamada do
-    agente é recusada (§7.8).
+45. **Nada do que a pergunta decide é cortado**, menos os dados de um insert comum; de um `bulkWrite`,
+    os itens que não precisam de pergunta são só contados; longa demais, a chamada do agente é
+    recusada (§7.8).
 46. **O destino de cada escrita vem de um registro da sessão**, e "não salva" só com certeza
     (§7.13).
 47. **O autocomplete amostra só a coleção citada e já listada**, com o cache e o worker da árvore

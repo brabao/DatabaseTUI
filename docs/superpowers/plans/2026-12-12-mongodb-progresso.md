@@ -673,7 +673,8 @@ Transação da aba:
 - "o statement que a abriu" segue a transação: a que abriu depois de um DDL do próprio statement é
   desfeita pela sessão, porque o trabalho anterior já está salvo — custo: nenhum;
 - com trabalho anterior, um `throw` ou uma pergunta recusada deixa a transação aberta, porque nada
-  nela falhou e a pessoa decide — custo: um script pela metade espera o F8;
+  nela falhou e a pessoa decide; a que o próprio statement abriu é desfeita — custo: um script pela
+  metade espera o F8;
 - cancelar um statement que escreveu nela a encerra, e uma escrita que não casou com nada conta,
   para nunca salvar meio laço sem saber — custo: perde-se o trabalho anterior;
 - depois de um commit sem resposta, todo commit seguinte repete "ninguém sabe", porque um
@@ -710,9 +711,13 @@ Explain:
   propriedade (muda a decisão 11 do plano) — custo: detalhes mais longos.
 
 Perguntas e agente:
-- nada é cortado numa pergunta, menos os dados de um insert comum; acima de 4.000 caracteres o agente é
-  recusado e a aba é avisada, porque qualquer corte esconde um efeito — custo: perguntas longas, e o
-  agente não faz uma operação muito longa que precise de aprovação;
+- nada do que a pergunta decide é cortado, menos os dados de um insert comum (e a exceção do
+  `bulkWrite`, abaixo); acima de 4.000 caracteres o agente é recusado e a aba é avisada, porque
+  qualquer corte esconde um efeito — custo: perguntas longas, e o agente não faz uma operação muito
+  longa que precise de aprovação;
+- um `bulkWrite` que fica na transação mostra os itens de que a pergunta trata (os que esvaziam
+  ou mudam uma coleção inteira) e a primeira inserção, e só conta os outros, porque esses não precisam
+  de pergunta e ainda podem ser desfeitos — custo: alguém aprova um lote sem ler os itens comuns;
 - a pergunta sobre uma coleção capped diz que os documentos mais antigos saem e o tamanho do que
   entra, porque um insert ali apagou 500 documentos sem a pergunta dizer — custo: uma linha a mais;
 - o que o modelo lê é uma lista de escritas com o destino de cada uma, feita por uma função pura a
