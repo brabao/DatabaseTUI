@@ -2,13 +2,13 @@
 
 use std::collections::HashSet;
 
-use super::tests::{at, catalog_fixture, labels, text};
+use super::tests::{at, catalog_fixture, labels};
 use super::*;
 use crate::db::types::{ColumnInfo, TableColumns};
 use crate::db::worker::MetadataResponse;
 use crate::metadata::{Catalog, MetaKey, MetadataCache};
 use crate::mongo::operators;
-use crate::sql::complete::{Completion, ItemKind, MetaStatus};
+use crate::sql::complete::{Completion, Insertion, ItemKind, MetaStatus};
 
 /// The place at the cursor, with the collection it reads (`database/name`, the database only
 /// when the statement names one); `None` outside [`Want::Argument`].
@@ -213,6 +213,11 @@ fn unknown_places_offer_nothing_new() {
         // Methods and arguments the table does not have.
         ("db.runCommand({|", global()),
         ("db.c.find().hint({|", global()),
+        ("db.c.aggregate([]).sort({|", global()),
+        ("db.c.aggregate([]).projection({|", global()),
+        ("db.c.updateOne({}, {cliente: {|", global()),
+        ("db.c.updateOne({}, {$set: {a: {|", global()),
+        ("db.c.updateOne({}, {$push: {a: {nome: 1, |", global()),
         ("db.c.aggregate([]).hint({|", global()),
         ("db.c.bulkWrite([{|", global()),
         ("db.c.find({}, {}, {|", global()),
@@ -233,7 +238,6 @@ fn unknown_places_offer_nothing_new() {
         ("db.c.find({...|", global()),
         ("db.c.find(...a, {|", global()),
         ("db.c.find({a: x + {|", global()),
-        ("db.c.updateOne({}, {$push: {a: {|", global()),
         ("db.c.updateOne({}, [{|", global()),
         ("db.c.aggregate([{$match: {}, |", global()),
         ("db.c.aggregate([{$limit: {|", global()),
@@ -319,6 +323,21 @@ fn reshaping_stages_replace_the_fields() {
         ),
         ("{$unwind: '$itens'}", true, vec!["itens"]),
         (
+            "{$graphLookup: {from: 'x', as: 'tree'}}",
+            true,
+            vec!["tree"],
+        ),
+        (
+            "{$setWindowFields: {sortBy: {no: 1}, output: {r: {$rank: {}}}}}",
+            true,
+            vec!["r"],
+        ),
+        (
+            "{$geoNear: {near: [0, 0], distanceField: 'dist.m'}}",
+            true,
+            vec!["dist.m"],
+        ),
+        (
             "{$unwind: {path: '$itens', includeArrayIndex: 'i'}}",
             true,
             vec!["itens", "i"],
@@ -396,6 +415,8 @@ fn catalog_with_fields() -> (MetadataCache, MetaKey, Vec<String>) {
         ("itens[].sku", "string"),
         ("nome do meio", "string"),
         ("d'água \"x\"\\\n", "int"),
+        ("$price", "int"),
+        ("ref.$id", "int"),
     ];
     let columns = vec![TableColumns {
         table: "pedidos".into(),
@@ -424,14 +445,21 @@ fn completed(src: &str) -> Completion {
     })
 }
 
-/// The text after accepting `label` at the cursor of `src` with `Enter`, or with `Tab`.
+/// The text after accepting `label` at the cursor of `src` with `Enter`, or with `Tab`, as the
+/// app does it.
 fn accepted(src: &str, label: &str, tab: bool) -> String {
-    let cursor = src.find('|').unwrap();
     let ctx = at(src);
-    let (inserted, _) = text(&completed(src), label);
+    let list = completed(src);
+    let item = list.items.iter().find(|i| i.label == label);
+    let insertion = &item
+        .unwrap_or_else(|| panic!("{src:?}: no {label}"))
+        .insertion;
+    let Insertion::Text { text, .. } = insertion else {
+        panic!("{insertion:?}");
+    };
     let mut out = src.replacen('|', "", 1);
-    let end = if tab { ctx.word_end } else { cursor };
-    out.replace_range(ctx.start..end, &inserted);
+    let range = replace_range(&ctx, tab || brings_quotes(&ctx, insertion));
+    out.replace_range(range, text);
     out
 }
 
@@ -513,6 +541,113 @@ fn dotted_fields_insert_quoted() {
             city,
             "db.pedidos.find({'endereco.cidade''b': 1})",
         ),
+        // The next quote opens a value: nothing of it goes, and the name is closed.
+        (
+            "db.pedidos.find({\"cli|: {$regex: \"^a\"}})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": {$regex: \"^a\"}})",
+        ),
+        (
+            "db.pedidos.updateOne({}, {$set: {\"cli|: \"/home/ana\"}})",
+            "cliente",
+            "db.pedidos.updateOne({}, {$set: {\"cliente\": \"/home/ana\"}})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \"+55 11 9999\"})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \"+55 11 9999\"})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \"-\"})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \"-\"})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \"*\", b: \"x\"})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \"*\", b: \"x\"})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \"<none>\"})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \"<none>\"})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \", \"})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \", \"})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \":\"})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \":\"})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \"}\"})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \"}\"})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \"//x\"})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \"//x\"})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: /\"/})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": /\"/})",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \"",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \"",
+        ),
+        (
+            "db.pedidos.find({\"cli|: \"it",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \"it",
+        ),
+        (
+            "db.pedidos.find({\"cli|: {$in: [\"/a\", \"/b\"]}})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": {$in: [\"/a\", \"/b\"]}})",
+        ),
+        (
+            "db.x.aggregate([{$lookup: {from: \"pe|, localField: \".x\"}}])",
+            "pedidos",
+            "db.x.aggregate([{$lookup: {from: \"pedidos\", localField: \".x\"}}])",
+        ),
+        (
+            "db.x.aggregate([{$lookup: {from: \"pe|, as: \"-\"}}])",
+            "pedidos",
+            "db.x.aggregate([{$lookup: {from: \"pedidos\", as: \"-\"}}])",
+        ),
+        (
+            "db.x.aggregate([{$lookup: {from: \"pe|, as: \"//\"}}])",
+            "pedidos",
+            "db.x.aggregate([{$lookup: {from: \"pedidos\", as: \"//\"}}])",
+        ),
+        (
+            "db.pedidos.aggregate([{$unset: [\"cli|, \"-\"]}])",
+            "cliente",
+            "db.pedidos.aggregate([{$unset: [\"cliente\", \"-\"]}])",
+        ),
+        // It closes this one, whatever is broken after it.
+        (
+            "db.pedidos.find({\"cli|\": \"it",
+            "cliente",
+            "db.pedidos.find({\"cliente\": \"it",
+        ),
+        (
+            "db.pedidos.find({\"cli|\": {$regex: \"^a\"}})",
+            "cliente",
+            "db.pedidos.find({\"cliente\": {$regex: \"^a\"}})",
+        ),
+        (
+            "db.pedidos.aggregate([{$unset: [\"cli|\", \"-",
+            "cliente",
+            "db.pedidos.aggregate([{$unset: [\"cliente\", \"-",
+        ),
         // A path starts with one `$`, typed or not.
         (
             "db.pedidos.aggregate([{$group: {_id: \"$|\"}}])",
@@ -554,16 +689,101 @@ fn dotted_fields_insert_quoted() {
             assert_eq!(accepted(src, label, tab), want, "{src:?} tab: {tab}");
         }
     }
-    // `Tab` takes the rest of the name; `Enter` leaves it.
-    let src = "db.pedidos.find({\"en|dereco.rua\": 1})";
-    assert_eq!(
-        accepted(src, city, true),
-        "db.pedidos.find({\"endereco.cidade\": 1})"
-    );
-    assert_eq!(
-        accepted(src, "endereco", false),
-        "db.pedidos.find({\"enderecodereco.rua\": 1})"
-    );
+    // A bare name put in a bare name: `Tab` takes the rest, `Enter` leaves it.
+    let src = "db.pedidos.find({en|x: 1})";
+    let bare = |tab| accepted(src, "endereco", tab);
+    assert_eq!(bare(true), "db.pedidos.find({endereco: 1})");
+    assert_eq!(bare(false), "db.pedidos.find({enderecox: 1})");
+}
+
+#[test]
+fn accepting_takes_the_rest_of_a_quoted_name() {
+    let city = "endereco.cidade";
+    for (src, label, want) in [
+        // Inside a closed string.
+        (
+            "db.pedidos.find({\"en|dereco\": 1})",
+            "endereco",
+            "db.pedidos.find({\"endereco\": 1})",
+        ),
+        (
+            "db.pedidos.find({\"en|dereco.rua\": 1})",
+            city,
+            "db.pedidos.find({\"endereco.cidade\": 1})",
+        ),
+        (
+            "db.pedidos.find({'nome |do meio': 1})",
+            "nome do meio",
+            "db.pedidos.find({'nome do meio': 1})",
+        ),
+        (
+            "db.getCollection(\"|a-b\")",
+            "pedidos",
+            "db.getCollection(\"pedidos\")",
+        ),
+        (
+            "db.getCollection(\"a|-b\").find()",
+            "a-b",
+            "db.getCollection(\"a-b\").find()",
+        ),
+        // Inside one that is not closed: the insertion closes it.
+        (
+            "db.pedidos.find({\"en|dereco: 1})",
+            "endereco",
+            "db.pedidos.find({\"endereco\": 1})",
+        ),
+        (
+            "db.pedidos.find({\"en|dereco: 1})",
+            city,
+            "db.pedidos.find({\"endereco.cidade\": 1})",
+        ),
+        // A bare name that becomes a quoted one.
+        (
+            "db.pedidos.find({en|dereco: 1})",
+            city,
+            "db.pedidos.find({\"endereco.cidade\": 1})",
+        ),
+        ("db.a|b.find()", "a-b", "db.getCollection(\"a-b\").find()"),
+        // A bare path, not valid until it is quoted.
+        (
+            "db.pedidos.find({endereco.|",
+            city,
+            "db.pedidos.find({\"endereco.cidade\"",
+        ),
+        (
+            "db.pedidos.find({endereco.ci|",
+            city,
+            "db.pedidos.find({\"endereco.cidade\"",
+        ),
+        (
+            "db.pedidos.find({endereco.ci|dad: 1})",
+            city,
+            "db.pedidos.find({\"endereco.cidade\": 1})",
+        ),
+        (
+            "db.pedidos.find({en|dereco.cid: 1})",
+            city,
+            "db.pedidos.find({\"endereco.cidade\": 1})",
+        ),
+        (
+            "db.pedidos.find().sort({a: 1, itens.s|",
+            "itens[].sku",
+            "db.pedidos.find().sort({a: 1, \"itens.sku\"",
+        ),
+    ] {
+        for tab in [false, true] {
+            assert_eq!(accepted(src, label, tab), want, "{src:?} tab: {tab}");
+        }
+    }
+    // Only where a key goes, and a field that may be a path.
+    for src in [
+        "db.pedidos.find({a: endereco.|",
+        "db.pedidos.insertOne({endereco.|",
+        "db.pedidos.updateOne({}, {a.|",
+        "db.pedidos.find({endereco .|",
+    ] {
+        assert_eq!(at(src).want, Want::None, "{src:?}");
+    }
 }
 
 #[test]
@@ -573,7 +793,7 @@ fn fields_come_before_the_operators() {
     let list = labels(&c);
     assert_eq!(list[0], ("_id", 'c'));
     assert_eq!(
-        list[8..],
+        list[9..],
         operators::QUERY_TOP
             .iter()
             .map(|o| (*o, 'k'))
@@ -596,7 +816,7 @@ fn fields_come_before_the_operators() {
     // A document is inserted with names, not paths.
     let c = completed("db.pedidos.insertOne({|");
     assert!(c.items.iter().all(|i| !i.label.contains('.')));
-    assert_eq!(c.items.len(), 6);
+    assert_eq!(c.items.len(), 7);
     // The fields of the statement, once each, without a type.
     let c = completed("db.pedidos.aggregate([{$set: {cliente: 1, novo: 1}}, {$sort: {|");
     assert_eq!(detail(&c, "novo"), (ItemKind::Column, String::new()));
@@ -608,6 +828,18 @@ fn fields_come_before_the_operators() {
     for (src, list) in [
         ("db.pedidos.find({a: {|", operators::QUERY),
         ("db.pedidos.updateOne({}, {|", operators::UPDATE),
+        (
+            "db.pedidos.updateOne({}, {$push: {itens: {|",
+            &["$each", "$position", "$slice", "$sort"],
+        ),
+        (
+            "db.pedidos.updateOne({}, {$push: {itens: {$each: [], |",
+            &["$each", "$position", "$slice", "$sort"],
+        ),
+        (
+            "db.pedidos.updateOne({}, {$addToSet: {itens: {|",
+            &["$each"],
+        ),
         ("db.pedidos.aggregate([{|", operators::STAGES),
         ("db.pedidos.aggregate([{$group: {|", &["_id"]),
         (
@@ -624,6 +856,11 @@ fn fields_come_before_the_operators() {
         assert_eq!(got, list.iter().copied().collect(), "{src:?}");
         assert!(c.items.iter().all(|i| i.kind == ItemKind::Keyword));
     }
+    assert!(operators::QUERY_TOP.contains(&"$sampleRate"));
+    // `$$price` would be a variable, not the field `$price`.
+    let c = completed("db.pedidos.aggregate([{$project: {a: '$|");
+    assert!(c.items.iter().all(|i| !i.label.starts_with("$$")));
+    assert!(labels(&c).contains(&("$ref.$id", 'c')));
     let c = completed("db.x.aggregate([{$lookup: {from: '|");
     assert_eq!(labels(&c).last(), Some(&("vw", 'v')));
     assert_eq!(c.items.len(), 7);

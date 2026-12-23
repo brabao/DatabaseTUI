@@ -15,5 +15,5 @@ mod documents;
 #[cfg(test)]
 mod tests;
 
-pub use candidates::{complete, Request};
+pub use candidates::{brings_quotes, complete, replace_range, Request};
 pub use context::{analyze, CollRef, Context, Place, Want, MAX_CHAIN};

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 
 use crate::db::types::{ColumnInfo, TableType};
 use crate::fuzzy::Matcher;
@@ -135,6 +136,7 @@ fn words(place: &Place) -> &'static [&'static str] {
         Place::Filter => operators::QUERY_TOP,
         Place::FilterValue => operators::QUERY,
         Place::UpdateTop => operators::UPDATE,
+        Place::Modifiers(operator) => operators::modifiers(operator),
         Place::Stage => operators::STAGES,
         Place::StageKeys(stage) => operators::stage_keys(stage),
         Place::GroupValue => operators::ACCUMULATORS,
@@ -211,7 +213,14 @@ impl<'s> Found<'s> {
         );
         for (name, detail) in named.chain(sampled) {
             let path = field_path(name);
-            if (ctx.names_only && path.contains('.')) || !seen.insert(path) {
+            // A document may have a field `$price`; in a key it would be an operator, in a
+            // path a variable. A path is no name of a field in a document.
+            let fits = if ctx.names_only {
+                !path.contains('.')
+            } else {
+                !path.starts_with('$')
+            };
+            if !fits || !seen.insert(path) {
                 continue;
             }
             let label = if dollar {
@@ -345,6 +354,30 @@ fn insertion(ctx: &Context, kind: ItemKind, label: &str) -> Insertion {
         cursor: text.chars().count(),
         text,
     }
+}
+
+/// The bytes of the source that accepting an item replaces, `tab` for `Tab` and else for
+/// `Enter`, as [`crate::sql::complete::replace_range`] does for SQL:
+///
+/// - from [`Context::start`];
+/// - on `Tab`, to [`Context::word_end`]: through the rest of the name after the cursor;
+/// - on `Enter`, to the cursor, except inside a string ([`Context::quoted`]), where it is
+///   `word_end` too: the string left is the name chosen and nothing else.
+///
+/// `Enter` also replaces what `Tab` does for an insertion that [`brings_quotes`].
+pub fn replace_range(ctx: &Context, tab: bool) -> Range<usize> {
+    let end = if tab || ctx.quoted {
+        ctx.word_end
+    } else {
+        ctx.start + ctx.prefix.len()
+    };
+    ctx.start..end
+}
+
+/// Whether `insertion`, an item's in `ctx`, puts a quoted name where a bare one is
+/// (`"a.b"`, `getCollection("a-b")`): the rest of the bare one after it would not be valid.
+pub fn brings_quotes(ctx: &Context, insertion: &Insertion) -> bool {
+    matches!(insertion, Insertion::Text { text, .. } if !ctx.quoted && text.contains(ctx.quote))
 }
 
 /// The path that names field `name` in a statement: without the `[]` that marks an array of

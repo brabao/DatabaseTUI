@@ -90,6 +90,7 @@ pub const QUERY_TOP: &[&str] = &[
     "$jsonSchema",
     "$nor",
     "$or",
+    "$sampleRate",
     "$text",
     "$where",
 ];
@@ -365,6 +366,16 @@ pub fn stage_keys(stage: &str) -> &'static [&'static str] {
     }
 }
 
+/// The modifiers that the update operator `operator` takes in the value of a field
+/// (`{$push: {field: {$each: […]}}}`). Empty for the ones that take none.
+pub fn modifiers(operator: &str) -> &'static [&'static str] {
+    match operator {
+        "$push" => &["$each", "$position", "$slice", "$sort"],
+        "$addToSet" => &["$each"],
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,7 +392,8 @@ mod tests {
             EXPRESSIONS,
             NAMED_ARGUMENTS,
         ];
-        for list in lists.iter().chain(&keys) {
+        let modifiers = ["$push", "$addToSet"].map(modifiers);
+        for list in lists.iter().chain(&keys).chain(&modifiers) {
             assert!(!list.is_empty());
             for pair in list.windows(2) {
                 assert!(pair[0] < pair[1], "{pair:?}");

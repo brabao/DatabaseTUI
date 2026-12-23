@@ -671,8 +671,9 @@ impl App {
                 // offsets count from `from`.
                 let from = tab.mongo_starts.window_start(&text, cut);
                 let context = mongo_complete::analyze(&text[from..], cut - from);
-                let (name, to) = (context.start, context.word_end);
-                (Analysis::Mongo(context), from, name..cut - from, name..to)
+                let enter = mongo_complete::replace_range(&context, false);
+                let tab_range = mongo_complete::replace_range(&context, true);
+                (Analysis::Mongo(context), from, enter, tab_range)
             }
         };
         // Bytes from `base` → chars of the buffer: the same before the
@@ -885,7 +886,8 @@ impl App {
     }
 
     /// `Enter` (`tab` false) or `Tab` on the open list: the selected item
-    /// replaces the typed prefix (with `Tab`, the rest of the name too).
+    /// replaces the typed prefix (with `Tab`, or a quoted name, the rest of the name
+    /// too).
     /// With the standard keymap this is an undo step of its own; with vim
     /// it is part of the insert, recorded for `.`. A snippet item expands.
     /// `false` (the list closed, the key going on) when nothing is
@@ -903,7 +905,11 @@ impl App {
         let (Some(item), Some(a)) = (item, self.analyze_at(tab_id)) else {
             return false;
         };
-        let range = if tab { a.tab } else { a.enter };
+        // MongoDB: a quoted name written over a bare one takes the rest of it.
+        let whole = tab
+            || matches!(&a.analysis, Analysis::Mongo(context)
+                if mongo_complete::brings_quotes(context, &item.insertion));
+        let range = if whole { a.tab } else { a.enter };
         match item.insertion {
             Insertion::Text { text, cursor } => {
                 let vim = self.keymap == Keymap::Vim;

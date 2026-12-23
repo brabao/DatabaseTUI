@@ -65,6 +65,9 @@ pub enum Place {
     Fields,
     /// A key of an update: `$set`, `$inc`...
     UpdateTop,
+    /// A key of the value this update operator (`$push`) gives a field: its modifiers (see
+    /// [`modifiers`](crate::mongo::operators::modifiers)).
+    Modifiers(String),
     /// The key of a stage of a pipeline: `$match`, `$group`...
     Stage,
     /// A key of the object of this stage: the words it takes (see
@@ -97,7 +100,8 @@ impl Place {
 pub struct Context {
     /// What fits at the cursor.
     pub want: Want,
-    /// The name typed before the cursor (what a string holds before it, when `quoted`).
+    /// The name typed before the cursor (what a string holds before it, when `quoted`); as a
+    /// key that is a field, the whole path (`endereco.ci`).
     pub prefix: String,
     /// Byte of the source where that name starts (what accepting replaces from): after the
     /// opening quote, when `quoted`.
@@ -251,14 +255,31 @@ pub fn analyze(src: &str, cursor: usize) -> Context {
         start,
         ..nothing.clone()
     };
-    if let Some(found) = arguments::at(&probe, &before, quote.is_some(), prefix) {
+    let mut found = arguments::at(&probe, &before, quote.is_some(), prefix);
+    if quote.is_none() {
+        // A path of names is not a key, and it is one once quoted.
+        let (before, path) = bare_path(&probe, &before, start);
+        if path < start {
+            let typed = &probe[path..cursor];
+            found = arguments::at(&probe, before, false, typed)
+                .filter(|found| found.place.takes_fields() && !found.names_only);
+            if found.is_some() {
+                context.prefix = typed.to_string();
+                context.start = path;
+            }
+        }
+    }
+    let mut key = false;
+    if let Some(found) = found {
         let Argument {
             coll,
             place,
             extra_fields,
             source_fields,
             names_only,
+            at_key,
         } = found;
+        key = at_key;
         context.want = Want::Argument { coll, place };
         context.extra_fields = extra_fields;
         context.source_fields = source_fields;
@@ -273,9 +294,14 @@ pub fn analyze(src: &str, cursor: usize) -> Context {
         Some(quote) => {
             context.quoted = true;
             context.quote = quote;
-            (context.closed, context.word_end) = rest_of_string(src, word.start, cursor);
+            (context.closed, context.word_end) = rest_of_string(src, word.start, cursor, key);
         }
-        None => context.word_end = name_end(src, cursor, is_ident_part),
+        None => {
+            let field =
+                matches!(&context.want, Want::Argument { place, .. } if place.takes_fields());
+            let part = if field { is_path_part } else { is_ident_part };
+            context.word_end = name_end(src, cursor, part);
+        }
     }
     context
 }
@@ -286,35 +312,110 @@ fn name_end(src: &str, cursor: usize, part: impl Fn(char) -> bool) -> usize {
     cursor + rest.find(|c| !part(c)).unwrap_or(rest.len())
 }
 
+/// Whether `c` can be in a path of names (`a.b`).
+fn is_path_part(c: char) -> bool {
+    is_ident_part(c) || c == '.'
+}
+
+/// The path of names that ends right before byte `start`, where the word at the cursor starts:
+/// the tokens before it and the byte where it starts (`toks` and `start` when there is none).
+fn bare_path<'t>(src: &str, mut toks: &'t [Token], mut start: usize) -> (&'t [Token], usize) {
+    while let [rest @ .., name, dot] = toks {
+        let is_name = matches!(name.kind, TokenKind::Identifier | TokenKind::Keyword);
+        if !is_name || name.end != dot.start || dot.end != start || &src[dot.start..start] != "." {
+            break;
+        }
+        (toks, start) = (rest, name.start);
+    }
+    (toks, start)
+}
+
 /// Whether the string that opens at byte `open` of `src` and holds the cursor is closed after
-/// it, and where the name around the cursor ends.
+/// it, and where the name around the cursor ends. `key`: the string is the key of an object.
 ///
-/// The next quote may be the opening one of another string (`{"na|: 1, "b": 2}`), so it
-/// closes this one only when just the rest of a name comes before it, or when what follows
-/// it can follow a string.
-fn rest_of_string(src: &str, open: usize, cursor: usize) -> (bool, usize) {
-    let path = |c| is_ident_part(c) || c == '.';
-    let name = name_end(src, cursor, path);
-    let line = &src[open..name_end(src, cursor, |c| !matches!(c, '\n' | '\r'))];
-    // The space ends up inside the string unless its closing quote comes before.
-    let probe = format!("{line} ");
-    let tokens = tokenize(&probe);
-    let Some(string) = tokens.first().filter(|t| t.end < probe.len()) else {
+/// The next quote may be the opening one of another string (`{"na|: "/b"}`), so the line is
+/// read both ways: with that quote closing this string, and with this string ending where the
+/// name does. The way where what comes next can follow a string wins. When that does not tell
+/// them apart, the quote closes only if that leaves no string open and the other way does; in
+/// doubt it does not, and nothing past the name is taken.
+fn rest_of_string(src: &str, open: usize, cursor: usize, key: bool) -> (bool, usize) {
+    let name = name_end(src, cursor, is_path_part);
+    let end = name_end(src, cursor, |c| !matches!(c, '\n' | '\r'));
+    let Some(closed) = Reading::of(&src[open..end], key) else {
         return (false, name);
     };
-    let quote = open + string.end - 1;
-    let next = tokens[1..]
-        .iter()
-        .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
-    let follows = next.is_none_or(|t| match t.kind {
-        TokenKind::Operator | TokenKind::Semicolon => true,
-        TokenKind::Punct => !matches!(&probe[t.start..t.end], "(" | "[" | "{"),
-        _ => false,
-    });
-    if follows || (quote == name && open + 1 < quote) {
-        (true, quote)
+    // An empty string stands for this one.
+    let closes = match Reading::of(&format!("\"\"{}", &src[name..end]), key) {
+        Some(cut) => match (closed.next, cut.next) {
+            (Next::Wrong, Next::Wrong) | (Next::Fits, Next::Fits | Next::Nothing) => {
+                closed.balanced && !cut.balanced
+            }
+            (_, Next::Wrong) => true,
+            (Next::Wrong | Next::Nothing, _) => false,
+        },
+        None => true,
+    };
+    if closes {
+        (true, open + closed.end - 1)
     } else {
         (false, name)
+    }
+}
+
+/// What comes after a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Something that can follow it.
+    Fits,
+    /// The end of the line.
+    Nothing,
+    /// Something that cannot.
+    Wrong,
+}
+
+/// A line that starts with a string, read as code.
+struct Reading {
+    /// Where the string ends, its closing quote included.
+    end: usize,
+    /// What follows it.
+    next: Next,
+    /// Whether the line leaves no string open.
+    balanced: bool,
+}
+
+impl Reading {
+    /// Reads `line`; `None` when its string is not closed. After a `key` go a `:`, a `,` or a
+    /// `}`; after a value, whatever ends or continues an expression.
+    fn of(line: &str, key: bool) -> Option<Reading> {
+        // The space ends up inside the string that the line leaves open.
+        let probe = format!("{line} ");
+        let tokens = tokenize(&probe);
+        let (string, rest) = tokens.split_first()?;
+        if string.end == probe.len() {
+            return None;
+        }
+        let next = rest
+            .iter()
+            .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
+        let next = next.map_or(Next::Nothing, |t| {
+            let fits = match (t.kind, &probe[t.start..t.end]) {
+                (TokenKind::Punct, "," | "}") => true,
+                (TokenKind::Punct, ":") => key,
+                (TokenKind::Punct, ")" | "]" | ".") => !key,
+                (TokenKind::Operator | TokenKind::Semicolon, _) => !key,
+                _ => false,
+            };
+            if fits {
+                Next::Fits
+            } else {
+                Next::Wrong
+            }
+        });
+        Some(Reading {
+            end: string.end,
+            next,
+            balanced: rest.last().is_none_or(|t| t.kind != TokenKind::String),
+        })
     }
 }
 

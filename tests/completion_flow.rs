@@ -2285,6 +2285,57 @@ fn accepting_an_odd_collection_name_runs() {
     });
 }
 
+/// Inside a string and where the insertion brings quotes, `Enter` replaces the whole name, as
+/// `Tab` does: the text left is the name chosen.
+#[test]
+fn mongo_enter_replaces_the_whole_quoted_name() {
+    let host = "fake://mongo_enter_replaces_the_whole_quoted_name";
+    let docs = || vec![bson::doc! {"_id": 1}];
+    register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "pedidos", docs())
+            .collection("test", "a-b", docs()),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    let stages = "db.pedidos.aggregate([{$set: {\"end.cidade\": 1}}, {$sort: ";
+    for (before, after, label, want) in [
+        (
+            "db.getCollection(\"".to_string(),
+            "a-b\")",
+            "pedidos",
+            "db.getCollection(\"pedidos\")".to_string(),
+        ),
+        (
+            format!("{stages}{{en"),
+            "d: 1}}])",
+            "end.cidade",
+            format!("{stages}{{\"end.cidade\": 1}}}}])"),
+        ),
+        (
+            format!("{stages}{{end.ci"),
+            "d: 1}}])",
+            "end.cidade",
+            format!("{stages}{{\"end.cidade\": 1}}}}])"),
+        ),
+    ] {
+        ctrl(&mut t, 'a');
+        t.plain(KeyCode::Delete);
+        t.type_str(&format!("{before}{after}"));
+        for _ in after.chars() {
+            t.plain(KeyCode::Left);
+        }
+        ctrl_space(&mut t);
+        t.pump_until("the item", TIMEOUT, |a| {
+            labels_of(a).iter().any(|l| l == label)
+        });
+        while selected_label(&t).as_deref() != Some(label) {
+            t.plain(KeyCode::Down);
+        }
+        t.plain(KeyCode::Enter);
+        assert_eq!(text(&t), want);
+    }
+}
+
 #[test]
 fn mongo_completion_loads_names_only() {
     let host = "fake://mongo_completion_loads_names_only";

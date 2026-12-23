@@ -199,7 +199,7 @@ pub(super) fn labels(c: &Completion) -> Vec<(&str, char)> {
         .collect()
 }
 
-pub(super) fn text(c: &Completion, label: &str) -> (String, usize) {
+fn text(c: &Completion, label: &str) -> (String, usize) {
     match &c.items.iter().find(|i| i.label == label).unwrap().insertion {
         Insertion::Text { text, cursor } => (text.clone(), *cursor),
         other => panic!("{other:?}"),

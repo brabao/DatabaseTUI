@@ -9,7 +9,7 @@ use crate::lang::token::{Token, TokenKind};
 use crate::mongo::operators;
 
 use super::context::{method, value, CollRef, Place, Value, MAX_CHAIN};
-use super::documents::{key, string_of, Documents};
+use super::documents::{entries, key, string_of, Documents};
 
 /// What [`at`] finds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +24,8 @@ pub(super) struct Argument {
     pub(super) source_fields: bool,
     /// See [`Context::names_only`](super::Context::names_only).
     pub(super) names_only: bool,
+    /// Whether the cursor is where a key goes (else in a string that is a value).
+    pub(super) at_key: bool,
 }
 
 /// What fits at the end of the significant tokens `toks` of a statement, inside the arguments
@@ -31,20 +33,23 @@ pub(super) struct Argument {
 /// position is not one of a [`Place`], or not certain.
 pub(super) fn at(src: &str, toks: &[Token], quoted: bool, prefix: &str) -> Option<Argument> {
     let call = enclosing_call(src, toks)?;
-    if !quoted && !call.levels.last().is_some_and(Level::at_key) {
+    let at_key = call.levels.last().is_some_and(Level::at_key);
+    if !quoted && !at_key {
         return None;
     }
     let (receiver, name) = method(src, &toks[..call.open])?;
     let (coll, on) = match value(src, receiver, 0) {
-        Value::Unknown | Value::Cursor { coll: None, .. } => return None,
         Value::Database { database } => {
             let name = String::new();
             (CollRef { database, name }, Receiver::Database)
         }
         Value::Collection(coll) => (coll, Receiver::Collection),
+        // The cursor of `aggregate` has no method that takes fields.
         Value::Cursor {
-            coll: Some(coll), ..
+            aggregate: false,
+            coll: Some(coll),
         } => (coll, Receiver::Cursor),
+        Value::Unknown | Value::Cursor { .. } => return None,
     };
     let mut path = Path {
         src,
@@ -61,6 +66,7 @@ pub(super) fn at(src: &str, toks: &[Token], quoted: bool, prefix: &str) -> Optio
         extra_fields: path.docs.named,
         source_fields: path.docs.source,
         names_only: path.names_only,
+        at_key,
     })
 }
 
@@ -260,8 +266,27 @@ impl Path<'_> {
         }
         match top.key {
             None => Some(Place::UpdateTop),
-            Some(_) => fields(rest),
+            Some(name) if !name.starts_with('$') => None,
+            Some(name) => match rest {
+                [field, value]
+                    if field.key.is_some()
+                        && value.at_key()
+                        && !operators::modifiers(name).is_empty()
+                        && self.only_operators_before(value) =>
+                {
+                    Some(Place::Modifiers(name.to_string()))
+                }
+                _ => fields(rest),
+            },
         }
+    }
+
+    /// Whether the keys of the object `level` before the cursor are all operators: with any
+    /// other, it is a plain document.
+    fn only_operators_before(&self, level: &Level) -> bool {
+        entries(self.src, &self.toks[level.open + 1..level.entry])
+            .iter()
+            .all(|(key, _)| key.starts_with('$'))
     }
 
     /// A pipeline: the documents run through the stages before the cursor's.

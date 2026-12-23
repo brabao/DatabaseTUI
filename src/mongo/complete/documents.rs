@@ -33,8 +33,8 @@ impl Documents {
     ///
     /// `$group`, `$bucket`, `$bucketAuto`, `$sortByCount`, `$count`, `$replaceRoot`,
     /// `$replaceWith` and `$facet` replace the documents, so only the fields they and the
-    /// stages after them name are left; `$project`, `$addFields`, `$set`, `$lookup`
-    /// and `$unwind` add theirs. Anything else, an element
+    /// stages after them name are left; `$project`, `$addFields`, `$set`, `$lookup`,
+    /// `$graphLookup`, `$setWindowFields`, `$geoNear` and `$unwind` add theirs. Anything else, an element
     /// that is not a stage written out included, changes nothing.
     pub(super) fn pass(&mut self, src: &str, toks: &[Token]) {
         for element in elements(src, toks) {
@@ -87,7 +87,9 @@ impl Documents {
                 self.add(text(src, spec).unwrap_or_default());
             }
             "$project" | "$addFields" | "$set" => self.add_keys(&fields),
-            "$lookup" => self.add(string("as").unwrap_or_default()),
+            "$lookup" | "$graphLookup" => self.add(string("as").unwrap_or_default()),
+            "$setWindowFields" => self.add_keys(&keys_of("output").unwrap_or_default()),
+            "$geoNear" => self.add(string("distanceField").unwrap_or_default()),
             "$unwind" => {
                 let path = text(src, spec).or_else(|| string("path"));
                 self.add(path.and_then(|p| p.strip_prefix('$')).unwrap_or_default());
@@ -155,7 +157,7 @@ fn object<'t>(src: &str, toks: &'t [Token]) -> Option<&'t [Token]> {
 
 /// The keys and values of the inside of an object, in order (`{total}` has no value); a
 /// spread, a computed key or a method is left out.
-fn entries<'s, 't>(src: &'s str, toks: &'t [Token]) -> Vec<(&'s str, &'t [Token])> {
+pub(super) fn entries<'s, 't>(src: &'s str, toks: &'t [Token]) -> Vec<(&'s str, &'t [Token])> {
     let is_colon = |t: &Token| t.kind == TokenKind::Punct && &src[t.start..t.end] == ":";
     elements(src, toks)
         .into_iter()
