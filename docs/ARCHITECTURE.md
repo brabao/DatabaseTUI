@@ -1159,15 +1159,16 @@ agent, and fields in autocomplete.
   user asks for the mode. Where a tab wants the manual mode and the server has none
   (`App::lacks_manual_mode`), the indicator says `AUTO` and the status bar gives the reason
   each time the tab connects.
-- **The transaction of a tab** (`OpensOn::Write`). The first write opens it, so whoever only
-  reads never has one. There are no savepoints, and `TxControl::end_statement` decides at the
-  end of each statement: a failure of the statement that opened the transaction undoes it,
-  since it holds nothing else; with the work of earlier statements in it, a failure of an
-  operation inside it, or the cancel of a statement that wrote in it, makes it
-  `TxState::Failed`, for the user to roll back. Everything else (a `throw`, a declined
-  question, a failure outside) leaves it open. An operation dropped before its end counts as
-  failed. A commit that comes after the app undid the transaction fails with the reason
-  instead of succeeding with nothing in it.
+- **The transaction of a tab** (`OpensOn::Write`). The first write opens it, so whoever
+  only reads never has one. There are no savepoints, and `TxControl::end_statement` decides
+  at the end of each statement: a failure of the statement that opened the transaction
+  undoes it, since it holds nothing else; with the work of earlier statements in it, a
+  failure of an operation inside it, or the cancel of a statement that wrote in it, makes
+  it `TxState::Failed`, for the user to roll back. Everything else (a `throw`, a declined
+  question, a failure outside) leaves open a transaction that already held earlier work,
+  and undoes one that the same statement opened, like any failure. An operation dropped
+  before its end counts as failed. A commit that comes after the app undid the transaction
+  fails with the reason instead of succeeding with nothing in it.
 - **Reading inside it.** A cancel would end the transaction, so a pending result is released
   with `Release::DrainOnly`. Nobody can tell from a script whether it opens a transaction,
   so the worker asks at the release (`Session::release_handle`), not before the run.
@@ -1212,14 +1213,18 @@ agent, and fields in autocomplete.
   decided before the question (`TxControl::stays_inside`), and `TxControl::write_at` sends the
   operation there or fails, whatever changed meanwhile. In Read-only mode the session has
   `Policy::ReadOnly`; Free mode needs transactions.
-- **The agent's question** (`Modal::AiConfirm` with `AiConfirmKind::MongoOp`). The same dialog
-  and the same waits as a tab's question, with lines for leaving the transaction, for saving
-  what came before and for a capped collection. Nothing the user should see is cut: only the
-  documents of an ordinary insert are summed up (how many, their size, the first), and an
-  operation of more than 4,000 characters is an error for the agent, not a question. In a tab,
-  where a person wrote the script, the dialog shows the start and says that it is a part. The
-  question waits while the AI tab has no focus, and that time does not count in
-  `query_timeout`.
+- **The agent's question** (`Modal::AiConfirm` with `AiConfirmKind::MongoOp`). The same
+  dialog and the same waits as a tab's question, with lines for leaving the transaction,
+  for saving what came before and for a capped collection. Nothing the question is about is
+  cut, with two exceptions. The documents of an ordinary insert are summed up: how many,
+  their size and the first, its texts past 80 characters cut. And a `bulkWrite` asked about
+  for its destructive items shows those and the first insert, and only counts the others:
+  they need no question, and in the agent's transaction they can still be rolled back.
+  (Outside the transaction, which is asked about for all of them, all but the inserts
+  show.) An operation of more than 4,000 characters is an error for the agent, not a
+  question. In a tab, where a person wrote the script, the dialog shows the start and says
+  that it is a part. The question waits while the AI tab has no focus, and that time does
+  not count in `query_timeout`.
 - **What was saved.** An agent that repeats a write that did happen is worse than one that
   stops, so three pieces answer one question. `db::journal` is a log the session fills as
   things happen (`Session::write_journal`), readable even when the statement never ends: each
@@ -1234,6 +1239,8 @@ agent, and fields in autocomplete.
   (`Shape`), and a code that is about what was asked, never about the moment
   (`ABOUT_THE_REQUEST`). Whatever is missing from either list falls on the safe side: nobody
   knows, check the data.
-- **Losing the agent's transaction.** There is no savepoint to go back to, so after any error
-  or timeout of a statement the app rolls back everything the user had not committed. A
-  declined question is not an error and leaves the transaction as it was.
+- **Losing the agent's transaction.** There is no savepoint to go back to, so after any
+  error or timeout of a statement the app rolls back everything the user had not committed.
+  A declined question is not an error for the app: it keeps a transaction that earlier
+  statements opened, with what this one wrote in it. One that the declined statement itself
+  opened was already undone by the session (`TxControl::settle_statement`).
