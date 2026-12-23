@@ -1,5 +1,5 @@
 ---
-source: tests/completion_flow.rs
+source: tests/completion_fields.rs
 expression: screen
 ---
  📄  console-1●                                                                  

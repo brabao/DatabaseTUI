@@ -1,12 +1,14 @@
 //! Helpers shared by the integration tests: the docs shortcut check, the
 //! headless [`app::TestApp`], the
 //! bastion home for tunnel tests ([`bastion`]), the screen helpers ([`screen`]), the scripted [`fake_session::FakeSession`], the
+//! helpers of the completion tests ([`completion`]), the
 //! integration servers ([`net`]), the MongoDB helpers on them ([`mongo`]) and the
 //! in-process SSH server ([`ssh_server`]). Each test crate uses only part of them.
 #![allow(dead_code)]
 
 pub mod app;
 pub mod bastion;
+pub mod completion;
 pub mod docs;
 pub mod fake_session;
 pub mod heavy_home;
