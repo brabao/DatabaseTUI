@@ -14,8 +14,9 @@
 //! There is no savepoint: an error or a statement
 //! that takes too long loses everything the user has not confirmed, so the
 //! app rolls back after any of them, even when the session still reports
-//! the transaction open. A declined question is no error: it leaves the
-//! transaction as it was.
+//! the transaction open. A declined question is no error: the app keeps a
+//! transaction that earlier statements opened, with what this one wrote in
+//! it. One that the declined statement opened, the session has undone.
 //!
 //! When the user already asked for the end of the transaction, what a failed
 //! script wrote may still be committed: the model gets its error once that

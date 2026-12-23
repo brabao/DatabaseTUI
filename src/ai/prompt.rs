@@ -192,9 +192,11 @@ fn mongo_mode_text(mode: AgentMode) -> &'static str {
             commands and writes to capped collections do not enter the transaction: the user is \
             asked first, they cannot be rolled back, and they also save what you wrote before \
             them. On a production connection the user is also asked about a write that touches \
-            a whole collection. The user may decline: the script stops there and the \
-            transaction stays as it was; do not insist. Be careful and state what a change will \
-            do before running it."
+            a whole collection. The user may decline: the script stops there. What \
+            earlier statements wrote is kept; what the declined statement wrote in the \
+            transaction before the question is undone if that statement opened the transaction, \
+            and waits in it if not. Do not insist. Be careful and state what a change will do before running \
+            it."
         }
     }
 }
@@ -315,6 +317,7 @@ mod tests {
             "$merge",
             "asked first",
             "decline",
+            "undone if that statement opened the transaction",
         ] {
             assert!(free.contains(said), "{said} is not in {free}");
         }

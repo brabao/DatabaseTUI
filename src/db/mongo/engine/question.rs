@@ -11,10 +11,12 @@
 //!
 //! What the question shows ([`question`]) comes from the arguments as they were converted, which
 //! are what is sent, and never from the script. Nobody approves what they do not see, so nothing
-//! in it is cut: any part may be the one that decides the effect. Only the documents to insert
-//! are data, except in the server's own collections: how many there are and the start of the
-//! first one say what they are. A call whose text has more than [`TEXT_MAX`] characters cannot be
-//! approved: the AI agent gets an error, and a person a question that says that it is a part.
+//! the question is about is cut: any part may be the one that decides the effect. Only the
+//! documents to insert are data, except in the server's own collections: how many there are and
+//! the start of the first one say what they are. And a `bulkWrite` that is asked about for its
+//! destructive items only counts the others, which need no question ([`bulk`]). A call whose text
+//! has more than [`TEXT_MAX`] characters cannot be approved: the AI agent gets an error, and a
+//! person a question that says that it is a part.
 //!
 //! The arguments may hold anything and end on a terminal: control characters are escaped, and so
 //! are those nobody sees ([`is_unseen`]), or two different calls would look the same.
