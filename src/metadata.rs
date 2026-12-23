@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::{ColumnInfo, ForeignKey, SchemaInfo, TableColumns, TableDetail, TableInfo};
-use crate::db::worker::MetadataResponse;
+use crate::db::worker::{MetadataRequest, MetadataResponse};
 
 /// What a metadata worker (and its cached answers) is about: a connection
 /// and, for engines with a database level (PostgreSQL), one database of
@@ -367,6 +367,9 @@ type FksTo = HashMap<String, HashMap<String, Vec<(String, usize)>>>;
 #[derive(Debug, Default)]
 struct ConnMeta {
     generation: u64,
+    /// The lowest generation whose descriptions of single tables are still
+    /// taken (see [`MetadataCache::detail_generation`]).
+    detail_generation: u64,
     databases: Option<Vec<String>>,
     schemas: Option<Vec<SchemaInfo>>,
     search_path: Option<Vec<String>>,
@@ -421,7 +424,8 @@ impl ConnMeta {
 ///
 /// Each [`MetaKey`] has a generation: requests are sent with the current
 /// one, and [`apply`](Self::apply) drops answers to requests sent before a
-/// [`clear`](Self::clear) or [`refresh`](Self::refresh).
+/// [`clear`](Self::clear) or [`refresh`](Self::refresh) (which leaves those
+/// about a single table, see [`detail_generation`](Self::detail_generation)).
 #[derive(Debug, Default)]
 pub struct MetadataCache {
     entries: HashMap<MetaKey, ConnMeta>,
@@ -445,18 +449,45 @@ impl MetadataCache {
         let generation = self.generation(key);
         self.entries.entry(key.clone()).or_insert_with(|| ConnMeta {
             generation,
+            detail_generation: generation,
             ..ConnMeta::default()
         })
+    }
+
+    /// The lowest generation an answer describing a single table of `key`
+    /// may have been asked at. It does not depend on the lists, so a
+    /// [`refresh`](Self::refresh) leaves it: only
+    /// [`forget_details`](Self::forget_details) or a clear raise it.
+    pub fn detail_generation(&self, key: &MetaKey) -> u64 {
+        let own = self.entries.get(key).map_or(0, |m| m.detail_generation);
+        let floor = self.conn_floor.get(&key.conn).copied().unwrap_or(0);
+        own.max(floor)
+    }
+
+    /// Whether the answer to `request`, asked for `key` at `generation`, is
+    /// still taken by [`apply`](Self::apply).
+    pub fn takes(&self, key: &MetaKey, generation: u64, request: &MetadataRequest) -> bool {
+        generation
+            >= match request {
+                MetadataRequest::Table { .. } => self.detail_generation(key),
+                _ => self.generation(key),
+            }
     }
 
     /// Stores a metadata answer from the worker of `key`, to a request
     /// sent at `generation`, replacing older data it covers. Returns
     /// `false`, changing nothing, when the request was sent before the
-    /// key's last clear or refresh. The list of databases belongs to the
-    /// connection (see [`databases`](Self::databases)), whichever
-    /// database's worker answered it.
+    /// key's last clear or refresh (the description of a single table:
+    /// before [`detail_generation`](Self::detail_generation)). The list of
+    /// databases belongs to the connection (see
+    /// [`databases`](Self::databases)), whichever database's worker
+    /// answered it.
     pub fn apply(&mut self, key: &MetaKey, generation: u64, resp: MetadataResponse) -> bool {
-        if generation < self.generation(key) {
+        let lowest = match resp {
+            MetadataResponse::Table(_) => self.detail_generation(key),
+            _ => self.generation(key),
+        };
+        if generation < lowest {
             return false;
         }
         if let MetadataResponse::Databases(dbs) = resp {
@@ -568,9 +599,12 @@ impl MetadataCache {
     }
 
     /// [`forget_detail_state`](Self::forget_detail_state) of every table of `key`, except the
-    /// ones still loading (their answers are on their way).
+    /// ones still loading, whose requests are to be sent again: answers to those sent before the
+    /// current generation are no longer taken.
     pub fn forget_details(&mut self, key: &MetaKey) {
+        let generation = self.generation(key);
         if let Some(m) = self.entries.get_mut(key) {
+            m.detail_generation = generation;
             m.detail_states.retain(|_, s| *s == LoadState::Pending);
         }
     }
@@ -653,6 +687,7 @@ impl MetadataCache {
             key.clone(),
             ConnMeta {
                 generation,
+                detail_generation: generation,
                 ..ConnMeta::default()
             },
         );
@@ -1174,6 +1209,26 @@ mod tests {
         assert!(c.apply(&k, 1, detail("a", &["x"])));
         c.clear(&k);
         assert_eq!(state(&c, "a"), None);
+    }
+
+    #[test]
+    fn a_detail_outlives_a_refresh_but_not_forget_details() {
+        let k = MetaKey::new("m", None);
+        let mut c = MetadataCache::default();
+        assert_eq!(c.refresh(&k), 1);
+        assert!(c.apply(&k, 0, detail("a", &["x"])), "the lists moved on");
+        assert!(!c.apply(&k, 0, tables("test", &["a"])));
+        c.forget_details(&k);
+        assert!(!c.apply(&k, 0, detail("a", &["old"])));
+        assert!(c.apply(&k, 1, detail("a", &["y"])));
+        c.clear(&k);
+        assert!(!c.apply(&k, 1, detail("a", &["old"])));
+        assert!(c.table(&k, "test", "a").is_none());
+        c.clear_conn("m");
+        assert!(!c.apply(&k, 2, detail("a", &["old"])), "nothing cached");
+        c.set_detail_state(&k, "test", "a", LoadState::Pending);
+        assert!(!c.apply(&k, 2, detail("a", &["old"])));
+        assert!(c.apply(&k, 3, detail("a", &["x"])));
     }
 
     #[test]

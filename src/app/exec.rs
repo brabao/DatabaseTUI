@@ -1120,6 +1120,12 @@ impl App {
             _ => None,
         };
         let connected = matches!(&ev, SessionEvent::Connected { .. });
+        let down = matches!(
+            &ev,
+            SessionEvent::ConnectFailed(_)
+                | SessionEvent::Disconnected { .. }
+                | SessionEvent::WorkerDied { .. }
+        );
         let asks = matches!(&ev, SessionEvent::ConfirmOp { .. });
         let mongo = self.language_of(tab_id) == Language::MongoShell;
         let instead = mongo.then(|| self.mongo_tx_status(tab_id, &ev)).flatten();
@@ -1160,6 +1166,10 @@ impl App {
             if self.tabs.get(tab_id).is_some_and(lacks) {
                 self.prepend_status(tr(Msg::MongoStandaloneNoTx).into(), MessageLevel::Warning);
             }
+        }
+        if mongo && (connected || down) && self.tabs.active().id == tab_id {
+            // Whether fields may be sampled changed with the connection.
+            self.completion_metadata_arrived();
         }
         if ddl {
             self.after_ddl(tab_id);

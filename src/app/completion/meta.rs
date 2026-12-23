@@ -14,6 +14,7 @@ use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::{classify, language_for, tokenize, Language, TokenKind};
 use crate::metadata::{default_database, has_database_level, Catalog, LoadState, MetaKey};
+use crate::sql::complete::MetaStatus;
 use crate::sql::Dialect;
 use crate::ui::statusbar::MessageLevel;
 
@@ -73,10 +74,12 @@ pub(in crate::app) struct KeyLoad {
     conn_failed: HashSet<String>,
     /// Likewise for the search path.
     path_conn_failed: bool,
-    /// Likewise for the sampled collections, by (database, collection):
-    /// the next `Connected` forgets that they failed, and the next use
-    /// samples them.
+    /// Likewise for the sampled collections, by (database, collection).
     fields_conn_failed: HashSet<(String, String)>,
+    /// The sampled collections that stopped for want of a connection, or
+    /// needed a login, and that typing may ask for again: something
+    /// connected since. They keep their state until then.
+    fields_again: HashSet<(String, String)>,
     /// Whether the list of schemas is asked again by the next load: its
     /// worker closed before answering.
     list_again: bool,
@@ -179,16 +182,19 @@ impl App {
     }
 
     /// Samples the fields of MongoDB collection `collection` of `database`
-    /// for completion in tab `tab_id`, on `key`, unless they loaded, are
-    /// loading or failed (an explicit load asks again for what failed or
-    /// needed a login). It is the request the tree sends when the
-    /// collection is opened, to the same worker, and both read the same
-    /// answer: a collection is sampled once, whoever asks first.
+    /// for completion in tab `tab_id`, on `key`, unless they loaded or are
+    /// loading. What failed or needed a login keeps its state until it is
+    /// asked for again: by an explicit load, or by typing once a connection
+    /// is back, when it failed for want of one. It is the request the tree
+    /// sends when the collection is opened, to the same worker, and both
+    /// read the same answer: a collection is sampled once, whoever asks
+    /// first.
     ///
     /// A sample reads the person's documents, so nothing is asked, whatever
     /// the `trigger`, for a collection that is not in the list loaded (a
-    /// name being typed), nor while the tab's connection is not open (see
-    /// [`App::connection_open`]).
+    /// name being typed), nor while the tab's session connects or after it
+    /// was lost. Only an explicit load may start the metadata worker for a
+    /// sample (which goes once it connects): typing needs it connected.
     pub(super) fn ensure_fields(
         &mut self,
         tab_id: u64,
@@ -197,19 +203,27 @@ impl App {
         trigger: Trigger,
     ) {
         let explicit = trigger == Trigger::Explicit;
-        let state = self.cache.detail_state(key, database, collection);
-        if state.is_some_and(|s| !(explicit && Retry::All.allows(s, false))) {
-            return;
-        }
-        let listed = self.cache.schema_state(key, database) == Some(&LoadState::Loaded)
-            && Catalog::new(&self.cache, key, None).lists(database, collection);
-        if !listed || !self.connection_open(tab_id, key) {
+        let sample = (database.to_string(), collection.to_string());
+        let again = |l: &KeyLoad| l.fields_again.contains(&sample);
+        let asks = match self.cache.detail_state(key, database, collection) {
+            None => true,
+            Some(LoadState::Pending | LoadState::Loaded) => false,
+            Some(LoadState::NeedsLogin | LoadState::Failed(_)) => {
+                explicit || self.completion_loads.get(key).is_some_and(again)
+            }
+        };
+        let connected = self.meta.get(key).is_some_and(|w| w.connected);
+        let open = self
+            .tabs
+            .get(tab_id)
+            .is_some_and(|tab| !tab.connecting && !tab.session_down);
+        if !asks || !open || !(explicit || connected) || !self.lists(key, database, collection) {
             return;
         }
         let load = self.completion_loads.entry(key.clone()).or_default();
-        let sample = (database.to_string(), collection.to_string());
         load.fields_conn_failed.remove(&sample);
-        if explicit && !self.meta.get(key).is_some_and(|w| w.connected) {
+        load.fields_again.remove(&sample);
+        if !connected {
             load.ask_password = true;
             load.explicit = true;
         }
@@ -221,31 +235,52 @@ impl App {
         }
     }
 
-    /// Whether the connection of tab `tab_id`, whose metadata is `key`'s,
-    /// is open: its session is, or none was needed yet and the metadata
-    /// worker is connected. Not while the session connects, nor after it
-    /// was lost or could not connect.
-    fn connection_open(&self, tab_id: u64, key: &MetaKey) -> bool {
-        self.tabs.get(tab_id).is_some_and(|tab| {
-            let worker = || self.meta.get(key).is_some_and(|w| w.connected);
-            !tab.connecting && !tab.session_down && (tab.session.is_some() || worker())
+    /// Whether the list of `database`'s collections loaded, with
+    /// `collection` in it.
+    fn lists(&self, key: &MetaKey, database: &str, collection: &str) -> bool {
+        self.cache.schema_state(key, database) == Some(&LoadState::Loaded)
+            && Catalog::new(&self.cache, key, None).lists(database, collection)
+    }
+
+    /// Why a collection that is listed was never sampled, for the list of
+    /// tab `tab_id`: its connection opens, was lost, or needs an explicit
+    /// load (see [`App::ensure_fields`]). `None` when it was sampled, or is
+    /// not listed.
+    pub(super) fn unsampled_status(
+        &self,
+        tab_id: u64,
+        key: &MetaKey,
+        (database, collection): (&str, &str),
+    ) -> Option<MetaStatus> {
+        let asked = self.cache.detail_state(key, database, collection).is_some();
+        if asked || !self.lists(key, database, collection) {
+            return None;
+        }
+        let tab = self.tabs.get(tab_id)?;
+        let worker_connecting = self.meta.get(key).is_some_and(|w| !w.connected);
+        Some(if tab.connecting {
+            MetaStatus::Loading
+        } else if tab.session_down {
+            MetaStatus::Failed
+        } else if worker_connecting {
+            MetaStatus::Loading
+        } else {
+            MetaStatus::NeedsLogin
         })
     }
 
-    /// Forgets that the samples of `key` that `retry` starts again failed:
-    /// each is asked for when next needed.
-    fn forget_failed_fields(&mut self, key: &MetaKey, retry: Retry) {
+    /// A connection may be there now: the samples of `key` that stopped for
+    /// want of one are asked for again when next needed (see
+    /// [`App::ensure_fields`]). Those the server refused are not.
+    fn retry_lost_fields(&mut self, key: &MetaKey) {
         let Some(load) = self.completion_loads.get_mut(key) else {
             return;
         };
         let lost = &load.fields_conn_failed;
         let retried = self
             .cache
-            .details_where(key, |c, state| retry.allows(state, lost.contains(c)));
-        for sample in retried {
-            self.cache.forget_detail_state(key, &sample.0, &sample.1);
-            load.fields_conn_failed.remove(&sample);
-        }
+            .details_where(key, |c, s| Retry::Login.allows(s, lost.contains(c)));
+        load.fields_again = retried.into_iter().collect();
     }
 
     /// Whether the tabs of connection `conn` give completion its catalog:
@@ -333,7 +368,9 @@ impl App {
         let from_tab = self.catalog_from_tab(&key.conn);
         let load = self.completion_loads.entry(key.clone()).or_default();
         let fresh = load.path.is_none() && load.schemas.is_empty();
-        self.forget_failed_fields(key, retry);
+        if retry != Retry::None {
+            self.retry_lost_fields(key);
+        }
         // A new generation takes an interactive worker itself, sending
         // it what was not answered once (at the new generation).
         let restarted = self.restart(key, interactive, retry);
@@ -453,21 +490,28 @@ impl App {
         for s in &retried {
             self.cache.set_schema_state(key, s, LoadState::Pending);
         }
-        self.new_generation(key, interactive);
+        self.new_generation(key, interactive, false);
         true
     }
 
     /// Starts a new generation of `key` (see [`MetadataCache::refresh`]):
     /// what its worker has not answered yet is asked again at the new
     /// generation (older answers are dropped), and every schema
-    /// completion tracks that is now loading is asked for again.
+    /// completion tracks that is now loading is asked for again. The
+    /// answer about a single table does not depend on the lists: only
+    /// after a `ddl`, which may have changed it, is it asked again, and
+    /// what loaded or failed of the others forgotten.
     ///
     /// [`MetadataCache::refresh`]: crate::metadata::MetadataCache::refresh
-    fn new_generation(&mut self, key: &MetaKey, interactive: bool) {
+    fn new_generation(&mut self, key: &MetaKey, interactive: bool, ddl: bool) {
         let generation = self.cache.refresh(key);
+        if ddl {
+            self.cache.forget_details(key);
+        }
+        let cache = &self.cache;
         let mut stale = Vec::new();
         for a in self.meta_unanswered.entry(key.clone()).or_default() {
-            if a.generation < generation {
+            if !cache.takes(key, a.generation, &a.request) {
                 a.generation = generation;
                 stale.push(a.request.clone());
             }
@@ -739,6 +783,13 @@ impl App {
         load.ask_password = true;
         load.explicit = true;
         self.load_key(key, path, true, Retry::All);
+        // The sample a `Ctrl+Space` asked for goes on too.
+        if self
+            .completion_catalog(active)
+            .is_some_and(|(k, _)| k == *key)
+        {
+            self.ensure_fields_at_cursor(active, Trigger::Explicit);
+        }
     }
 
     /// The session of tab `tab_id` connected: its metadata loads quietly,
@@ -746,8 +797,17 @@ impl App {
     /// now) and what stopped for want of a connection (the server is
     /// reachable now). Once per `Connected`: a quiet worker that fails
     /// again waits for the next one.
+    ///
+    /// Typing starts no worker for a sample, so the samples that stopped
+    /// have theirs started here.
     pub(in crate::app) fn completion_tab_connected(&mut self, tab_id: u64) {
         self.load_tab(tab_id, false, Retry::Login);
+        if let Some((key, _)) = self.completion_catalog(tab_id) {
+            let load = self.completion_loads.get(&key);
+            if load.is_some_and(|l| !l.fields_again.is_empty()) {
+                self.meta_worker(&key, false);
+            }
+        }
     }
 
     /// The session of tab `tab_id` moved to another database (MySQL
@@ -865,8 +925,7 @@ impl App {
             return;
         }
         let interactive = self.meta.get(&key).is_some_and(|w| w.interactive);
-        self.cache.forget_details(&key);
-        self.new_generation(&key, interactive);
+        self.new_generation(&key, interactive, true);
         if !self.catalog_from_tab(&key.conn) {
             self.send_meta(
                 &key,

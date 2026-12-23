@@ -19,7 +19,7 @@ use databasetui::db::testing::{
     FakeExec, FakeServer, FakeSsh, FAKE_SSH_PREFIX,
 };
 use databasetui::db::types::{DriverKind, ForeignKey, StatementKind};
-use databasetui::db::worker::MetadataRequest;
+use databasetui::db::worker::{MetadataRequest, SessionEvent};
 use databasetui::db::DbError;
 use databasetui::editor::completion::CompletionState;
 use databasetui::editor::vim::Mode;
@@ -2052,6 +2052,27 @@ fn typing_a_schema_does_not_open_once_the_cursor_moved() {
     }
 }
 
+/// A tab left with the mouse while its list waited does not open it once back there (a key
+/// would drop the wait by itself).
+#[test]
+fn a_waiting_tab_left_with_the_mouse_does_not_open_once_back() {
+    let (mut t, hold) = billing("a_waiting_tab_left_with_the_mouse_does_not_open_once_back");
+    let tab = t.app.tabs().active().id;
+    ctrl(&mut t, 't');
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().id, tab);
+    t.type_str("select * from billing.");
+    t.app.poll_timers(later());
+    assert!(list(&t).is_none(), "nothing to show yet");
+    for (title, first) in [("console-2", false), ("console-1", true)] {
+        let (x, y) = t.find_on_screen(title);
+        t.click(x, y);
+        assert_eq!(t.app.tabs().active().id == tab, first);
+    }
+    release_until(&mut t, &hold, |a| loaded(a, &pg_key(), "billing"));
+    assert!(list(&t).is_none(), "{:?}", labels(&t));
+}
+
 #[test]
 fn ctrl_space_empty_list_waits_while_loading() {
     let (mut t, hold) = billing("ctrl_space_empty_list_waits_while_loading");
@@ -2163,6 +2184,11 @@ fn mongo_toml(host: &str) -> String {
 /// An app on [`mongo_toml`] whose session restores one empty console on `f1`, on
 /// `database` when given (none: the tab never chose one).
 fn mongo_tab(host: &str, database: Option<&str>) -> TestApp {
+    mongo_tab_on(&mongo_toml(host), database)
+}
+
+/// [`mongo_tab`] on the connection of `toml`.
+fn mongo_tab_on(toml: &str, database: Option<&str>) -> TestApp {
     let database = database
         .map(|d| format!("database = \"{d}\"\n"))
         .unwrap_or_default();
@@ -2171,7 +2197,7 @@ fn mongo_tab(host: &str, database: Option<&str>) -> TestApp {
          [panels]\nfiles = false\ndatabases = false\nbottom = \"output\"\nfullscreen = false\n\
          [[tabs]]\nkey = \"s1\"\ntitle = \"console-1\"\nconnection = \"f1\"\n{database}text = \"\"\n"
     );
-    let t = TestApp::with_connections_toml(&mongo_toml(host)).restart(|p| {
+    let t = TestApp::with_connections_toml(toml).restart(|p| {
         std::fs::write(p.data_dir.join("session.toml"), session).unwrap();
     });
     assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("f1"));
@@ -2986,13 +3012,13 @@ fn a_tab_without_its_connection_samples_nothing() {
     let server = register_fake(DriverKind::Mongodb, behaviour);
     let mut t = mongo_tab(host, Some("test"));
     release_until(&mut t, &hold, |a| loaded(a, &mongo_key(), "test"));
-    let quiet = |t: &mut TestApp, when: &str| {
-        for asks in ["c", "$"] {
+    let quiet = |t: &mut TestApp, when: &str, says: MetaStatus| {
+        for asks in ["c", "co"] {
             retype(t, &format!("db.pedidos.find({{{asks}"));
             ctrl_space(t);
             t.pump_for(Duration::from_millis(30));
             assert!(has(&t.app, "$comment"), "{when}: the operators show");
-            assert_eq!(status(t), Some(MetaStatus::Ready), "{when}");
+            assert_eq!(status(t), Some(says), "{when}");
             assert_eq!(samples(&server), 0, "{when}");
         }
         ctrl(t, 'a');
@@ -3000,16 +3026,14 @@ fn a_tab_without_its_connection_samples_nothing() {
     };
     run_text(&mut t, "db.cair()");
     assert!(t.app.tabs().active().connecting);
-    quiet(&mut t, "connecting");
+    quiet(&mut t, "connecting", MetaStatus::Loading);
     release_until(&mut t, &hold, |a| a.tabs().active().session.is_none());
-    quiet(&mut t, "lost");
+    quiet(&mut t, "lost", MetaStatus::Failed);
+    // An open list that says it loads gets the fields once the session connects.
     run_text(&mut t, "db.x.find()");
-    release_until(&mut t, &hold, |a| {
-        let tab = a.tabs().active();
-        tab.session.is_some() && !tab.connecting && tab.running.is_none()
-    });
     retype(&mut t, "db.pedidos.find({c");
-    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+    assert_eq!(status(&t), Some(MetaStatus::Loading));
+    release_until(&mut t, &hold, |a| has(a, "cliente"));
     assert_eq!(samples(&server), 1);
 }
 
@@ -3059,6 +3083,234 @@ fn a_sample_lost_with_its_connection_loads_once_the_tab_connects() {
     });
     retype(&mut t, "db.pedidos.find({c");
     t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+}
+
+/// Loses the metadata worker of [`mongo_key`], as a dropped connection does.
+fn lose_worker(t: &mut TestApp) {
+    let id = t.app.metadata_session(&mongo_key()).expect("a worker");
+    let lost = SessionEvent::Disconnected {
+        error: DbError::ConnectionLost("eof".into()),
+        tx_lost: false,
+    };
+    t.send(AppEvent::Session(id, lost));
+    assert_eq!(t.app.metadata_session(&mongo_key()), None);
+}
+
+/// In a tab that has run nothing, a sample lost with the metadata worker stays failed until
+/// `Ctrl+Space` asks for it, which starts another worker; typing starts none, and says so.
+#[test]
+fn ctrl_space_recovers_a_lost_sample_in_a_tab_that_ran_nothing() {
+    let host = "fake://ctrl_space_recovers_a_lost_sample_in_a_tab_that_ran_nothing";
+    let docs = |field: &str| vec![bson::doc! {"_id": 1, field: "a"}];
+    let lost = DbError::ConnectionLost("eof".into());
+    let server = register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "pedidos", docs("cliente"))
+            .collection("test", "clientes", docs("nome"))
+            .fail_batch("test", "pedidos", 1, lost),
+    );
+    let asked = |coll: &str| {
+        let op = format!("aggregate test.{coll}");
+        server.ops().iter().filter(|o| **o == op).count()
+    };
+    let mut t = mongo_tab(host, Some("test"));
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    type_slowly(&mut t, "db.pedidos.find({c");
+    t.pump_until("the loss", TIMEOUT, |a| {
+        a.metadata_session(&mongo_key()).is_none()
+    });
+    for _ in 0..2 {
+        // One never asked for has no fields to show for another reason.
+        retype(&mut t, "db.clientes.find({n");
+        assert_eq!(status(&t), Some(MetaStatus::NeedsLogin));
+        assert!(has(&t.app, "$nor"));
+        retype(&mut t, "db.pedidos.find({c");
+        assert_eq!(status(&t), Some(MetaStatus::Failed));
+        t.pump_for(Duration::from_millis(30));
+        assert_eq!(t.app.metadata_session(&mongo_key()), None, "typing");
+    }
+    assert_eq!((asked("pedidos"), asked("clientes")), (1, 0));
+    ctrl_space(&mut t);
+    assert_eq!(status(&t), Some(MetaStatus::Loading));
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+    assert_eq!(status(&t), Some(MetaStatus::Ready));
+    assert_eq!((asked("pedidos"), asked("clientes")), (2, 0));
+    // With a worker connected again, typing samples.
+    retype(&mut t, "db.clientes.find({n");
+    t.pump_until("the other fields", TIMEOUT, |a| has(a, "nome"));
+}
+
+/// The `Ctrl+Space` that finds no worker may need a password (here, another one than before):
+/// the dialog's answer goes on with the sample.
+#[test]
+fn ctrl_space_goes_on_with_the_sample_after_the_password() {
+    let host = "fake://ctrl_space_goes_on_with_the_sample_after_the_password";
+    let behaviour = |password: &str| fields_behaviour(host).password(password);
+    let answer = |t: &mut TestApp, password: &str| {
+        t.pump_until("the password dialog", TIMEOUT, |a| {
+            matches!(a.modal(), Some(Modal::Password { .. }))
+        });
+        t.type_str(password);
+        t.plain(KeyCode::Enter);
+    };
+    let _first = register_fake(DriverKind::Mongodb, behaviour("old"));
+    let toml = mongo_toml(host).replace("\"none\"", "\"ask\"");
+    let mut t = mongo_tab_on(&toml, Some("test"));
+    let tab = t.app.tabs().active().id;
+    t.app.ensure_completion_metadata(tab, Trigger::Explicit);
+    answer(&mut t, "old");
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    lose_worker(&mut t);
+    let server = register_fake(DriverKind::Mongodb, behaviour("new"));
+    t.type_str("db.pedidos.find({");
+    ctrl_space(&mut t);
+    assert_eq!(status(&t), Some(MetaStatus::Loading));
+    answer(&mut t, "new");
+    let sampled = |a: &App| {
+        a.metadata()
+            .table(&mongo_key(), "test", "pedidos")
+            .is_some()
+    };
+    t.pump_until("the fields", TIMEOUT, sampled);
+    assert_eq!((server.connections(), samples(&server)), (1, 1));
+}
+
+/// A list that failed and loads again once a worker connects does not send again the sample
+/// that worker has.
+#[test]
+fn a_list_loaded_again_does_not_repeat_a_sample() {
+    let host = "fake://a_list_loaded_again_does_not_repeat_a_sample";
+    let docs = || vec![bson::doc! {"_id": 1, "campo": "a"}];
+    let lost = DbError::ConnectionLost("eof".into());
+    let server = register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "pedidos", docs())
+            .collection("test", "clientes", docs())
+            .collection("loja", "itens", docs())
+            .fail_batch("test", "pedidos", 1, lost),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    // The worker is lost with the list of `loja` on its way too.
+    type_slowly(&mut t, "db.pedidos.find({c");
+    retype(&mut t, "db.getSiblingDB('loja').i");
+    assert_eq!(
+        state(&t.app, &mongo_key(), "loja"),
+        Some(LoadState::Pending)
+    );
+    t.pump_until("the loss", TIMEOUT, |a| {
+        matches!(state(a, &mongo_key(), "loja"), Some(LoadState::Failed(_)))
+    });
+    retype(&mut t, "db.clientes.find({c");
+    ctrl_space(&mut t);
+    t.pump_until("the fields and the list", TIMEOUT, |a| {
+        has(a, "campo") && loaded(a, &mongo_key(), "loja") && loaded(a, &mongo_key(), "test")
+    });
+    t.pump_for(Duration::from_millis(50));
+    let ops = server.ops();
+    let asked = ops.iter().filter(|o| *o == "aggregate test.clientes");
+    assert_eq!(asked.count(), 1, "{ops:?}");
+}
+
+/// The tree joins a sample on its way, also when the lists started a new generation since.
+#[test]
+fn the_tree_joins_a_sample_after_the_lists_load_again() {
+    let host = "fake://the_tree_joins_a_sample_after_the_lists_load_again";
+    let (mut t, server, hold) = held_fields_tab(host);
+    expand(&mut t, "mongo");
+    release_until(&mut t, &hold, |a| {
+        a.db_tree_rows().iter().any(|r| r.label == "test")
+    });
+    expand(&mut t, "test");
+    release_until(&mut t, &hold, |a| {
+        a.db_tree_rows().iter().any(|r| r.label == "pedidos")
+    });
+    focus_editor(&mut t);
+    type_slowly(&mut t, "db.pedidos.find({c");
+    t.pump_until("the sample asked", TIMEOUT, |_| samples(&server) == 1);
+    // The server refuses another list, which `Ctrl+Space` loads again.
+    retype(&mut t, "db.getSiblingDB('loja').i");
+    let generation = t.app.metadata().generation(&mongo_key());
+    let refused = SessionEvent::Metadata {
+        generation,
+        request: MetadataRequest::Tables {
+            schema: "loja".into(),
+        },
+        result: Err(DbError::Query {
+            message: "not authorized".into(),
+            position: None,
+        }),
+    };
+    let id = t.app.metadata_session(&mongo_key()).expect("a worker");
+    t.send(AppEvent::Session(id, refused));
+    ctrl_space(&mut t);
+    assert!(t.app.metadata().generation(&mongo_key()) > generation);
+    expand(&mut t, "pedidos");
+    release_until(&mut t, &hold, |a| {
+        let sampled = a
+            .metadata()
+            .table(&mongo_key(), "test", "pedidos")
+            .is_some();
+        sampled && loaded(a, &mongo_key(), "loja") && loaded(a, &mongo_key(), "test")
+    });
+    for _ in 0..5 {
+        hold.notify_one();
+        t.pump_for(Duration::from_millis(10));
+    }
+    assert_eq!(samples(&server), 1);
+    let rows = t.app.db_tree_rows();
+    let folder = tr(Msg::FolderFields);
+    assert!(rows.iter().any(|r| r.label == folder), "the tree has them");
+}
+
+/// A sample on its way when a DDL statement ends may be out of date: it is asked again.
+#[test]
+fn ddl_asks_again_for_a_sample_on_its_way() {
+    let host = "fake://ddl_asks_again_for_a_sample_on_its_way";
+    let ddl = "db.pedidos.drop()";
+    let hold = Arc::new(Notify::new());
+    let behaviour = fields_behaviour(host).meta_hold(hold.clone());
+    let server = register_fake(DriverKind::Mongodb, behaviour.respond(ddl, FakeExec::Ddl));
+    let mut t = mongo_tab(host, Some("test"));
+    release_until(&mut t, &hold, |a| loaded(a, &mongo_key(), "test"));
+    type_slowly(&mut t, "db.pedidos.find({c");
+    t.pump_until("the sample asked", TIMEOUT, |_| samples(&server) == 1);
+    run_text(&mut t, ddl);
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, ddl) == 1);
+    release_until(&mut t, &hold, |a| {
+        samples(&server) == 2 && loaded(a, &mongo_key(), "test")
+    });
+}
+
+/// Picking a connection, in any tab, does not ask again for a sample the server refused.
+#[test]
+fn a_pick_does_not_ask_a_refused_sample_again() {
+    let host = "fake://a_pick_does_not_ask_a_refused_sample_again";
+    let denied = DbError::Query {
+        message: "not authorized on test".into(),
+        position: None,
+    };
+    let docs = vec![bson::doc! {"_id": 1, "cliente": "a"}];
+    let server = register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "pedidos", docs)
+            .fail_batch("test", "pedidos", 1, denied),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    type_slowly(&mut t, "db.pedidos.find({c");
+    t.pump_until("the failure", TIMEOUT, |a| {
+        let open = a.tabs().active().completion.as_ref();
+        open.is_some_and(|l| l.status == MetaStatus::Failed)
+    });
+    ctrl(&mut t, 't');
+    pick_first(&mut t);
+    type_slowly(&mut t, "db.pedidos.find({c");
+    assert_eq!(status(&t), Some(MetaStatus::Failed));
+    t.pump_for(Duration::from_millis(50));
+    let ops = server.ops();
+    let asked = ops.iter().filter(|o| *o == "aggregate test.pedidos");
+    assert_eq!(asked.count(), 1);
 }
 
 /// `$` and an opening quote ask for the list inside the arguments of a call, and keep it open.

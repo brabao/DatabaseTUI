@@ -95,6 +95,16 @@ impl Analyzed {
             if matches!(context.want, Want::Argument { .. }))
     }
 
+    /// The (database, collection) of the MongoDB shell whose fields the
+    /// cursor asks for, on a tab whose `db` is `database`.
+    fn sampled<'a>(&'a self, database: &'a str) -> Option<(&'a str, &'a str)> {
+        let Analysis::Mongo(context) = &self.analysis else {
+            return None;
+        };
+        let coll = context.collection()?;
+        Some((coll.database.as_deref().unwrap_or(database), &coll.name))
+    }
+
     /// The name typed before the cursor.
     fn typed(&self) -> &str {
         match &self.analysis {
@@ -176,6 +186,14 @@ fn continues(gap: &str, dialect: Dialect) -> bool {
         TokenKind::Whitespace => gap[t.start..t.end].matches('\n').count() < 2,
         _ => true,
     })
+}
+
+/// The database of a tab's search path (see [`App::completion_catalog`]),
+/// which on MongoDB is never empty.
+fn path_database(catalog: Option<&(MetaKey, Option<Vec<String>>)>) -> &str {
+    catalog
+        .and_then(|(_, path)| path.as_deref()?.first().map(String::as_str))
+        .unwrap_or(crate::db::mongo::DEFAULT_DATABASE)
 }
 
 /// The status the search path of the tab's key adds, for a context that
@@ -761,16 +779,12 @@ impl App {
     ) -> Option<Computed> {
         let analyzed = self.analyze_at(tab_id)?;
         let catalog = self.completion_catalog(tab_id);
-        // The tab's path is its database (never empty on MongoDB).
-        let database = catalog
-            .as_ref()
-            .and_then(|(_, path)| path.as_deref()?.first().map(String::as_str))
-            .unwrap_or(crate::db::mongo::DEFAULT_DATABASE);
-        if let (Analysis::Mongo(context), Some((key, _))) = (&analyzed.analysis, &catalog) {
-            if let Some(coll) = context.collection() {
-                let database = coll.database.as_deref().unwrap_or(database);
-                self.ensure_fields(tab_id, key, (database, &coll.name), trigger);
-            }
+        let database = path_database(catalog.as_ref());
+        let sampled = analyzed.sampled(database);
+        let mut unsampled = None;
+        if let (Some(sample), Some((key, _))) = (sampled, &catalog) {
+            self.ensure_fields(tab_id, key, sample, trigger);
+            unsampled = self.unsampled_status(tab_id, key, sample);
         }
         let view = catalog
             .as_ref()
@@ -801,12 +815,15 @@ impl App {
                 (completion, schemas)
             }
             Analysis::Mongo(context) => {
-                let completion = mongo_complete::complete(&mongo_complete::Request {
+                let mut completion = mongo_complete::complete(&mongo_complete::Request {
                     context,
                     catalog: view.as_ref(),
                     database,
                     manual,
                 });
+                if let Some(status) = unsampled {
+                    completion.status = status;
+                }
                 let schemas = view
                     .as_ref()
                     .map_or_else(Vec::new, |c| named_database(context, c));
@@ -819,6 +836,19 @@ impl App {
             key: catalog.map(|(key, _)| key),
             analyzed,
         })
+    }
+
+    /// Samples the fields that the cursor of tab `tab_id` asks for, as
+    /// `trigger` says (see [`App::ensure_fields`]).
+    pub(super) fn ensure_fields_at_cursor(&mut self, tab_id: u64, trigger: Trigger) {
+        let catalog = self.completion_catalog(tab_id);
+        let Some(analyzed) = self.analyze_at(tab_id) else {
+            return;
+        };
+        let sampled = analyzed.sampled(path_database(catalog.as_ref()));
+        if let (Some(sample), Some((key, _))) = (sampled, &catalog) {
+            self.ensure_fields(tab_id, key, sample, trigger);
+        }
     }
 
     /// Loads the schemas `c` names that did not load: quietly, or as the

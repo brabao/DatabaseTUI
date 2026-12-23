@@ -564,11 +564,11 @@ impl App {
     /// Sends `request` for `by` to the metadata worker of `key` (see
     /// [`App::meta_worker`]) at the cache's current generation, and tracks
     /// it until answered. The picker and completion do not ask what is
-    /// already being loaded at that generation (the answer serves them
-    /// all); the tree always asks, as it always did, except for a table
-    /// completion already asked for (on MongoDB, a sample of the person's
-    /// documents): it takes that request over. Returns whether a worker
-    /// took it (or the request it joined).
+    /// already being loaded, by a request whose answer is still taken (it
+    /// serves them all); the tree always asks, as it always did, except for
+    /// a table completion already asked for (on MongoDB, a sample of the
+    /// person's documents): it takes that request over. Returns whether a
+    /// worker took it (or the request it joined).
     pub(super) fn send_meta(
         &mut self,
         key: &MetaKey,
@@ -584,10 +584,11 @@ impl App {
             return false;
         };
         let generation = self.cache.generation(key);
+        let cache = &self.cache;
         let sent = self.meta_unanswered.entry(key.clone()).or_default();
         let asked = sent
             .iter_mut()
-            .find(|a| a.generation == generation && a.request == request);
+            .find(|a| a.request == request && cache.takes(key, a.generation, &request));
         if let Some(asked) = asked {
             let sample = matches!(asked.request, MetadataRequest::Table { .. });
             if by != Asker::Tree {
@@ -659,10 +660,11 @@ impl App {
                     }
                 }
                 // An answer to a request sent before the cache of `key`
-                // was cleared or refreshed is dropped, unseen.
+                // was cleared or refreshed is dropped, unseen (of a single
+                // table: see `MetadataCache::detail_generation`).
                 let current = match &result {
                     Ok(resp) => self.cache.apply(key, generation, resp.clone()),
-                    Err(_) => generation >= self.cache.generation(key),
+                    Err(_) => self.cache.takes(key, generation, &request),
                 };
                 if !current {
                     return;
