@@ -869,6 +869,7 @@ fn a_failure_counts_what_it_changed() {
             applied,
             refused: false,
             inserted,
+            uncounted: false,
         };
         count_failure(&log, one, !one, &given, false);
         let counts = log.take();

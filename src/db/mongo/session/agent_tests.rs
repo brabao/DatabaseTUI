@@ -913,7 +913,9 @@ fn short(log: &StatementWrites) -> String {
         said.push(format!("{found}{fate:?}"));
     }
     for w in &log.writes {
-        let WriteName { method, db, coll } = &w.name;
+        let WriteName {
+            method, db, coll, ..
+        } = &w.name;
         let coll = coll.as_deref().unwrap_or("*");
         let tx = w.tx.map_or("-".to_string(), |tx| tx.to_string());
         let (outcome, times) = (w.outcome, w.times);

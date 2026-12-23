@@ -175,10 +175,21 @@ impl App {
         reply: &ToolReply,
         a: Answer,
     ) {
+        self.ai_reply_of(tab_id, None, (item, call_id, reply), a);
+    }
+
+    /// [`App::ai_reply`] with the result of statement `run`, if it is one.
+    fn ai_reply_of(
+        &mut self,
+        tab_id: u64,
+        run: Option<u64>,
+        (item, call_id, reply): (usize, String, &ToolReply),
+        a: Answer,
+    ) {
         let mut content = a.content;
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
             // A transaction lost since the last answer comes first.
-            if let Some(said) = c.take_tx_note() {
+            if let Some(said) = c.take_tx_note(run) {
                 content = format!("{said}\n{content}");
             }
         }
@@ -195,7 +206,11 @@ impl App {
 
     /// Answers a pending call.
     pub(super) fn ai_reply_pending(&mut self, tab_id: u64, p: PendingCall, a: Answer) {
-        self.ai_reply(tab_id, p.item, p.call_id, &p.reply, a);
+        let run = match &p.kind {
+            PendingKind::Sql(run) => Some(run.run_id),
+            PendingKind::Metadata(_) => None,
+        };
+        self.ai_reply_of(tab_id, run, (p.item, p.call_id, &p.reply), a);
     }
 
     /// `get_editor_context`: the statement under the cursor (or the

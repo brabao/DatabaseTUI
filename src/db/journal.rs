@@ -5,8 +5,9 @@
 //! The session writes each fact as it happens, so whoever holds the [`WriteJournal`] can read
 //! it at any time: also when the statement never ended, its engine was given up or the
 //! connection was lost. What it says then is what was known: an operation without an answer
-//! is [`Outcome::Unanswered`], and a transaction whose commit was sent is [`TxFate::Unknown`]
-//! until the answer comes. A statement that ended never changes its log again.
+//! is [`Outcome::Unanswered`], which leaves its fate open only outside a transaction, since one
+//! inside goes with the transaction; and a transaction whose commit was sent is
+//! [`TxFate::Unknown`] until the answer comes. A statement that ended never changes its log again.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -30,17 +31,24 @@ pub enum Outcome {
     Unanswered,
     /// It worked.
     Done,
+    /// It ran, and the server could not say that it stays: its write concern failed.
+    Unconfirmed,
     /// It failed, and may have changed some of the documents.
     Partial,
     /// It failed and changed nothing.
     Failed,
 }
 
-/// Which operation it is, and where it writes. The names come from the script.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Which operation it is, and where it writes. Only `method` and `stage` are the app's own
+/// words; the other names come from the script.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteName {
-    /// The method, e.g. `insertOne`.
+    /// The method, e.g. `insertOne`, or `bulkWrite insertOne` for an item of a `bulkWrite`.
     pub method: String,
+    /// The command that a `runCommand` sent.
+    pub command: Option<String>,
+    /// The `$out` or `$merge` that writes: the collection is then the one it writes to.
+    pub stage: Option<&'static str>,
     /// The database.
     pub db: String,
     /// The collection, if it names one.
@@ -187,6 +195,7 @@ mod tests {
             method: "insertOne".into(),
             db: "shop".into(),
             coll: Some(coll.into()),
+            ..WriteName::default()
         };
         let log = WriteJournal::begin(None);
         log.opened();

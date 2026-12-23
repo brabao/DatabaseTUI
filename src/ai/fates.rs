@@ -18,6 +18,9 @@ use crate::i18n::{text, textf, Locale, Msg};
 /// The most groups of writes that are listed one by one.
 const MAX_LISTED: usize = 40;
 
+/// The most bytes of a name that are told: no server takes a longer one.
+const MAX_NAME: usize = 255;
+
 /// The most groups that [`Waiting`] keeps to list them later.
 const MAX_WAITING: usize = 10;
 
@@ -56,24 +59,24 @@ pub enum Cause {
 }
 
 impl Cause {
-    /// What the model is told of it: not what was saved.
+    /// What the model is told of it, not of what was saved: a sentence without its first `The`.
     fn for_model(self) -> &'static str {
         match self {
-            Cause::UserCommitted => "The user committed the open transaction.",
-            Cause::UserRolledBack => "The user rolled back the open transaction.",
+            Cause::UserCommitted => "user committed the open transaction.",
+            Cause::UserRolledBack => "user rolled back the open transaction.",
             Cause::CommitRefused => {
-                "The user tried to commit the open transaction, and the server refused."
+                "user tried to commit the open transaction, and the server refused."
             }
             Cause::CommitUnanswered => {
-                "The user tried to commit the open transaction, and the server did not answer."
+                "user tried to commit the open transaction, and the server did not answer."
             }
             Cause::CommitNotSent => {
-                "The user tried to commit the open transaction, but the server is not answering. \
+                "user tried to commit the open transaction, but the server is not answering. \
                  The user may try again."
             }
-            Cause::Expired => "The server ended the open transaction by itself (60 s by default).",
-            Cause::Failed => "The open transaction failed.",
-            Cause::SessionGone => "The database session of the open transaction is gone.",
+            Cause::Expired => "server ended the open transaction by itself (60 s by default).",
+            Cause::Failed => "open transaction failed.",
+            Cause::SessionGone => "database session of the open transaction was lost.",
         }
     }
 }
@@ -194,10 +197,13 @@ impl Entry {
                 name,
                 partial,
             } => {
-                let place = place(name);
+                let msg = match name.stage {
+                    Some(_) => Msg::AiWritesInto,
+                    None => Msg::AiWritesOn,
+                };
                 let args: [(&str, &dyn std::fmt::Display); 2] =
-                    [("method", &plain(&name.method)), ("place", &place)];
-                let mut said = textf(l, Msg::AiWritesOn, &args);
+                    [("method", &method(name)), ("place", &place(name))];
+                let mut said = textf(l, msg, &args);
                 let number = if from == to {
                     from.to_string()
                 } else {
@@ -219,6 +225,13 @@ impl Entry {
     }
 }
 
+/// The operation: `insertOne`, `runCommand insert`, `aggregate $merge`.
+fn method(name: &WriteName) -> String {
+    let command = name.command.as_deref().map(plain);
+    let words = [Some(name.method.as_str()), command.as_deref(), name.stage];
+    words.into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
 /// The collection, as `db.coll`.
 fn place(name: &WriteName) -> String {
     match &name.coll {
@@ -227,13 +240,23 @@ fn place(name: &WriteName) -> String {
     }
 }
 
-/// `name` as it is when it can only be a name, else quoted and escaped.
+/// `name`, which comes from the script, as it is when it can only be a name, else quoted and
+/// escaped. Past [`MAX_NAME`] bytes, as it is written here, a `…` stands for the rest.
 fn plain(name: &str) -> String {
+    let mut size = 0;
+    let end = name.char_indices().find_map(|(i, c)| {
+        size += c.escape_debug().map(char::len_utf8).sum::<usize>();
+        (size > MAX_NAME).then_some(i)
+    });
+    let (shown, more) = match end {
+        Some(end) => (&name[..end], "…"),
+        None => (name, ""),
+    };
     let word = |c: char| c.is_ascii_alphanumeric() || "_-.$".contains(c);
-    if !name.is_empty() && name.chars().all(word) {
-        name.to_string()
+    if !shown.is_empty() && shown.chars().all(word) {
+        format!("{shown}{more}")
     } else {
-        format!("{name:?}")
+        format!("{shown:?}{more}")
     }
 }
 
@@ -302,11 +325,16 @@ pub fn fates(log: &StatementWrites, before: &Waiting, end: End, cause: Option<Ca
             }
         }
         let to = from + w.times - 1;
+        // One in a transaction goes with it, also when it had no answer.
         let tx = w.tx.and_then(|tx| log.txs.get(tx));
-        let part = match w.outcome {
-            Outcome::Unanswered | Outcome::Partial => Part::Unknown,
-            Outcome::Failed => Part::NotSaved,
-            Outcome::Done => tx.map_or(Part::Saved, |fate| Part::of(*fate, end)),
+        let tx = tx.map(|fate| Part::of(*fate, end));
+        let part = match (w.outcome, tx) {
+            (Outcome::Failed, _) => Part::NotSaved,
+            (Outcome::Done, None) => Part::Saved,
+            (Outcome::Done, Some(part)) => part,
+            // Never told as saved, whatever became of the transaction.
+            (_, None | Some(Part::Saved)) => Part::Unknown,
+            (_, Some(part)) => part,
         };
         if middle.contains(&i) {
             if i == middle.start {
@@ -369,14 +397,34 @@ impl Fates {
             .collect()
     }
 
-    /// What the model is told.
+    /// What the model is told when there is nothing else to tell.
     pub fn for_model(&self) -> String {
         if self.plain_undone {
             return TX_ROLLED_BACK.to_string();
         }
-        let mut lines: Vec<String> = Vec::new();
-        lines.extend(self.cause.map(|c| c.for_model().to_string()));
-        lines.extend(self.told(Locale::En, |part| part.for_model().to_string()));
+        self.after_title(self.cause.map(|c| format!("The {}", c.for_model())))
+    }
+
+    /// The same with the result of a later statement, which it is not about.
+    pub fn before_statement(&self) -> String {
+        let title = match self.cause {
+            Some(cause) => format!("Before this statement, the {}", cause.for_model()),
+            None => "An earlier statement:".to_string(),
+        };
+        self.after_title(Some(title))
+    }
+
+    /// The same for the statement whose result it goes with, after what became
+    /// of earlier ones ([`Fates::before_statement`]).
+    pub fn of_this_statement(&self) -> String {
+        let cause = self.cause.map(|c| format!(" The {}", c.for_model()));
+        let title = format!("This statement:{}", cause.unwrap_or_default());
+        self.after_title(Some(title))
+    }
+
+    fn after_title(&self, title: Option<String>) -> String {
+        let lists = self.told(Locale::En, |part| part.for_model().to_string());
+        let lines: Vec<String> = title.into_iter().chain(lists).collect();
         lines.join("\n")
     }
 

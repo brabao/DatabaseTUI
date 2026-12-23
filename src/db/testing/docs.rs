@@ -161,6 +161,7 @@ pub struct FakeDocs {
     /// The data the server starts with.
     data: DocsData,
     write_faults: Vec<WriteFault>,
+    command_replies: Vec<(String, Document)>,
     tx_support: TxSupport,
     commit_faults: Vec<(usize, CommitFault)>,
     begin_failure: Option<DbError>,
@@ -202,6 +203,7 @@ impl FakeDocs {
             version: "8.0.4".to_owned(),
             data: DocsData::default(),
             write_faults: Vec::new(),
+            command_replies: Vec::new(),
             tx_support: TxSupport::None,
             commit_faults: Vec::new(),
             begin_failure: None,
@@ -456,6 +458,13 @@ impl FakeDocs {
             nth,
             fault: Fault::Fail(error),
         });
+        self
+    }
+
+    /// Makes the user's command `name`, when it writes, answer `reply` and change nothing: the
+    /// server says there what failed.
+    pub fn command_reply(mut self, name: &str, reply: Document) -> Self {
+        self.command_replies.push((name.to_owned(), reply));
         self
     }
 
@@ -1193,6 +1202,10 @@ impl FakeDocsBackend {
         self.state.record(record, comment);
         if let WriteOp::Command { db, cmd } = &op {
             self.state.record_command(db, cmd);
+            let mut replies = self.state.spec.command_replies.iter();
+            if let Some((_, reply)) = replies.find(|(name, _)| name == op.name()) {
+                return Ok(WriteReply::Command(reply.clone()));
+            }
         }
         if let Some(target) = target {
             let nth = {
@@ -1254,6 +1267,7 @@ impl FakeDocsBackend {
                     WriteReply::InsertedMany(ids) => ids.len() as u64,
                     _ => 0,
                 },
+                uncounted: false,
             });
         }
         Ok(reply)
@@ -2250,6 +2264,7 @@ impl DocsData {
                 applied: !ids.is_empty(),
                 refused: false,
                 inserted: ids.len() as u64,
+                uncounted: false,
             }),
         }
     }

@@ -79,6 +79,11 @@ pub(super) struct Story {
     end: End,
     /// Why, when that came later.
     cause: Option<Cause>,
+    /// The statement of the log; `None` without one.
+    run: Option<u64>,
+    /// It only says what the prompt says of any write that worked: told only
+    /// next to another one ([`tell`]).
+    quiet: bool,
     /// Where the transcript shows it, if it does.
     item: Option<usize>,
 }
@@ -90,6 +95,8 @@ impl Story {
             before,
             end,
             cause: None,
+            run: None,
+            quiet: false,
             item: None,
         }
     }
@@ -98,15 +105,26 @@ impl Story {
         fates(&self.log, &self.before, self.end, self.cause)
     }
 
-    /// What the model is told.
-    pub(super) fn for_model(&self) -> String {
-        self.fates().for_model()
-    }
-
     /// Whether what it tells still depends on the transaction that is open.
     fn is_open(&self) -> bool {
         self.end == End::Open && self.log.open_tx().is_some()
     }
+}
+
+/// What the model hears of `stories` with the result of statement `run` or,
+/// without one, with anything else. A story that is not of this statement says
+/// that it was before, and then what became of this one is told too, also when
+/// it is what the prompt says of any write.
+pub(super) fn tell(stories: Vec<Story>, run: Option<u64>) -> Vec<String> {
+    let own = |s: &Story| run.is_some() && s.run == run;
+    let others = stories.iter().any(|s| !own(s));
+    let told = stories.iter().filter(|s| others || !s.quiet);
+    told.map(|s| match run {
+        Some(_) if !own(s) => s.fates().before_statement(),
+        Some(_) if others => s.fates().of_this_statement(),
+        _ => s.fates().for_model(),
+    })
+    .collect()
 }
 
 /// Where the user reads of a [`Story`].
@@ -275,10 +293,13 @@ impl App {
         m.waiting = before.clone().after(&log);
         let statements = m.waiting.statements;
         s.waits(statements);
-        // What a write that worked leaves is what the prompt says.
-        let story = Story::new(log, before, End::Open);
+        let mut story = Story::new(log, before, End::Open);
+        story.run = Some(run_id);
         let told = story.fates();
-        if !told.only_waiting() {
+        story.quiet = told.only_waiting();
+        // A read says nothing, and nobody hears of a call that was dropped.
+        let heard = !story.log.writes.is_empty() && self.ai_run_mut(tab_id, run_id).is_some();
+        if !story.quiet || heard {
             let shown = if told.any_unknown() {
                 Shown::Count
             } else {
@@ -329,7 +350,8 @@ impl App {
         }
         let end = if stays { End::Open } else { End::Undone };
         let ended = !stays && !log.txs.is_empty() && !log.all_committed();
-        let story = Story::new(log, before, end);
+        let mut story = Story::new(log, before, end);
+        story.run = Some(run_id);
         let told = story.fates();
         let shown = if told.only_waiting() {
             Shown::No
@@ -353,8 +375,10 @@ impl App {
             return;
         };
         let waiting = std::mem::take(&mut m.waiting);
-        let told = if m.running.take().is_some() {
-            let story = Story::new(m.log.read(), waiting, End::Undone);
+        let running = m.running.take();
+        let told = if running.is_some() {
+            let mut story = Story::new(m.log.read(), waiting, End::Undone);
+            story.run = running;
             let told = !story.fates().is_empty();
             if told {
                 self.ai_tell_writes(tab_id, story, Shown::Count);

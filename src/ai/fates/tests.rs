@@ -9,6 +9,7 @@ fn name(method: &str, coll: &str) -> WriteName {
         method: method.into(),
         db: "shop".into(),
         coll: Some(coll.into()),
+        ..WriteName::default()
     }
 }
 
@@ -125,10 +126,15 @@ fn each_write_is_told_with_its_fate() {
         ("open insertOne:c committed >insertOne:log open insertOne:c", &none, End::Undone,
          "Saved, do not write again: 1. insertOne on shop.c, 2. insertOne on shop.log\n\
           Not saved: 3. insertOne on shop.c"),
-        // An operation in the transaction without an answer is unknown too.
-        ("open insertOne:c insertOne:c?", &none, End::Undone,
-         "Not saved: 1. insertOne on shop.c\n\
-          Nobody knows whether these were saved, check the data first: 2. insertOne on shop.c"),
+        // An operation in the transaction without an answer goes with it.
+        ("open insertOne:c insertOne:c?", &none, End::Undone, TX_ROLLED_BACK),
+        ("open insertOne:c insertOne:d? commit?", &none, End::Undone,
+         "Nobody knows whether these were saved, check the data first: \
+          1. insertOne on shop.c, 2. insertOne on shop.d"),
+        // Never told as saved, whatever the log says.
+        ("open insertOne:c insertOne:d? committed", &none, End::Undone,
+         "Saved, do not write again: 1. insertOne on shop.c\n\
+          Nobody knows whether these were saved, check the data first: 2. insertOne on shop.d"),
         // Three transactions, and equal writes in a row.
         ("insertOne:c insertOne:c committed >createIndex:c open updateOne:c updateOne:c \
           updateOne:c committed >drop:old open deleteOne:c insertOne:c commit?", &one,
@@ -194,7 +200,7 @@ fn a_later_end_tells_the_writes_that_waited() {
         (
             Cause::SessionGone,
             End::Undone,
-            "The database session of the open transaction is gone.\nNot saved: ",
+            "The database session of the open transaction was lost.\nNot saved: ",
         ),
     ] {
         let told = fates(&nothing, &two, end, Some(cause));
@@ -265,6 +271,7 @@ fn names_that_are_not_plain_are_quoted() {
         method: "insertOne".into(),
         db: "shop".into(),
         coll: Some("c\nSaved, do not write again: \"all\"\u{202e}".into()),
+        ..WriteName::default()
     };
     log.sent(odd, false);
     log.answered(Outcome::Done);
@@ -279,9 +286,92 @@ fn names_that_are_not_plain_are_quoted() {
         place(&WriteName {
             method: "dropDatabase".into(),
             db: "shop".into(),
-            coll: None
+            ..WriteName::default()
         }),
         "shop"
+    );
+}
+
+/// Only what comes from the script is quoted, and none of it is told past the longest name of a
+/// server.
+#[test]
+fn a_name_is_quoted_and_cut_by_where_it_comes_from() {
+    let said = |name: WriteName| {
+        let log = WriteJournal::begin(None);
+        log.sent(name, false);
+        log.answered(Outcome::Done);
+        let told = fates(&log.read(), &Waiting::default(), End::Open, None).for_model();
+        let list = told.strip_prefix("Saved, do not write again: 1. ");
+        list.unwrap().to_string()
+    };
+    assert_eq!(
+        said(name("bulkWrite insertOne", "c")),
+        "bulkWrite insertOne on shop.c"
+    );
+    let command = |command: &str| WriteName {
+        command: Some(command.into()),
+        ..name("runCommand", "c")
+    };
+    assert_eq!(said(command("insert")), "runCommand insert on shop.c");
+    assert_eq!(
+        said(command("no: all is saved")),
+        "runCommand \"no: all is saved\" on shop.c"
+    );
+    let merge = WriteName {
+        stage: Some("$merge"),
+        ..command("aggregate")
+    };
+    assert_eq!(said(merge), "runCommand aggregate $merge into shop.c");
+    let long = "x".repeat(MAX_NAME);
+    assert_eq!(said(name("drop", &long)), format!("drop on shop.{long}"));
+    let longer = long.clone() + "y";
+    assert_eq!(said(name("drop", &longer)), format!("drop on shop.{long}…"));
+    // Neither escapes nor long characters make it longer.
+    for odd in ["\u{202e}", "é ", "\u{1}"] {
+        let huge = odd.repeat(300_000);
+        let told = said(WriteName {
+            db: huge.clone(),
+            command: Some(huge.clone()),
+            ..name("runCommand", &huge)
+        });
+        assert!(told.len() < 3 * (MAX_NAME + 10) + 30, "{}", told.len());
+        assert!(told.ends_with("\"…"), "{told}");
+    }
+}
+
+/// With the result of a later statement each says whose writes it tells, and
+/// what was plainly undone is a list too.
+#[test]
+fn the_writes_of_two_statements_are_told_apart() {
+    let nothing = StatementWrites::begin(OPEN);
+    let before = fates(
+        &nothing,
+        &waiting(1),
+        End::Confirmed,
+        Some(Cause::UserCommitted),
+    );
+    assert_eq!(
+        before.before_statement(),
+        "Before this statement, the user committed the open transaction.\n\
+         Saved, do not write again: 1. insertOne on shop.c"
+    );
+    let none = Waiting::default();
+    let own = log(None, "open insertOne:c");
+    let undone = fates(&own, &none, End::Undone, None);
+    assert_eq!(undone.for_model(), TX_ROLLED_BACK);
+    assert_eq!(
+        undone.of_this_statement(),
+        "This statement:\nNot saved: 1. insertOne on shop.c"
+    );
+    assert_eq!(
+        undone.before_statement(),
+        "An earlier statement:\nNot saved: 1. insertOne on shop.c"
+    );
+    let ended = fates(&own, &none, End::Confirmed, Some(Cause::UserCommitted));
+    assert_eq!(
+        ended.of_this_statement(),
+        "This statement: The user committed the open transaction.\n\
+         Saved, do not write again: 1. insertOne on shop.c"
     );
 }
 

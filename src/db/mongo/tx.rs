@@ -61,8 +61,9 @@ use super::backend::{
 };
 use super::barrier::is_reserved;
 use super::client::validate_read;
+use super::outcome::Sent;
 use super::writes::{Ns, WriteError, WriteLog, WriteOp, WriteReply};
-use crate::db::journal::{Outcome, TxFate, WriteJournal, WriteName};
+use crate::db::journal::{TxFate, WriteJournal};
 use crate::db::types::{StatementKind, TxState};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -538,7 +539,7 @@ impl TxControl {
 
     /// [`TxControl::write`] where [`TxControl::stays_inside`] said: `inside` the transaction,
     /// where the server fails it if it no longer takes it, or outside, after committing the
-    /// open one. `method` is what the script called, for the log ([`WriteName`]).
+    /// open one. `method` is what the script called, for the log ([`WriteOp::written`]).
     pub async fn write_at(
         &self,
         op: WriteOp,
@@ -563,20 +564,10 @@ impl TxControl {
     ) -> Result<WriteReply, WriteError> {
         let one_document = matches!(op, WriteOp::InsertOne { .. });
         let halfway = op.may_fail_halfway();
-        let documents = match &op {
-            WriteOp::InsertMany { docs, .. } => docs.len() as u64,
-            _ => 1,
-        };
-        let journal = self.journal();
-        if let Some(journal) = &journal {
-            let (db, coll) = op.target();
-            let name = WriteName {
-                method: method.to_owned(),
-                db: db.to_owned(),
-                coll: coll.map(str::to_owned),
-            };
-            journal.sent(name, tx);
-        }
+        let journal = self.journal().map(|journal| {
+            journal.sent(op.written(method), tx);
+            (journal, Sent::new(&op))
+        });
         self.writes.start(kind, tx);
         let sent = async {
             let answer = self.backend.write(op, tx, comment).await;
@@ -597,12 +588,10 @@ impl TxControl {
             Ok(reply) => self.writes.done(affected(reply), tx),
             Err(e) => count_failure(&self.writes, one_document, halfway, e, tx),
         }
-        let known = match &answer {
-            Ok(_) => Some(Outcome::Done),
-            Err(e) => outcome(e, documents, halfway && !tx),
-        };
-        if let (Some(journal), Some(known)) = (journal, known) {
-            journal.answered(known);
+        if let Some((journal, sent)) = journal {
+            if let Some(outcome) = sent.outcome(&answer, tx) {
+                journal.answered(outcome);
+            }
         }
         answer
     }
@@ -1123,6 +1112,7 @@ fn check_concern(reply: WriteReply) -> Result<WriteReply, WriteError> {
         applied: true,
         refused: false,
         inserted: 0,
+        uncounted: false,
     })
 }
 
@@ -1156,26 +1146,6 @@ fn count_failure(log: &WriteLog, one_document: bool, halfway: bool, e: &WriteErr
     } else if matches!(e.error, DbError::Query { .. }) {
         log.failed(e.inserted, halfway && !e.refused, tx);
     }
-}
-
-/// What is known of a write that failed with `e`, one of `documents` documents. `halfway` is as in
-/// [`count_failure`]. `None` when it got no answer.
-fn outcome(e: &WriteError, documents: u64, halfway: bool) -> Option<Outcome> {
-    if e.applied {
-        // All of it is there, and only its write concern failed, unless an `insertMany` stopped.
-        let some = e.inserted > 0 && e.inserted < documents;
-        return Some(if some {
-            Outcome::Partial
-        } else {
-            Outcome::Done
-        });
-    }
-    let answered = matches!(e.error, DbError::Query { .. });
-    answered.then_some(if halfway && !e.refused {
-        Outcome::Partial
-    } else {
-        Outcome::Failed
-    })
 }
 
 #[cfg(test)]

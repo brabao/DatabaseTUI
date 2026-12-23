@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bson::{Bson, Document};
 
 use super::barrier::is_reserved;
+use crate::db::journal::WriteName;
 use crate::db::types::StatementKind;
 use crate::db::DbError;
 
@@ -147,6 +148,31 @@ const MANY_DOCUMENTS_COMMANDS: &[&str] = &[
     "update",
 ];
 
+/// The last `$out` or `$merge` of a pipeline run on `db`, which is where the server takes it,
+/// and the database and the collection it writes to, when they can be read.
+fn stage_target<'a>(
+    stages: impl DoubleEndedIterator<Item = &'a Document>,
+    db: &'a str,
+) -> Option<(&'static str, &'a str, &'a str)> {
+    let (stage, spec) = stages.rev().flatten().find_map(|(name, spec)| {
+        let stage = ["$out", "$merge"].into_iter().find(|s| s == name)?;
+        Some((stage, spec))
+    })?;
+    // Both also take only the name.
+    let into = match spec {
+        Bson::Document(merge) if stage == "$merge" => merge.get("into")?,
+        spec => spec,
+    };
+    match into {
+        Bson::String(coll) => Some((stage, db, coll)),
+        Bson::Document(to) => {
+            let db = to.get("db").map_or(Some(db), Bson::as_str)?;
+            Some((stage, db, to.get_str("coll").ok()?))
+        }
+        _ => None,
+    }
+}
+
 impl WriteOp {
     /// The name of the operation in the shell, or of the command.
     pub fn name(&self) -> &str {
@@ -183,25 +209,54 @@ impl WriteOp {
         }
     }
 
-    /// The database and the collection it names, for whoever tells what it did: the one an
-    /// aggregate reads, and none for a command on a whole database.
-    pub fn target(&self) -> (&str, Option<&str>) {
+    /// What it is and where it writes, for whoever tells what it did. `method` is what the
+    /// script called.
+    pub fn written(&self, method: &str) -> WriteName {
+        let own = matches!(method, "runCommand" | "adminCommand");
+        let name = |stage, db: &str, coll: Option<&str>| WriteName {
+            method: method.to_owned(),
+            command: own.then(|| self.name().to_owned()),
+            stage,
+            db: db.to_owned(),
+            coll: coll.map(str::to_owned),
+        };
         if let Some(Ns { db, coll }) = self.documents_of() {
-            return (db, Some(coll));
+            return name(None, db, Some(coll));
         }
         match self {
-            WriteOp::Aggregate { db, coll, .. } => (db, coll.as_deref()),
-            WriteOp::Drop { ns } => (&ns.db, Some(&ns.coll)),
+            WriteOp::Aggregate {
+                db, coll, pipeline, ..
+            } => match stage_target(pipeline.iter(), db) {
+                Some((stage, db, coll)) => name(Some(stage), db, Some(coll)),
+                None => name(None, db, coll.as_deref()),
+            },
+            WriteOp::Drop { ns } => name(None, &ns.db, Some(&ns.coll)),
             WriteOp::Command { db, cmd } => {
                 let named = cmd.values().next().and_then(Bson::as_str);
-                // This one is sent to `admin` and names `db.coll`.
-                match named.and_then(|ns| ns.split_once('.')) {
-                    Some((db, coll)) if self.name() == "renameCollection" => (db, Some(coll)),
-                    _ => (db, named),
+                let whole = match self.name() {
+                    "aggregate" => {
+                        let stages = cmd.get_array("pipeline").into_iter().flatten();
+                        let stages = stages.filter_map(Bson::as_document);
+                        if let Some((stage, db, coll)) = stage_target(stages, db) {
+                            return name(Some(stage), db, Some(coll));
+                        }
+                        None
+                    }
+                    // These are sent to `admin` and name `db.coll`.
+                    "renameCollection" => named,
+                    "bulkWrite" => match cmd.get_array("nsInfo").map(Vec::as_slice) {
+                        Ok([Bson::Document(only)]) => only.get_str("ns").ok(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match whole.and_then(|ns| ns.split_once('.')) {
+                    Some((db, coll)) => name(None, db, Some(coll)),
+                    None => name(None, db, named),
                 }
             }
             // The ones that change documents, answered above.
-            _ => ("", None),
+            _ => name(None, "", None),
         }
     }
 
@@ -308,6 +363,9 @@ pub struct WriteError {
     /// too low when a batch after the first fails with another kind of error (the ones before
     /// it went in).
     pub inserted: u64,
+    /// Whether an [`WriteOp::InsertMany`] large enough for several batches failed with that
+    /// other kind of error: some documents may have gone in, whatever the count says.
+    pub uncounted: bool,
 }
 
 impl From<DbError> for WriteError {
@@ -318,6 +376,7 @@ impl From<DbError> for WriteError {
             applied: false,
             refused: false,
             inserted: 0,
+            uncounted: false,
         }
     }
 }

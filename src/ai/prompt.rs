@@ -187,7 +187,7 @@ fn mongo_mode_text(mode: AgentMode) -> &'static str {
             user to confirm it soon. Any error, or a statement that takes too long, undoes \
             everything the user has not confirmed yet. The result then lists what was saved, \
             what was not and what nobody knows, or says that all of it was rolled back: run \
-            again only what was not saved. Structure changes \
+            again only what was not saved or did not run. Structure changes \
             (createIndex, drop, renameCollection and similar), $out and $merge, administrative \
             commands and writes to capped collections do not enter the transaction: the user is \
             asked first, they cannot be rolled back, and they also save what you wrote before \

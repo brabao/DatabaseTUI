@@ -472,6 +472,7 @@ mod tests {
                 applied: inserted > 0,
                 refused: false,
                 inserted,
+                uncounted: false,
             };
             assert_eq!(error_of(given), shown);
         }

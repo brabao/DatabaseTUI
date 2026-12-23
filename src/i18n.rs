@@ -1084,6 +1084,8 @@ pub enum Msg {
     AiWritesStatements,
     /// In one of those lists, a call of `{method}` on the collection `{place}`.
     AiWritesOn,
+    /// The same when `{method}` reads elsewhere (`$out`, `$merge`).
+    AiWritesInto,
     /// After one that stands for `{n}` equal ones.
     AiWritesTimes,
     /// After one that failed halfway.
@@ -3360,6 +3362,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiWritesOneStatement) => "o que um comando escreveu",
         (Locale::En, Msg::AiWritesStatements) => "what {n} statements wrote",
         (Locale::PtBr, Msg::AiWritesStatements) => "o que {n} comandos escreveram",
+        (Locale::En, Msg::AiWritesInto) => "{method} into {place}",
+        (Locale::PtBr, Msg::AiWritesInto) => "{method} para {place}",
         (Locale::En, Msg::AiWritesOn) => "{method} on {place}",
         (Locale::PtBr, Msg::AiWritesOn) => "{method} em {place}",
         (Locale::En, Msg::AiWritesTimes) => "{n} times",

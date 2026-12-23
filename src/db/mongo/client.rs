@@ -73,6 +73,13 @@ use crate::i18n::{tr, trf, Msg};
 use crate::secrets::Secret;
 use crate::ssh::tunnel::socks::SocksFront;
 
+/// The most documents the driver sends in one batch of an `insertMany`: what every server says.
+const MAX_BATCH_DOCUMENTS: usize = 100_000;
+
+/// The bytes that an `insertMany` of one batch surely has at most: under the 48,000,000 that
+/// every server says, for the head of the message, the options and the `_id`s the driver adds.
+const MAX_BATCH_BYTES: usize = 45_000_000;
+
 /// How long connecting waits when the options set no server selection limit.
 const DEFAULT_CONNECT_LIMIT: Duration = Duration::from_secs(30);
 
@@ -393,7 +400,7 @@ impl DriverBackend {
                 let insert = coll.insert_many(&docs).with_options(options);
                 let inserted = in_session!(insert, session)
                     .await
-                    .map_err(|e| insert_many_error(&e, docs.len(), ordered, in_tx, &self.secret))?;
+                    .map_err(|e| insert_many_error(&e, &docs, ordered, in_tx, &self.secret))?;
                 let mut ids: Vec<(usize, Bson)> = inserted.inserted_ids.into_iter().collect();
                 ids.sort_unstable_by_key(|(index, _)| *index);
                 Ok(WriteReply::InsertedMany(
@@ -771,15 +778,23 @@ fn write_error(e: &Error, in_tx: bool, secret: &Option<Secret>) -> WriteError {
         ),
         refused: matches!(e.kind.as_ref(), ErrorKind::InvalidArgument { .. }),
         inserted: 0,
+        uncounted: false,
     }
 }
 
-/// A failed `insertMany` of `total` documents as [`WriteError`]: an ordered one stops at its
+/// Whether the driver may send `docs` in more than one batch: by their number, or by their size
+/// with a margin for what it adds to the message.
+fn may_be_split(docs: &[Document]) -> bool {
+    let size = |doc: &Document| bson::serialize_to_vec(doc).map_or(0, |bytes| bytes.len());
+    docs.len() > MAX_BATCH_DOCUMENTS || docs.iter().map(size).sum::<usize>() > MAX_BATCH_BYTES
+}
+
+/// A failed `insertMany` of `docs` as [`WriteError`]: an ordered one stops at its
 /// first error, an unordered one skips the documents that failed. `in_tx` is as in
 /// [`write_error`].
 fn insert_many_error(
     e: &Error,
-    total: usize,
+    docs: &[Document],
     ordered: bool,
     in_tx: bool,
     secret: &Option<Secret>,
@@ -787,16 +802,18 @@ fn insert_many_error(
     let inserted = match e.kind.as_ref() {
         ErrorKind::InsertMany(failed) => match failed.write_errors.as_deref() {
             Some([first, ..]) if ordered => first.index,
-            errors => total.saturating_sub(errors.map_or(0, <[_]>::len)),
+            errors => docs.len().saturating_sub(errors.map_or(0, <[_]>::len)),
         },
         _ => 0,
     };
+    let uncounted = !matches!(e.kind.as_ref(), ErrorKind::InsertMany(_)) && may_be_split(docs);
     WriteError {
         error: error_of(e, in_tx, secret),
         applied: inserted > 0,
         // Not after a batch that went.
         refused: false,
         inserted: inserted as u64,
+        uncounted,
     }
 }
 
@@ -2263,7 +2280,9 @@ mod tests {
             applied,
             refused: false,
             inserted,
+            uncounted: false,
         };
+        let ten = vec![Document::new(); 10];
 
         let refused = WriteFailure::WriteError(driver_error(duplicate.clone()));
         assert_eq!(
@@ -2278,7 +2297,7 @@ mod tests {
 
         let many = |value: Document, ordered: bool| {
             let e = Error::from(ErrorKind::InsertMany(driver_error(value)));
-            insert_many_error(&e, 10, ordered, false, &None)
+            insert_many_error(&e, &ten, ordered, false, &None)
         };
         assert_eq!(
             many(doc! {"writeErrors": [duplicate.clone()]}, true),
@@ -2306,9 +2325,30 @@ mod tests {
         // Any other failure is what it is elsewhere, with nothing known to be written.
         let lost = Error::from(ErrorKind::Shutdown);
         assert_eq!(
-            insert_many_error(&lost, 10, true, false, &None),
+            insert_many_error(&lost, &ten, true, false, &None),
             WriteError::from(op_error(&lost, &None))
         );
+    }
+
+    #[test]
+    fn an_insert_many_of_several_batches_may_have_begun() {
+        let command = doc! {"code": 13, "codeName": "Unauthorized", "errmsg": "no"};
+        let command = Error::from(ErrorKind::Command(driver_error(command)));
+        let uncounted = |e: &Error, docs: &[Document]| {
+            let e = insert_many_error(e, docs, true, false, &None);
+            assert!(!e.applied && !e.refused && e.inserted == 0, "{e:?}");
+            e.uncounted
+        };
+        let many = vec![Document::new(); MAX_BATCH_DOCUMENTS + 1];
+        assert!(uncounted(&command, &many));
+        assert!(!uncounted(&command, &many[1..]));
+        let large = vec![doc! {"s": "x".repeat(MAX_BATCH_BYTES / 4)}; 4];
+        assert!(uncounted(&command, &large));
+        assert!(!uncounted(&command, &large[1..]));
+        // This one says where it stopped.
+        let first = doc! {"writeErrors": [{"index": 0, "code": 11000, "errmsg": "E11000"}]};
+        let first = Error::from(ErrorKind::InsertMany(driver_error(first)));
+        assert!(!uncounted(&first, &many));
     }
 
     #[test]
@@ -2375,7 +2415,7 @@ mod tests {
             assert!(message.ends_with(" is over") && !message.contains("hunter22"));
             for failed in [
                 write_error(&e, true, &None),
-                insert_many_error(&e, 2, true, true, &None),
+                insert_many_error(&e, &[doc! {}, doc! {}], true, true, &None),
             ] {
                 assert!(matches!(failed.error, DbError::TxExpired(_)), "{code}");
                 assert!(!failed.applied && !failed.refused);
@@ -2405,7 +2445,7 @@ mod tests {
         let e = doc! {"writeErrors": [{"index": 1, "code": 1, "errmsg": "no hunter22"}]};
         let e = Error::from(ErrorKind::InsertMany(driver_error(e)));
         let message = query_message(Err::<(), _>(
-            insert_many_error(&e, 2, true, false, &secret).error,
+            insert_many_error(&e, &[doc! {}, doc! {}], true, false, &secret).error,
         ));
         assert!(!message.contains("hunter22"), "{message}");
     }
@@ -2444,7 +2484,8 @@ mod tests {
                 },
                 applied: true,
                 refused: false,
-                inserted: 0
+                inserted: 0,
+                uncounted: false,
             }
         );
     }

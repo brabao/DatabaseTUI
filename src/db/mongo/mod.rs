@@ -16,6 +16,7 @@ mod client;
 mod connect;
 pub mod convert;
 pub mod engine;
+mod outcome;
 pub mod session;
 pub mod structure;
 pub mod tx;

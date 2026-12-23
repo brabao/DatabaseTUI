@@ -210,10 +210,11 @@ impl AiConv {
 }
 
 impl AiConv {
-    /// What the model has not heard yet of the agent's transactions, once.
-    fn take_tx_note(&mut self) -> Option<String> {
+    /// What the model has not heard yet of the agent's transactions, once,
+    /// with the result of statement `run` or with anything else.
+    fn take_tx_note(&mut self, run: Option<u64>) -> Option<String> {
         let mut said: Vec<String> = self.tx_note.take().into_iter().collect();
-        said.extend(self.stories.drain(..).map(|s| s.for_model()));
+        said.extend(mongo::tell(std::mem::take(&mut self.stories), run));
         (!said.is_empty()).then(|| said.join("\n"))
     }
 }
@@ -610,7 +611,7 @@ impl App {
             .or_insert_with(|| AiConv::new(id, conn_id));
         entry.id = id;
         entry.label = provider.label();
-        if let Some(said) = entry.take_tx_note() {
+        if let Some(said) = entry.take_tx_note(None) {
             entry.conv.note = Some(add_note(entry.conv.note.take(), &said));
         }
         let was = std::mem::replace(&mut entry.conv.language, cx.language);
