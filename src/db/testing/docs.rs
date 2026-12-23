@@ -17,7 +17,7 @@ use crate::config::connections::{
 };
 use crate::db::mongo::backend::{
     CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
-    Verbosity, DEFAULT_TX_LIFETIME,
+    TxWrites, Verbosity, DEFAULT_TX_LIFETIME,
 };
 use crate::db::mongo::tx::{interrupted, names_in_tx, reads_in_tx};
 use crate::db::mongo::writes::{
@@ -254,11 +254,21 @@ impl FakeDocs {
     }
 
     /// Makes `db.name` a capped collection of 1 MiB, adding it when it is not there.
-    pub fn capped(mut self, db: &str, name: &str) -> Self {
+    pub fn capped(self, db: &str, name: &str) -> Self {
+        self.with_options(db, name, doc! {"capped": true, "size": 1 << 20})
+    }
+
+    /// Makes `db.name` a time series over the field `t`, adding it when it is not there: no
+    /// transaction takes its writes. Any other difference from a plain collection is left out.
+    pub fn time_series(self, db: &str, name: &str) -> Self {
+        self.with_options(db, name, doc! {"timeseries": {"timeField": "t"}})
+    }
+
+    fn with_options(mut self, db: &str, name: &str, options: Document) -> Self {
         self.data.docs_mut(db, name);
         for c in &mut self.data.colls {
             if c.db == db && c.name == name {
-                c.options = doc! {"capped": true, "size": 1 << 20};
+                c.options = options.clone();
             }
         }
         self
@@ -1404,7 +1414,7 @@ impl MongoBackend for FakeDocsBackend {
         }))
     }
 
-    async fn takes_tx_writes(&self, ns: &Ns, _comment: &str) -> Result<bool, DbError> {
+    async fn takes_tx_writes(&self, ns: &Ns, _comment: &str) -> Result<TxWrites, DbError> {
         let lookup = format!("listCollections {}.{}", ns.db, ns.coll);
         lock(&self.state.log).tx_lookups.push(lookup);
         let mut held = self.state.spec.held_lookups.iter();
@@ -1415,9 +1425,11 @@ impl MongoBackend for FakeDocsBackend {
             return Err(error.clone());
         }
         let data = lock(&self.state.data);
-        Ok(data
-            .coll(&ns.db, &ns.coll)
-            .is_none_or(|c| c.cap().is_none()))
+        Ok(match data.coll(&ns.db, &ns.coll) {
+            Some(c) if c.cap().is_some() => TxWrites::Capped,
+            Some(c) if c.options.contains_key("timeseries") => TxWrites::TimeSeries,
+            _ => TxWrites::Taken,
+        })
     }
 
     async fn tx_lifetime(&self) -> Duration {

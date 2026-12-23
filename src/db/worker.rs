@@ -637,6 +637,8 @@ pub enum SessionEvent {
         /// Whether running it commits what the open transaction holds
         /// ([`OpQuestion::saves_earlier`]).
         saves_earlier: bool,
+        /// Whether its collection is capped ([`OpQuestion::capped`]).
+        capped: bool,
     },
     /// A cancellation request failed; the statement goes on running.
     CancelFailed {
@@ -2382,6 +2384,7 @@ impl Statement<'_> {
                     detail: question.detail.clone(),
                     leaves_tx: question.leaves_tx,
                     saves_earlier: question.saves_earlier,
+                    capped: question.capped,
                 });
                 p.question = Some(question);
             }

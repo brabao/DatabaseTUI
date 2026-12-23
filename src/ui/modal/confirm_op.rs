@@ -37,16 +37,35 @@ pub const CONFIRM_OP_GRACE: Duration = Duration::from_millis(400);
 /// second to send its first repeat.
 pub const CONFIRM_OP_Y_GRACE: Duration = Duration::from_secs(1);
 
-/// The rows below the operation, always in view: its class, a blank line
-/// and the question; with `no_tx`, also that the server has no transactions.
-fn foot_rows(no_tx: bool) -> u16 {
-    3 + u16::from(no_tx)
+/// What the dialog says of the operation below its class, a line each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpNotes {
+    /// A transaction was expected there, and the server has none.
+    pub no_tx: bool,
+    /// Its collection is capped: a new document may remove the oldest ones.
+    pub capped: bool,
+}
+
+impl OpNotes {
+    fn messages(self) -> impl Iterator<Item = Msg> {
+        [
+            (self.no_tx, Msg::MongoStandaloneNoTx),
+            (self.capped, Msg::MongoConfirmCapped),
+        ]
+        .into_iter()
+        .filter_map(|(says, msg)| says.then_some(msg))
+    }
+}
+
+/// The rows below the operation, always in view: its class, `notes`, a
+/// blank line and the question.
+fn foot_rows(notes: OpNotes) -> u16 {
+    3 + notes.messages().map(|_| 1).sum::<u16>()
 }
 
 impl Modal {
     /// The dialog about question `question` of tab `tab`, whose script runs
-    /// on connection `connection`. `no_tx`: a transaction was expected
-    /// there, and the server has none. It takes no answer until
+    /// on connection `connection`. It takes no answer until
     /// [`Modal::set_confirm_op_seen`] says it is on screen.
     pub fn confirm_op(
         tab: u64,
@@ -54,7 +73,7 @@ impl Modal {
         connection: String,
         detail: String,
         class: OpClass,
-        no_tx: bool,
+        notes: OpNotes,
     ) -> Modal {
         Modal::ConfirmOp {
             tab,
@@ -62,7 +81,7 @@ impl Modal {
             connection,
             detail,
             class,
-            no_tx,
+            notes,
             answers_from: None,
             last_y: None,
             scroll: 0,
@@ -140,12 +159,12 @@ impl Modal {
     pub fn clamp_confirm_op(&mut self, area: Rect) {
         if let Modal::ConfirmOp {
             detail,
-            no_tx,
+            notes,
             scroll,
             ..
         } = self
         {
-            *scroll = (*scroll).min(max_scroll(area, detail, *no_tx));
+            *scroll = (*scroll).min(max_scroll(area, detail, *notes));
         }
     }
 }
@@ -173,25 +192,25 @@ fn detail_rows(area: Rect, detail: &str) -> ViewLines {
 }
 
 /// The rectangle of the dialog in `area`.
-pub(super) fn confirm_op_rect(area: Rect, detail: &str, no_tx: bool) -> Rect {
+pub(super) fn confirm_op_rect(area: Rect, detail: &str, notes: OpNotes) -> Rect {
     let rows = u16::try_from(detail_rows(area, detail).len()).unwrap_or(u16::MAX);
     // The borders.
-    let height = rows.saturating_add(foot_rows(no_tx) + 2);
+    let height = rows.saturating_add(foot_rows(notes) + 2);
     centered(area, CONFIRM_WIDTH, height)
 }
 
 /// How many rows of the operation a dialog on `area` shows at a time.
-fn shown_rows(area: Rect, detail: &str, no_tx: bool) -> usize {
-    let height = confirm_op_rect(area, detail, no_tx).height;
-    usize::from(height.saturating_sub(foot_rows(no_tx) + 2).max(1))
+fn shown_rows(area: Rect, detail: &str, notes: OpNotes) -> usize {
+    let height = confirm_op_rect(area, detail, notes).height;
+    usize::from(height.saturating_sub(foot_rows(notes) + 2).max(1))
 }
 
 /// Largest useful scroll of the dialog on `area`: 0 when the whole
 /// operation is in view.
-pub(super) fn max_scroll(area: Rect, detail: &str, no_tx: bool) -> usize {
+pub(super) fn max_scroll(area: Rect, detail: &str, notes: OpNotes) -> usize {
     detail_rows(area, detail)
         .len()
-        .saturating_sub(shown_rows(area, detail, no_tx))
+        .saturating_sub(shown_rows(area, detail, notes))
 }
 
 /// What the dialog shows, and whether the operation goes on above and
@@ -208,23 +227,21 @@ pub(super) fn confirm_op_view(
     area: Rect,
     detail: &str,
     class: OpClass,
-    no_tx: bool,
+    notes: OpNotes,
     scroll: usize,
     t: &Theme,
 ) -> ConfirmOpView {
-    let max = max_scroll(area, detail, no_tx);
+    let max = max_scroll(area, detail, notes);
     let first = scroll.min(max);
     let rows = detail_rows(area, detail);
     let text = Style::default().fg(t.text);
     let mut lines: Vec<Line> = (first..rows.len())
-        .take(shown_rows(area, detail, no_tx))
+        .take(shown_rows(area, detail, notes))
         .map(|i| Line::styled(rows.line(i).to_string(), text))
         .collect();
     let warning = Style::default().fg(t.warning);
     lines.push(Line::styled(class.localized(), warning));
-    if no_tx {
-        lines.push(Line::styled(tr(Msg::MongoStandaloneNoTx), warning));
-    }
+    lines.extend(notes.messages().map(|msg| Line::styled(tr(msg), warning)));
     lines.push(Line::default());
     lines.push(Line::styled(
         tr(Msg::MongoConfirmOp),

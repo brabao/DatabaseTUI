@@ -286,6 +286,10 @@ pub struct OpQuestion {
     /// Whether a transaction with earlier work is open, which running the
     /// operation commits first. Only with [`OpQuestion::leaves_tx`].
     pub saves_earlier: bool,
+    /// Whether the operation runs outside because its collection is capped,
+    /// where a new document may remove the oldest ones. Only with
+    /// [`OpQuestion::leaves_tx`].
+    pub capped: bool,
     /// Where the answer goes; `None` once given.
     answer: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
 }
@@ -307,6 +311,7 @@ impl OpQuestion {
             detail,
             leaves_tx: false,
             saves_earlier: false,
+            capped: false,
             answer: Arc::new(Mutex::new(Some(tx))),
         };
         (question, rx)

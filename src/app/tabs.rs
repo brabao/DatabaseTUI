@@ -314,6 +314,9 @@ pub struct TabQuestion {
     pub class: OpClass,
     /// The call as it will be sent.
     pub detail: String,
+    /// Its collection is capped
+    /// ([`OpQuestion::capped`](crate::db::types::OpQuestion::capped)).
+    pub capped: bool,
 }
 
 /// An editor tab.

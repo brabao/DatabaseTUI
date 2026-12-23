@@ -55,7 +55,7 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use super::backend::{
-    CommitError, CursorRequest, DocStream, MongoBackend, TxSupport, DEFAULT_TX_LIFETIME,
+    CommitError, CursorRequest, DocStream, MongoBackend, TxSupport, TxWrites, DEFAULT_TX_LIFETIME,
 };
 use super::barrier::is_reserved;
 use super::client::validate_read;
@@ -129,7 +129,7 @@ struct State {
     /// The writes completed in the open transaction.
     completed: u64,
     /// What [`MongoBackend::takes_tx_writes`] answered.
-    takes_writes: HashMap<Ns, bool>,
+    takes_writes: HashMap<Ns, TxWrites>,
     /// Closes once the transaction [`TxControl::reset`] left behind is undone.
     leftover: Option<watch::Receiver<()>>,
 }
@@ -478,8 +478,15 @@ impl TxControl {
         }
         match self.in_flight(self.type_takes_writes(ns, comment)).await {
             Err(lost @ DbError::ConnectionLost(_)) => Err(lost),
-            answer => Ok(answer.unwrap_or(false)),
+            answer => Ok(answer.is_ok_and(|takes| takes == TxWrites::Taken)),
         }
+    }
+
+    /// Whether `op` runs outside because its collection is capped, once
+    /// [`TxControl::stays_inside`] said that it does: nobody is asked again.
+    pub fn is_capped(&self, op: &WriteOp) -> bool {
+        let ns = op.documents_of().filter(|_| op.in_tx());
+        ns.is_some_and(|ns| self.lock().takes_writes.get(ns) == Some(&TxWrites::Capped))
     }
 
     /// [`TxControl::write`] where [`TxControl::stays_inside`] said: `inside` the transaction,
@@ -828,11 +835,12 @@ impl TxControl {
 
     /// Whether a transaction takes writes to `ns`. Not knowing ends it.
     async fn takes_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError> {
-        self.inside(self.type_takes_writes(ns, comment)).await
+        let takes = self.inside(self.type_takes_writes(ns, comment)).await?;
+        Ok(takes == TxWrites::Taken)
     }
 
     /// Whether the type of `ns` lets a transaction write to it, asked once for each collection.
-    async fn type_takes_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError> {
+    async fn type_takes_writes(&self, ns: &Ns, comment: &str) -> Result<TxWrites, DbError> {
         let known = self.lock().takes_writes.get(ns).copied();
         if let Some(takes) = known {
             return Ok(takes);

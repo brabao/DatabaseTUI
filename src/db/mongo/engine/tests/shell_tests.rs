@@ -510,7 +510,7 @@ async fn a_confirmed_operation_runs() {
               db.pedidos.deleteMany({}); db.getSiblingDB('outro').dropDatabase()";
     let (asked, error) = answering(&mut e, js, &[true; 3]).await;
     assert_eq!(error, None);
-    let kinds: &dyn std::fmt::Display = &"deleteMany: 1, insertOne: 1";
+    let kinds: &dyn std::fmt::Display = &"deleteMany: 1, insertOne: 1 (14 B)";
     let words = trf(
         Msg::MongoBulkDestructive,
         &[("n", &2), ("kinds", kinds), ("k", &1)],
@@ -583,7 +583,7 @@ async fn a_long_question_shows_what_matters() {
     let (asked, _) = answering(&mut e, js, &[false]).await;
     let args: [(&str, &dyn std::fmt::Display); 3] = [
         ("n", &41),
-        ("kinds", &"deleteMany: 1, insertOne: 40"),
+        ("kinds", &"deleteMany: 1, insertOne: 40 (480 B)"),
         ("k", &1),
     ];
     let words = trf(Msg::MongoBulkDestructive, &args);

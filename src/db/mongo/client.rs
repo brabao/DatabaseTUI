@@ -60,7 +60,7 @@ use tokio::task::AbortHandle;
 
 use super::backend::{
     CommitError, CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend, TxSupport,
-    Verbosity, DEFAULT_TX_LIFETIME, READ_CONCERN_LEVELS,
+    TxWrites, Verbosity, DEFAULT_TX_LIFETIME, READ_CONCERN_LEVELS,
 };
 use super::barrier::{pipeline_writes, writing_stage};
 use super::tx::interrupted;
@@ -645,11 +645,15 @@ fn support_of(reply: &Document) -> TxSupport {
 
 /// Whether the server takes writes in a transaction to the collection `listCollections`
 /// describes as `info`.
-fn collection_takes_tx_writes(info: &Document) -> bool {
+fn collection_takes_tx_writes(info: &Document) -> TxWrites {
     let options = info.get_document("options").ok();
-    let capped = options.and_then(|o| o.get_bool("capped").ok()) == Some(true);
-    let time_series = info.get_str("type").ok() == Some("timeseries");
-    !capped && !time_series
+    if options.and_then(|o| o.get_bool("capped").ok()) == Some(true) {
+        TxWrites::Capped
+    } else if info.get_str("type").ok() == Some("timeseries") {
+        TxWrites::TimeSeries
+    } else {
+        TxWrites::Taken
+    }
 }
 
 /// How long a transaction may stay open, from the server's reply to `getParameter`.
@@ -1433,7 +1437,7 @@ impl MongoBackend for DriverBackend {
         support.await.copied()
     }
 
-    async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError> {
+    async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<TxWrites, DbError> {
         let cmd = doc! {
             "listCollections": 1,
             "filter": {"name": &ns.coll},
@@ -1444,7 +1448,7 @@ impl MongoBackend for DriverBackend {
         let database = self.client.database(&ns.db);
         let found = database.run_cursor_command(cmd).with_options(options).await;
         let cursor = match found {
-            Err(e) if is_unauthorized(&e) => return Ok(true),
+            Err(e) if is_unauthorized(&e) => return Ok(TxWrites::Taken),
             found => found.map_err(|e| self.err(e))?,
         };
         let mut found = DriverCursor {
@@ -1452,7 +1456,7 @@ impl MongoBackend for DriverBackend {
             secret: self.secret.clone(),
         };
         let info = found.next_batch(1).await?.pop();
-        Ok(info.is_none_or(|info| collection_takes_tx_writes(&info)))
+        Ok(info.map_or(TxWrites::Taken, |info| collection_takes_tx_writes(&info)))
     }
 
     async fn tx_lifetime(&self) -> Duration {
@@ -2326,15 +2330,18 @@ mod tests {
             assert_eq!(support_of(&hello), want, "{hello}");
         }
         for (info, want) in [
-            (doc! {"type": "collection", "options": {}}, true),
-            (doc! {"type": "view", "options": {"viewOn": "c"}}, true),
+            (doc! {"type": "collection", "options": {}}, TxWrites::Taken),
+            (
+                doc! {"type": "view", "options": {"viewOn": "c"}},
+                TxWrites::Taken,
+            ),
             (
                 doc! {"type": "collection", "options": {"capped": true, "size": 1}},
-                false,
+                TxWrites::Capped,
             ),
             (
                 doc! {"type": "timeseries", "options": {"timeseries": {}}},
-                false,
+                TxWrites::TimeSeries,
             ),
         ] {
             assert_eq!(collection_takes_tx_writes(&info), want, "{info}");

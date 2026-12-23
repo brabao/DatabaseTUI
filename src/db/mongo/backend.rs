@@ -270,6 +270,17 @@ pub enum TxSupport {
     Sharded,
 }
 
+/// Whether a transaction takes writes to a collection, by the type of the collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxWrites {
+    /// It does.
+    Taken,
+    /// It does not: the collection is capped, and a new document may remove the oldest ones.
+    Capped,
+    /// It does not: the collection is a time series.
+    TimeSeries,
+}
+
 /// How long a server keeps a transaction open when nobody told it otherwise.
 pub const DEFAULT_TX_LIFETIME: Duration = Duration::from_secs(60);
 
@@ -386,9 +397,9 @@ pub trait MongoBackend: Send + Sync {
     async fn write(&self, op: WriteOp, tx: bool, comment: &str) -> Result<WriteReply, WriteError>;
     /// The transactions the server has. Asked once: the answer is kept.
     async fn tx_support(&self) -> Result<TxSupport, DbError>;
-    /// Whether the server takes writes to this collection in a transaction (not time-series
-    /// nor capped). One the user may not look up counts as one it does.
-    async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError>;
+    /// Whether the server takes writes to this collection in a transaction. One the user may
+    /// not look up counts as one it does.
+    async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<TxWrites, DbError>;
     /// How long the server lets a transaction stay open; [`DEFAULT_TX_LIFETIME`] when it does
     /// not say, as to a user who does not administer it.
     async fn tx_lifetime(&self) -> Duration;

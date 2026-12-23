@@ -29,7 +29,7 @@ use crate::sql::params::{BoundParams, Origin, RunParams};
 use crate::sql::safety::{destructive, DestructiveReason};
 use crate::sql::{is_explain, parts_at, Dialect};
 use crate::ssh::ConnectStage;
-use crate::ui::modal::{statement_start, RunPartItem, RunPartState};
+use crate::ui::modal::{statement_start, OpNotes, RunPartItem, RunPartState};
 use crate::ui::result_panel::page_height;
 use crate::ui::statusbar::MessageLevel;
 
@@ -637,7 +637,10 @@ impl App {
                     .unwrap_or_default(),
                 q.detail.clone(),
                 q.class,
-                self.lacks_manual_mode(tab),
+                OpNotes {
+                    no_tx: self.lacks_manual_mode(tab),
+                    capped: q.capped,
+                },
             ));
         }
         if let Some(m) = self.modal.as_mut() {
@@ -1429,6 +1432,7 @@ fn session_event(
             // For the agent's dialog.
             leaves_tx: _,
             saves_earlier: _,
+            capped,
         } => {
             let stopping = tab.pending.as_ref().is_some_and(|r| r.cancel_requested);
             if !stopping {
@@ -1441,6 +1445,7 @@ fn session_event(
                     op,
                     class,
                     detail,
+                    capped,
                 });
             } else if let Some(s) = &tab.session {
                 // `F9` came first: never a question, and a script the cancel
@@ -2464,6 +2469,7 @@ mod tests {
             detail: "test.c.drop()".into(),
             leaves_tx: false,
             saves_earlier: false,
+            capped: false,
         };
         let shown = |tab: &EditorTab| tab.question.as_ref().map(|q| (q.run_id, q.question));
         let start = |tab: &mut EditorTab, id: u64| {
@@ -2541,6 +2547,7 @@ mod tests {
                 detail: sql.clone(),
                 leaves_tx: false,
                 saves_earlier: false,
+                capped: false,
             };
             let _ = on_tab_event(tab, started, &mut 0);
             let _ = on_tab_event(tab, asks, &mut 0);

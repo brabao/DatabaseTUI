@@ -224,6 +224,51 @@ async fn the_agent_asks_before_leaving_the_transaction() {
     }
 }
 
+/// Only for a write that is outside because of it: a time-series collection, the server's own
+/// databases, a command and a `$out` are outside for another reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_a_capped_collection_says_so() {
+    let host = "fake://agent-capped";
+    let docs = FakeDocs::new(host).time_series("test", "ts");
+    let (server, mut s) = agent(host, docs, false).await;
+    for (js, want) in [
+        ("db.log.insertOne({_id: 1})", true),
+        ("db.log.insertMany([{_id: 1}, {_id: 2}])", true),
+        (
+            "db.log.bulkWrite([{insertOne: {document: {_id: 1}}}])",
+            true,
+        ),
+        ("db.ts.insertOne({_id: 1})", false),
+        ("db.getSiblingDB('admin').x.insertOne({_id: 1})", false),
+        ("db.log.createIndex({a: 1})", false),
+        ("db.log.drop()", false),
+        ("db.log.aggregate([{$out: 'x'}])", false),
+    ] {
+        for open in [false, true] {
+            if open {
+                runs(&mut s, &server, "db.c.insertOne({})").await;
+            }
+            let (tx, mut rx) = channel(1);
+            let person = async {
+                let mut capped = Vec::new();
+                while let Some(msg) = rx.recv().await {
+                    if let SinkMsg::Confirm(q) = msg {
+                        capped.push(q.capped);
+                    }
+                }
+                capped
+            };
+            let (ended, capped) = tokio::join!(s.execute(js, tx), person);
+            assert_eq!(capped, [want], "{js}, open: {open}");
+            assert!(
+                matches!(ended, Err(DbError::OpDeclined { .. })),
+                "{ended:?}"
+            );
+        }
+        s.rollback().await.unwrap();
+    }
+}
+
 /// The transaction the question is about may be one the script itself opened, and each question
 /// is about what is open then.
 #[tokio::test(flavor = "multi_thread")]
@@ -586,8 +631,11 @@ async fn the_documents_to_insert_are_counted() {
         r#"{{"updateOne":{{"filter":{{}},"update":{{"$set":{{"a":"{}"}}}}}}}}"#,
         "z".repeat(200)
     );
-    let count = trf(Msg::MongoInsertDocuments, &[("n", &500)]);
-    let kinds: &dyn std::fmt::Display = &"insertOne: 30, updateOne: 1";
+    // Each has 334 bytes: 5 of the document itself, 9 of `_id`, 208 of `a`, 105 of `b` and 7
+    // of `d`.
+    let size: &dyn std::fmt::Display = &"167.0 KB";
+    let count = trf(Msg::MongoInsertDocuments, &[("n", &500), ("size", size)]);
+    let kinds: &dyn std::fmt::Display = &"insertOne: 30 (10.0 KB), updateOne: 1";
     let bulk = trf(Msg::MongoBulkOperations, &[("n", &31), ("kinds", kinds)]);
     for (js, want) in [
         ("insertOne(doc(0))", format!("insertOne({first})")),

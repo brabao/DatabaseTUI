@@ -1388,7 +1388,11 @@ mod tests {
             self.inner.tx_support().await
         }
 
-        async fn takes_tx_writes(&self, ns: &Ns, comment: &str) -> Result<bool, DbError> {
+        async fn takes_tx_writes(
+            &self,
+            ns: &Ns,
+            comment: &str,
+        ) -> Result<crate::db::mongo::backend::TxWrites, DbError> {
             self.inner.takes_tx_writes(ns, comment).await
         }
 

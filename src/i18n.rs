@@ -1056,6 +1056,8 @@ pub enum Msg {
     MongoOpDeclined,
     /// Production confirmation of a MongoDB operation: the question.
     MongoConfirmOp,
+    /// Confirmation of a MongoDB operation: its collection is capped.
+    MongoConfirmCapped,
     /// Key hint of the MongoDB operation's confirmation.
     MongoConfirmOpHint,
     /// Key hint of the MongoDB operation's confirmation when it scrolls.
@@ -1075,7 +1077,7 @@ pub enum Msg {
     /// `{kinds}`), which follow.
     MongoBulkAllAdmin,
     /// The question about an `insertMany`, but for the server's own
-    /// collections: its documents (`{n}`); the first one follows.
+    /// collections: its documents (`{n}`) and their total size (`{size}`); the first one follows.
     MongoInsertDocuments,
     /// The line of a question about an operation too long to be shown whole.
     MongoQuestionPart,
@@ -3269,6 +3271,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoOpDeclined) => "{op} não foi confirmada; o script parou ali.",
         (Locale::En, Msg::MongoConfirmOp) => "The script is waiting. Run this operation?",
         (Locale::PtBr, Msg::MongoConfirmOp) => "O script está esperando. Rodar esta operação?",
+        (Locale::En, Msg::MongoConfirmCapped) => {
+            "Capped collection: new documents remove the oldest ones."
+        }
+        (Locale::PtBr, Msg::MongoConfirmCapped) => {
+            "Coleção capped: documentos novos apagam os mais antigos."
+        }
         (Locale::En, Msg::MongoConfirmOpHint) => "y run · n/Esc stop the script",
         (Locale::PtBr, Msg::MongoConfirmOpHint) => "y roda · n/Esc para o script",
         (Locale::En, Msg::MongoConfirmOpScrollHint) => "y run · n/Esc stop the script · ↑↓ scroll",
@@ -3289,8 +3297,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoBulkAllAdmin) => {
             "{n} operações ({kinds}), todas administrativas: "
         }
-        (Locale::En, Msg::MongoInsertDocuments) => "{n} documents, the first: ",
-        (Locale::PtBr, Msg::MongoInsertDocuments) => "{n} documentos, o primeiro: ",
+        (Locale::En, Msg::MongoInsertDocuments) => "{n} documents, {size}, the first: ",
+        (Locale::PtBr, Msg::MongoInsertDocuments) => "{n} documentos, {size}, o primeiro: ",
         (Locale::En, Msg::MongoQuestionPart) => "Only part of this operation is shown.",
         (Locale::PtBr, Msg::MongoQuestionPart) => "Só uma parte desta operação é mostrada.",
         (Locale::En | Locale::PtBr, Msg::MongoQuestionTooLong) => {

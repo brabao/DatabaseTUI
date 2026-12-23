@@ -44,13 +44,15 @@ const DATA_MAX: usize = 80;
 const NAME_MAX: usize = 255;
 
 /// What an operation does to the session's transaction, for the question about it
-/// ([`OpQuestion::leaves_tx`], [`OpQuestion::saves_earlier`]).
+/// ([`OpQuestion::leaves_tx`], [`OpQuestion::saves_earlier`], [`OpQuestion::capped`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Leaving {
     /// It runs outside.
     pub(super) leaves_tx: bool,
     /// One is open, which it commits.
     pub(super) saves_earlier: bool,
+    /// It runs outside because its collection is capped.
+    pub(super) capped: bool,
 }
 
 impl Shared {
@@ -97,6 +99,7 @@ impl Shared {
             let (mut question, answer) = OpQuestion::new(call.op.clone(), call.class, detail);
             question.leaves_tx = leaving.leaves_tx;
             question.saves_earlier = leaving.saves_earlier;
+            question.capped = leaving.capped;
             // A closed channel gives the question back, and dropping it is a no.
             drop(self.questions.send(question));
             Ok::<bool, DbError>(answer.await.unwrap_or(false))
@@ -198,25 +201,60 @@ fn destination(call: &Call<'_>) -> Option<String> {
     Some(format!("{stage} → {into}: "))
 }
 
-/// What is inserted: a document, or how many a list has and the first one.
+/// How large a document is as it is sent.
+fn size_of(document: &Bson) -> u64 {
+    let bytes = document.as_document().map(bson::serialize_to_vec);
+    // Every document of a call was already converted from JavaScript: it can be written.
+    bytes.map_or(0, |b| b.map_or(0, |b| b.len() as u64))
+}
+
+/// `bytes` with one decimal in the largest unit it fills: `2.1 MB`.
+fn size_text(bytes: u64) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut size = bytes as f64 / 1000.0;
+    let mut unit = "KB";
+    for larger in ["MB", "GB"] {
+        // What would be written as 1000.0.
+        if size < 999.95 {
+            break;
+        }
+        size /= 1000.0;
+        unit = larger;
+    }
+    format!("{size:.1} {unit}")
+}
+
+/// What is inserted: a document, or how many a list has, their size and the first one.
 fn inserts(data: &Bson) -> String {
     match data {
         Bson::Array(docs) if docs.len() > 1 => {
-            let words = trf(Msg::MongoInsertDocuments, &[("n", &docs.len())]);
+            let size = size_text(docs.iter().map(size_of).sum());
+            let args: [(&str, &dyn Display); 2] = [("n", &docs.len()), ("size", &size)];
+            let words = trf(Msg::MongoInsertDocuments, &args);
             words + &shown(&shortened(&docs[0]))
         }
         data => shown(&shortened(data)),
     }
 }
 
-/// The `items` of a `bulkWrite`: how many there are, of which kinds, and, each with its position,
-/// the ones that the question is about: the destructive ones when it is because of them, else
+/// The `items` of a `bulkWrite`: how many there are, of which kinds, the size of the documents it
+/// inserts and, each with its position, the ones that the question is about: the destructive ones when it is because of them, else
 /// all. Of the inserts only the first one is there, except in a collection of the server's own.
 fn bulk(items: &[Bson], class: OpClass, leaves_tx: bool) -> String {
     let is = |item: &Bson, kind: &str| item.as_document().is_some_and(|d| d.contains_key(kind));
     let kinds = BULK_OPERATIONS.iter().filter_map(|kind| {
-        let n = items.iter().filter(|item| is(item, kind)).count();
-        (n > 0).then(|| format!("{kind}: {n}"))
+        let of_kind = items.iter().filter(|item| is(item, kind));
+        let n = of_kind.clone().count();
+        let size = (*kind == "insertOne").then(|| {
+            let documents = of_kind.filter_map(|item| {
+                let insert = item.as_document()?.get_document(kind).ok()?;
+                insert.get("document")
+            });
+            format!(" ({})", size_text(documents.map(size_of).sum()))
+        });
+        (n > 0).then(|| format!("{kind}: {n}{}", size.unwrap_or_default()))
     });
     let kinds = kinds.collect::<Vec<_>>().join(", ");
     let destructive = items.iter().filter(|i| bulk_item_is_destructive(i)).count();
@@ -497,7 +535,9 @@ mod tests {
         let whole = |n: usize| json(&"é".repeat(n), n);
         let cut = |n: usize| json(&format!("{}… ({n})", "é".repeat(80)), n);
         let docs = |all: &[usize]| Bson::Array(all.iter().map(|n| doc(*n)).collect());
-        let count = trf(Msg::MongoInsertDocuments, &[("n", &2)]);
+        let bytes = [81, 82].map(|n| bson::serialize_to_vec(&doc(n)).unwrap().len());
+        let size = size_text(bytes.iter().sum::<usize>() as u64);
+        let count = trf(Msg::MongoInsertDocuments, &[("n", &2), ("size", &size)]);
         for (class, method, data, want) in [
             (OpClass::Write, "insertOne", doc(80), whole(80)),
             (OpClass::Write, "insertOne", doc(81), cut(81)),
@@ -547,6 +587,24 @@ mod tests {
     }
 
     #[test]
+    fn a_size_has_one_decimal() {
+        for (bytes, want) in [
+            (0, "0 B"),
+            (999, "999 B"),
+            (1000, "1.0 KB"),
+            (1949, "1.9 KB"),
+            (999_949, "999.9 KB"),
+            (999_950, "1.0 MB"),
+            (2_100_000, "2.1 MB"),
+            (999_999_999, "1.0 GB"),
+            (12_340_000_000, "12.3 GB"),
+            (4_000_000_000_000, "4000.0 GB"),
+        ] {
+            assert_eq!(size_text(bytes), want);
+        }
+    }
+
+    #[test]
     fn a_text_too_long_says_that_it_is_a_part() {
         let part = part_of(&"é".repeat(TEXT_MAX + 1));
         let want = format!("{}\n{}…", tr(Msg::MongoQuestionPart), "é".repeat(TEXT_MAX));
@@ -577,7 +635,8 @@ mod tests {
         };
         let counts: [(&str, &dyn Display); 3] = [
             ("n", &7),
-            ("kinds", &"deleteMany: 2, insertOne: 3, updateOne: 2"),
+            // `{_id: 1}` has 14 bytes.
+            ("kinds", &"deleteMany: 2, insertOne: 3 (42 B), updateOne: 2"),
             ("k", &2),
         ];
         let destructive = format!("[0] {insert}, [1] {all}, [6] {all}");

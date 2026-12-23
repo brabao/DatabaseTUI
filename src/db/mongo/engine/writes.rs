@@ -77,9 +77,11 @@ impl Shared {
         self.rethrow_kept(ctx)?;
         let inside = self.place(&plan).map_err(|e| self.throw_db(ctx, e))?;
         let leaves_tx = inside == Some(false);
+        let capped = |op: &WriteOp| self.tx.is_capped(op);
         let leaving = Leaving {
             leaves_tx,
             saves_earlier: leaves_tx && self.tx.is_open(),
+            capped: leaves_tx && plan.placed_by().is_some_and(capped),
         };
         let verdict = self.policy.get().verdict(call.class, inside != Some(true));
         self.confirm(ctx, call, verdict, leaving)?;
