@@ -19,7 +19,7 @@ use databasetui::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
 use databasetui::db::types::{Product, ServerVersion, StatementKind, TxMode, TxState};
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
-use databasetui::i18n::{tr, trf, Msg};
+use databasetui::i18n::{self, tr, trf, Locale, Msg};
 use databasetui::output::RunStatus;
 use databasetui::plan::PlanNote;
 use databasetui::result::PlanTab;
@@ -69,6 +69,12 @@ fn bound(toml: &str) -> TestApp {
     let mut t = TestApp::with_connections_toml(toml);
     bind(&mut t);
     t
+}
+
+/// The language of [`TestApp`], for a test that reads a text before its first
+/// app: another test of this process may not have run yet.
+fn app_language() {
+    i18n::init(Locale::PtBr);
 }
 
 /// Puts the active tab on the first connection.
@@ -1481,6 +1487,7 @@ fn mongo_export_dialog_exports_documents() {
 /// Two connections may have a database of the same name, and the dialog opens by itself.
 #[test]
 fn the_question_names_its_connection() {
+    app_language();
     let words = tr(Msg::ProductionTitle);
     for (name, shown) in [
         ("loja \\u001b[1m", "loja  [1m ─".to_owned()),
@@ -1573,6 +1580,7 @@ fn the_status_says_that_the_script_waits() {
 /// what it wrote.
 #[test]
 fn the_history_says_what_a_failed_script_left() {
+    app_language();
     use databasetui::output::summary_text;
     let note = tr(Msg::HistoryMayHaveStayed);
     let boom = databasetui::db::DbError::Query {
@@ -1964,6 +1972,7 @@ fn indicator_tip(t: &mut TestApp, name: &str) -> String {
 
 #[test]
 fn a_standalone_stays_in_autocommit_and_says_why() {
+    app_language();
     let why = tr(Msg::MongoStandaloneNoTx);
     let host = "fake://mongo-flow-tx-standalone";
     let server = register_fake_docs(FakeDocs::new(host));
@@ -1997,6 +2006,7 @@ fn a_standalone_stays_in_autocommit_and_says_why() {
 
 #[test]
 fn a_standalone_that_nobody_asked_for_manual_says_it_only_when_asked() {
+    app_language();
     let why = tr(Msg::MongoStandaloneNoTx);
     let host = "mongo-flow-tx-standalone-auto";
     let mut t = app_on(host, vec![]);
@@ -2098,6 +2108,7 @@ fn closing_the_tab_asks_about_the_transaction() {
 
 #[test]
 fn the_close_dialog_after_expiry_does_not_say_saved() {
+    app_language();
     let expired = tr(Msg::MongoTxExpired);
     let ask: [(&str, Act); 2] = [("close", Box::new(close_tab)), ("quit", Box::new(quit))];
     for (what, ask) in ask {
@@ -2421,6 +2432,7 @@ fn a_notice_about_a_background_tab_names_it() {
 /// status bar once it was answered.
 #[test]
 fn the_question_on_a_standalone_says_that_writes_are_saved_at_once() {
+    app_language();
     let why = tr(Msg::MongoStandaloneNoTx);
     let (mut t, _) = production("mongo-flow-ask-standalone");
     run_until_asked(&mut t, "db.c.deleteMany({})", "test.c.deleteMany({})");

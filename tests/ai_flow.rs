@@ -3472,7 +3472,9 @@ fn a_commit_asked_for_during_a_script_that_fails_reaches_the_model() {
         tells(&out.content, &[why.into(), writes], how);
         assert!(!out.content.contains("no commit"), "{how}: {out:?}");
         assert_eq!(ids(&server), kept, "{how}");
-        assert_eq!(agent_tx(&t.app), None, "{how}");
+        // Of a refused commit the model hears before the session says that
+        // nothing is open.
+        t.pump_until("no transaction", TIMEOUT, |a| agent_tx(a).is_none());
     }
 }
 
