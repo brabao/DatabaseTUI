@@ -573,7 +573,7 @@ async fn a_long_question_shows_what_matters() {
     // What comes after a long value is still there.
     let js = "db.pedidos.updateMany({}, {$set: {status: 'x'.repeat(181), statusCode: 7}})";
     let (asked, _) = answering(&mut e, js, &[false]).await;
-    let status = format!(r#""{}"… (181)"#, "x".repeat(80));
+    let status = format!(r#""{}""#, "x".repeat(181));
     let set = format!(r#"{{"$set":{{"status":{status},"statusCode":7}}}}"#);
     assert_eq!(asked, [format!("loja.pedidos.updateMany({{}}, {set})")]);
 
@@ -602,8 +602,8 @@ async fn a_long_question_shows_what_matters() {
         assert_eq!(error, Some(DbError::OpDeclined { op }));
     }
 
-    // One that no server takes is as short, and as harmless, in both.
-    let js = "db.getCollection('a\\u001b' + 'x'.repeat(5000)).drop()";
+    // One that no server takes is whole in the question, and short in the message.
+    let js = "db.getCollection('a\\u001b' + 'x'.repeat(3000)).drop()";
     let (asked, error) = answering(&mut e, js, &[false]).await;
     let Some(DbError::OpDeclined { op }) = error else {
         panic!("{error:?}");
@@ -613,7 +613,8 @@ async fn a_long_question_shows_what_matters() {
         "{op}"
     );
     assert!(op.chars().count() < 300, "{op}");
-    assert_eq!(asked, [format!("loja.{}()", &op["db.".len()..])]);
+    let name = format!(r"a\u001b{}", "x".repeat(3000));
+    assert_eq!(asked, [format!("loja.{name}.drop()")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

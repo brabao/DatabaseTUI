@@ -1151,8 +1151,7 @@ fn a_long_confirmation_shows_where_it_writes() {
     t.plain(KeyCode::F(5));
     t.pump_until("the question", TIMEOUT, |a| asked(a).is_some());
     let detail = asked(&t.app).unwrap().to_string();
-    let start =
-        format!("$merge → admin.{name} {{\"whenMatched\":\"replace\"}}: test.c.aggregate([");
+    let start = format!("$merge → admin.{name}: test.c.aggregate([");
     assert!(detail.starts_with(&start), "{detail}");
     let screen = t.screen_sized(80, 24);
     assert!(screen.contains("$merge → admin.nnn"), "{screen}");

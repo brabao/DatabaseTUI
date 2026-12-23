@@ -442,9 +442,9 @@ async fn details(
 async fn a_question_shows_all_that_an_operation_does() {
     let host = "fake://agent-shows";
     let (server, mut s) = agent(host, FakeDocs::new(host), true).await;
-    // Long texts, and `n` items made by `item`.
+    // A long text, and `n` items made by `item`.
     let mut missing = Vec::new();
-    let start = "var pad = 'x'.repeat(400); \
+    let start = "var pad = 'x'.repeat(200) + '!'; \
                  var many = (n, item) => Array.from({length: n}, (_, i) => item(i)); ";
     for (js, wants) in [
         (
@@ -491,7 +491,10 @@ async fn a_question_shows_all_that_an_operation_does() {
         (
             "db.c.aggregate([{$merge: {into: 'd', whenMatched: many(10, (i) => i < 9 \
              ? {$set: {['a' + i]: pad}} : {$replaceWith: {gone: 1}})}}])",
-            &["$merge → test.d ", "{\"$replaceWith\":{\"gone\":1}}", ": test.c.aggregate(["],
+            &[
+                "$merge → test.d: test.c.aggregate([{\"$merge\":{\"into\":\"d\"",
+                "{\"$replaceWith\":{\"gone\":1}}",
+            ],
         ),
         (
             "db.c.updateMany({}, {$set: {a: pad}, $inc: {b: 1}, $mul: {c: 2}, $min: {d: 1}, \
@@ -503,21 +506,45 @@ async fn a_question_shows_all_that_an_operation_does() {
              index: {name: pad, expireAfterSeconds: 0}})",
             &["\"validator\":{\"a\":\"xxx", "\"expireAfterSeconds\":0"],
         ),
-        // It asks because no transaction takes it, so it is about all of its writes.
+        // The end of a long text may be what decides.
         (
-            "db.log.bulkWrite([...many(30, (i) => ({insertOne: {document: {_id: i, a: pad}}})), \
-             ...many(9, (i) => ({updateOne: {filter: {_id: i}, update: {$set: {a: pad}}}})), \
-             {deleteOne: {filter: {last: 1}}}])",
+            "db.log.deleteMany({$where: '/* only sessions that expired: ' + pad + ' */ true'})",
+            &["\"$where\":\"/* only sessions that expired: xxx", "! */ true\"}"],
+        ),
+        (
+            "db.log.deleteMany({a: {$regex: pad + '|'}, b: new RegExp(pad + '|', 'i')})",
+            &["!|\"}", "!|\",\"options\":\"i\"}"],
+        ),
+        (
+            "db.log.deleteMany({$expr: {$function: {args: [], lang: 'js', \
+             body: 'function() { /* ' + pad + ' */ return false }'}}})",
+            &["! */ return false }\"}}})"],
+        ),
+        (
+            "db.adminCommand({applyOps: [{op: 'c', ns: 'test.$cmd', o: {drop: pad + '_2024'}}]})",
+            &["!_2024\"}"],
+        ),
+        (
+            "db.c.updateMany({}, {$set: {[pad + '_a']: 1, b: new BinData(0, 'A'.repeat(200) + 'BBBB')}})",
+            &["!_a\":1", "ABBBB\""],
+        ),
+        // In the server's own collections a document is not only data: it may be a user, or code.
+        (
+            "db.getSiblingDB('admin').getCollection('system.users').insertMany([\
+             {_id: 'ok'}, {_id: 'mallory', note: pad, roles: ['root']}])",
             &[
-                "deleteOne: 1, insertOne: 30, updateOne: 9",
-                "\"document\":{\"_id\":0,",
-                "\"filter\":{\"_id\":8}",
-                "{\"deleteOne\":{\"filter\":{\"last\":1}}}",
+                "admin.system.users.insertMany([{\"_id\":\"ok\"},{\"_id\":\"mallory\"",
+                "!\",\"roles\":[\"root\"]}])",
             ],
         ),
         (
-            "db.log.insertMany(many(500, (i) => ({_id: i, a: pad})), {ordered: false})",
-            &["500", "{\"_id\":0,\"a\":\"xxx", "{\"ordered\":false})"],
+            "db.getCollection('system.js').insertOne({_id: 'f', value: pad + 'evil()'})",
+            &["!evil()\"})"],
+        ),
+        (
+            "db.getCollection('system.js').bulkWrite([{insertOne: {document: {_id: 'f'}}}, \
+             {insertOne: {document: {_id: 'g', value: pad + 'evil()'}}}])",
+            &["[0] {\"insertOne\"", "[1] {\"insertOne\"", "!evil()\"}}}"],
         ),
     ] {
         let (asked, _, _) = details(&mut s, &format!("{start}{js}")).await;
@@ -525,24 +552,66 @@ async fn a_question_shows_all_that_an_operation_does() {
             panic!("{js}: {asked:?}");
         };
         let mut rest = text.as_str();
-        // A text of 400 characters says so.
-        let length = js.contains("pad").then_some(" (400)");
         for want in wants {
             match rest.split_once(want) {
                 Some((_, after)) => rest = after,
                 None => missing.push(format!("{want} is not in {text}")),
             }
         }
-        if length.is_some_and(|length| !text.contains(length)) {
-            missing.push(format!("no length in {text}"));
+        if text.contains('…') {
+            missing.push(format!("something is cut in {text}"));
+        }
+        if js.contains("pad") && !text.contains(&"x".repeat(200)) {
+            missing.push(format!("no long text in {text}"));
         }
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
     assert!(sent(&server).is_empty());
 }
 
-/// Nobody can approve what does not fit in a question. The agent is told to split it, and may;
-/// a person sees that it is only a part.
+/// They are data, and may be long: how many there are and the start of the first one say what
+/// they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_documents_to_insert_are_counted() {
+    let host = "fake://agent-inserts";
+    let (_server, mut s) = agent(host, FakeDocs::new(host), false).await;
+    let start = "var doc = (i) => ({_id: i, a: 'x'.repeat(200), b: [{c: 'y'.repeat(81)}], d: 1}); \
+                 var many = (n, item) => Array.from({length: n}, (_, i) => item(i)); ";
+    let first = format!(
+        r#"{{"_id":0,"a":"{}… (200)","b":[{{"c":"{}… (81)"}}],"d":1}}"#,
+        "x".repeat(80),
+        "y".repeat(80)
+    );
+    let update = format!(
+        r#"{{"updateOne":{{"filter":{{}},"update":{{"$set":{{"a":"{}"}}}}}}}}"#,
+        "z".repeat(200)
+    );
+    let count = trf(Msg::MongoInsertDocuments, &[("n", &500)]);
+    let kinds: &dyn std::fmt::Display = &"insertOne: 30, updateOne: 1";
+    let bulk = trf(Msg::MongoBulkOperations, &[("n", &31), ("kinds", kinds)]);
+    for (js, want) in [
+        ("insertOne(doc(0))", format!("insertOne({first})")),
+        ("insertMany([doc(0)])", format!("insertMany([{first}])")),
+        (
+            "insertMany(many(500, doc), {ordered: false})",
+            format!("insertMany({count}{first}, {{\"ordered\":false}})"),
+        ),
+        // It asks because no transaction takes it, so it is about all of its other writes.
+        (
+            "bulkWrite([...many(30, (i) => ({insertOne: {document: doc(i)}})), \
+             {updateOne: {filter: {}, update: {$set: {a: 'z'.repeat(200)}}}}])",
+            format!(
+                "bulkWrite({bulk}[0] {{\"insertOne\":{{\"document\":{first}}}}}, [30] {update})"
+            ),
+        ),
+    ] {
+        let (asked, _, _) = details(&mut s, &format!("{start}db.log.{js}")).await;
+        assert_eq!(asked, [format!("test.log.{want}")]);
+    }
+}
+
+/// Nobody can approve what does not fit in a question. The agent is told to make it smaller,
+/// and may; a person sees that it is only a part.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operation_too_long_to_show() {
     let js = "db.runCommand({delete: 'c', deletes: \
@@ -559,11 +628,19 @@ async fn an_operation_too_long_to_show() {
         .strip_prefix(
             "TypeError: This operation is too long to be shown to the person who must approve it (",
         )
-        .and_then(|l| {
-            l.strip_suffix(" characters, at most 4000). Split it into smaller operations.")
-        });
+        .and_then(|l| l.strip_suffix(" characters, at most 4000). Use a smaller operation."));
     let n: usize = n.unwrap_or_else(|| panic!("{log}")).parse().unwrap();
     assert!((7000..10_000).contains(&n), "{n}");
+    // So is one whose end nobody would see, from the first character too many.
+    let padded =
+        |n: usize| format!("db.log.deleteMany({{$where: '/*' + ' '.repeat({n}) + '*/ true'}})");
+    let (asked, _, ended) = details(&mut s, &padded(3958)).await;
+    assert_eq!(asked, Vec::<String>::new());
+    let error = thrown(ended);
+    assert!(error.contains("(4001 characters, at most 4000)"), "{error}");
+    let (asked, _, _) = details(&mut s, &padded(3957)).await;
+    assert_eq!((asked.len(), asked[0].chars().count()), (1, 4000));
+    assert!(asked[0].ends_with("*/ true\"})"), "{asked:?}");
     assert_eq!((sent(&server), s.tx_state()), (before, TxState::Open));
 
     let host = "fake://agent-too-long-tab";

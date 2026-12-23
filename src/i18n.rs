@@ -1074,7 +1074,8 @@ pub enum Msg {
     /// The question about a `bulkWrite` on something of the server's own: its operations (`{n}`,
     /// `{kinds}`), which follow.
     MongoBulkAllAdmin,
-    /// The question about an `insertMany`: its documents (`{n}`); the first one follows.
+    /// The question about an `insertMany`, but for the server's own
+    /// collections: its documents (`{n}`); the first one follows.
     MongoInsertDocuments,
     /// The line of a question about an operation too long to be shown whole.
     MongoQuestionPart,
@@ -3293,7 +3294,7 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::MongoQuestionPart) => "Only part of this operation is shown.",
         (Locale::PtBr, Msg::MongoQuestionPart) => "Só uma parte desta operação é mostrada.",
         (Locale::En | Locale::PtBr, Msg::MongoQuestionTooLong) => {
-            "This operation is too long to be shown to the person who must approve it ({n} characters, at most {max}). Split it into smaller operations."
+            "This operation is too long to be shown to the person who must approve it ({n} characters, at most {max}). Use a smaller operation."
         }
         (Locale::En, Msg::MongoClassWrite) => "write",
         (Locale::PtBr, Msg::MongoClassWrite) => "escrita",

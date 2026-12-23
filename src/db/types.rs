@@ -273,10 +273,11 @@ pub struct OpQuestion {
     pub op: String,
     /// What the operation does.
     pub class: OpClass,
-    /// The call as it will be sent: `shop.c.deleteMany({})`. Every field and
-    /// item is in it, but for the documents to insert after the first; a long
-    /// text is cut, with its length. When all of it is too long, a first line
-    /// says that this is only a part.
+    /// The call as it will be sent: `shop.c.deleteMany({})`. Nothing in it is
+    /// cut, but the documents to insert are counted, with the start of the
+    /// first one, and the items of a `bulkWrite` that nobody is asked about
+    /// are only counted. When all of it is too long, a first line says that
+    /// this is only a part.
     pub detail: String,
     /// Whether the operation runs outside the session's transaction, where
     /// no rollback undoes it. Only found out in the AI agent's session,

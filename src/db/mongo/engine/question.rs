@@ -9,20 +9,19 @@
 //! The question of the AI agent's session also says what becomes of the transaction
 //! ([`Leaving`]), which is decided before the question and is where the operation then runs.
 //!
-//! What the question shows ([`detail`]) comes from the arguments as they were converted, which
-//! are what is sent, and never from the script. Nobody approves what they do not see: every field
-//! and every item is there, at any depth, and only a long text, code or binary value is cut,
-//! with its length. The documents to insert are the exception: they are counted, and the first
-//! one is shown. A call whose text has more than [`TEXT_MAX`] characters cannot be approved: the
-//! AI agent gets an error, and a person a question that says that it shows only a part.
+//! What the question shows ([`question`]) comes from the arguments as they were converted, which
+//! are what is sent, and never from the script. Nobody approves what they do not see, so nothing
+//! in it is cut: any part may be the one that decides the effect. Only the documents to insert
+//! are data, except in the server's own collections: how many there are and the start of the
+//! first one say what they are. A call whose text has more than [`TEXT_MAX`] characters cannot be
+//! approved: the AI agent gets an error, and a person a question that says that it is a part.
 //!
 //! The arguments may hold anything and end on a terminal: control characters are escaped, and so
 //! are those nobody sees ([`is_unseen`]), or two different calls would look the same.
 
 use std::fmt::Display;
 
-use bson::raw::CString;
-use bson::{Binary, Bson, Document, Regex};
+use bson::{Bson, Document};
 use rquickjs::Ctx;
 
 use super::shell::{throw_error, Call};
@@ -37,11 +36,11 @@ use crate::i18n::{tr, trf, Msg};
 /// The most characters that a question shows.
 const TEXT_MAX: usize = 4000;
 
-/// The most characters of a text, a code or a binary value that a question shows.
-const LEAF_MAX: usize = 80;
+/// The most characters of a text inside a document to insert.
+const DATA_MAX: usize = 80;
 
-/// The most characters of a name that a message shows whole. A server takes at most 255 bytes for
-/// a database and its collection together.
+/// The most characters of a name that a message shows whole; a question shows all of any name. A
+/// server takes at most 255 bytes for a database and its collection together.
 const NAME_MAX: usize = 255;
 
 /// What an operation does to the session's transaction, for the question about it
@@ -56,8 +55,8 @@ pub(super) struct Leaving {
 
 impl Shared {
     /// Asks about the operation of `call` when its `verdict` is a question: `Ok` when it may
-    /// run. Anything but a yes is kept, and nothing JavaScript does goes past it. Only a call that
-    /// the AI agent has to split is an error like that of a wrong argument: nobody was asked.
+    /// run. Anything but a yes is kept, and nothing JavaScript does goes past it. Only a call too
+    /// long for the AI agent is an error like that of a wrong argument: nobody was asked.
     pub(super) fn confirm(
         &self,
         ctx: &Ctx<'_>,
@@ -68,13 +67,17 @@ impl Shared {
         let allowed = match verdict {
             Verdict::Run => return Ok(()),
             Verdict::Ask => {
-                let text = question(call, leaving.leaves_tx);
-                if text.is_cut() && self.policy.get().is_free_agent() {
-                    let args: [(&str, &dyn Display); 2] = [("n", &text.len), ("max", &TEXT_MAX)];
-                    let message = trf(Msg::MongoQuestionTooLong, &args);
-                    return Err(throw_error(ctx, true, &message));
+                let mut text = question(call, leaving.leaves_tx);
+                let n = text.chars().count();
+                if n > TEXT_MAX {
+                    if self.policy.get().is_free_agent() {
+                        let args: [(&str, &dyn Display); 2] = [("n", &n), ("max", &TEXT_MAX)];
+                        let message = trf(Msg::MongoQuestionTooLong, &args);
+                        return Err(throw_error(ctx, true, &message));
+                    }
+                    text = part_of(&text);
                 }
-                self.ask(call, text.finish(), leaving)
+                self.ask(call, text, leaving)
             }
             Verdict::Refuse => Ok(false),
         };
@@ -110,35 +113,28 @@ impl Shared {
 /// What the question about `call` shows: the call as it is sent, with its arguments as relaxed
 /// Extended JSON (`loja.pedidos.deleteMany({})`). Where an aggregate writes comes before it
 /// (`$out → loja.x: loja.c.aggregate([…])`). `leaves_tx` is as in [`Leaving`].
-fn question(call: &Call<'_>, leaves_tx: bool) -> Line {
-    let mut line = Line::default();
-    write_destination(&mut line, call);
-    line.push_shown(&format!("{}.{}(", target(call), call.method()));
-    let mut args = call.values.iter();
-    let counted = match call.method() {
-        "bulkWrite" => write_bulk(&mut line, call, leaves_tx),
-        "insertMany" => write_inserts(&mut line, call),
-        _ => false,
-    };
-    if counted {
-        args.next();
-    }
-    // Of a command, the names in it are shown whole too.
-    let names = match call.method() {
-        "runCommand" | "adminCommand" => 3,
-        _ => 1,
-    };
-    for (i, arg) in args.enumerate() {
-        if i > 0 || counted {
-            line.push_shown(", ");
+fn question(call: &Call<'_>, leaves_tx: bool) -> String {
+    let mut first = match (call.method(), call.get(0)) {
+        ("bulkWrite", Some(Bson::Array(items))) => Some(bulk(items, call.class, leaves_tx)),
+        ("insertOne" | "insertMany", Some(data)) if call.class != OpClass::Admin => {
+            Some(inserts(data))
         }
-        match arg {
-            Some(arg) => write_value(&mut line, arg, names),
-            None => line.push_shown("undefined"),
-        }
-    }
-    line.push_shown(")");
-    line
+        _ => None,
+    };
+    let args = call.values.iter().map(|arg| match (first.take(), arg) {
+        (Some(first), _) => first,
+        (None, Some(arg)) => shown(arg),
+        (None, None) => "undefined".into(),
+    });
+    let args = args.collect::<Vec<_>>().join(", ");
+    let destination = destination(call).unwrap_or_default();
+    format!("{destination}{}.{}({args})", target(call), call.method())
+}
+
+/// The start of a `text` that is too long, after a line that says so: nobody has to scroll to it.
+fn part_of(text: &str) -> String {
+    let start: String = text.chars().take(TEXT_MAX).collect();
+    format!("{}\n{start}…", tr(Msg::MongoQuestionPart))
 }
 
 /// The database `call` is sent to.
@@ -153,8 +149,8 @@ fn database<'c>(call: &'c Call<'_>) -> &'c str {
 fn target(call: &Call<'_>) -> String {
     let db = database(call);
     match &call.coll {
-        Some(coll) => format!("{}.{}", shown_name(db), shown_name(coll)),
-        None => shown_name(db),
+        Some(coll) => format!("{}.{}", whole_name(db), whole_name(coll)),
+        None => whole_name(db),
     }
 }
 
@@ -182,61 +178,41 @@ fn writing_stage<'c>(call: &'c Call<'_>) -> Option<(&'c String, &'c Bson)> {
         .find(|(name, _)| matches!(name.as_str(), "$out" | "$merge"))
 }
 
-/// `$merge → loja.clientes {"whenMatched":"replace"}: `, when `call` is an aggregate that writes.
-fn write_destination(line: &mut Line, call: &Call<'_>) {
-    let Some((stage, spec)) = writing_stage(call) else {
-        return;
-    };
+/// `$merge → loja.clientes: `, when `call` is an aggregate that writes.
+fn destination(call: &Call<'_>) -> Option<String> {
+    let (stage, spec) = writing_stage(call)?;
     // Both stages also take only the name.
-    let (into, own): (&Bson, &[&str]) = match spec {
-        Bson::Document(merge) if stage == "$merge" => {
-            (merge.get("into").unwrap_or(spec), &["into"])
-        }
-        _ => (spec, &["db", "coll"]),
+    let into = match spec {
+        Bson::Document(merge) if stage == "$merge" => merge.get("into").unwrap_or(spec),
+        _ => spec,
     };
     let (db, coll) = match into {
         Bson::Document(to) => (to.get("db"), to.get("coll")),
         name => (None, Some(name)),
     };
     let db = db.map_or(Some(database(call)), Bson::as_str);
-    line.push_shown(&format!("{stage} → "));
-    match (db, coll.and_then(Bson::as_str)) {
-        (Some(db), Some(coll)) => {
-            line.push_shown(&format!("{}.{}", shown_name(db), shown_name(coll)));
-        }
-        _ => write_value(line, into, 0),
-    }
-    let mut rest = spec.as_document().cloned().unwrap_or_default();
-    for name in own {
-        rest.remove(name);
-    }
-    if !rest.is_empty() {
-        line.push_shown(" ");
-        write_document(line, &rest, 0);
-    }
-    line.push_shown(": ");
-}
-
-/// The first argument of an `insertMany` of more than one document: how many, and the first.
-/// Whether it was written.
-fn write_inserts(line: &mut Line, call: &Call<'_>) -> bool {
-    match call.get(0) {
-        Some(Bson::Array(docs)) if docs.len() > 1 => {
-            line.push_shown(&trf(Msg::MongoInsertDocuments, &[("n", &docs.len())]));
-            write_value(line, &docs[0], 0);
-            true
-        }
-        _ => false,
-    }
-}
-
-/// The first argument of a `bulkWrite`: how many operations it has, of which kinds, and, each
-/// with its position, the first insert and every other operation that the question is about:
-/// the destructive ones when it is because of them, else all. Whether it was written.
-fn write_bulk(line: &mut Line, call: &Call<'_>, leaves_tx: bool) -> bool {
-    let Some(Bson::Array(items)) = call.get(0) else {
-        return false;
+    let into = match (db, coll.and_then(Bson::as_str)) {
+        (Some(db), Some(coll)) => format!("{}.{}", whole_name(db), whole_name(coll)),
+        _ => shown(into),
     };
+    Some(format!("{stage} → {into}: "))
+}
+
+/// What is inserted: a document, or how many a list has and the first one.
+fn inserts(data: &Bson) -> String {
+    match data {
+        Bson::Array(docs) if docs.len() > 1 => {
+            let words = trf(Msg::MongoInsertDocuments, &[("n", &docs.len())]);
+            words + &shown(&shortened(&docs[0]))
+        }
+        data => shown(&shortened(data)),
+    }
+}
+
+/// The `items` of a `bulkWrite`: how many there are, of which kinds, and, each with its position,
+/// the ones that the question is about: the destructive ones when it is because of them, else
+/// all. Of the inserts only the first one is there, except in a collection of the server's own.
+fn bulk(items: &[Bson], class: OpClass, leaves_tx: bool) -> String {
     let is = |item: &Bson, kind: &str| item.as_document().is_some_and(|d| d.contains_key(kind));
     let kinds = BULK_OPERATIONS.iter().filter_map(|kind| {
         let n = items.iter().filter(|item| is(item, kind)).count();
@@ -244,180 +220,79 @@ fn write_bulk(line: &mut Line, call: &Call<'_>, leaves_tx: bool) -> bool {
     });
     let kinds = kinds.collect::<Vec<_>>().join(", ");
     let destructive = items.iter().filter(|i| bulk_item_is_destructive(i)).count();
-    let msg = match call.class {
+    let msg = match class {
         OpClass::Admin => Msg::MongoBulkAllAdmin,
         _ if destructive > 0 => Msg::MongoBulkDestructive,
         _ => Msg::MongoBulkOperations,
     };
-    let args: [(&str, &dyn Display); 3] =
-        [("n", &items.len()), ("kinds", &kinds), ("k", &destructive)];
-    line.push_shown(&trf(msg, &args));
-    let all = call.class != OpClass::Destructive || leaves_tx;
     let first_insert = items.iter().position(|item| is(item, "insertOne"));
-    let shown = items.iter().enumerate().filter(|(i, item)| {
-        if is(item, "insertOne") {
-            Some(*i) == first_insert
+    let all = class != OpClass::Destructive || leaves_tx;
+    let about = items.iter().enumerate().filter_map(|(i, item)| {
+        if class != OpClass::Admin && is(item, "insertOne") {
+            (Some(i) == first_insert).then(|| format!("[{i}] {}", shown(&shortened(item))))
         } else {
-            all || bulk_item_is_destructive(item)
+            (all || bulk_item_is_destructive(item)).then(|| format!("[{i}] {}", shown(item)))
         }
     });
-    for (done, (i, item)) in shown.enumerate() {
-        let comma = if done > 0 { ", " } else { "" };
-        line.push_shown(&format!("{comma}[{i}] "));
-        write_value(line, item, 0);
-    }
-    true
+    let about = about.collect::<Vec<_>>().join(", ");
+    let args: [(&str, &dyn Display); 3] =
+        [("n", &items.len()), ("kinds", &kinds), ("k", &destructive)];
+    trf(msg, &args) + &about
 }
 
-/// The start of a text of any length, and the length of all of it.
-#[derive(Default)]
-struct Line {
-    /// At most [`TEXT_MAX`] characters.
-    text: String,
-    /// The characters written, those not in `text` included.
-    len: usize,
-}
-
-impl Line {
-    /// Adds text that can be shown as it is.
-    fn push_shown(&mut self, text: &str) {
-        for c in text.chars() {
-            if self.len < TEXT_MAX {
-                self.text.push(c);
-            }
-            self.len += 1;
+/// A document to insert with its long texts cut to [`DATA_MAX`] characters, each with its length.
+fn shortened(data: &Bson) -> Bson {
+    match data {
+        Bson::String(text) if text.chars().nth(DATA_MAX).is_some() => {
+            let start: String = text.chars().take(DATA_MAX).collect();
+            format!("{start}… ({})", text.chars().count()).into()
         }
-    }
-
-    /// Adds JSON, escaping what nobody would see. A backslash in it is already doubled, so an
-    /// escape is never taken for the text it is written with.
-    fn push_json(&mut self, json: &str) {
-        for c in json.chars() {
-            match escape(c) {
-                Some(code) => self.push_shown(&code),
-                None => self.push_shown(c.encode_utf8(&mut [0; 4])),
-            }
+        Bson::Document(d) => {
+            let fields = d.iter().map(|(name, b)| (name.clone(), shortened(b)));
+            Bson::Document(fields.collect())
         }
-    }
-
-    fn is_cut(&self) -> bool {
-        self.len > TEXT_MAX
-    }
-
-    /// The text. When it is only a part, a line before it says so: nobody has to scroll to it.
-    fn finish(self) -> String {
-        if self.is_cut() {
-            format!("{}\n{}…", tr(Msg::MongoQuestionPart), self.text)
-        } else {
-            self.text
-        }
-    }
-}
-
-/// Writes `b` as [`relaxed_json`] does, but for the long texts, codes and binary values in it,
-/// which are cut to [`LEAF_MAX`] characters (see [`write_text`]). `names` is how many documents
-/// deep a text may be a name, which has [`NAME_MAX`].
-fn write_value(line: &mut Line, b: &Bson, names: usize) {
-    let mut length = 0;
-    let mut start = |text: &str| -> String {
-        let n = text.chars().count();
-        length += n;
-        text.chars().take(LEAF_MAX).collect()
-    };
-    let leaf = match b {
-        Bson::Document(d) => return write_document(line, d, names.saturating_sub(1)),
-        Bson::Array(items) => {
-            line.push_shown("[");
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    line.push_shown(",");
-                }
-                write_value(line, item, names);
-            }
-            return line.push_shown("]");
-        }
-        Bson::String(s) => return write_text(line, s, if names > 0 { NAME_MAX } else { LEAF_MAX }),
-        Bson::JavaScriptCodeWithScope(c) => {
-            line.push_shown("{\"$code\":");
-            write_text(line, &c.code, LEAF_MAX);
-            line.push_shown(",\"$scope\":");
-            write_document(line, &c.scope, 0);
-            return line.push_shown("}");
-        }
-        Bson::Symbol(s) => Bson::Symbol(start(s)),
-        Bson::JavaScriptCode(s) => Bson::JavaScriptCode(start(s)),
-        Bson::RegularExpression(r) => {
-            // Part of a text without a NUL has none.
-            let mut part = |text: &CString| {
-                let part = start(text.as_str()).try_into();
-                part.unwrap_or_else(|_| text.clone())
-            };
-            Bson::RegularExpression(Regex {
-                pattern: part(&r.pattern),
-                options: part(&r.options),
-            })
-        }
-        // In base64 every three bytes are four characters.
-        Bson::Binary(bin) => {
-            length = bin.bytes.len().div_ceil(3) * 4;
-            let part = bin.bytes.len().min(LEAF_MAX / 4 * 3);
-            Bson::Binary(Binary {
-                subtype: bin.subtype,
-                bytes: bin.bytes[..part].to_vec(),
-            })
-        }
-        // Of a fixed size, but for a `DbPointer`: deprecated, and its parts cannot be read.
+        Bson::Array(items) => items.iter().map(shortened).collect::<Vec<_>>().into(),
         other => other.clone(),
-    };
-    line.push_json(&relaxed_json(&leaf));
-    write_length(line, length, LEAF_MAX);
+    }
 }
 
-fn write_document(line: &mut Line, d: &Document, names: usize) {
-    line.push_shown("{");
-    for (i, (name, value)) in d.iter().enumerate() {
-        if i > 0 {
-            line.push_shown(",");
+/// `b` as relaxed Extended JSON, whole. A backslash in it is already doubled, so an escape is
+/// never taken for the text it is written with.
+fn shown(b: &Bson) -> String {
+    escaped(&relaxed_json(b))
+}
+
+/// `name` of a database or a collection, whole and with its backslashes doubled, as in JSON.
+fn whole_name(name: &str) -> String {
+    escaped(&name.replace('\\', r"\\"))
+}
+
+/// `text` with what nobody would see escaped.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match escape(c) {
+            Some(code) => out.push_str(&code),
+            None => out.push(c),
         }
-        write_text(line, name, NAME_MAX);
-        line.push_shown(":");
-        write_value(line, value, names);
     }
-    line.push_shown("}");
+    out
 }
 
-/// Writes `text` between quotes, or the first `max` characters of a longer one and its length:
-/// `"abc"… (400)`. What is outside the quotes is never part of it.
-fn write_text(line: &mut Line, text: &str, max: usize) {
-    let start: String = text.chars().take(max).collect();
-    line.push_json(&relaxed_json(&Bson::String(start)));
-    write_length(line, text.chars().count(), max);
-}
-
-fn write_length(line: &mut Line, length: usize, max: usize) {
-    if length > max {
-        line.push_shown(&format!("… ({length})"));
-    }
-}
-
-/// `name` of a database, collection or method as a message shows it: whole, escaped and with its
-/// backslashes doubled. One of more than [`NAME_MAX`] characters, which no server takes, loses
-/// its middle to a `…`.
+/// [`whole_name`] for a message that is not a question: a name of more than [`NAME_MAX`]
+/// characters, which no server takes, loses its middle to a `…`.
 pub(super) fn shown_name(name: &str) -> String {
-    let written = |part: &str| -> String {
-        let one = |c| match c {
-            '\\' => r"\\".to_string(),
-            c => escape(c).unwrap_or_else(|| c.to_string()),
-        };
-        part.chars().map(one).collect()
-    };
     if name.chars().nth(NAME_MAX).is_none() {
-        return written(name);
+        return whole_name(name);
     }
     let half = NAME_MAX / 2;
     let start = name.char_indices().nth(half).map_or(0, |(i, _)| i);
     let end = name.char_indices().nth_back(half - 1).map_or(0, |(i, _)| i);
-    format!("{}…{}", written(&name[..start]), written(&name[end..]))
+    format!(
+        "{}…{}",
+        whole_name(&name[..start]),
+        whole_name(&name[end..])
+    )
 }
 
 /// How `c` is written when it must not be shown as it is: `\u001b`, or `\u{e0061}` past
@@ -447,11 +322,8 @@ fn is_unseen(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
-    use bson::doc;
     use bson::spec::BinarySubtype;
-    use bson::JavaScriptCodeWithScope;
+    use bson::{doc, Binary, JavaScriptCodeWithScope, Regex};
 
     use super::*;
     use crate::db::mongo::convert::MAX_DEPTH;
@@ -476,7 +348,7 @@ mod tests {
             undefined_at: None,
             values: args,
         };
-        question(&call, false).finish()
+        question(&call, false)
     }
 
     fn of(args: &[Option<Bson>]) -> String {
@@ -532,122 +404,127 @@ mod tests {
             } else {
                 format!("\\u{code:04x}")
             };
-            let name = shown_name(&format!("a{c}b"));
+            let name = whole_name(&format!("a{c}b"));
             assert_eq!(name, format!("a{written}b"));
             let text = of(&[Some(format!("a{c}b").into())]);
             assert_eq!(text, format!("loja.c.m(\"a{written}b\")"));
             // A name spelled like the escape is another name.
-            assert_ne!(shown_name(&format!("a{written}b")), name);
+            assert_ne!(whole_name(&format!("a{written}b")), name);
             assert_ne!(of(&[Some(format!("a{written}b").into())]), text);
         }
         for seen in ["pedidos", "ação", "日本", "🎉", "a b"] {
-            assert_eq!(shown_name(seen), seen);
+            assert_eq!(whole_name(seen), seen);
         }
     }
 
-    /// Names that differ only in the middle are told apart.
+    /// However long it is, and it is told apart from one that differs only in the middle.
     #[test]
     fn a_name_is_shown_whole() {
         let tenant = |n: &str| format!("analytics_prod_events_tenant_{n}_region_us_archive_2024");
-        let args = [Some(doc! {"a": "x".repeat(300)}.into())];
-        let rest = |name: &str, text: String| text.strip_prefix(name).unwrap().to_string();
-        let short = rest("d.c", asked("d", Some("c"), "deleteMany", &args));
-        assert_eq!(
-            short,
-            format!(".deleteMany({{\"a\":\"{}\"… (300)}})", "x".repeat(80))
-        );
-        // The longest name of a collection, in a database of one letter.
-        for name in [tenant("0412"), tenant("0977"), "é".repeat(253)] {
-            assert_eq!(shown_name(&name), name);
-            let text = asked("d", Some(&name), "deleteMany", &args);
-            assert_eq!(rest(&format!("d.{name}"), text), short);
+        for name in [
+            tenant("0412"),
+            tenant("0977"),
+            "é".repeat(253),
+            "n".repeat(3000),
+        ] {
+            let text = asked("d", Some(&name), "drop", &[]);
+            assert_eq!(text, format!("d.{name}.drop()"));
+            let stage = doc! {"$out": {"db": name.as_str(), "coll": name.as_str()}};
+            let text = asked("d", Some("c"), "aggregate", &[Some(vec![stage].into())]);
+            let start = format!("$out → {name}.{name}: d.c.aggregate([");
+            assert!(text.starts_with(&start), "{text}");
         }
-        // However long its escapes are.
-        let name = "\u{e0061}".repeat(200);
-        assert_eq!(shown_name(&name), r"\u{e0061}".repeat(200));
     }
 
-    /// No server takes such a name: only the work and the text must have an end.
+    /// No server takes such a name, and no message needs all of it.
     #[test]
-    fn an_absurd_name_is_bounded() {
+    fn an_absurd_name_is_bounded_in_a_message() {
+        for name in ["é".repeat(255), "\u{e0061}".repeat(200), r"a\b".to_string()] {
+            assert_eq!(shown_name(&name), whole_name(&name));
+        }
         let long = |end: &str| format!("{}{end}", "\u{e0061}".repeat(1 << 20));
         let (a, b) = (shown_name(&long("_2025")), shown_name(&long("_2026")));
         assert_ne!(a, b);
         assert!(a.contains('…') && a.ends_with("_2025"), "{a}");
-        let name = long("");
-        let started = Instant::now();
-        for _ in 0..1000 {
-            let text = asked("d", Some(&name), "drop", &[]);
-            assert!(text.ends_with(".drop()"), "{text}");
-            assert!(text.chars().count() < 5000);
-        }
-        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(a.chars().count() < 5000);
     }
 
-    /// Only a long text, code or binary value is cut, and says how long it is.
+    /// The end of any value may be what decides.
     #[test]
-    fn a_leaf_is_cut_with_its_length() {
-        let long = "\u{e9}\n\"\\\u{200b}x".repeat(20);
-        let binary = |len: usize| {
+    fn a_value_is_shown_whole() {
+        let long = "\u{e9}\n\"\\\u{200b}x".repeat(100);
+        let scoped = JavaScriptCodeWithScope {
+            code: long.clone(),
+            scope: doc! {"a": long.as_str()},
+        };
+        for value in [
+            Bson::String(long.clone()),
+            Bson::Symbol(long.clone()),
+            Bson::JavaScriptCode(long.clone()),
+            Bson::JavaScriptCodeWithScope(scoped),
+            Bson::RegularExpression(Regex {
+                pattern: long.as_str().try_into().unwrap(),
+                options: "i".try_into().unwrap(),
+            }),
             Bson::Binary(Binary {
                 subtype: BinarySubtype::Generic,
-                bytes: vec![0; len],
-            })
-        };
-        let regex = |pattern: &str| {
-            Bson::RegularExpression(Regex {
-                pattern: pattern.try_into().unwrap(),
-                options: "i".try_into().unwrap(),
-            })
-        };
-        let scoped = |code: &str| {
-            Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
-                code: code.into(),
-                scope: doc! {"a": 1},
-            })
-        };
-        let written = |b: &Bson| {
-            let json = relaxed_json(b);
-            let one = |c| escape(c).unwrap_or_else(|| c.to_string());
-            json.chars().map(one).collect::<String>()
-        };
-        let start: String = long.chars().take(LEAF_MAX).collect();
-        for (whole, part, length) in [
-            (long.as_str().into(), start.as_str().into(), 120),
-            (Bson::Symbol(long.clone()), Bson::Symbol(start.clone()), 120),
-            (
-                Bson::JavaScriptCode(long.clone()),
-                Bson::JavaScriptCode(start.clone()),
-                120,
-            ),
-            // The one of its options too.
-            (regex(&long), regex(&start), 121),
-            (binary(61), binary(60), 84),
-        ] {
-            let of = |b: Bson| of(&[Some(doc! {"a": [b], "z": 0}.into())]);
-            let cut = format!("{}… ({length})", written(&part));
-            assert_eq!(of(whole), format!("loja.c.m({{\"a\":[{cut}],\"z\":0}})"));
-            let fits = format!("loja.c.m({{\"a\":[{}],\"z\":0}})", written(&part));
-            // A regular expression counts its options.
-            if length != 121 {
-                assert_eq!(of(part), fits);
-            }
-        }
-        let code = of(&[Some(scoped(&long))]);
-        assert!(code.ends_with("… (120),\"$scope\":{\"a\":1}})"), "{code}");
-        // What never is long is whole, and a name of a field up to what a server takes.
-        for value in [
+                bytes: vec![7; 600],
+            }),
+            Bson::Document(doc! {long.as_str(): 1}),
             Bson::DateTime(bson::DateTime::MIN),
             Bson::Double(f64::NAN),
             Bson::Null,
         ] {
-            let text = of(&[Some(value.clone())]);
-            assert_eq!(text, format!("loja.c.m({})", relaxed_json(&value)));
+            let json = relaxed_json(&value).replace('\u{200b}', r"\u200b");
+            let text = of(&[Some(doc! {"a": [value], "z": 0}.into())]);
+            assert_eq!(text, format!("loja.c.m({{\"a\":[{json}],\"z\":0}})"));
         }
-        for (n, length) in [(255, ""), (256, "… (256)")] {
-            let text = of(&[Some(doc! {"k".repeat(n): 1}.into())]);
-            let name = "k".repeat(255);
-            assert_eq!(text, format!("loja.c.m({{\"{name}\"{length}:1}})"));
+    }
+
+    /// Only there, and only when its class is not Admin.
+    #[test]
+    fn a_long_text_to_insert_is_cut_with_its_length() {
+        let doc = |n: usize| {
+            let text = "é".repeat(n);
+            Bson::Document(
+                doc! {"_id": n as i32, "a": [{"b": text}], "c": Bson::Symbol("s".repeat(90))},
+            )
+        };
+        let json = |text: &str, n: usize| {
+            let symbol = "s".repeat(90);
+            format!(r#"{{"_id":{n},"a":[{{"b":"{text}"}}],"c":{{"$symbol":"{symbol}"}}}}"#)
+        };
+        let whole = |n: usize| json(&"é".repeat(n), n);
+        let cut = |n: usize| json(&format!("{}… ({n})", "é".repeat(80)), n);
+        let docs = |all: &[usize]| Bson::Array(all.iter().map(|n| doc(*n)).collect());
+        let count = trf(Msg::MongoInsertDocuments, &[("n", &2)]);
+        for (class, method, data, want) in [
+            (OpClass::Write, "insertOne", doc(80), whole(80)),
+            (OpClass::Write, "insertOne", doc(81), cut(81)),
+            (
+                OpClass::Write,
+                "insertMany",
+                docs(&[81]),
+                format!("[{}]", cut(81)),
+            ),
+            (
+                OpClass::Write,
+                "insertMany",
+                docs(&[81, 82]),
+                format!("{count}{}", cut(81)),
+            ),
+            (OpClass::Admin, "insertOne", doc(81), whole(81)),
+            (
+                OpClass::Admin,
+                "insertMany",
+                docs(&[81, 82]),
+                format!("[{},{}]", whole(81), whole(82)),
+            ),
+            // Not a document to insert.
+            (OpClass::Write, "deleteMany", doc(81), whole(81)),
+        ] {
+            let text = asked_as(class, "d", Some("c"), method, &[Some(data)]);
+            assert_eq!(text, format!("d.c.{method}({want})"));
         }
     }
 
@@ -671,46 +548,9 @@ mod tests {
 
     #[test]
     fn a_text_too_long_says_that_it_is_a_part() {
-        // `loja.c.m("x", [7,7])`, as long as asked: 16 characters and two for each number.
-        let text = |n: usize| {
-            let pad = "x".repeat(1 + n % 2);
-            let numbers = vec![Bson::Int32(7); (n - 16) / 2];
-            of(&[Some(pad.into()), Some(Bson::Array(numbers))])
-        };
-        for n in [3998, 3999, 4000] {
-            assert_eq!(
-                (text(n).chars().count(), text(n).contains('\n')),
-                (n, false)
-            );
-        }
-        for n in [4001, 4002, 9000] {
-            let text = text(n);
-            let (line, part) = text.split_once('\n').unwrap();
-            assert_eq!(line, tr(Msg::MongoQuestionPart));
-            assert!(part.starts_with("loja.c.m(\"x") && part.ends_with('…'));
-            assert_eq!(part.chars().count(), TEXT_MAX + 1);
-        }
-    }
-
-    /// Written whole, each of these is megabytes.
-    #[test]
-    fn a_large_argument_is_not_kept_whole() {
-        let text = "x".repeat(8 << 20);
-        let args = [
-            Some(Bson::String(text.clone())),
-            Some(Bson::Array(vec![doc! {"a": 1}.into(); 100_000])),
-            Some(doc! {text.as_str(): 1}.into()),
-            Some(Bson::Binary(Binary {
-                subtype: BinarySubtype::Generic,
-                bytes: text.into_bytes(),
-            })),
-        ];
-        let started = Instant::now();
-        for arg in &args {
-            let text = of(std::slice::from_ref(arg));
-            assert!(text.contains('…') && text.chars().count() < 4100);
-        }
-        assert!(started.elapsed() < Duration::from_secs(20));
+        let part = part_of(&"é".repeat(TEXT_MAX + 1));
+        let want = format!("{}\n{}…", tr(Msg::MongoQuestionPart), "é".repeat(TEXT_MAX));
+        assert_eq!(part, want);
     }
 
     #[test]
@@ -733,7 +573,7 @@ mod tests {
                 undefined_at: None,
                 values: &args,
             };
-            question(&call, leaves_tx).finish()
+            question(&call, leaves_tx)
         };
         let counts: [(&str, &dyn Display); 3] = [
             ("n", &7),
@@ -741,6 +581,10 @@ mod tests {
             ("k", &2),
         ];
         let destructive = format!("[0] {insert}, [1] {all}, [6] {all}");
+        let every = [insert, all, insert, one, insert, one, all];
+        let every = every.iter().enumerate();
+        let every = every.map(|(i, item)| format!("[{i}] {item}"));
+        let every = every.collect::<Vec<_>>().join(", ");
         let writes = format!("[0] {insert}, [1] {all}, [3] {one}, [5] {one}, [6] {all}");
         for (class, leaves_tx, msg, shown) in [
             (
@@ -755,7 +599,7 @@ mod tests {
                 Msg::MongoBulkDestructive,
                 &writes,
             ),
-            (OpClass::Admin, false, Msg::MongoBulkAllAdmin, &writes),
+            (OpClass::Admin, false, Msg::MongoBulkAllAdmin, &every),
         ] {
             let words = trf(msg, &counts);
             let want = format!("loja.c.bulkWrite({words}{shown}, {{\"ordered\":false}})");
@@ -780,7 +624,7 @@ mod tests {
             items.extend((0..40).map(insert));
             Bson::Array(items)
         };
-        let far = format!("$merge → outra.{long} {{");
+        let far = format!("$merge → outra.{long}: loja.c.aggregate([");
         let name = format!("\"{long}\"");
         let to = format!("\"to\":\"loja.{}\"", &long[..245]);
         let doc = Bson::Document;
@@ -792,12 +636,20 @@ mod tests {
             ),
             (
                 "aggregate",
-                vec![stage(doc! {"$out": {"db": "outra", "coll": "a\u{1b}b", "timeseries": {"timeField": "t"}}})],
-                vec!["$out → outra.a\\u001bb {\"timeseries\":{\"timeField\":\"t\"}}: loja.c.aggregate(["],
+                vec![stage(
+                    doc! {"$out": {"db": "outra", "coll": "a\u{1b}b", "timeseries": {"timeField": "t"}}},
+                )],
+                vec![
+                    "$out → outra.a\\u001bb: loja.c.aggregate([",
+                    "\"timeseries\":{\"timeField\":\"t\"}",
+                ],
             ),
             (
                 "aggregate",
-                vec![stage(doc! {"$merge": "clientes"}), doc(doc! {"let": noise()})],
+                vec![
+                    stage(doc! {"$merge": "clientes"}),
+                    doc(doc! {"let": noise()}),
+                ],
                 vec!["$merge → loja.clientes: loja.c.aggregate(["],
             ),
             (
@@ -812,7 +664,6 @@ mod tests {
                     &far,
                     "\"whenMatched\":\"replace\"",
                     "\"whenNotMatched\":\"discard\"",
-                    "}: loja.c.aggregate([",
                 ],
             ),
             (
@@ -821,7 +672,11 @@ mod tests {
                     "into": "clientes",
                     "whenMatched": [{"$set": {"a": pad}}, {"$unset": "b"}],
                 }})],
-                vec!["$merge → loja.clientes {\"whenMatched\":[{\"$set\"", "{\"$unset\":\"b\"}"],
+                vec![
+                    "$merge → loja.clientes: loja.c.aggregate([",
+                    "\"whenMatched\":[{\"$set\"",
+                    "{\"$unset\":\"b\"}",
+                ],
             ),
             (
                 "createIndex",
@@ -838,7 +693,7 @@ mod tests {
                 vec![
                     "loja.c.createIndex({\"a\":1,\"xxx",
                     "\"name\":\"nnn",
-                    "\"… (250)",
+                    "nnn\",",
                     "\"partialFilterExpression\":{\"note\"",
                     "\"collation\"",
                     "\"unique\":true",
@@ -848,10 +703,19 @@ mod tests {
             (
                 "createIndexes",
                 vec![
-                    Bson::Array((0..90).map(|i| doc! {format!("campo{i}"): 1}.into()).collect()),
+                    Bson::Array(
+                        (0..90)
+                            .map(|i| doc! {format!("campo{i}"): 1}.into())
+                            .collect(),
+                    ),
                     doc(doc! {"expireAfterSeconds": 0, "unique": true}),
                 ],
-                vec!["{\"campo0\":1}", "{\"campo89\":1}]", "\"expireAfterSeconds\":0", "\"unique\":true"],
+                vec![
+                    "{\"campo0\":1}",
+                    "{\"campo89\":1}]",
+                    "\"expireAfterSeconds\":0",
+                    "\"unique\":true",
+                ],
             ),
             (
                 "renameCollection",
@@ -864,22 +728,47 @@ mod tests {
                     long.into(),
                     doc(doc! {"validator": noise(), "capped": true, "expireAfterSeconds": 1}),
                 ],
-                vec![&name, "\"validator\"", "\"capped\":true", "\"expireAfterSeconds\":1"],
+                vec![
+                    &name,
+                    "\"validator\"",
+                    "\"capped\":true",
+                    "\"expireAfterSeconds\":1",
+                ],
             ),
             (
                 "createView",
-                vec!["v".into(), long.into(), stage(doc! {"$project": {"a": 1}}), doc(doc! {"collation": {"locale": "pt"}})],
-                vec!["\"v\", ", &name, "{\"$project\":{\"a\":1}}", "\"collation\":{\"locale\":\"pt\"}"],
+                vec![
+                    "v".into(),
+                    long.into(),
+                    stage(doc! {"$project": {"a": 1}}),
+                    doc(doc! {"collation": {"locale": "pt"}}),
+                ],
+                vec![
+                    "\"v\", ",
+                    &name,
+                    "{\"$project\":{\"a\":1}}",
+                    "\"collation\":{\"locale\":\"pt\"}",
+                ],
             ),
             (
                 "dropIndexes",
-                vec![Bson::Array((0..90).map(|i| format!("indice_{i}").into()).collect())],
+                vec![Bson::Array(
+                    (0..90).map(|i| format!("indice_{i}").into()).collect(),
+                )],
                 vec!["\"indice_0\"", "\"indice_89\"])"],
             ),
             (
                 "updateMany",
-                vec![doc(noise()), doc(doc! {"$set": {"a": pad}}), doc(doc! {"upsert": true})],
-                vec!["({\"note\":{\"$ne\":\"xxx", "{\"$set\":{\"a\":\"xxx", "{\"upsert\":true})"],
+                vec![
+                    doc(noise()),
+                    doc(doc! {"$set": {"a": pad}}),
+                    doc(doc! {"upsert": true}),
+                ],
+                vec![
+                    "({\"note\":{\"$ne\":\"xxx",
+                    "{\"$set\":{\"a\":\"xxx",
+                    "{\"upsert\":true})",
+                ],
             ),
             (
                 "updateOne",
@@ -893,8 +782,18 @@ mod tests {
             ),
             (
                 "findOneAndReplace",
-                vec![doc(noise()), doc(doc! {"a": pad, "b": 1}), doc(doc! {"sort": {"a": pad}, "upsert": true})],
-                vec!["\"$ne\":\"xxx", "{\"a\":\"xxx", "\"b\":1}", "\"sort\"", "\"upsert\":true"],
+                vec![
+                    doc(noise()),
+                    doc(doc! {"a": pad, "b": 1}),
+                    doc(doc! {"sort": {"a": pad}, "upsert": true}),
+                ],
+                vec![
+                    "\"$ne\":\"xxx",
+                    "{\"a\":\"xxx",
+                    "\"b\":1}",
+                    "\"sort\"",
+                    "\"upsert\":true",
+                ],
             ),
             (
                 "findOneAndDelete",
@@ -908,13 +807,18 @@ mod tests {
             ),
             (
                 "insertMany",
-                vec![Bson::Array(vec![doc! {"a": pad}.into(); 3]), doc(doc! {"ordered": false})],
+                vec![
+                    Bson::Array(vec![doc! {"a": pad}.into(); 3]),
+                    doc(doc! {"ordered": false}),
+                ],
                 vec!["insertMany(3 ", ": {\"a\":\"xxx", "{\"ordered\":false})"],
             ),
             (
                 "bulkWrite",
                 vec![
-                    bulk(doc! {"updateMany": {"filter": noise(), "update": {"$unset": {"a": 1}}, "upsert": true}}),
+                    bulk(
+                        doc! {"updateMany": {"filter": noise(), "update": {"$unset": {"a": 1}}, "upsert": true}},
+                    ),
                     doc(doc! {"ordered": false}),
                 ],
                 vec![
@@ -936,7 +840,14 @@ mod tests {
                     "query": noise(),
                     "out": {"replace": long, "db": "outra"},
                 })],
-                vec!["{\"mapReduce\":\"c\"", "\"map\"", "\"query\"", "\"out\":{\"replace\":", &name, "\"db\":\"outra\"}"],
+                vec![
+                    "{\"mapReduce\":\"c\"",
+                    "\"map\"",
+                    "\"query\"",
+                    "\"out\":{\"replace\":",
+                    &name,
+                    "\"db\":\"outra\"}",
+                ],
             ),
             (
                 "runCommand",
@@ -946,11 +857,18 @@ mod tests {
                     "index": {"name": pad, "expireAfterSeconds": 0},
                     "validator": noise(),
                 })],
-                vec!["{\"collMod\":\"c\"", "\"index\":{\"name\":\"xxx", "\"expireAfterSeconds\":0", "\"validator\""],
+                vec![
+                    "{\"collMod\":\"c\"",
+                    "\"index\":{\"name\":\"xxx",
+                    "\"expireAfterSeconds\":0",
+                    "\"validator\"",
+                ],
             ),
             (
                 "runCommand",
-                vec![doc(doc! {"delete": "c", "deletes": [{"q": noise(), "limit": 0}]})],
+                vec![doc(
+                    doc! {"delete": "c", "deletes": [{"q": noise(), "limit": 0}]},
+                )],
                 vec!["{\"delete\":\"c\"", "\"q\":{\"note\"", "\"limit\":0"],
             ),
             (
@@ -960,7 +878,10 @@ mod tests {
                     "pipeline": stage(doc! {"$out": "clientes"}),
                     "cursor": {},
                 })],
-                vec!["$out → loja.clientes: loja.runCommand({\"aggregate\":\"c\"", "\"cursor\":{}"],
+                vec![
+                    "$out → loja.clientes: loja.runCommand({\"aggregate\":\"c\"",
+                    "\"cursor\":{}",
+                ],
             ),
             (
                 "runCommand",
@@ -974,7 +895,13 @@ mod tests {
                     "storageEngine": noise(),
                     "expireAfterSeconds": 0,
                 }]})],
-                vec!["{\"createIndexes\":\"c\"", "\"key\":{\"a\":1", &name, "\"wildcardProjection\":{\"note\"", "\"expireAfterSeconds\":0"],
+                vec![
+                    "{\"createIndexes\":\"c\"",
+                    "\"key\":{\"a\":1",
+                    &name,
+                    "\"wildcardProjection\":{\"note\"",
+                    "\"expireAfterSeconds\":0",
+                ],
             ),
             (
                 "adminCommand",
@@ -984,7 +911,11 @@ mod tests {
                     "to": format!("loja.{}", &long[..245]),
                     "dropTarget": true,
                 })],
-                vec!["admin.adminCommand({\"renameCollection\":\"loja.nnn", &to, "\"dropTarget\":true"],
+                vec![
+                    "admin.adminCommand({\"renameCollection\":\"loja.nnn",
+                    &to,
+                    "\"dropTarget\":true",
+                ],
             ),
         ];
         let mut missing = Vec::new();
@@ -999,10 +930,11 @@ mod tests {
                     None => missing.push(format!("{method}: {want}\n  in {text}")),
                 }
             }
-            assert!(
-                text.chars().count() < 2000 && !text.contains("… +"),
-                "{method}: {text}"
-            );
+            // Only the documents to insert are not all there.
+            let inserts = matches!(method, "insertMany" | "bulkWrite");
+            if text.contains('…') != inserts || text.chars().count() > TEXT_MAX {
+                missing.push(format!("{method}: not whole\n  in {text}"));
+            }
         }
         assert!(missing.is_empty(), "{}", missing.join("\n"));
     }
