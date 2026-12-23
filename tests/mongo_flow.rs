@@ -3033,3 +3033,38 @@ fn a_click_on_another_tab_offers_no_keys_of_the_first_one() {
     let offers = |m: String| m.contains("F7");
     assert!(!status(&t).is_some_and(offers), "{:?}", status(&t));
 }
+
+/// The commit before an operation that leaves the transaction may be refused, or get no answer:
+/// then nothing says that it saved anything, and the operation does not run.
+#[test]
+fn a_commit_that_did_not_work_is_no_saved_work() {
+    let refused = DbError::Query {
+        message: "no commit".into(),
+        position: None,
+    };
+    let docs = |name: &str| FakeDocs::new(&format!("fake://mongo-flow-unsaved-{name}"));
+    for (name, docs, state) in [
+        (
+            "refused",
+            docs("refused").fail_commit(1, refused),
+            TxState::Failed,
+        ),
+        ("lost", docs("lost").lose_commit(1), TxState::Unknown),
+    ] {
+        let (mut t, server) = open_tx(docs);
+        retype(&mut t, "db.c.createIndex({a: 1})");
+        t.plain(KeyCode::F(5));
+        until_idle(&mut t);
+        until_tx(&mut t, state);
+        t.pump_for(Duration::from_millis(50));
+        let last = t
+            .app
+            .output()
+            .entries
+            .iter()
+            .find(|e| e.sql.contains("createIndex"));
+        assert_eq!(last.map(|e| e.status), Some(RunStatus::Error), "{name}");
+        assert_eq!(warnings(&t), [""; 0], "{name}");
+        assert!(server.commands().is_empty(), "{name}");
+    }
+}
