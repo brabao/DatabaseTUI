@@ -35,6 +35,7 @@ use crate::ai::conversation::{
     tx_saved, AfterSaved, CallNote, TX_COMMIT_NOT_SENT, TX_COMMIT_REFUSED, TX_MAYBE_SAVED,
     TX_PART_EXPIRED, TX_ROLLED_BACK, TX_USER_COMMITTED, TX_USER_ROLLED_BACK,
 };
+use crate::app::keys::Action;
 use crate::app::App;
 use crate::db::mongo::barrier::OpClass;
 use crate::db::mongo::session::AGENT_STANDALONE;
@@ -592,14 +593,21 @@ impl App {
     }
 
     /// The title of the tab whose agent waits for an answer that the user
-    /// cannot see it asks for: the active one while its AI tab has no focus,
-    /// else any other.
-    pub(in crate::app) fn ai_question_elsewhere(&self) -> Option<&str> {
+    /// cannot see it asks for (the active one while its AI tab has no focus,
+    /// else any other), and the keys that show the question.
+    pub(in crate::app) fn ai_question_elsewhere(&self) -> Option<(&str, String)> {
         let active = self.tabs.active().id;
+        let focused = self.ai_focused();
         let mut tabs = self.tabs.iter();
-        let waits =
-            tabs.find(|t| self.ai_op(t.id).is_some() && (t.id != active || !self.ai_focused()));
-        waits.map(|t| t.title.as_str())
+        let waits = tabs.find(|t| self.ai_op(t.id).is_some() && (t.id != active || !focused))?;
+        let mut keys = Vec::new();
+        if waits.id != active {
+            keys.push(self.bindings.key_hint(Action::NextTab));
+        }
+        if !focused {
+            keys.push(self.bindings.key_hint(Action::ToggleAi));
+        }
+        Some((&waits.title, keys.join(", ")))
     }
 
     /// After every event: closing the panel of the AI tab answers no to the

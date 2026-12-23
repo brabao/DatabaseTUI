@@ -796,9 +796,11 @@ impl App {
             Answer::failed(note)
         };
         let limits = self.ai_limits();
-        for printed in [run.kept.as_deref().unwrap_or_default(), &run.log] {
-            answer.content = tools::with_printed(printed, answer.content, &limits);
+        // The session's own word, so not among the lines a script printed.
+        if let Some(kept) = &run.kept {
+            answer.content.insert_str(0, kept);
         }
+        answer.content = tools::with_printed(&run.log, answer.content, &limits);
         Failure { said, answer }
     }
 

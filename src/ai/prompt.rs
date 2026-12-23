@@ -185,7 +185,8 @@ fn mongo_mode_text(mode: AgentMode) -> &'static str {
             user commits or rolls back. The server ends it after about 60 s and then nothing is \
             saved, so put the whole change in a single statement and, right after it, ask the \
             user to confirm it soon. Any error, or a statement that takes too long, undoes \
-            everything the user has not confirmed yet: run it all again. Structure changes \
+            everything the user has not confirmed yet: run it all again, except what the \
+            result says was saved. Structure changes \
             (createIndex, drop, renameCollection and similar), $out and $merge, administrative \
             commands and writes to capped collections do not enter the transaction: the user is \
             asked first, they cannot be rolled back, and they also save what you wrote before \

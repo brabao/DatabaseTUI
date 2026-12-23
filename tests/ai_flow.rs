@@ -3654,7 +3654,10 @@ fn asked_behind_the_editor(
     assert_eq!(t.app.focus(), Focus::Editor);
     hold.notify_one();
     let title = t.app.tabs().active().title.clone();
-    let waits = trf(Msg::AiQuestionWaiting, &[("title", &title)]);
+    let waits = trf(
+        Msg::AiQuestionWaiting,
+        &[("title", &title), ("key", &"Alt+5")],
+    );
     t.pump_until("the call", TIMEOUT, |a| {
         a.ai_conversation()
             .is_some_and(|c| c.status == Status::RunningSql)
@@ -3669,6 +3672,99 @@ fn asked_behind_the_editor(
     let screen = t.screen();
     assert!(screen.contains(tr(Msg::AiWaitingConfirm)), "{screen}");
     (t, fake, server)
+}
+
+/// The question comes while nobody sees the agent: its panel hidden, or in
+/// another tab. It waits, and the status bar says whose it is and which keys
+/// show it, until the user gets there.
+#[test]
+fn a_question_nobody_sees_is_found_from_the_status_bar() {
+    for elsewhere in ["hidden", "other tab", "other tab, on its agent"] {
+        let hold = Arc::new(Notify::new());
+        let ask_index = call("c0", "run_query", json!({ "query": INDEX }));
+        let steps = vec![
+            FakeStep::Hold(hold.clone(), ask_index),
+            FakeStep::Reply(text("feito")),
+        ];
+        let name = format!("ai-mongo-unseen-{}", elsewhere.len());
+        let (mut t, fake, server) = mongo_ai_app(replica(&name), "", steps, |_| {});
+        ask_free(&mut t);
+        let title = t.app.tabs().active().title.clone();
+        let keys = match elsewhere {
+            "hidden" => {
+                // Closed before the question comes: nothing is answered.
+                alt5(&mut t);
+                assert_eq!(t.app.visibility().bottom, None);
+                "Alt+5"
+            }
+            "other tab" => {
+                t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+                t.key(KeyCode::Up, KeyModifiers::ALT);
+                assert_eq!(t.app.focus(), Focus::Editor);
+                "Ctrl+PgDn, Alt+5"
+            }
+            _ => {
+                t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+                alt5(&mut t);
+                assert_eq!(t.app.focus(), Focus::Bottom);
+                "Ctrl+PgDn"
+            }
+        };
+        hold.notify_one();
+        let args: [(&str, &dyn std::fmt::Display); 2] = [("title", &title), ("key", &keys)];
+        let waits = trf(Msg::AiQuestionWaiting, &args);
+        let deadline = Instant::now() + TIMEOUT;
+        while !t.screen_sized(80, 24).contains(&waits) {
+            assert!(
+                Instant::now() < deadline,
+                "{elsewhere}: {}",
+                t.status_line()
+            );
+            t.pump_for(Duration::from_millis(10));
+        }
+        // It goes on waiting.
+        t.pump_for(Duration::from_millis(100));
+        assert!(t.app.modal().is_none(), "{elsewhere}");
+        assert_eq!(fake.requests().len(), 1, "{elsewhere}");
+        // The keys it names show it.
+        if keys.contains("PgDn") {
+            t.key(KeyCode::PageDown, KeyModifiers::CONTROL);
+        }
+        if keys.contains("Alt+5") {
+            alt5(&mut t);
+        }
+        until_agent_asks(&mut t, ASKS_INDEX);
+        answer_op(&mut t, 'y');
+        until_done(&mut t);
+        assert_eq!(server.commands().len(), 1, "{elsewhere}");
+    }
+}
+
+/// What the session says of the writes that stay is the app's word: it is not
+/// among the lines of the script, which may print the same.
+#[test]
+fn the_sessions_word_on_what_stays_is_not_a_line_of_the_script() {
+    let failed = DbError::Query {
+        message: "index conflict".into(),
+        position: None,
+    };
+    let kept = trf(Msg::MongoWritesKept, &[("n", &1)]);
+    let forged = trf(Msg::MongoWritesKept, &[("n", &9)]);
+    let docs = replica("ai-mongo-kept-line").fail_write("test", "c", 2, failed);
+    let script = format!("{{ print({forged:?}); {INDEX}; {INDEX_B} }}");
+    let (mut t, fake, _server) = mongo_ai_app(docs, "", queries(&[&script]), |_| {});
+    ask_free(&mut t);
+    answered_yes(&mut t, ASKS_INDEX);
+    until_agent_asks(&mut t, ASKS_INDEX_B);
+    answer_op_after(&mut t, 'y', 5);
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    let lines: Vec<&str> = out.content.lines().collect();
+    assert!(lines.contains(&format!("> {forged}").as_str()), "{out:?}");
+    assert!(lines.contains(&kept.as_str()), "{out:?}");
+    // After what was printed, before the error.
+    let at = |what: &str| out.content.find(what).unwrap();
+    assert!(at(&forged) < at(&kept) && at(&kept) < at("index conflict"));
 }
 
 /// The status bar's icon of the AI tab.

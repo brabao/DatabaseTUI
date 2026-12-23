@@ -32,8 +32,8 @@ const MAX_CELL: usize = 500;
 /// Room kept for the footer line when filling a result.
 const FOOTER_RESERVE: usize = 128;
 
-/// The tools offered to the model on a connection that speaks `lang`. Every input schema is a closed object
-/// that requires all its fields.
+/// The tools offered to the model on a connection that speaks `lang`. Every
+/// input schema is a closed object that requires all its fields.
 pub fn specs(lang: Language) -> Vec<ToolSpec> {
     match lang {
         Language::Sql(_) => sql_specs(),
@@ -166,8 +166,9 @@ pub enum ToolInput {
 }
 
 /// Parses the model's call on a connection that speaks `lang`: on MongoDB
-/// `run_sql` is another name for `run_query`, as `sql` is for `query`. Unknown tools, missing, extra or non-string
-/// fields are errors whose text can be shown to the model.
+/// `run_sql` is another name for `run_query`, as `sql` is for `query`.
+/// Unknown tools, missing, extra or non-string fields are errors whose text
+/// can be shown to the model.
 pub fn parse(call: &ToolCall, lang: Language) -> Result<ToolInput, String> {
     let fields: &[&str] = match call.name.as_str() {
         LIST_SCHEMAS | GET_EDITOR_CONTEXT => &[],

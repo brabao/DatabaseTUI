@@ -1074,7 +1074,8 @@ pub enum Msg {
     AiTxPartLost,
     /// The agent's MongoDB script saved what came before `{op}`, and nobody knows about the rest.
     AiTxPartUnknown,
-    /// The agent of tab `{title}` waits for an answer and its AI tab is not focused.
+    /// The agent of tab `{title}` waits for an answer and its AI tab is not focused: `{key}` are
+    /// the keys that show the question.
     AiQuestionWaiting,
     /// AI tab, on MongoDB: the agent's script is running.
     AiStatusRunningScript,
@@ -3337,8 +3338,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiTxPartUnknown) => {
             "Agente: salvo antes de {op}; o resto é incerto: confira."
         }
-        (Locale::En, Msg::AiQuestionWaiting) => "{title}: the agent waits for you",
-        (Locale::PtBr, Msg::AiQuestionWaiting) => "{title}: o agente espera você",
+        (Locale::En, Msg::AiQuestionWaiting) => "{key}: {title}'s agent waits for you",
+        (Locale::PtBr, Msg::AiQuestionWaiting) => "{key}: agente de {title} espera você",
         (Locale::En, Msg::AiStatusRunningScript) => "running the script…",
         (Locale::PtBr, Msg::AiStatusRunningScript) => "executando o script…",
         (Locale::En, Msg::AiCallNotScript) => "This call has no script",

@@ -76,9 +76,9 @@ impl App {
                 Style::default().fg(th.warning),
             )];
         }
-        if let Some(title) = self.ai_question_elsewhere() {
+        if let Some((title, key)) = self.ai_question_elsewhere() {
             return vec![Span::styled(
-                trf(Msg::AiQuestionWaiting, &[("title", &title)]),
+                trf(Msg::AiQuestionWaiting, &[("title", &title), ("key", &key)]),
                 Style::default().fg(th.warning),
             )];
         }
