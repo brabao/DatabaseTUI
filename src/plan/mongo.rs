@@ -38,6 +38,7 @@ const PROPS: &[&str] = &[
     "indexBounds",
     "direction",
     "filter",
+    "eventFilter",
     "sortPattern",
     "usedDisk",
     "limitAmount",
@@ -577,6 +578,12 @@ mod tests {
         let group = root(fixture!("mongo80/time_series.analyze"));
         // What is not a number of rows stays.
         assert!(props(&group).contains(&("usedDisk", "false")), "{group:?}");
+        // The filter on the measures, which the stage has under another name.
+        let filter = [("eventFilter", r#"{"v":{"$gt":50}}"#)];
+        for reply in both!("mongo80/time_series") {
+            let group = root(reply);
+            assert_eq!(props(find(&group, "UNPACK_TS_BUCKET")), filter);
+        }
     }
 
     #[test]
