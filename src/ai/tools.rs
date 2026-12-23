@@ -595,6 +595,17 @@ mod tests {
         assert!(parse(&call("nope", json!({}))).is_err());
     }
 
+    /// As the prompt's: they change only on purpose.
+    #[test]
+    fn sql_tools_are_unchanged() {
+        let specs = specs();
+        let specs = specs.iter().map(|s| {
+            let schema = serde_json::to_string_pretty(&s.schema).unwrap();
+            format!("{}\n{}\n{schema}\n", s.name, s.description)
+        });
+        insta::assert_snapshot!(specs.collect::<Vec<_>>().join("\n"));
+    }
+
     #[test]
     fn specs_are_strict_objects() {
         let specs = specs();

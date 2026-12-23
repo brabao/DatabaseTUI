@@ -129,6 +129,32 @@ mod tests {
         assert!(p.contains("- public.items"));
     }
 
+    /// The words a SQL connection's agent gets are part of what it was tested
+    /// with: they change only on purpose.
+    #[test]
+    fn sql_prompt_is_unchanged() {
+        let listed = PromptContext {
+            tables: Some(vec!["public.orders".into(), "public.items".into()]),
+            search_path: vec!["public".into(), "app".into()],
+            ..cx()
+        };
+        let unknown = PromptContext {
+            engine: "SQLite".into(),
+            version: String::new(),
+            database: None,
+            search_path: Vec::new(),
+            tables: None,
+        };
+        let texts = [
+            system_prompt(&cx()),
+            system_prompt(&listed),
+            system_prompt(&unknown),
+            mode_message(AgentMode::ReadOnly),
+            mode_message(AgentMode::Free),
+        ];
+        insta::assert_snapshot!(texts.join("\n=====\n"));
+    }
+
     #[test]
     fn prompt_is_deterministic() {
         assert_eq!(system_prompt(&cx()), system_prompt(&cx()));

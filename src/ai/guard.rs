@@ -316,6 +316,23 @@ mod tests {
 
     const D: Dialect = Dialect::Generic;
 
+    /// As the prompt's: they change only on purpose.
+    #[test]
+    fn sql_refusals_are_unchanged() {
+        let texts = [
+            Rejection::Empty,
+            Rejection::Several,
+            Rejection::NotReadOnly,
+            Rejection::IntoOutfile,
+            Rejection::ExecutableComment,
+            Rejection::TxControl,
+            Rejection::OutsideTransaction,
+            Rejection::SessionSetting,
+        ]
+        .map(Rejection::message);
+        insta::assert_snapshot!(texts.join("\n"));
+    }
+
     #[test]
     fn read_only_accepts_queries() {
         for sql in [

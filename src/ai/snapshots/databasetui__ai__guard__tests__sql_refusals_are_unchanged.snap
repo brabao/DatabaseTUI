@@ -1,0 +1,12 @@
+---
+source: src/ai/guard.rs
+expression: "texts.join(\"\\n\")"
+---
+No SQL statement was given. Send exactly one statement.
+Send exactly one SQL statement per call; run the others in separate calls.
+This session is read-only: only queries are allowed (SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE, EXPLAIN). Rewrite the statement as a query, or tell the user it needs the free mode.
+INTO OUTFILE and INTO DUMPFILE write files on the database server and are never allowed. Return the rows with a plain SELECT instead.
+MySQL executable comments (/*! ... */ and /*M! ... */) are not allowed, because the server runs their content. Write the SQL plainly, without them.
+Transaction control (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, SET autocommit, ...) is not allowed: only the user can commit or roll back. Your statements run inside a transaction the user will review.
+This statement cannot run inside a transaction (for example VACUUM or CREATE INDEX CONCURRENTLY) and is not allowed. Tell the user to run it themselves.
+Changing sql_mode, standard_conforming_strings, the client character set (SET NAMES, client_encoding), autocommit, or the session's lock and idle transaction limits (lock_timeout, idle_in_transaction_session_timeout, innodb_lock_wait_timeout, lock_wait_timeout, idle_transaction_timeout) is not allowed: the session relies on them. Leave them as they are; to read one, use a query such as SELECT @@sql_mode or SHOW lock_timeout.

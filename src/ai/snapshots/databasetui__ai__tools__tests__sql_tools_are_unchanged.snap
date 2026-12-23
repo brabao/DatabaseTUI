@@ -1,0 +1,74 @@
+---
+source: src/ai/tools.rs
+expression: "specs.collect::<Vec<_>>().join(\"\\n\")"
+---
+list_schemas
+List the schemas (and databases, where the engine has them) of the connected server.
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+
+list_tables
+List the tables and views of one schema, with their type.
+{
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "description": "Schema name, as returned by list_schemas."
+    }
+  },
+  "required": [
+    "schema"
+  ],
+  "additionalProperties": false
+}
+
+describe_table
+Describe one table or view: columns (type, nullability), primary key, indexes and foreign keys from and to the table. Use it instead of guessing column names.
+{
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "description": "Schema name."
+    },
+    "table": {
+      "type": "string",
+      "description": "Table or view name."
+    }
+  },
+  "required": [
+    "schema",
+    "table"
+  ],
+  "additionalProperties": false
+}
+
+get_editor_context
+Read the SQL editor tab the user is working in: the statement under the cursor (or the selection) and the last statement run there, with a summary of its result.
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+
+run_sql
+Run exactly one SQL statement in the agent's own database session and return the columns and rows as tab-separated text (limited rows and size). Database errors come back as errors so the statement can be fixed. In read-only mode only queries are accepted.
+{
+  "type": "object",
+  "properties": {
+    "sql": {
+      "type": "string",
+      "description": "The single SQL statement to run."
+    }
+  },
+  "required": [
+    "sql"
+  ],
+  "additionalProperties": false
+}
