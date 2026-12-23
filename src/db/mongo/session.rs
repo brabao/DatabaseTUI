@@ -116,7 +116,7 @@ use crate::db::net::READ_ONLY_MANUAL;
 use crate::db::types::{
     ColumnInfo, ExecSummary, ForeignKey, OpQuestion, Product, RowSink, SchemaInfo, ServerVersion,
     SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
-    WriteCounts,
+    TxStep, WriteCounts,
 };
 use crate::db::{CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, Session};
 use crate::i18n::{tr, trf, Msg};
@@ -681,6 +681,17 @@ impl Session for MongoSession {
                 Release::CancelThenDrain
             }
         })
+    }
+
+    /// Only in the AI agent's Free mode: its scripts are asked about one operation at a time, and
+    /// the model hears what each one did. The engine that runs already does not report.
+    fn tx_steps(&mut self) -> Option<UnboundedReceiver<TxStep>> {
+        if !self.policy.is_free_agent() {
+            return None;
+        }
+        let (steps, reported) = unbounded_channel();
+        self.tx = self.tx.reporting_to(steps);
+        Some(reported)
     }
 
     fn server_version(&self) -> &ServerVersion {

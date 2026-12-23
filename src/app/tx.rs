@@ -591,7 +591,7 @@ impl App {
             return Control::Continue;
         };
         if target == TxTarget::Agent {
-            self.ai_user_ends_tx(tab);
+            self.ai_user_ends_tx(tab, commit);
         }
         s.send(if commit {
             SessionCommand::Commit

@@ -263,6 +263,33 @@ pub enum SinkMsg {
     Wrote(StatementKind),
 }
 
+/// What happened to the transaction of a session while a statement ran, of
+/// those that no other event tells apart (the AI agent on MongoDB, whose
+/// scripts may end a transaction and open another): the session reports each
+/// one as it happens, in order. How the last transaction was left is in the
+/// [`TxState`] that follows the statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxStep {
+    /// A transaction was opened.
+    Opened,
+    /// The commit of the open one is about to be sent, because an operation
+    /// runs outside it. Its outcome is the next step; without one, the commit
+    /// was dropped halfway and nobody knows it.
+    Committing {
+        /// The method of that operation, e.g. `createIndex`.
+        before: String,
+    },
+    /// That commit worked: what the transaction held is saved.
+    Committed,
+    /// The server refused that commit: nothing the transaction held is saved.
+    Refused,
+    /// That commit got no definite answer: it may have been applied.
+    Unanswered,
+    /// The server had ended the transaction by itself: nothing it held is
+    /// saved. Comes before [`TxStep::Refused`] when a commit finds it out.
+    Expired,
+}
+
 /// A question of a running statement, which waits for the answer. The first
 /// answer is the only one, and dropping every clone without one is a no.
 #[derive(Debug, Clone)]

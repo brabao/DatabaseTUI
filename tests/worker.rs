@@ -3028,6 +3028,95 @@ fn a_question_about_leaving_the_transaction_says_so() {
     assert_eq!(server.docs("test", "c").len(), 1);
 }
 
+/// The steps that run `run_id` reports, with a yes to all it asks.
+fn steps_of(h: &SessionHandle, rx: &Events, run_id: u64, js: &str) -> Vec<TxStep> {
+    exec(h, run_id, &[js]);
+    let mut steps = Vec::new();
+    loop {
+        let evs = collect_until(rx, |_| true, TIMEOUT);
+        match evs.into_iter().last().unwrap() {
+            SessionEvent::TxStep { run_id: of, step } => {
+                assert_eq!(of, run_id);
+                steps.push(step);
+            }
+            SessionEvent::ConfirmOp { question, .. } => h.send(SessionCommand::ConfirmOpAnswer {
+                run_id,
+                question,
+                allow: true,
+            }),
+            // Nothing comes after the end.
+            e if is_end(&e, run_id) => return steps,
+            _ => {}
+        }
+    }
+}
+
+/// The agent's session says what each script did to its transaction, in order: the state it
+/// leaves tells only the last of it.
+#[test]
+fn the_agents_session_reports_each_step_of_its_transaction() {
+    let rt = Runtime::new().unwrap();
+    let committing = |method: &str| TxStep::Committing {
+        before: method.into(),
+    };
+    let twice = "db.c.insertOne({_id: 1}); db.c.createIndex({a: 1}); \
+                 db.c.insertOne({_id: 2}); db.getSiblingDB('test').c.drop()";
+    let refused = mongo_error(Msg::MongoTxInterrupted);
+    let expired = DbError::TxExpired("too old".into());
+    for (name, docs, second) in [
+        ("saved", None, vec![TxStep::Committed]),
+        ("refused", Some(refused), vec![TxStep::Refused]),
+        (
+            "expired",
+            Some(expired),
+            vec![TxStep::Expired, TxStep::Refused],
+        ),
+    ] {
+        let host = format!("fake://worker-mongo-steps-{name}");
+        let mut fake = FakeDocs::new(&host).replica_set();
+        if let Some(error) = docs {
+            fake = fake.fail_commit(2, error);
+        }
+        register_fake_docs(fake);
+        let (h, rx, _) = open_spec(&rt, mongo_agent(&host, false));
+        let mut want = vec![
+            TxStep::Opened,
+            committing("createIndex"),
+            TxStep::Committed,
+            TxStep::Opened,
+            committing("drop"),
+        ];
+        want.extend(second);
+        assert_eq!(steps_of(&h, &rx, 1, twice), want, "{name}");
+        // The next one tells its own.
+        assert_eq!(steps_of(&h, &rx, 2, "1 + 1"), [], "{name}");
+    }
+    // Without an answer, or dropped before one.
+    let host = "fake://worker-mongo-steps-unanswered";
+    register_fake_docs(FakeDocs::new(host).replica_set().lose_commit(1));
+    let (h, rx, _) = open_spec(&rt, mongo_agent(host, false));
+    let steps = steps_of(&h, &rx, 1, twice);
+    let sent = [TxStep::Opened, committing("createIndex")];
+    assert_eq!(steps[..2], sent);
+    assert_eq!(steps[2..], [TxStep::Unanswered]);
+    let host = "fake://worker-mongo-steps-dropped";
+    let server = register_fake_docs(FakeDocs::new(host).replica_set().hold_commit(1));
+    let (h, rx, _) = open_spec(&rt, mongo_agent(host, false));
+    let cancel = h.clone();
+    let steps = std::thread::scope(|s| {
+        s.spawn(|| {
+            wait_op(&server, "commit");
+            cancel.send(SessionCommand::Cancel);
+        });
+        steps_of(&h, &rx, 1, twice)
+    });
+    assert_eq!(steps, sent);
+    // An editor's session has nobody to tell.
+    let (_, h, rx) = mongo_manual(&rt, "fake://worker-mongo-steps-editor");
+    let steps = steps_of(&h, &rx, 1, "db.c.insertOne({_id: 1}); db.c.drop()");
+    assert_eq!(steps, []);
+}
+
 #[test]
 fn commit_behind_a_pending_page_commits() {
     let rt = Runtime::new().unwrap();

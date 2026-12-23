@@ -57,6 +57,7 @@ use crate::db::types::{
     Column, ForeignKey, SchemaInfo, StatementKind, TableDetail, TableInfo, TxState, Value,
 };
 use crate::db::worker::{MetadataRequest, SessionHandle, SessionId};
+use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::Language;
 use crate::metadata::{Catalog, MetaKey, MetadataCache};
@@ -234,7 +235,8 @@ pub(super) struct AgentSession {
     /// its transaction.
     writes: usize,
     /// The last statement sent was one the user let commit the
-    /// transaction ([`AiConfirmKind::ImplicitCommit`]).
+    /// transaction ([`AiConfirmKind::ImplicitCommit`]). Not on MongoDB,
+    /// where the session reports each commit.
     implicit_commit: bool,
     /// A `Rollback` the app sent itself, for a transaction the server
     /// aborted ([`TxState::Failed`]): its `TxDone` says nothing more.
@@ -293,6 +295,10 @@ pub(super) struct SqlRun {
     kept: Option<String>,
     /// How long it waited for the answers given so far (MongoDB).
     waited: Duration,
+    /// How it failed and after how long, while the end of the transaction
+    /// that the user asked for is on its way (MongoDB): the model hears of
+    /// both at once.
+    failed: Option<(DbError, Duration)>,
 }
 
 /// A structure tool waiting for one metadata answer.

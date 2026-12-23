@@ -74,15 +74,11 @@ impl App {
     }
 
     /// Whether the last statement of agent session `id` was one the user let
-    /// commit its transaction.
+    /// commit its transaction, and did.
     pub(in crate::app) fn ai_commit_agreed(&self, id: SessionId) -> bool {
         let mut sessions = self.ai.convs.values().filter_map(|c| c.session.as_ref());
-        sessions.any(|s| {
-            // On MongoDB the yes may be to a commit that fails: it counts
-            // once the statement ended well.
-            let ended = s.mongo.as_ref().is_none_or(|m| m.running.is_none());
-            s.handle.id == id && s.implicit_commit && ended
-        })
+        // On MongoDB the yes may be to a commit that fails.
+        sessions.any(|s| s.handle.id == id && (s.implicit_commit || s.mongo_all_saved()))
     }
 
     /// The active tab's agent transaction: how many statements wrote in
@@ -124,7 +120,7 @@ impl App {
             .map(|s| s.handle.clone());
         match handle {
             Some(h) => {
-                self.ai_user_ends_tx(tab_id);
+                self.ai_user_ends_tx(tab_id, commit);
                 h.send(if commit {
                     SessionCommand::Commit
                 } else {
@@ -138,10 +134,10 @@ impl App {
     /// Before the user's Commit or Rollback goes to tab `tab_id`'s agent
     /// session: it runs once the statement that may be running ends, so an
     /// operation of that statement that waits for a yes gets a no.
-    pub(in crate::app) fn ai_user_ends_tx(&mut self, tab_id: u64) {
+    pub(in crate::app) fn ai_user_ends_tx(&mut self, tab_id: u64, commit: bool) {
         self.ai_answer_op(tab_id, None, false);
         if let Some(m) = self.ai_session_mut(tab_id).and_then(|s| s.mongo.as_mut()) {
-            m.user_ends = true;
+            m.user_ends = Some(if commit { TxOp::Commit } else { TxOp::Rollback });
         }
     }
 
@@ -172,8 +168,11 @@ impl App {
         if let (TxOp::Commit | TxOp::Rollback, Some(s)) = (op, self.ai_session_mut(tab_id)) {
             let held = s.held_tx();
             if let Some(m) = &mut s.mongo {
-                m.user_ends = false;
+                m.user_ends = None;
                 nothing_open = !held;
+                if held {
+                    self.ai_mongo_user_ended(tab_id, op, result);
+                }
             }
         }
         match (op, result) {
@@ -182,12 +181,7 @@ impl App {
                 let (msg, level) = self.nothing_to_end();
                 self.set_status(msg, level);
             }
-            (_, Err(e)) => {
-                self.set_status(e.localized(), MessageLevel::Error);
-                if op == TxOp::Commit {
-                    self.ai_mongo_commit_failed(tab_id, e);
-                }
-            }
+            (_, Err(e)) => self.set_status(e.localized(), MessageLevel::Error),
             (TxOp::Commit, Ok(())) => {
                 self.ai_tx_ended(tab_id);
                 self.set_status(tr(Msg::TxCommitted), MessageLevel::Info);
@@ -198,6 +192,8 @@ impl App {
             }
             (TxOp::SetMode | TxOp::UseDatabase, Ok(())) => {}
         }
+        // A script that failed meanwhile waited to say how this went.
+        self.ai_failed_told(tab_id);
         self.tx_done(tab_id, TxTarget::Agent, op, result)
     }
 
@@ -209,14 +205,14 @@ impl App {
     pub(super) fn ai_tx_lost(&mut self, tab_id: u64, loss: TxLoss) {
         self.ai_tx_ended(tab_id);
         self.ai_note_tx(tab_id, &loss.for_model());
-        match loss {
-            TxLoss::Server => self.set_status(tr(Msg::TxLost), MessageLevel::Error),
-            TxLoss::Because(msg) => self.set_status(tr(msg), MessageLevel::Error),
-            // The transactions asked about heard it with the event that said
-            // it.
-            TxLoss::Said(_) => return self.asked_agent_tx_lost(tab_id, false),
+        // The transactions asked about heard what the status bar says already
+        // with the event that said it.
+        let news = loss.for_status();
+        let said = news.is_some();
+        if let Some(news) = news {
+            self.set_status(news, MessageLevel::Error);
         }
-        self.asked_agent_tx_lost(tab_id, true);
+        self.asked_agent_tx_lost(tab_id, said);
     }
 
     /// Keeps `said`, about tab `tab_id`'s agent transaction, for the model.

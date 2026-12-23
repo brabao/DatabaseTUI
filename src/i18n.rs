@@ -1070,6 +1070,10 @@ pub enum Msg {
     AiConfirmSavesEarlier,
     /// An error of the agent's MongoDB script made the app undo its transaction.
     AiTxDiscarded,
+    /// The agent's MongoDB script saved what came before `{op}` and lost the rest.
+    AiTxPartLost,
+    /// The agent's MongoDB script saved what came before `{op}`, and nobody knows about the rest.
+    AiTxPartUnknown,
     /// The agent of tab `{title}` waits for an answer and its AI tab is not focused.
     AiQuestionWaiting,
     /// AI tab, on MongoDB: the agent's script is running.
@@ -3321,6 +3325,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiTxDiscarded) => {
             "O script do agente falhou: nada do que ele tinha escrito foi salvo."
         }
+        (Locale::En, Msg::AiTxPartLost) => {
+            "Agent: what came before {op} was saved; the rest was lost."
+        }
+        (Locale::PtBr, Msg::AiTxPartLost) => {
+            "Agente: o que veio antes de {op} foi salvo; o resto se perdeu."
+        }
+        (Locale::En, Msg::AiTxPartUnknown) => {
+            "Agent: saved before {op}; the rest is unknown: check it."
+        }
+        (Locale::PtBr, Msg::AiTxPartUnknown) => {
+            "Agente: salvo antes de {op}; o resto é incerto: confira."
+        }
         (Locale::En, Msg::AiQuestionWaiting) => "{title}: the agent waits for you",
         (Locale::PtBr, Msg::AiQuestionWaiting) => "{title}: o agente espera você",
         (Locale::En, Msg::AiStatusRunningScript) => "running the script…",
@@ -4471,8 +4487,13 @@ mod tests {
         let keys = crate::app::keys::Bindings::defaults();
         let commit = keys.key_hint(crate::app::keys::Action::Commit);
         let rollback = keys.key_hint(crate::app::keys::Action::Rollback);
-        let args: [(&str, &dyn Display); 3] =
-            [("commit", &commit), ("rollback", &rollback), ("secs", &60)];
+        // The longest method that may run outside a transaction.
+        let args: [(&str, &dyn Display); 4] = [
+            ("commit", &commit),
+            ("rollback", &rollback),
+            ("secs", &60),
+            ("op", &"findOneAndReplace"),
+        ];
         for l in [Locale::En, Locale::PtBr] {
             for msg in [
                 Msg::MongoTxOpened,
@@ -4480,6 +4501,9 @@ mod tests {
                 Msg::MongoTxExpired,
                 Msg::MongoTxCheckFailed,
                 Msg::MongoTxCommitNotSent,
+                Msg::AiTxDiscarded,
+                Msg::AiTxPartLost,
+                Msg::AiTxPartUnknown,
             ] {
                 let said = format_template(text(l, msg), &args);
                 let width = crate::result::text_width(&said);

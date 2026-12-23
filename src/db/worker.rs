@@ -286,7 +286,7 @@ use tokio::time::MissedTickBehavior;
 use super::mongo::barrier::OpClass;
 use super::types::{
     Column, ExecSummary, ForeignKey, OpQuestion, Product, SchemaInfo, ServerVersion, SinkMsg,
-    StatementKind, TableColumns, TableDetail, TableInfo, TxMode, TxState, Value,
+    StatementKind, TableColumns, TableDetail, TableInfo, TxMode, TxState, TxStep, Value,
 };
 use super::{
     open_agent_session, open_session, side_session_reads_only, CancelHandle, ConnectContext,
@@ -639,6 +639,16 @@ pub enum SessionEvent {
         saves_earlier: bool,
         /// Whether its collection is capped ([`OpQuestion::capped`]).
         capped: bool,
+    },
+    /// What the running statement did to the session's transaction, as it
+    /// happens (the AI agent's session on MongoDB, [`Session::tx_steps`]).
+    /// All of them come before the statement's `Done` or `Failed`, also when
+    /// it is cancelled.
+    TxStep {
+        /// Run the statement belongs to.
+        run_id: u64,
+        /// What happened.
+        step: TxStep,
     },
     /// A cancellation request failed; the statement goes on running.
     CancelFailed {
@@ -1294,6 +1304,29 @@ struct Worker<'a> {
     known: Known,
     /// How long the question about the manual mode may take ([`ask_manual_tx`]).
     timeout: Duration,
+    /// What the statements do to the transaction ([`Session::tx_steps`]).
+    steps: Steps,
+}
+
+/// The steps a session reports, if it does.
+struct Steps(Option<UnboundedReceiver<TxStep>>);
+
+impl Steps {
+    /// The next one, as soon as there is one.
+    async fn next(&mut self) -> TxStep {
+        if let Some(steps) = &mut self.0 {
+            if let Some(step) = steps.recv().await {
+                return step;
+            }
+            self.0 = None;
+        }
+        std::future::pending().await
+    }
+
+    /// The next one that is already there.
+    fn ready(&mut self) -> Option<TxStep> {
+        self.0.as_mut()?.try_recv().ok()
+    }
 }
 
 impl<'a> Worker<'a> {
@@ -1306,11 +1339,13 @@ impl<'a> Worker<'a> {
             mode: known.mode,
             known,
             timeout,
+            steps: Steps(None),
         }
     }
 
     /// Serves commands until the worker should stop.
     async fn serve(mut self, session: &mut dyn Session) {
+        self.steps = Steps(session.tx_steps());
         let mut next: Option<RunRequest> = None;
         loop {
             // What waited for the session, in order, before anything new; not what was sent
@@ -1526,6 +1561,8 @@ impl<'a> Worker<'a> {
             }
             let mut cancels = Cancels::new(session.cancel_handle(), session.cancel_retry());
             self.out.hold_failure(run_id, index);
+            // Of a statement that was given up: not this one's.
+            while self.steps.ready().is_some() {}
             let end = match kind {
                 RunKind::Query => {
                     let kind = classify(&sql, self.lang);
@@ -1543,8 +1580,12 @@ impl<'a> Worker<'a> {
                         writes_done_before_rows: session.writes_done_before_rows(),
                         policy: session.release_handle(&sql),
                     };
-                    stmt.run(session, &sql, &mut self.cmds, &mut self.queue, &mut cancels)
-                        .await
+                    let inbox = Inboxes {
+                        cmds: &mut self.cmds,
+                        queue: &mut self.queue,
+                        steps: &mut self.steps,
+                    };
+                    stmt.run(session, &sql, inbox, &mut cancels).await
                 }
                 RunKind::Explain { analyze } => {
                     let report = Report {
@@ -2018,6 +2059,16 @@ struct Statement<'a> {
     policy: ReleaseHandle,
 }
 
+/// Where a running statement hears from the others.
+struct Inboxes<'a> {
+    /// The worker's commands.
+    cmds: &'a mut Inbox,
+    /// The ones that wait for the end of the run.
+    queue: &'a mut VecDeque<Queued>,
+    /// What the session does to its transaction.
+    steps: &'a mut Steps,
+}
+
 /// The consumption state of a running statement.
 struct Progress {
     /// The session's result stream; `None` once dropped (nothing more is
@@ -2160,6 +2211,20 @@ impl Statement<'_> {
         }
     }
 
+    fn emit_step(&self, step: TxStep) {
+        self.out.emit(SessionEvent::TxStep {
+            run_id: self.run_id,
+            step,
+        });
+    }
+
+    /// Emits the steps that are already there.
+    fn emit_steps(&self, steps: &mut Steps) {
+        while let Some(step) = steps.ready() {
+            self.emit_step(step);
+        }
+    }
+
     fn emit_draining(&self) {
         self.out.emit(SessionEvent::Draining {
             run_id: self.run_id,
@@ -2170,8 +2235,7 @@ impl Statement<'_> {
         &self,
         session: &mut dyn Session,
         sql: &str,
-        cmds: &mut Inbox,
-        queue: &mut VecDeque<Queued>,
+        Inboxes { cmds, queue, steps }: Inboxes<'_>,
         cancels: &mut Cancels,
     ) -> StmtEnd {
         let mut clock = Clock::start();
@@ -2302,7 +2366,11 @@ impl Statement<'_> {
                         }
                     }
                 },
+                // Not through the sink, which a statement being stopped no
+                // longer has.
+                step = steps.next() => self.emit_step(step),
                 res = &mut exec, if p.result.is_none() => {
+                    self.emit_steps(steps);
                     // `sink` was dropped with the finished future: move what
                     // is still buffered into `carry`.
                     if let Some(mut r) = p.rx.take() {
@@ -2319,6 +2387,7 @@ impl Statement<'_> {
                 // The cancellation took too long: close the connection rather
                 // than risk it reaching the next statement.
                 _ = sleep_until(deadline), if deadline.is_some() => {
+                    self.emit_steps(steps);
                     return report.cancel_timed_out(closing, p.quiet, clock.elapsed());
                 }
                 // An interrupt sent before the engine started the statement is

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
 use crate::config::settings::MongoSettings;
@@ -31,7 +32,7 @@ use crate::ssh::tunnel::LeaseRequest;
 use crate::ssh::{ConnectStage, Prompter, SshError, TunnelLease, Tunnels};
 use types::{
     DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, StatementKind,
-    SyncedState, TableColumns, TableDetail, TableInfo, TxMode, TxState, WriteCounts,
+    SyncedState, TableColumns, TableDetail, TableInfo, TxMode, TxState, TxStep, WriteCounts,
 };
 
 /// Errors produced by drivers.
@@ -595,6 +596,14 @@ pub trait Session: Send {
     fn release_handle(&self, sql: &str) -> ReleaseHandle {
         let policy = self.release_policy(sql);
         ReleaseHandle::new(move || policy)
+    }
+    /// Where the session reports, from now on, what its statements do to its
+    /// transaction ([`TxStep`]); `None` when there is nothing that the state
+    /// after the statement does not say. Everything a statement did is there
+    /// when [`Session::execute`] returns. The worker takes it once, as it
+    /// starts, and never waits for it.
+    fn tx_steps(&mut self) -> Option<UnboundedReceiver<TxStep>> {
+        None
     }
     /// Lists databases.
     ///

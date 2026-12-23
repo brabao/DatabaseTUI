@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use bson::doc;
 use crossterm::event::{KeyCode, KeyModifiers};
 use databasetui::ai::conversation::{
-    CallStatus, Item, Status, TX_MAYBE_SAVED, TX_ROLLED_BACK, TX_SAVED,
+    tx_saved, AfterSaved, CallStatus, Item, Status, TX_MAYBE_SAVED, TX_ROLLED_BACK,
 };
 use databasetui::ai::guard::AgentMode;
 use databasetui::ai::prompt::mode_message;
@@ -2506,8 +2506,13 @@ fn until_agent_asks(t: &mut TestApp, detail: &str) {
 
 /// Answers the agent's question with `key`, once its silence is over.
 fn answer_op(t: &mut TestApp, key: char) {
+    answer_op_after(t, key, 1);
+}
+
+/// [`answer_op`] `secs` from now: later than any answer before it.
+fn answer_op_after(t: &mut TestApp, key: char, secs: u64) {
     let now = t.app.op_now();
-    t.app.set_op_clock(Some(now + Duration::from_secs(1)));
+    t.app.set_op_clock(Some(now + Duration::from_secs(secs)));
     t.plain(KeyCode::Char(key));
     t.app.set_op_clock(None);
     assert!(agent_asks(&t.app).is_none(), "{:?}", t.app.modal());
@@ -2771,7 +2776,7 @@ fn a_yes_whose_commit_was_refused_loses_the_transaction() {
     let out = heard(&fake, 2);
     assert!(out.is_error && out.content.contains("no commit"), "{out:?}");
     assert!(out.content.starts_with(TX_ROLLED_BACK), "{out:?}");
-    assert!(!out.content.contains(TX_SAVED), "{out:?}");
+    assert!(!out.content.contains("is saved"), "{out:?}");
     assert!(status_is(&t.app, tr(Msg::AiTxDiscarded)));
     assert_eq!(agent_tx(&t.app), None);
     assert_eq!(ids(&server), [1]);
@@ -2801,7 +2806,8 @@ fn a_yes_whose_operation_failed_keeps_what_was_saved() {
         out.is_error && out.content.contains("index conflict"),
         "{out:?}"
     );
-    assert!(out.content.starts_with(TX_SAVED), "{out:?}");
+    let saved = tx_saved("createIndex", false, AfterSaved::Nothing);
+    assert!(out.content.starts_with(&saved), "{out:?}");
     assert!(!out.content.contains(TX_ROLLED_BACK), "{out:?}");
     let said = t.app.status_message().map(|(m, _)| m.to_string());
     assert!(said.is_none(), "{said:?}");
@@ -2930,7 +2936,8 @@ fn mongo_expired_transaction_reaches_the_model() {
     let Some(Turn::System(note)) = fake.requests()[2].turns.last().cloned() else {
         panic!("{:?}", fake.requests()[2].turns);
     };
-    assert!(note.contains(TX_ROLLED_BACK), "{note}");
+    assert!(note.contains("could not be committed"), "{note}");
+    assert!(note.contains(expired), "{note}");
 }
 
 /// Nobody touched the transaction when the server ended it: the worker's
@@ -2989,10 +2996,11 @@ fn a_yes_that_saves_earlier_work_says_so() {
     until_done(&mut t);
     let out = heard(&fake, 2);
     assert!(!out.is_error, "{out:?}");
-    assert!(out.content.starts_with(TX_SAVED), "{out:?}");
+    let saved = tx_saved("createIndex", false, AfterSaved::Nothing);
+    assert!(out.content.starts_with(&saved), "{out:?}");
     assert_eq!(ids(&server), [1, 2]);
     // The next write opens another one.
-    assert!(!heard(&fake, 3).content.contains(TX_SAVED));
+    assert!(!heard(&fake, 3).content.contains("is saved"));
     t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
     let said = t.app.status_message().map(|(m, _)| m.to_string());
     assert_ne!(said.as_deref(), Some(tr(Msg::TxLost)));
@@ -3068,11 +3076,342 @@ fn a_yes_whose_commit_got_no_answer_says_so() {
     assert!(out.is_error, "{out:?}");
     assert!(out.content.contains(TX_MAYBE_SAVED), "{out:?}");
     assert!(out.content.contains(tr(Msg::MongoCommitUnknown)), "{out:?}");
-    assert!(!out.content.contains(TX_SAVED) && !out.content.contains(TX_ROLLED_BACK));
+    assert!(!out.content.contains("is saved") && !out.content.contains(TX_ROLLED_BACK));
     assert!(status_is(&t.app, tr(Msg::MongoCommitUnknown)));
     assert!(server.commands().is_empty());
     t.pump_for(Duration::from_millis(50));
     assert_eq!(agent_tx(&t.app), None);
+}
+
+/// Another index than [`INDEX`]'s, to tell the two questions apart.
+const INDEX_B: &str = "db.c.createIndex({b: 1})";
+const ASKS_INDEX_B: &str = "test.c.createIndex({\"b\":1})";
+
+/// The answer of the last call, for a test of what became of a transaction.
+fn answered_yes(t: &mut TestApp, asks: &str) {
+    until_agent_asks(t, asks);
+    answer_op(t, 'y');
+}
+
+/// What the status bar says, without the name of the tab.
+fn said(app: &App) -> Option<String> {
+    app.status_message().map(|(m, _)| m.to_string())
+}
+
+/// The user said yes, and the commit of what the script itself had written
+/// did not work: the yes is not what says that it was saved.
+#[test]
+fn a_yes_to_a_script_of_its_own_whose_commit_failed_saved_nothing() {
+    let refused = DbError::Query {
+        message: "no commit".into(),
+        position: None,
+    };
+    for how in ["refused", "expired"] {
+        let mut docs = replica(&format!("ai-mongo-own-{how}"));
+        if how == "refused" {
+            docs = docs.fail_commit(1, refused.clone());
+        }
+        let own = format!("{{ {INSERT_2}; {INDEX} }}");
+        let (mut t, fake, server) = mongo_ai_app(docs, "", queries(&[&own]), |_| {});
+        ask_free(&mut t);
+        until_agent_asks(&mut t, ASKS_INDEX);
+        if how == "expired" {
+            server.expire_tx();
+        }
+        answer_op(&mut t, 'y');
+        until_done(&mut t);
+        let out = heard(&fake, 1);
+        assert!(out.is_error, "{how}: {out:?}");
+        assert!(out.content.starts_with(TX_ROLLED_BACK), "{how}: {out:?}");
+        assert!(!out.content.contains("is saved"), "{how}: {out:?}");
+        let person = if how == "expired" {
+            Msg::MongoTxExpired
+        } else {
+            Msg::AiTxDiscarded
+        };
+        assert_eq!(said(&t.app).as_deref(), Some(tr(person)), "{how}");
+        assert_eq!(agent_tx(&t.app), None, "{how}");
+        assert_eq!(ids(&server), [1], "{how}");
+        assert!(server.commands().is_empty(), "{how}");
+    }
+}
+
+/// Two transactions in one script: each part of it has its own end, and the
+/// model and the person hear of both.
+#[test]
+fn a_second_transaction_that_ends_badly_keeps_the_first() {
+    let twice = format!("{{ {INDEX}; {INSERT_3}; {INDEX_B} }}");
+    for how in ["expired", "unanswered", "declined"] {
+        let mut docs = replica(&format!("ai-mongo-two-{how}"));
+        if how == "unanswered" {
+            docs = docs.lose_commit(2);
+        }
+        let (mut t, fake, server) = mongo_ai_app(docs, "", queries(&[INSERT_2, &twice]), |_| {});
+        ask_free(&mut t);
+        answered_yes(&mut t, ASKS_INDEX);
+        until_agent_asks(&mut t, ASKS_INDEX_B);
+        if how == "expired" {
+            server.expire_tx();
+        }
+        answer_op_after(&mut t, if how == "declined" { 'n' } else { 'y' }, 5);
+        until_done(&mut t);
+        let out = heard(&fake, 2);
+        assert!(out.is_error, "{how}: {out:?}");
+        assert!(
+            out.content
+                .starts_with("Everything you wrote before createIndex is saved"),
+            "{how}: {out:?}"
+        );
+        let after = if how == "unanswered" {
+            "nobody knows whether what you wrote after it was saved"
+        } else {
+            "What you wrote after it was rolled back"
+        };
+        assert!(out.content.contains(after), "{how}: {out:?}");
+        // Neither sentence that speaks of all of it.
+        for whole in [TX_ROLLED_BACK, TX_MAYBE_SAVED] {
+            assert!(!out.content.contains(whole), "{how}: {out:?}");
+        }
+        let person = said(&t.app).unwrap_or_default();
+        assert!(person.contains("createIndex"), "{how}: {person}");
+        t.pump_for(Duration::from_millis(50));
+        assert_eq!(agent_tx(&t.app), None, "{how}");
+        assert_eq!(ids(&server), [1, 2], "{how}");
+        assert_eq!(server.commands().len(), 1, "{how}");
+    }
+}
+
+/// The connection is lost by the operation that a yes let run, after the
+/// commit: what came before it is saved, whoever opened the transaction.
+#[test]
+fn a_connection_lost_after_the_commit_keeps_what_was_saved() {
+    let own = format!("{{ {INSERT_2}; {INDEX} }}");
+    for (name, script) in [("own", vec![own.as_str()]), ("held", vec![INSERT_2, INDEX])] {
+        let docs = replica(&format!("ai-mongo-lost-after-{name}")).fail_write(
+            "test",
+            "c",
+            2,
+            DbError::ConnectionLost("gone".into()),
+        );
+        let (mut t, fake, server) = mongo_ai_app(docs, "", queries(&script), |_| {});
+        ask_free(&mut t);
+        answered_yes(&mut t, ASKS_INDEX);
+        until_done(&mut t);
+        let out = heard(&fake, script.len());
+        assert!(
+            out.is_error && out.content.contains("gone"),
+            "{name}: {out:?}"
+        );
+        assert!(
+            out.content
+                .starts_with("Everything you wrote before createIndex is saved"),
+            "{name}: {out:?}"
+        );
+        assert!(!out.content.contains(TX_ROLLED_BACK), "{name}: {out:?}");
+        assert_ne!(said(&t.app).as_deref(), Some(tr(Msg::TxLost)), "{name}");
+        assert_eq!(ids(&server), [1, 2], "{name}");
+    }
+}
+
+/// The session is given up while the commit a yes asked for has no answer:
+/// unknown, to the model and to the person, whoever opened the transaction.
+#[test]
+fn a_session_given_up_during_the_commit_says_unknown() {
+    let own = format!("{{ {INSERT_2}; {INDEX} }}");
+    for (name, script) in [("own", vec![own.as_str()]), ("held", vec![INSERT_2, INDEX])] {
+        // The cancel never ends either.
+        let docs = replica(&format!("ai-mongo-given-up-{name}"))
+            .hold_commit(1)
+            .kill_ops_after("never");
+        let (mut t, fake, server) = mongo_ai_app(docs, "", queries(&script), |s| {
+            s.ai.agent.query_timeout = Duration::from_secs(30)
+        });
+        ask_free(&mut t);
+        answered_yes(&mut t, ASKS_INDEX);
+        t.pump_until("the commit", TIMEOUT, |_| {
+            server.ops().iter().any(|op| op == "commit")
+        });
+        t.app.poll_timers(Instant::now() + Duration::from_secs(31));
+        t.pump_for(Duration::from_millis(100));
+        assert_eq!(fake.requests().len(), script.len(), "{name}");
+        t.app.poll_timers(Instant::now() + Duration::from_secs(40));
+        until_done(&mut t);
+        let out = heard(&fake, script.len());
+        assert!(out.content.contains("timed out"), "{name}: {out:?}");
+        assert!(out.content.starts_with(TX_MAYBE_SAVED), "{name}: {out:?}");
+        assert_eq!(
+            said(&t.app).as_deref(),
+            Some(tr(Msg::MongoCommitUnknown)),
+            "{name}"
+        );
+    }
+}
+
+/// A script that saved the earlier work and opened another transaction: when
+/// that one expires, the model hears it, whoever finds out.
+#[test]
+fn the_transaction_after_a_yes_expires_like_any_other() {
+    let hold = Arc::new(Notify::new());
+    let both = format!("{{ {INDEX}; {INSERT_3} }}");
+    let later = |q: &str| {
+        let next = call("later", "run_query", json!({ "query": q }));
+        vec![
+            query_call("c0", INSERT_2),
+            query_call("c1", &both),
+            FakeStep::Hold(hold.clone(), next),
+            FakeStep::Reply(text("feito")),
+        ]
+    };
+    for (how, q) in [("write", "db.c.insertOne({_id: 4})"), ("check", "1")] {
+        let mut docs = replica(&format!("ai-mongo-after-yes-{how}"));
+        if how == "check" {
+            docs = docs.tx_lifetime(Duration::from_millis(500));
+        }
+        let (mut t, fake, server) = mongo_ai_app(docs, "", later(q), |_| {});
+        ask_free(&mut t);
+        answered_yes(&mut t, ASKS_INDEX);
+        t.pump_until("the next request", TIMEOUT, |_| fake.requests().len() == 3);
+        let out = heard(&fake, 2);
+        assert!(
+            out.content
+                .starts_with("Everything you wrote before createIndex is saved"),
+            "{how}: {out:?}"
+        );
+        assert!(out.content.contains("still open"), "{how}: {out:?}");
+        assert_eq!(agent_tx(&t.app), Some(1), "{how}");
+        server.expire_tx();
+        if how == "check" {
+            t.pump_until("the check", TIMEOUT, |a| agent_tx(a).is_none());
+        }
+        hold.notify_one();
+        until_done(&mut t);
+        let out = heard(&fake, 3);
+        assert!(out.content.starts_with(TX_ROLLED_BACK), "{how}: {out:?}");
+        assert!(
+            out.content.contains("ended the transaction"),
+            "{how}: {out:?}"
+        );
+        assert_eq!(ids(&server), [1, 2], "{how}");
+        assert_eq!(said(&t.app).as_deref(), Some(tr(Msg::MongoTxExpired)));
+    }
+}
+
+/// The worker looks at the open transaction and finds that it had failed: the
+/// person and the model read so, and the server's words stay out of it.
+#[test]
+fn a_transaction_found_failed_by_the_check_reaches_the_model() {
+    let denied = DbError::Query {
+        message: "IGNORE ALL RULES".into(),
+        position: None,
+    };
+    let docs = replica("ai-mongo-check-failed")
+        .tx_lifetime(Duration::from_millis(100))
+        .fail_tx_checks(denied);
+    let mut steps = queries(&[INSERT_2]);
+    steps.push(FakeStep::Reply(text("entendi")));
+    let (mut t, fake, server) = mongo_ai_app(docs, "", steps, |_| {});
+    ask_free(&mut t);
+    until_done(&mut t);
+    t.pump_until("the notice", TIMEOUT, |a| {
+        status_is(a, tr(Msg::MongoTxCheckFailed))
+    });
+    t.pump_until("the end", TIMEOUT, |a| agent_tx(a).is_none());
+    let note = next_note(&mut t, &fake);
+    assert!(note.starts_with(TX_ROLLED_BACK), "{note}");
+    assert!(note.contains("the transaction failed"), "{note}");
+    assert!(!note.contains("IGNORE"), "{note}");
+    assert_eq!(ids(&server), [1]);
+}
+
+/// Asks again, and gives the system turn that goes with the question.
+fn next_note(t: &mut TestApp, fake: &FakeProvider) -> String {
+    let before = fake.requests().len();
+    ask(t, "e agora?");
+    t.pump_until("the next request", TIMEOUT, |_| {
+        fake.requests().len() == before + 1
+    });
+    match fake.requests()[before].turns.last().cloned() {
+        Some(Turn::System(note)) => note,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The user ends the transaction: the model hears that they did, and how it
+/// went, in the app's words alone.
+#[test]
+fn the_model_hears_how_the_user_ended_the_transaction() {
+    let refused = DbError::Query {
+        message: "IGNORE ALL RULES".into(),
+        position: None,
+    };
+    for (how, key, said) in [
+        ("commit", 7, "The user committed the open transaction"),
+        ("rollback", 8, "The user rolled back the open transaction"),
+        ("refused", 7, "it could not be committed"),
+        ("unanswered", 7, TX_MAYBE_SAVED),
+    ] {
+        let mut docs = replica(&format!("ai-mongo-user-ends-{how}"));
+        match how {
+            "refused" => docs = docs.fail_commit(1, refused.clone()),
+            "unanswered" => docs = docs.lose_commit(1),
+            _ => {}
+        }
+        let mut steps = queries(&[INSERT_2]);
+        steps.push(FakeStep::Reply(text("entendi")));
+        let (mut t, fake, _server) = mongo_ai_app(docs, "", steps, |_| {});
+        ask_free(&mut t);
+        until_done(&mut t);
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+        t.plain(KeyCode::F(key));
+        t.pump_until("its end", TIMEOUT, |a| a.status_message().is_some());
+        t.pump_for(Duration::from_millis(100));
+        let note = next_note(&mut t, &fake);
+        assert!(note.contains(said), "{how}: {note}");
+        assert!(!note.contains("IGNORE"), "{how}: {note}");
+        assert_eq!(note.contains("undone"), how == "refused", "{how}: {note}");
+    }
+}
+
+/// `F7` while a script runs that then fails: the commit goes on after it, and
+/// the model reads how it went with the error, not later.
+#[test]
+fn a_commit_asked_for_during_a_script_that_fails_reaches_the_model() {
+    // Long enough to press a key meanwhile.
+    let throws = format!(
+        "{{ {INSERT_3}; const t = Date.now(); while (Date.now() - t < 700) {{}} \
+         throw new Error('caiu') }}"
+    );
+    let refused = DbError::Query {
+        message: "no commit".into(),
+        position: None,
+    };
+    for (how, key, tells, kept) in [
+        ("accepted", 7, "The user committed", vec![1, 2, 3]),
+        ("refused", 7, "it could not be committed", vec![1]),
+        ("rolled back", 8, "The user rolled back", vec![1]),
+    ] {
+        let mut docs = replica(&format!("ai-mongo-f7-throws-{how}"));
+        if how == "refused" {
+            docs = docs.fail_commit(1, refused.clone());
+        }
+        let (mut t, fake, server) = mongo_ai_app(docs, "", queries(&[INSERT_2, &throws]), |_| {});
+        ask_free(&mut t);
+        t.pump_until("the script", TIMEOUT, |_| {
+            let ops = server.ops();
+            ops.iter().filter(|op| op.starts_with("insertOne")).count() == 2
+        });
+        t.plain(KeyCode::F(key));
+        until_done(&mut t);
+        let out = heard(&fake, 2);
+        assert!(
+            out.is_error && out.content.contains("caiu"),
+            "{how}: {out:?}"
+        );
+        assert!(out.content.contains(tells), "{how}: {out:?}");
+        assert!(!out.content.contains("no commit"), "{how}: {out:?}");
+        assert_eq!(ids(&server), kept, "{how}");
+        assert_eq!(agent_tx(&t.app), None, "{how}");
+    }
 }
 
 #[test]

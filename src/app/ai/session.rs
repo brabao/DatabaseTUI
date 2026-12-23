@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 
-use super::mongo::{MongoTx, TxLoss};
+use super::mongo::{MongoTx, SessionTx, TxLoss};
 use super::{AgentSession, Answer, Called, PendingCall, PendingKind, RunEnd, SqlRun};
 use crate::ai::agent::ToolReply;
 use crate::ai::conversation::CallNote;
@@ -19,7 +19,7 @@ use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionHandle, SessionId, SessionSpec, PAGE_SIZE,
 };
 use crate::db::{ConnectContext, DbError};
-use crate::i18n::{tr, Msg};
+use crate::i18n::tr;
 use crate::lang::{classify, language_for, Language};
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::ui::modal::AiConfirmKind;
@@ -51,6 +51,28 @@ impl PendingCall {
         };
         now.saturating_duration_since(self.since)
             .saturating_sub(waited)
+    }
+}
+
+/// How a statement that failed is told.
+struct Failure {
+    /// In the history.
+    said: String,
+    /// To the model.
+    answer: Answer,
+}
+
+impl Failure {
+    /// Its end for the history, after `duration`.
+    fn end(&self, duration: Duration) -> RunEnd {
+        RunEnd {
+            status: RunStatus::Error,
+            kind: StatementKind::Other,
+            rows: None,
+            partial: false,
+            duration,
+            error: Some(self.said.clone()),
+        }
     }
 }
 
@@ -155,6 +177,13 @@ impl App {
         let Some(s) = &c.session else {
             return;
         };
+        if let Some((error, elapsed)) = &run.failed {
+            // It was over: only the user's commit goes on.
+            let end = self.ai_failure(run, error, None).end(*elapsed);
+            let entry = self.ai_entry(&c.connection_id, s, run, end);
+            self.record(entry);
+            return;
+        }
         s.handle.send(SessionCommand::Cancel);
         let end = RunEnd {
             status: RunStatus::Cancelled,
@@ -275,11 +304,7 @@ impl App {
         self.next_run += 1;
         let run_id = self.next_run;
         if let Some(s) = self.ai_session_mut(tab_id) {
-            // On MongoDB the state the last statement left may still be on
-            // its way: what it needs goes when this one starts.
-            if s.mongo.is_none() {
-                s.implicit_commit = implicit_commit;
-            }
+            s.implicit_commit = implicit_commit;
         }
         handle.send(SessionCommand::Execute {
             run_id,
@@ -298,6 +323,7 @@ impl App {
             log: String::new(),
             kept: None,
             waited: Duration::ZERO,
+            failed: None,
         };
         self.ai_set_pending(tab_id, call.pending(PendingKind::Sql(Box::new(run))));
     }
@@ -468,6 +494,8 @@ impl App {
             SessionEvent::TxDone { op, result } => return self.ai_tx_done(tab_id, op, &result),
             SessionEvent::TxNotice(msg) => self.set_status(tr(msg), MessageLevel::Warning),
             ev @ SessionEvent::ConfirmOp { .. } => self.ai_op_asked(tab_id, ev),
+            // Kept for the end of the statement (`App::ai_mongo_event`).
+            SessionEvent::TxStep { .. } => {}
             SessionEvent::Connecting { .. }
             | SessionEvent::Started { .. }
             | SessionEvent::Plan { .. }
@@ -517,19 +545,27 @@ impl App {
         };
         let conn_id = c.connection_id.clone();
         s.handle.send(SessionCommand::Close);
-        if s.held_tx() || (worker_tx_lost && !s.read_only) {
-            // The user let it be committed, and nobody says whether it was.
-            let maybe_saved = s.mongo.is_some() && s.implicit_commit;
-            let loss = if maybe_saved {
-                TxLoss::Because(Msg::MongoCommitUnknown)
-            } else {
-                TxLoss::Server
-            };
-            self.ai_tx_lost(tab_id, loss);
+        if s.mongo.is_some() {
+            match s.mongo_lost_with_session(worker_tx_lost) {
+                Some(SessionTx::Lost(loss)) => self.ai_tx_lost(tab_id, loss),
+                Some(SessionTx::Saved(said)) => self.ai_note_tx(tab_id, &said),
+                None => {}
+            }
+        } else if s.held_tx() || (worker_tx_lost && !s.read_only) {
+            self.ai_tx_lost(tab_id, TxLoss::Server);
         }
-        let Some(p) = s.pending.take() else {
+        let Some(mut p) = s.pending.take() else {
             return;
         };
+        if let PendingKind::Sql(run) = &mut p.kind {
+            // It had failed already, and only waited for the user's commit.
+            if let Some((error, elapsed)) = run.failed.take() {
+                let failure = self.ai_failure(run, &error, None);
+                let entry = self.ai_entry(&conn_id, &s, run, failure.end(elapsed));
+                self.record(entry);
+                return self.ai_reply_pending(tab_id, p, failure.answer);
+            }
+        }
         if let PendingKind::Sql(run) = &p.kind {
             let end = RunEnd {
                 status: RunStatus::Error,
@@ -678,14 +714,61 @@ impl App {
 
     /// Statement `run_id` failed (or was cancelled after its timeout).
     fn ai_failed(&mut self, tab_id: u64, run_id: u64, error: DbError, elapsed: Duration) {
-        if !matches!(error, DbError::ConnectionLost(_)) {
-            self.ai_mongo_failed(tab_id, run_id, &error);
-        }
+        let lost = matches!(error, DbError::ConnectionLost(_));
+        let user_ends = !lost && self.ai_mongo_failed(tab_id, run_id, &error);
         let Some(run) = self.ai_run_mut(tab_id, run_id) else {
             return;
         };
+        if user_ends {
+            run.failed = Some((error, elapsed));
+            return;
+        }
+        if lost {
+            // The worker stops: the next call opens another session.
+            return self.ai_session_lost(tab_id, CallNote::Db(error.localized()));
+        }
+        let tx_open = self.ai_session_mut(tab_id).is_some_and(|s| s.held_tx());
+        self.ai_tell_failed(tab_id, &error, elapsed, Some(tx_open));
+    }
+
+    /// The end of the transaction that the user asked for was answered: the
+    /// model hears of the script that had failed meanwhile, if one had.
+    pub(super) fn ai_failed_told(&mut self, tab_id: u64) {
+        let pending = self.ai_session_mut(tab_id).and_then(|s| s.pending.as_mut());
+        let failed = pending.and_then(|p| match &mut p.kind {
+            PendingKind::Sql(run) => run.failed.take(),
+            PendingKind::Metadata(_) => None,
+        });
+        if let Some((error, elapsed)) = failed {
+            self.ai_tell_failed(tab_id, &error, elapsed, None);
+        }
+    }
+
+    /// Answers the call that waits for tab `tab_id`'s session: its statement
+    /// failed with `error`. `tx_open` is as in [`CallNote::OpDeclined`].
+    fn ai_tell_failed(
+        &mut self,
+        tab_id: u64,
+        error: &DbError,
+        elapsed: Duration,
+        tx_open: Option<bool>,
+    ) {
+        let Some(p) = self.ai_take_pending(tab_id) else {
+            return;
+        };
+        let PendingKind::Sql(run) = &p.kind else {
+            return;
+        };
+        let failure = self.ai_failure(run, error, tx_open);
+        self.ai_record_run(tab_id, run, failure.end(elapsed));
+        self.ai_reply_pending(tab_id, p, failure.answer);
+    }
+
+    /// What the model and the history get of `run`, which failed with
+    /// `error`. `tx_open` is as in [`CallNote::OpDeclined`].
+    fn ai_failure(&self, run: &SqlRun, error: &DbError, tx_open: Option<bool>) -> Failure {
         let timed_out = run.timed_out && error.is_cancelled();
-        let note = match &error {
+        let note = match error {
             // What it had written, and stays.
             DbError::CancelledAfterWrites { .. } if timed_out => {
                 self.ai_timeout(Some(error.localized()))
@@ -693,41 +776,21 @@ impl App {
             _ if timed_out => self.ai_timeout(None),
             DbError::OpDeclined { op } => CallNote::OpDeclined {
                 op: op.clone(),
-                tx_open: self.ai_session_mut(tab_id).is_some_and(|s| s.held_tx()),
+                tx_open,
             },
             _ => CallNote::Db(error.localized()),
         };
-        let declined = matches!(error, DbError::OpDeclined { .. });
-        if matches!(error, DbError::ConnectionLost(_)) {
-            // The worker stops: the next call opens another session.
-            return self.ai_session_lost(tab_id, note);
-        }
-        let Some(p) = self.ai_take_pending(tab_id) else {
-            return;
-        };
-        if let PendingKind::Sql(run) = &p.kind {
-            let end = RunEnd {
-                status: RunStatus::Error,
-                kind: StatementKind::Other,
-                rows: None,
-                partial: false,
-                duration: elapsed,
-                error: Some(note.text(crate::i18n::locale())),
-            };
-            self.ai_record_run(tab_id, run, end);
-        }
-        let mut a = if declined {
+        let said = note.text(crate::i18n::locale());
+        let mut answer = if matches!(error, DbError::OpDeclined { .. }) {
             Answer::refused(note)
         } else {
             Answer::failed(note)
         };
-        if let PendingKind::Sql(run) = &p.kind {
-            let limits = self.ai_limits();
-            for printed in [run.kept.as_deref().unwrap_or_default(), &run.log] {
-                a.content = tools::with_printed(printed, a.content, &limits);
-            }
+        let limits = self.ai_limits();
+        for printed in [run.kept.as_deref().unwrap_or_default(), &run.log] {
+            answer.content = tools::with_printed(printed, answer.content, &limits);
         }
-        self.ai_reply_pending(tab_id, p, a);
+        Failure { said, answer }
     }
 
     /// Records statement `run` of tab `tab_id`'s agent session.
@@ -754,6 +817,8 @@ impl App {
             .filter_map(|p| match &p.kind {
                 // It waits for the user, who takes the time it takes.
                 PendingKind::Sql(run) if run.question.is_some() => None,
+                // It is over: the user's commit takes the time it takes.
+                PendingKind::Sql(run) if run.failed.is_some() => None,
                 PendingKind::Sql(run) if run.timed_out => {
                     Some(p.since + run.waited + timeout + CANCEL_GRACE)
                 }
@@ -787,7 +852,7 @@ impl App {
                 continue;
             }
             match &mut p.kind {
-                PendingKind::Sql(run) if run.question.is_some() => {}
+                PendingKind::Sql(run) if run.question.is_some() || run.failed.is_some() => {}
                 PendingKind::Sql(run) if !run.timed_out => {
                     run.timed_out = true;
                     s.handle.send(SessionCommand::Cancel);

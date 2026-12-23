@@ -22,12 +22,70 @@ pub const CANCELLED_BY_USER: &str = "cancelled by the user";
 pub const TX_ROLLED_BACK: &str = "The open transaction was rolled back: every change you made \
                                   in it is undone. Nothing of it was committed.";
 
-/// What the model is told when an operation the user allowed, which a
-/// MongoDB transaction does not take, committed what came before it.
-pub const TX_SAVED: &str = "What you wrote in the open transaction before the operation the user \
-                            allowed is saved: running that operation committed it, and it can \
-                            no longer be rolled back. (If your script caught an error of that \
-                            operation, check the data instead.)";
+/// What became of what a MongoDB script wrote in a transaction after the last
+/// commit it caused ([`tx_saved`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterSaved {
+    /// It wrote nothing more there.
+    Nothing,
+    /// It waits for the user, in the open transaction.
+    Open,
+    /// It was rolled back.
+    RolledBack,
+    /// Its own commit got no answer.
+    Unknown,
+}
+
+/// What the model is told when operations the user allowed, which a MongoDB
+/// transaction does not take, committed what came before them: the last one
+/// is a call of `method` (`again`: not the only one). What came `after` it is
+/// told apart, since it may have ended otherwise.
+pub fn tx_saved(method: &str, again: bool, after: AfterSaved) -> String {
+    let last = if again { "the last " } else { "" };
+    let after = match after {
+        AfterSaved::Nothing => "",
+        AfterSaved::Open => {
+            " What you wrote after it is in the open transaction, which the user has not \
+             confirmed yet: it is still open."
+        }
+        AfterSaved::RolledBack => {
+            " What you wrote after it was rolled back: nothing of that part was saved."
+        }
+        AfterSaved::Unknown => {
+            " But nobody knows whether what you wrote after it was saved: that commit may have \
+             been applied. Check the data before you write that part again."
+        }
+    };
+    format!(
+        "Everything you wrote before {last}{method} is saved: running that operation, which the \
+         user allowed, committed it, and it can no longer be rolled back.{after}"
+    )
+}
+
+/// Why what came after it was rolled back, when the server ended that
+/// transaction by itself.
+pub const TX_PART_EXPIRED: &str = "The server ended that transaction by itself (60 s limit by \
+                                   default).";
+
+/// What the model is told when the user commits its MongoDB transaction.
+pub const TX_USER_COMMITTED: &str = "The user committed the open transaction: everything you \
+                                     wrote in it is saved, even if your last statement failed \
+                                     after writing. Do not write it again.";
+
+/// What the model is told when the user rolls its MongoDB transaction back.
+pub const TX_USER_ROLLED_BACK: &str = "The user rolled back the open transaction: nothing you \
+                                       wrote in it was saved.";
+
+/// What the model is told when the user's commit of its MongoDB transaction
+/// is refused.
+pub const TX_COMMIT_REFUSED: &str = "The user tried to commit the open transaction and it could \
+                                     not be committed: every change you made in it is undone.";
+
+/// What the model is told when the user's commit of its MongoDB transaction
+/// could not be sent.
+pub const TX_COMMIT_NOT_SENT: &str = "The user tried to commit the open transaction, but the \
+                                      server is not answering: it is still open, with what you \
+                                      wrote in it, and the user may try again.";
 
 /// What the model is told when nobody knows whether that commit, or the
 /// user's, took effect.
@@ -100,8 +158,9 @@ pub enum CallNote {
     OpDeclined {
         /// The operation, e.g. `db.c.drop`.
         op: String,
-        /// Whether the agent's transaction is open, as it was before.
-        tx_open: bool,
+        /// Whether the agent's transaction is open, as it was before; `None`
+        /// when the user ended it meanwhile, which another note tells.
+        tx_open: Option<bool>,
     },
     /// The Free mode does not exist on a standalone MongoDB server.
     Standalone,
@@ -150,16 +209,16 @@ impl CallNote {
             CallNote::OpDeclined { op, tx_open } => {
                 let said =
                     format!("the user declined {op}: it did not run and the script stopped there");
-                if *tx_open {
-                    format!(
+                match tx_open {
+                    Some(true) => format!(
                         "{said}. The transaction is still open with everything written in it \
                          so far, waiting for the user"
-                    )
-                } else {
-                    format!(
+                    ),
+                    Some(false) => format!(
                         "{said}. No transaction is open: what the script had written in one \
                          of its own before that was undone"
-                    )
+                    ),
+                    None => said,
                 }
             }
             CallNote::Standalone => "this MongoDB server is standalone: it has no transactions, \

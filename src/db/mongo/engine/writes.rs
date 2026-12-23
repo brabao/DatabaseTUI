@@ -87,10 +87,10 @@ impl Shared {
         self.confirm(ctx, call, verdict, leaving)?;
         let (op, answer) = match plan {
             Plan::One(op, answer) => (op, answer),
-            Plan::Bulk(bulk) => return self.write_bulk(ctx, bulk, inside),
+            Plan::Bulk(bulk) => return self.write_bulk(ctx, bulk, inside, call),
         };
         let kind = kind_of(&op, method);
-        let reply = self.send(op, kind, inside);
+        let reply = self.send(op, kind, inside, call);
         let reply = reply.map_err(|e| self.throw_db(ctx, error_of(e)))?;
         match cursor {
             Some(cursor) => Ok(cursor),
@@ -112,17 +112,22 @@ impl Shared {
         self.raced(self.tx.stays_inside(op, &comment)).map(Some)
     }
 
-    /// Sends `op`: where [`Shared::place`] decided, which is what was confirmed, or where it
-    /// goes.
+    /// Sends `op`, one of those of `call`: where [`Shared::place`] decided, which is what was
+    /// confirmed, or where it goes.
     pub(super) fn send(
         &self,
         op: WriteOp,
         kind: StatementKind,
         inside: Option<bool>,
+        call: &Call<'_>,
     ) -> Result<WriteReply, WriteError> {
         let comment = self.comment();
         match inside {
-            Some(inside) => self.raced(self.tx.write_at(op, kind, inside, &comment)),
+            Some(inside) => {
+                // Without the collection, whose name may be data.
+                let method = call.op.rsplit('.').next().unwrap_or_default();
+                self.raced(self.tx.write_at(op, kind, inside, method, &comment))
+            }
             None => self.raced(self.tx.write(op, kind, &comment)),
         }
     }
