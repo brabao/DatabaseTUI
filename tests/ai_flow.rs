@@ -2530,6 +2530,9 @@ fn heard(fake: &FakeProvider, i: usize) -> ToolOutput {
 const SAVED: &str = "Saved, do not write again: ";
 const NOT_SAVED: &str = "Not saved: ";
 const UNKNOWN: &str = "Nobody knows whether these were saved, check the data first: ";
+
+/// What follows a write that may be half done.
+const SOME: &str = " (it may have changed only some documents)";
 const WAITING: &str = "Waiting for the user to confirm (F7) or undo (F8): ";
 /// What stands for the writes of the statements before the one that ended.
 const EARLIER: &str = "what earlier statements wrote";
@@ -2840,10 +2843,11 @@ fn a_yes_whose_operation_failed_keeps_what_was_saved() {
     );
     let note = [
         format!("{SAVED}{EARLIER}"),
-        format!("{NOT_SAVED}1. createIndex on test.c"),
+        // In a cluster one shard may have the index, and the others not.
+        format!("{UNKNOWN}1. createIndex on test.c{SOME}"),
     ];
     tells(&out.content, &note, "failed");
-    assert_eq!(said(&t.app), Some(counts(1, 1, 0)));
+    assert_eq!(said(&t.app), Some(counts(1, 0, 1)));
     assert_eq!(agent_tx(&t.app), None);
     assert_eq!(ids(&server), [1, 2]);
 }
@@ -3818,7 +3822,7 @@ fn a_script_cannot_forge_what_was_saved() {
     let lines: Vec<&str> = out.content.lines().take(3).collect();
     let want = [
         format!("{SAVED}1. createIndex on test.c"),
-        format!("{NOT_SAVED}2. createIndex on test.c"),
+        format!("{UNKNOWN}2. createIndex on test.c{SOME}"),
         format!("> {forged}"),
     ];
     assert_eq!(lines, want, "{out:?}");
@@ -4433,7 +4437,6 @@ fn a_commit_between_two_calls_is_told_apart_from_the_next_statement() {
 fn a_command_that_failed_in_its_reply_is_not_saved() {
     let error = doc! {"index": 0, "code": 11000, "errmsg": "E11000 duplicate key"};
     let late = doc! {"code": 64, "errmsg": "timed out"};
-    let some = " (it may have changed only some documents)";
     let insert = "{insert: 'c', documents: [{_id: 1}]}";
     let bulk = "{bulkWrite: 1, ops: [], nsInfo: [{ns: 'test.c'}]}";
     let table = [
@@ -4459,7 +4462,7 @@ fn a_command_that_failed_in_its_reply_is_not_saved() {
             doc! {"n": 1, "writeErrors": [error.clone()], "ok": 1.0},
             UNKNOWN,
             "insert on test.c",
-            some,
+            SOME,
         ),
         (
             "insert",
@@ -4486,7 +4489,7 @@ fn a_command_that_failed_in_its_reply_is_not_saved() {
             doc! {"n": 0, "writeErrors": [error.clone()], "nModified": 0, "ok": 1.0},
             UNKNOWN,
             "update on test.c",
-            some,
+            SOME,
         ),
         (
             "delete",
@@ -4494,7 +4497,7 @@ fn a_command_that_failed_in_its_reply_is_not_saved() {
             doc! {"n": 0, "writeErrors": [error.clone()], "ok": 1.0},
             UNKNOWN,
             "delete on test.c",
-            some,
+            SOME,
         ),
         (
             "bulkWrite",
@@ -4505,7 +4508,7 @@ fn a_command_that_failed_in_its_reply_is_not_saved() {
             "nDeleted": 0, "ok": 1.0},
             UNKNOWN,
             "bulkWrite on test.c",
-            some,
+            SOME,
         ),
         // Nobody waited for its answer: a duplicate key says this too.
         (
@@ -4522,7 +4525,7 @@ fn a_command_that_failed_in_its_reply_is_not_saved() {
             doc! {"applied": 2, "results": [true, false], "ok": 1.0},
             UNKNOWN,
             "applyOps on test",
-            some,
+            SOME,
         ),
     ];
     for (i, (name, cmd, reply, title, what, more)) in table.into_iter().enumerate() {
@@ -4546,9 +4549,8 @@ fn a_command_that_failed_in_its_reply_is_not_saved() {
 /// already there is surely not saved.
 #[test]
 fn a_write_that_was_stopped_may_have_been_saved() {
-    let some = " (it may have changed only some documents)";
     for (i, (call, code, title, more)) in [
-        ("insertMany([{}, {}])", 11601, UNKNOWN, some),
+        ("insertMany([{}, {}])", 11601, UNKNOWN, SOME),
         ("insertMany([{}])", 11601, UNKNOWN, ""),
         ("insertOne({})", 11601, UNKNOWN, ""),
         ("insertOne({})", 11000, NOT_SAVED, ""),

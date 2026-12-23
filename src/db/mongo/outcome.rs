@@ -20,15 +20,14 @@ use super::writes::{WriteError, WriteOp, WriteReply};
 use crate::db::journal::Outcome;
 use crate::db::DbError;
 
-/// The commands that do all they say or, failing, nothing.
+/// The commands that do all they say or, failing, nothing. Not `createIndexes`, `dropIndexes` nor
+/// `collMod`: in a sharded cluster each shard answers for itself, and one may have done it when
+/// another fails. To repeat them does no harm.
 const ALL_OR_NOTHING: &[&str] = &[
-    "collMod",
     "create",
-    "createIndexes",
     "createRole",
     "createUser",
     "drop",
-    "dropIndexes",
     "dropRole",
     "dropUser",
     "findAndModify",
@@ -578,6 +577,7 @@ mod tests {
         let merge = || cmd(doc! {"aggregate": "c", "pipeline": [{"$merge": "copy"}], "cursor": {}});
         let apply = || cmd(doc! {"applyOps": []});
         let index = || cmd(doc! {"createIndexes": "c"});
+        let create = || cmd(doc! {"create": "c"});
         let drop = || WriteOp::Drop { ns: ns() };
         let change = |change| WriteOp::FindAndModify {
             ns: ns(),
@@ -608,8 +608,7 @@ mod tests {
             (insert_many(1), refused(73), Failed),
             (one(), refused(14), Failed),
             (cmd(doc! {"findAndModify": "c"}), refused(11000), Failed),
-            (index(), refused(11000), Failed),
-            (index(), refused(85), Failed),
+            (create(), refused(48), Failed),
             (cmd(doc! {"createUser": "a"}), refused(51003), Failed),
             // The driver sends a method again when its answer is lost: this can be the error of
             // the second try, with the first one saved.
@@ -621,10 +620,9 @@ mod tests {
             (change(Change::Delete), refused(13), Unconfirmed),
             // It sends a command once.
             (one(), refused(13), Failed),
-            (index(), refused(13), Failed),
+            (create(), refused(13), Failed),
             (drop(), refused(13), Failed),
-            // The server finishes the index after the primary steps down.
-            (index(), refused(STATE_CHANGE), Unconfirmed),
+            (create(), refused(STATE_CHANGE), Unconfirmed),
             (drop(), refused(INTERRUPTED), Unconfirmed),
             // A code that is not on the list, or none.
             (one(), refused(40415), Unconfirmed),
@@ -635,6 +633,11 @@ mod tests {
             (out(), refused(2), Partial),
             (merge(), refused(2), Partial),
             (merge(), refused(14), Partial),
+            // Sent to several shards: one of them had done it.
+            (index(), refused(86), Partial),
+            (index(), refused(STATE_CHANGE), Partial),
+            (cmd(doc! {"dropIndexes": "c"}), refused(27), Partial),
+            (cmd(doc! {"collMod": "c"}), refused(27), Partial),
             // Stopped by another client (`killOp`): 6,500 and 4,500 documents were in.
             (insert_many(3), refused(INTERRUPTED), Partial),
             (two(), refused(INTERRUPTED), Partial),
