@@ -53,14 +53,16 @@ A production connection starts that way, as on the other databases.
   transaction already held the work of earlier statements, the label turns to `TX!` and none
   of it can be saved any more: press `F8` (`F7` rolls back too, and says why). It happens
   when any operation in the transaction fails, a read or an error that the script catches
-  included, and when you cancel a statement that wrote in it. An error of the script itself,
-  such as a `throw` or a wrong argument, an operation you declined, or one that failed
-  outside the transaction leaves it open.
-- **What does not fit in it.** Changes to the structure (`createIndex`, `createCollection`,
-  `createView`, `drop`, `dropDatabase`, `renameCollection`), `$out`, `$merge`,
-  administrative commands and writes to capped or time-series collections run outside. **They
-  first commit what the transaction holds**, and `F8` can no longer undo that. The
-  [Output](output-history.md) gets a line about it:
+  included, and when you cancel a statement that wrote in it. An error of the script itself
+  (a `throw`, a wrong argument), an operation you declined and one that failed outside the
+  transaction leave it open, with what the statement had written in it, but only when an
+  earlier statement had opened it: one that this same statement opened is undone, as above.
+- **What does not fit in it.** Changes to the structure (`createIndex`, `createIndexes`,
+  `dropIndex`, `dropIndexes`, `createCollection`, `createView`, `drop`, `dropDatabase`,
+  `renameCollection`), `$out`, `$merge`, administrative commands, writes to capped or
+  time-series collections and writes to `admin`, `config`, `local` or a `system.*` collection
+  run outside. **They first commit what the transaction holds**, and `F8` can no longer undo
+  that. When there was something to commit, the [Output](output-history.md) gets a line:
   `db.orders.createIndex cannot run in a transaction: what was written before it is now
   committed.`
 - **Reads that stay outside.** `estimatedDocumentCount`, `getIndexes`, `stats`,

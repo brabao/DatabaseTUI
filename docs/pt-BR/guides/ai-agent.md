@@ -57,9 +57,9 @@ Abrir o SQL de uma chamada num console (`o`) deixa você rodá-lo e ver o grid c
 | Alterações | nenhuma chega a valer | ficam pendentes numa transação até **você** fazer commit ou rollback |
 | Cabeçalho | `● Leitura` | `● Livre · transação aberta (n alterações)` |
 
-O que vem a seguir vale para os bancos SQL; os dois modos no MongoDB estão em [MongoDB](#mongodb).
-
 O modo **nunca é salvo**: toda conversa nova e toda abertura do app começam em Leitura. Passar para Livre não pergunta nada; voltar para Leitura com uma transação aberta pergunta antes se é commit ou rollback. O modelo fica sabendo da troca por uma mensagem na conversa.
+
+Os detalhes daqui em diante são dos bancos SQL; o que muda no MongoDB está em [MongoDB](#mongodb).
 
 Nos dois modos o agente roda **um comando por chamada**, e a sessão dele é preparada para o servidor ler o texto do mesmo jeito que o guarda de statements:
 
@@ -100,13 +100,13 @@ Numa conexão MongoDB o agente escreve JavaScript do shell do MongoDB, com os m�
 
 **Leitura** funciona em qualquer servidor. O agente só pode ler: uma escrita, uma mudança de estrutura ou um comando administrativo é recusado antes de chegar ao servidor. O MongoDB não tem sessão somente leitura, então quem recusa é o databasetui, e não o servidor: para uma garantia total, use uma conexão cujo usuário só tenha o papel `read` (veja [Segurança](mongodb.md#segurança)).
 
-**Livre** pede um replica set ou um cluster shardado. Num servidor standalone não há transação para você confirmar, então `Ctrl+L` continua em Leitura e diz `MongoDB standalone: sem transação para confirmar, use o modo Leitura.`
+**Livre** pede um replica set ou um cluster shardado. Num servidor standalone não há transação para você confirmar, então `Ctrl+L` continua em Leitura e diz `MongoDB standalone: sem transação para confirmar, use o modo Leitura.` Antes de a aba conectar, o databasetui ainda não sabe que tipo de servidor é: o modo muda para Livre, e o primeiro script do agente é recusado com essa mesma mensagem. Tecle `Ctrl+L` de novo para voltar.
 
 ### Confirme logo o que ele escreveu
 
 A primeira escrita do agente abre a transação, e `F7` faz commit ou `F8` faz rollback com a aba IA focada. O servidor encerra a transação **cerca de 60 segundos depois que ela abre**, e não depois de 10 minutos parada: leia a alteração e decida na hora. Se o tempo acaba, nada dela foi salvo, e a barra de status avisa.
 
-O MongoDB também não tem savepoints. Quando um comando do agente falha ou passa do `query_timeout`, tudo o que ainda não teve commit é desfeito, inclusive o que os comandos anteriores escreveram. O agente é avisado e pode escrever de novo. Uma operação que você recusa não desfaz nada.
+O MongoDB também não tem savepoints. Quando um comando do agente falha ou passa do `query_timeout`, tudo o que ainda não teve commit é desfeito, inclusive o que os comandos anteriores escreveram. O agente é avisado e pode escrever de novo. Recusar uma operação mantém o que os comandos anteriores escreveram. O que o mesmo comando escreveu na transação antes da pergunta também fica, à sua espera, a não ser que tenha sido ele que abriu a transação: aí é desfeito.
 
 ### Quando ele pergunta
 
@@ -125,7 +125,12 @@ O que não cabe na transação é definitivo assim que roda, e antes faz o commi
 
 `y` roda a operação; `n` ou `Esc` recusa, e o script para ali. **`Enter` não faz nada** nesse diálogo, e o `y` só vale depois de um instante sem digitar, como em [Segurança em produção](production-safety.md#mongodb). O diálogo só abre enquanto a aba IA daquela aba do editor está com o foco. Até lá a barra de status mostra que teclas levam a ele: `Alt+5: agente de loja.js espera você`. A espera não conta no `query_timeout`. Ocultar o painel recusa.
 
-Você sempre vê a operação inteira, só que de muitos documentos a inserir ela mostra quantos são, o tamanho e o primeiro. O agente não consegue perguntar sobre uma operação com mais de 4.000 caracteres: ele é avisado para usar uma menor.
+O diálogo mostra a operação inteira, com duas exceções:
+
+- **Documentos a inserir:** ele mostra o primeiro, com os textos de mais de 80 caracteres cortados, e diz quantos são e o tamanho.
+- **Um `bulkWrite` que fica na transação**, que pergunta em produção: ele mostra as operações que esvaziam ou mudam uma coleção inteira, e só conta as outras (das inserções, mostra a primeira). Essas são o que o agente pode fazer sem perguntar, e esperam o seu `F7` ou `F8`.
+
+O agente não consegue perguntar sobre uma operação com mais de 4.000 caracteres: ele é avisado para usar uma menor.
 
 ### O que aconteceu com as escritas dele
 

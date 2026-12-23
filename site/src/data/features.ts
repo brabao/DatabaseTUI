@@ -479,9 +479,9 @@ claude mcp add databasetui -- \\
     docs: 'guides/explain',
     title: { en: 'EXPLAIN as a tree', 'pt-br': 'EXPLAIN em árvore' },
     body: {
-      en: '`Ctrl+E` shows the plan of the statement under the cursor without running it. `Alt+E` runs it with `EXPLAIN ANALYZE` inside a transaction or a savepoint that is undone on every outcome.',
+      en: '`Ctrl+E` shows the plan of the statement under the cursor without running it. `Alt+E` runs it with `EXPLAIN ANALYZE` inside a transaction or a savepoint that is undone on every outcome; on MongoDB it only runs reads.',
       'pt-br':
-        '`Ctrl+E` mostra o plano do statement sob o cursor sem executá-lo. `Alt+E` executa com `EXPLAIN ANALYZE` dentro de uma transação ou de um savepoint que é desfeito em qualquer desfecho.',
+        '`Ctrl+E` mostra o plano do statement sob o cursor sem executá-lo. `Alt+E` executa com `EXPLAIN ANALYZE` dentro de uma transação ou de um savepoint que é desfeito em qualquer desfecho; no MongoDB ele só roda leituras.',
     },
     points: {
       en: [
@@ -531,9 +531,9 @@ claude mcp add databasetui -- \\
     docs: 'guides/transactions',
     title: { en: 'Transactions', 'pt-br': 'Transações' },
     body: {
-      en: 'In manual mode a transaction opens by itself before the first statement. The tab shows its state, and closing it or quitting with a transaction open asks you to commit or roll back first.',
+      en: 'In manual mode a transaction opens by itself before the first statement (on MongoDB, at the first write). The tab shows its state, and closing it or quitting with a transaction open asks you to commit or roll back first.',
       'pt-br':
-        'No modo manual uma transação abre sozinha antes do primeiro statement. A aba mostra o estado, e fechá-la ou sair com uma transação aberta pede commit ou rollback antes.',
+        'No modo manual uma transação abre sozinha antes do primeiro statement (no MongoDB, na primeira escrita). A aba mostra o estado, e fechá-la ou sair com uma transação aberta pede commit ou rollback antes.',
     },
     points: {
       en: [

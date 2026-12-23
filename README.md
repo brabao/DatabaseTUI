@@ -80,7 +80,7 @@ tunnels included.
 - **Transactions:** autocommit or manual mode per tab, with commit and rollback keys. [Transactions](docs/en/guides/transactions.md)
 - **Production safety:** production connections confirm destructive statements. [Production safety](docs/en/guides/production-safety.md)
 - **Autocomplete and snippets:** keywords, functions, schemas, tables, columns, aliases and `JOIN … ON` clauses, and the fields and operators of MongoDB. [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md)
-- **EXPLAIN:** the plan of a statement as a tree, with `EXPLAIN ANALYZE` that always rolls back. [EXPLAIN](docs/en/guides/explain.md)
+- **EXPLAIN:** the plan of a statement as a tree, with `EXPLAIN ANALYZE` that always rolls back (on MongoDB, an explain only reads). [EXPLAIN](docs/en/guides/explain.md)
 - **Format SQL:** lays out the file or the selected lines, changing only whitespace and keyword case. [Format SQL](docs/en/guides/format-sql.md)
 - **Output and session:** execution history, and tabs, connections and cursors that come back when you reopen the app. [Output and history](docs/en/guides/output-history.md)
 - **AI agent:** ask about your data in plain language; the agent explores the database and runs SQL read-only, or in a transaction only you commit. [AI agent](docs/en/guides/ai-agent.md)
@@ -136,7 +136,7 @@ this README, so read the pages there.
 - [Editor](docs/en/guides/editor.md) — tabs, running statements, query parameters, running part of a statement, find and replace, command palette, session and drafts.
 - [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md) — what is suggested and when, and snippets, built-in and your own.
 - [Results](docs/en/guides/results.md) — result tabs, selection, copy and export, filtering and searching, the value viewer.
-- [EXPLAIN](docs/en/guides/explain.md) — query plans as a tree, and `EXPLAIN ANALYZE` that rolls back.
+- [EXPLAIN](docs/en/guides/explain.md) — query plans as a tree, and `EXPLAIN ANALYZE` that rolls back (on MongoDB, it only reads).
 - [Format SQL](docs/en/guides/format-sql.md) — lay out SQL without changing what it means.
 - [Output and history](docs/en/guides/output-history.md) — every run recorded, with row counts, filters and search.
 - [AI agent](docs/en/guides/ai-agent.md) — the AI tab: the API key, Read-only and Free modes, what goes to the provider and the limits.

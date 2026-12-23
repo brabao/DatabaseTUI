@@ -75,10 +75,11 @@ db.orders.aggregate([{$match: {status: "paid"}}, {$group: {_id: "$customer.id", 
 - Depois de um `createCollection`, um `drop` ou outra mudança de estrutura, ou de recarregar (`R`
   no painel Bancos, ou "Recarregar metadados"), os campos são lidos de novo quando forem
   necessários.
-- Se a amostra falha, o rodapé diz `metadados: erro` e a Saída traz o motivo. Digitar não tenta
-  de novo; `Ctrl+Space` tenta.
-- Estágios que só existem no Atlas (`$search`, `$vectorSearch`…) não são sugeridos, mas rodam se
-  você os digitar.
+- Se a amostra falha, o rodapé diz `metadados: erro` e a Saída traz o motivo. `Ctrl+Space`
+  tenta de novo. Digitar só tenta quando a conexão tinha caído e voltou.
+- Estágios que só o Atlas (`$search`, `$vectorSearch`…) ou um cluster shardado
+  (`$shardedDataDistribution`) tem não são sugeridos. Digitados à mão, rodam num servidor que os
+  tenha.
 
 ## Abrir e fechar
 

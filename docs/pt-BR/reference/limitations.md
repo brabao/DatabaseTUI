@@ -72,8 +72,8 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
 - Os caminhos de campo vão até 3 nomes (`a.b.c`), e só os 100 primeiros elementos de cada
   array são olhados. Um campo cujo nome tem ponto (`"a.b"`) aparece com o mesmo nome do
   campo `b` dentro do documento `a`, na árvore e na descrição da coleção.
-- O autocomplete não sugere os estágios que só existem no Atlas (`$search`,
-  `$vectorSearch`…), e não há snippets.
+- O autocomplete não sugere os estágios que só o Atlas (`$search`, `$vectorSearch`…) ou um
+  cluster shardado (`$shardedDataDistribution`) tem, e não há snippets.
 - As transações pedem um replica set ou um cluster shardado: num servidor standalone a aba fica
   em autocommit. O servidor encerra uma cerca de 60 segundos depois que ela abre, e uma operação
   que falha nela perde tudo o que ela guarda, porque não há savepoints. Mudanças de estrutura,

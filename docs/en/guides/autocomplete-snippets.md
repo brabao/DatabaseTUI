@@ -73,10 +73,11 @@ db.orders.aggregate([{$match: {status: "paid"}}, {$group: {_id: "$customer.id", 
 - After a `createCollection`, a `drop` or another change to the structure, or after a reload
   (`R` in the Databases panel, or "Reload metadata"), the fields are read again when next
   needed.
-- If the sample fails, the footer says `metadata: error` and the Output has the reason. Typing
-  does not try again; `Ctrl+Space` does.
-- Stages that exist only in Atlas (`$search`, `$vectorSearch`…) are not suggested, but run if
-  you type them.
+- If the sample fails, the footer says `metadata: error` and the Output has the reason. `Ctrl+Space`
+  tries again. Typing does so only when the connection was lost and is back.
+- Stages that only Atlas (`$search`, `$vectorSearch`…) or a sharded cluster
+  (`$shardedDataDistribution`) has are not suggested. Typed by hand, they run on a server that
+  has them.
 
 ## Opening and closing
 

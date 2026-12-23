@@ -3,7 +3,7 @@ title: EXPLAIN
 description: Planos de consulta como árvore.
 ---
 
-`Ctrl+E` mostra o plano de um statement sem executá-lo, e `Alt+E` o executa com `EXPLAIN ANALYZE`, sempre desfeito. Esta página cobre o que cada banco executa, a garantia do rollback e a aba Plan.
+`Ctrl+E` mostra o plano de um statement sem executá-lo, e `Alt+E` o executa com `EXPLAIN ANALYZE`, sempre desfeito (no MongoDB, os dois só leem). Esta página cobre o que cada banco executa, a garantia do rollback e a aba Plan.
 
 ![Lendo um plano EXPLAIN](../../media/explain.gif)
 

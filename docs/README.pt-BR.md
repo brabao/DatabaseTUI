@@ -80,7 +80,7 @@ novo, com `mongodb+srv://` e túneis SSH.
 - **Transações:** modo autocommit ou manual por aba, com teclas de commit e rollback. [Transações](pt-BR/guides/transactions.md)
 - **Segurança em produção:** conexões de produção confirmam statements destrutivos. [Segurança em produção](pt-BR/guides/production-safety.md)
 - **Autocomplete e snippets:** palavras-chave, funções, schemas, tabelas, colunas, aliases e cláusulas `JOIN … ON`, e os campos e operadores do MongoDB. [Autocomplete e snippets](pt-BR/guides/autocomplete-snippets.md)
-- **EXPLAIN:** o plano de um statement como árvore, com `EXPLAIN ANALYZE` que sempre desfaz. [EXPLAIN](pt-BR/guides/explain.md)
+- **EXPLAIN:** o plano de um statement como árvore, com `EXPLAIN ANALYZE` que sempre desfaz (no MongoDB, um explain só lê). [EXPLAIN](pt-BR/guides/explain.md)
 - **Formatar SQL:** reorganiza o arquivo ou as linhas selecionadas, mudando só espaços e a caixa das palavras-chave. [Formatar SQL](pt-BR/guides/format-sql.md)
 - **Saída e sessão:** histórico de execução, e abas, conexões e cursores que voltam ao reabrir o app. [Saída e histórico](pt-BR/guides/output-history.md)
 - **Agente de IA:** pergunte sobre os seus dados em linguagem natural; o agente explora o banco e roda SQL só leitura, ou numa transação que só você confirma. [Agente de IA](pt-BR/guides/ai-agent.md)
@@ -136,7 +136,7 @@ README em inglês, então leia as páginas lá.
 - [Editor](pt-BR/guides/editor.md) — abas, execução de statements, parâmetros na query, executar parte do statement, buscar e substituir, paleta de comandos, sessão e rascunhos.
 - [Autocomplete e snippets](pt-BR/guides/autocomplete-snippets.md) — o que é sugerido e quando, e snippets, embutidos e os seus.
 - [Resultados](pt-BR/guides/results.md) — abas de resultado, seleção, copiar e exportar, filtrar e buscar, o visualizador de valor.
-- [EXPLAIN](pt-BR/guides/explain.md) — planos de consulta como árvore, e `EXPLAIN ANALYZE` que desfaz.
+- [EXPLAIN](pt-BR/guides/explain.md) — planos de consulta como árvore, e `EXPLAIN ANALYZE` que desfaz (no MongoDB, ele só lê).
 - [Formatar SQL](pt-BR/guides/format-sql.md) — reorganizar o SQL sem mudar o que ele significa.
 - [Saída e histórico](pt-BR/guides/output-history.md) — cada execução registrada, com contagem de linhas, filtros e busca.
 - [Agente de IA](pt-BR/guides/ai-agent.md) — a aba IA: a chave de API, os modos Leitura e Livre, o que vai para o provedor e os limites.

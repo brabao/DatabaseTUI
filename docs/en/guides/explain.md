@@ -3,7 +3,7 @@ title: EXPLAIN
 description: Query plans as a tree.
 ---
 
-`Ctrl+E` shows the plan of a statement without running it, and `Alt+E` runs it with `EXPLAIN ANALYZE`, always rolled back. This page covers what each database runs, the rollback guarantee and the Plan tab.
+`Ctrl+E` shows the plan of a statement without running it, and `Alt+E` runs it with `EXPLAIN ANALYZE`, always rolled back (on MongoDB, both only read). This page covers what each database runs, the rollback guarantee and the Plan tab.
 
 ![Reading an EXPLAIN plan](../../media/explain.gif)
 

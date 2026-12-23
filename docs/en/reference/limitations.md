@@ -71,8 +71,8 @@ Things databasetui does not do, or does differently from what you might expect, 
 - Field paths go at most 3 names deep (`a.b.c`), and only the first 100 elements of each
   array are looked at. A field whose name holds a dot (`"a.b"`) shows with the same name as
   the field `b` inside the document `a`, in the tree and in the collection's description.
-- Autocomplete does not suggest the stages that exist only in Atlas (`$search`,
-  `$vectorSearch`…), and there are no snippets.
+- Autocomplete does not suggest the stages that only Atlas (`$search`, `$vectorSearch`…) or a
+  sharded cluster (`$shardedDataDistribution`) has, and there are no snippets.
 - Transactions need a replica set or a sharded cluster: on a standalone server the tab stays
   in autocommit. The server ends one about 60 seconds after it opens, and an operation that
   fails in it loses all of it, since there are no savepoints. Changes to the structure,

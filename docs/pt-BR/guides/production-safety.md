@@ -52,7 +52,10 @@ segunda pergunta não muda nada na primeira.
   `y` digitado em qualquer lugar.
 - `↑` e `↓` rolam uma operação longa. Uma com mais de 4.000 caracteres é cortada, e o diálogo
   diz `Só uma parte desta operação é mostrada.` De um `bulkWrite` ele diz quantas operações há
-  de cada tipo, com as destrutivas por inteiro.
+  de cada tipo e mostra as destrutivas por inteiro. As outras rodariam sem pergunta, então são só
+  contadas, menos a primeira inserção, com os textos longos cortados. (Todas menos as inserções
+  aparecem quando o `bulkWrite` inteiro roda fora da transação no modo manual, e todas mesmo
+  quando ele é administrativo.)
 
 O diálogo pode ter mais duas linhas:
 

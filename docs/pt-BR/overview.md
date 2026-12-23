@@ -25,7 +25,7 @@ era `dbtui`; para continuar digitando o nome curto, `alias dbtui=databasetui`).
 - Transações: modo autocommit ou manual por aba, com teclas de commit e rollback; veja [Transações](guides/transactions.md).
 - Segurança em produção: conexões de produção confirmam statements destrutivos; veja [Segurança em produção](guides/production-safety.md).
 - Autocomplete e snippets: palavras-chave, funções, schemas, tabelas, colunas, aliases e cláusulas `JOIN … ON`, e os campos e operadores do MongoDB; veja [Autocomplete e snippets](guides/autocomplete-snippets.md).
-- EXPLAIN: o plano de um statement como árvore, com `EXPLAIN ANALYZE` que sempre desfaz; veja [EXPLAIN](guides/explain.md).
+- EXPLAIN: o plano de um statement como árvore, com `EXPLAIN ANALYZE` que sempre desfaz (no MongoDB, um explain só lê); veja [EXPLAIN](guides/explain.md).
 - Formatar SQL: reorganiza o arquivo ou as linhas selecionadas, mudando só espaços e a caixa das palavras-chave; veja [Formatar SQL](guides/format-sql.md).
 - Saída e sessão: histórico de execução, e abas, conexões e cursores que voltam ao reabrir o app; veja [Saída e histórico](guides/output-history.md).
 - Agente de IA: pergunte sobre os seus dados em linguagem natural; ele explora o banco e roda SQL só leitura, ou numa transação que só você confirma; veja [Agente de IA](guides/ai-agent.md).

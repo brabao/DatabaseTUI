@@ -57,9 +57,9 @@ Opening a call's SQL in a console (`o`) lets you run it yourself and see the ful
 | Changes | none can take effect | stay pending in a transaction until **you** commit or roll back |
 | Header | `● Read-only` | `● Free · transaction open (n changes)` |
 
-What follows is about the SQL databases; the two modes on MongoDB are in [MongoDB](#mongodb).
-
 The mode is **never saved**: every new conversation and every start of the app begins in Read-only. Switching to Free does not ask anything; switching back to Read-only with a transaction open first asks to commit or roll back. The model is told about the change with a message in the conversation.
+
+The details from here on are those of the SQL databases; what is different on MongoDB is in [MongoDB](#mongodb).
 
 In both modes the agent runs **one statement per call**, and its session is set up so that the server reads the text the same way the statement guard does:
 
@@ -100,13 +100,13 @@ On a MongoDB connection the agent writes JavaScript of the MongoDB shell, with t
 
 **Read-only** works on any server. The agent can only read: a write, a change to the structure or an administrative command is refused before it reaches the server. MongoDB has no read-only session, so it is databasetui that refuses, not the server: for a full guarantee, use a connection whose user only has the `read` role (see [Safety](mongodb.md#safety)).
 
-**Free** needs a replica set or a sharded cluster. On a standalone server there is no transaction for you to confirm, so `Ctrl+L` stays in Read-only and says `Standalone MongoDB: no transactions to confirm, so use the Read-only mode.`
+**Free** needs a replica set or a sharded cluster. On a standalone server there is no transaction for you to confirm, so `Ctrl+L` stays in Read-only and says `Standalone MongoDB: no transactions to confirm, so use the Read-only mode.` Before the tab has connected, databasetui does not know the kind of server yet: the mode does change to Free, and the first script of the agent is refused with that same message. Press `Ctrl+L` again to go back.
 
 ### Confirm what it wrote soon
 
 The agent's first write opens the transaction, and `F7` commits or `F8` rolls back with the AI tab focused. The server ends the transaction **about 60 seconds after it opens**, not after 10 idle minutes: read the change and decide right away. If the time runs out, nothing in it was saved, and the status bar says so.
 
-MongoDB has no savepoints either. When a statement of the agent fails or passes `query_timeout`, everything you had not committed is undone, what earlier statements wrote included. The agent is told, and can write it again. An operation you decline undoes nothing.
+MongoDB has no savepoints either. When a statement of the agent fails or passes `query_timeout`, everything you had not committed is undone, what earlier statements wrote included. The agent is told, and can write it again. Declining an operation keeps what earlier statements wrote. What the same statement wrote in the transaction before the question stays too, waiting for you, unless it was that statement that opened the transaction: then it is undone.
 
 ### When it asks you
 
@@ -125,7 +125,12 @@ What does not fit in the transaction is final as soon as it runs, and first comm
 
 `y` runs the operation; `n` or `Esc` declines, and the script stops there. **`Enter` does nothing** in this dialog, and `y` only counts after a moment without typing, as in [Production safety](production-safety.md#mongodb). The dialog opens only while the AI tab of that editor tab has focus. Until then the status bar shows which keys lead to it: `Alt+5: shop.js's agent waits for you`. The wait does not count in `query_timeout`. Hiding the panel declines.
 
-You always see the whole operation, except that of many documents to insert it shows how many there are, their size and the first one. The agent cannot ask about an operation of more than 4,000 characters: it is told to use a smaller one.
+The dialog shows the whole operation, with two exceptions:
+
+- **Documents to insert:** it shows the first one, with its texts of more than 80 characters cut, and says how many there are and their size.
+- **A `bulkWrite` that stays in the transaction**, which asks on production: it shows the operations that empty or change a whole collection, and only counts the others (of the inserts, it shows the first). Those are what the agent may do without a question, and they wait for your `F7` or `F8`.
+
+The agent cannot ask about an operation of more than 4,000 characters: it is told to use a smaller one.
 
 ### What became of its writes
 

@@ -56,13 +56,16 @@ modo manual guarda o que você escreve numa transação até você teclar `F7` p
   statements anteriores, o rótulo vira `TX!` e nada dela pode mais ser salvo: tecle `F8` (o
   `F7` também faz rollback, e diz por quê). Isso acontece quando qualquer operação da
   transação falha, até uma leitura ou um erro que o script captura, e quando você cancela um
-  statement que escreveu nela. Um erro do próprio script, como um `throw` ou um argumento
-  errado, uma operação que você recusou ou uma que falhou fora da transação a deixa aberta.
-- **O que não cabe nela.** Mudanças de estrutura (`createIndex`, `createCollection`,
-  `createView`, `drop`, `dropDatabase`, `renameCollection`), `$out`, `$merge`, comandos
-  administrativos e escritas em coleções capped ou time-series rodam fora. **Antes, elas fazem
-  o commit do que a transação guarda**, e o `F8` não desfaz mais isso. A
-  [Saída](output-history.md) recebe uma linha sobre o caso:
+  statement que escreveu nela. Um erro do próprio script (um `throw`, um argumento errado),
+  uma operação que você recusou e uma que falhou fora da transação a deixam aberta, com o que o
+  statement já tinha escrito nela, mas só quando um statement anterior a tinha aberto: uma que
+  esse mesmo statement abriu é desfeita, como acima.
+- **O que não cabe nela.** Mudanças de estrutura (`createIndex`, `createIndexes`, `dropIndex`,
+  `dropIndexes`, `createCollection`, `createView`, `drop`, `dropDatabase`, `renameCollection`),
+  `$out`, `$merge`, comandos administrativos, escritas em coleções capped ou time-series e
+  escritas em `admin`, `config`, `local` ou numa coleção `system.*` rodam fora. **Antes, elas
+  fazem o commit do que a transação guarda**, e o `F8` não desfaz mais isso. Quando havia algo
+  para confirmar, a [Saída](output-history.md) recebe uma linha:
   `db.orders.createIndex não pode rodar em uma transação: o que foi escrito antes já está
   salvo.`
 - **Leituras que ficam fora.** `estimatedDocumentCount`, `getIndexes`, `stats`, `runCommand`,

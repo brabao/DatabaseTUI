@@ -52,7 +52,10 @@ question changes nothing in the first.
   you typed anywhere.
 - `↑` and `↓` scroll a long operation. One of more than 4,000 characters is cut, and the
   dialog says `Only part of this operation is shown.` Of a `bulkWrite` it says how many
-  operations of each kind there are, with the destructive ones in full.
+  operations of each kind there are and shows the destructive ones in full. The others would
+  run without a question, so they are only counted, except the first insert, whose long texts
+  are cut. (All but the inserts show when the whole `bulkWrite` runs outside the transaction
+  in manual mode, and every one when it is administrative.)
 
 Two more lines may come in the dialog:
 
