@@ -658,7 +658,7 @@ decididas:
 | 5. o comando `explain` | concluída | `f18f34d`, `ef2abcf`, `2e7e2a7`, `e54cfdd` |
 | 6. o plano na tela | concluída | `b590378`, `2f74df2`, `aa13017` |
 | 7. a política do agente | concluída | `cd5d998`, `ec56b3b`, `e559e1c`, `297b27d` |
-| 8. o agente numa conexão Mongo | pendente | |
+| 8. o agente numa conexão Mongo | concluída | `b1f9be9`, `9cd9790`, `709f409`, `bba5b18`, `087a9e2`, `6be2b31`, `826faab`, `add64d8`, `c92881e`, `25a4f9b`, `824d892`, `03c35eb`, `68b52df` |
 | 9. autocomplete dentro dos argumentos | pendente | |
 | 10. os campos no app | pendente | |
 | 11. servidor real | pendente | |
