@@ -660,7 +660,7 @@ decididas:
 | 7. a política do agente | concluída | `cd5d998`, `ec56b3b`, `e559e1c`, `297b27d` |
 | 8. o agente numa conexão Mongo | concluída | `b1f9be9`, `9cd9790`, `709f409`, `bba5b18`, `087a9e2`, `6be2b31`, `826faab`, `add64d8`, `c92881e`, `25a4f9b`, `824d892`, `03c35eb`, `68b52df` |
 | 9. autocomplete dentro dos argumentos | concluída | `f32a7ab`, `1677d89`, `e435222` |
-| 10. os campos no app | pendente | |
+| 10. os campos no app | concluída | `33bc9fd`, `78d2da8`, `bc362ac`, `49d9c1c` |
 | 11. servidor real | pendente | |
 | 12. documentação e verificação final | pendente | |
 
