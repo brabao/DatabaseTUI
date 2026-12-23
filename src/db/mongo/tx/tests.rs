@@ -305,11 +305,70 @@ async fn a_capped_collection_is_written_outside() {
         [
             "hello",
             "listCollections test.c",
+            // Only that a transaction takes them is taken for granted.
+            "listCollections test.log",
             "listCollections test.log"
         ]
     );
     let counts = s.write_counts();
     assert_eq!((counts.outside, counts.kept), (2, 3));
+}
+
+/// Somebody else makes the collection a common one: the next write to it is one that a rollback
+/// undoes, and commits nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_no_longer_capped_is_written_inside() {
+    let host = "fake://tx-no-longer-capped";
+    let (server, mut s) = tab(host, FakeDocs::new(host).capped("test", "log")).await;
+    run(&mut s, "db.log.insertOne({_id: 1})").await.1.unwrap();
+    let ns = Ns {
+        db: "test".into(),
+        coll: "log".into(),
+    };
+    let other = fake_docs_backend(host).unwrap();
+    let recreate = [
+        WriteOp::Drop { ns },
+        WriteOp::Command {
+            db: "test".into(),
+            cmd: doc! {"create": "log"},
+        },
+    ];
+    for op in recreate {
+        other.write(op, false, "other").await.unwrap();
+    }
+    run(&mut s, "db.c.insertOne({_id: 1})").await.1.unwrap();
+    run(&mut s, "db.log.insertOne({_id: 2})").await.1.unwrap();
+    assert_eq!(s.tx_state(), TxState::Open);
+    assert!(server.docs("test", "c").is_empty());
+    s.rollback().await.unwrap();
+    assert!(server.docs("test", "c").is_empty());
+    assert!(server.docs("test", "log").is_empty());
+}
+
+/// All of a `bulkWrite` goes where its first operation does, also after one that failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bulk_asks_once_where_it_goes() {
+    let bulk = "db.log.bulkWrite([{insertOne: {document: {_id: 1}}}, \
+                {deleteOne: {filter: {_id: 9}}}, \
+                {insertOne: {document: {_id: 2}}}], {ordered: false})";
+    let host = "fake://tx-bulk-once";
+    let docs = FakeDocs::new(host).capped("test", "log");
+    let (server, mut s) = tab(host, docs).await;
+    run(&mut s, "db.log.insertOne({_id: 1})").await.1.unwrap();
+    let before = server.tx_lookups().len();
+    let (_, ended) = run(&mut s, bulk).await;
+    let failed = message(ended);
+    let done = trf(
+        Msg::MongoBulkFailed,
+        &[("error", &""), ("done", &2), ("total", &3)],
+    );
+    assert!(failed.ends_with(&done), "{failed}");
+    assert_eq!(server.tx_lookups()[before..], ["listCollections test.log"]);
+    assert_eq!(s.tx_state(), TxState::Idle);
+    assert_eq!(
+        server.docs("test", "log"),
+        [doc! {"_id": 1}, doc! {"_id": 2}]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -16,7 +16,7 @@ use databasetui::db::journal::{StatementWrites, TxFate};
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{open_agent_session, DbError, Session};
-use databasetui::i18n::{tr, Msg};
+use databasetui::i18n::{tr, trf, Msg};
 use mongodb::options::IndexOptions;
 use mongodb::IndexModel;
 
@@ -332,6 +332,8 @@ async fn checks_behind_an_unanswered_one_do_not_wait() {
 }
 
 /// Cancelling the statement that comes after it leaves the check, and the transaction, alone.
+/// This does not show that a cancel leaves alone a check that the server is running: here the
+/// server never got it, and a cancel would find nothing with its comment either way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_after_an_unanswered_check_loses_nothing() {
     let Some(t) = replica_set() else { return };
@@ -346,6 +348,33 @@ async fn a_cancel_after_an_unanswered_check_loses_nothing() {
     network.let_other_go();
     assert_eq!(s.commit().await, Ok(()));
     assert_eq!(ids(&t, name).await, [1.into()]);
+    assert_no_transaction_left(&t, name).await;
+}
+
+/// A write that waits behind the check can be cancelled: it never runs, not even once the check
+/// is answered. It was in the transaction, which ends with it, and the commit says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_behind_an_unanswered_check_can_be_cancelled() {
+    let Some(t) = replica_set() else { return };
+    let _life = long_life().await;
+    let scratch = Scratch::new(&t, "check_write");
+    let name = scratch.name();
+    let (network, mut s) = unanswered_check(&t, name).await;
+    let running = tokio::time::sleep(Duration::from_millis(500));
+    let insert = format!("db.{name}.insertOne({{_id: 2}})");
+    let cancelled = cancel_when(&mut s, &insert, running).await;
+    assert_eq!(cancelled, DbError::Cancelled);
+    assert_eq!(s.tx_state(), TxState::Failed);
+    network.let_other_go();
+    let undone = trf(
+        Msg::MongoTxUndone,
+        &[("error", &tr(Msg::MongoTxInterrupted))],
+    );
+    assert_eq!(message(s.commit().await.unwrap_err()), undone);
+    assert!(ids(&t, name).await.is_empty());
+    run(&mut s, &insert).await.unwrap();
+    assert_eq!(s.commit().await, Ok(()));
+    assert_eq!(ids(&t, name).await, [2.into()]);
     assert_no_transaction_left(&t, name).await;
 }
 
@@ -646,6 +675,84 @@ async fn a_collection_that_changed_since_the_last_statement_loses_one_statement(
     assert_eq!(ids(&t, name).await, [3.into()]);
 }
 
+/// A tab that wrote to a capped collection which somebody else then made a common one: `F8`
+/// undoes what the tab writes to it, and what it wrote before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_no_longer_capped_is_undone_by_a_rollback() {
+    let Some(t) = replica_set() else { return };
+    let _life = long_life().await;
+    let mut scratch = Scratch::new(&t, "tui_uncapped");
+    let name = scratch.name().to_owned();
+    let other = scratch.also(format!("{name}_other")).to_owned();
+    for options in [
+        doc! {"capped": true, "size": 4096},
+        doc! {"timeseries": {"timeField": "at"}},
+    ] {
+        create(&t, &name, options.clone()).await;
+        create(&t, &other, doc! {}).await;
+        let mut tab = Tab::open(&t);
+        tab.connected();
+        tab.run(&format!("db.{name}.insertOne({{at: new Date()}})"));
+        assert_eq!(ids(&t, &name).await.len(), 1, "{options}");
+        create(&t, &name, doc! {}).await;
+
+        tab.run(&format!("db.{other}.insertOne({{_id: 1}})"));
+        tab.is_now(TxState::Open);
+        // The state does not change again until the rollback.
+        tab.run(&format!("db.{name}.insertOne({{_id: 2}})"));
+        assert!(ids(&t, &other).await.is_empty(), "{options}");
+        assert!(ids(&t, &name).await.is_empty(), "{options}");
+        assert_eq!(tab.end(SessionCommand::Rollback), Ok(()), "{options}");
+        tab.is_now(TxState::Idle);
+        assert!(ids(&t, &other).await.is_empty(), "{options}");
+        assert!(ids(&t, &name).await.is_empty(), "{options}");
+    }
+    assert_no_transaction_left(&t, &name).await;
+}
+
+/// No `bulkWrite` is half outside the transaction and half in it: of one that says how many
+/// operations it completed, all of them are saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bulk_is_on_one_side_of_the_transaction() {
+    let Some(t) = replica_set() else { return };
+    let _life = long_life().await;
+    let scratch = Scratch::new(&t, "tui_bulk");
+    let name = scratch.name();
+    let bulk = format!(
+        "db.{name}.bulkWrite([{{insertOne: {{document: {{_id: 1}}}}}}, \
+         {{updateOne: {{filter: {{_id: 1}}, update: {{$inc: {{n: 1}}}}}}}}], {{ordered: false}})"
+    );
+    let capped = doc! {"capped": true, "size": 4096};
+    // Whether it is a common one by the time of the `bulkWrite`.
+    for changed in [true, false] {
+        create(&t, name, capped.clone()).await;
+        let mut tab = Tab::open(&t);
+        tab.connected();
+        tab.run(&format!("db.{name}.insertOne({{_id: 0, n: 0}})"));
+        if changed {
+            create(&t, name, doc! {}).await;
+        }
+        seed(&t, DB, name, vec![doc! {"_id": 1, "n": 0}]).await;
+        tab.send(&bulk);
+        let events = tab.until(ends);
+        let Some(SessionEvent::Failed { error, .. }) = events.last() else {
+            panic!("{events:?}");
+        };
+        let said = message(error.clone());
+        let half = trf(
+            Msg::MongoBulkFailed,
+            &[("error", &""), ("done", &1), ("total", &2)],
+        );
+        let updated = docs(&t, name).await.contains(&doc! {"_id": 1, "n": 1});
+        assert_eq!(said.contains(half.trim()), !changed, "{said}");
+        assert_eq!(updated, !changed, "{said}");
+        assert_eq!(tab.end(SessionCommand::Rollback), Ok(()));
+        let after = docs(&t, name).await.contains(&doc! {"_id": 1, "n": 1});
+        assert_eq!(after, updated, "{said}");
+    }
+    assert_no_transaction_left(&t, name).await;
+}
+
 /// Runs `cmd`, which works, on `t` in the session with this `lsid`, which the driver does not let
 /// anybody choose: one message of the wire protocol there, and its answer back.
 fn send_as(t: &Target, lsid: &Document, cmd: Document) {
@@ -878,14 +985,14 @@ async fn the_model_is_told_the_truth_about_each_write() {
         (
             "insertMany([{_id: 36, n: 36, u: 36}, {_id: 1, n: 1, u: 37}, {_id: 38, n: 38, u: 38}])".into(),
             halfway("insertMany"),
-            some.clone(),
+            1..=1,
         ),
         (
             "insertMany([{_id: 36, n: 36, u: 36}, {_id: 1, n: 1, u: 37}, {_id: 38, n: 38, u: 38}], \
              {ordered: false})"
                 .into(),
             halfway("insertMany"),
-            some.clone(),
+            2..=2,
         ),
         (
             "insertMany([{_id: 1, n: 1, u: 37}, {_id: 38, n: 38, u: 38}])".into(),
@@ -973,7 +1080,7 @@ async fn the_model_is_told_the_truth_about_each_write() {
         (
             "insert: $c, documents: [{_id: 36, n: 36, u: 36}, {_id: 1, n: 1, u: 37}]".into(),
             halfway("runCommand insert"),
-            some.clone(),
+            1..=1,
         ),
         (
             format!("update: $c, updates: [{{q: {{}}, u: {update}, multi: true}}]"),

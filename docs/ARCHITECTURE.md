@@ -1098,8 +1098,10 @@ Stage 3 writes to MongoDB, from the TUI, the command line and the MCP server.
   `headless::script` asks for the manual mode. There, the first operation a transaction
   takes opens one. A write it does not take (`WriteOp::in_tx`: DDL, `$out`, `$merge`,
   anything in `admin`, `config`, `local` or `system.*`; `takes_tx_writes`: capped and
-  time-series collections, looked up once each) commits what came before and runs outside; a
-  read it does not take (`reads_in_tx`) runs outside and commits nothing. Any failure of an
+  time-series collections) commits what came before and runs outside; a read it does not take
+  (`reads_in_tx`) runs outside and commits nothing. That a transaction takes the writes to a
+  collection is looked up once, until one fails; that it does not is looked up before each
+  write, and once for a whole `bulkWrite`, which goes to one side. Any failure of an
   operation in it ends it for good, whether the script catches the error or not: the server
   ends it after most errors but not all, and a script that goes on must not keep half of
   what it wrote. A cursor opened in a transaction that ended fails and says to use

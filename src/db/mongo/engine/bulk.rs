@@ -92,10 +92,11 @@ impl Bulk {
 }
 
 impl Shared {
-    /// Sends the operations of a `bulkWrite`, one at a time; `inside` and `call`
-    /// are as in [`Shared::send`]. An error that does not end the statement stops it when it is ordered;
-    /// else the others run, and the first error is the one thrown. In a transaction it always
-    /// stops there, and says nothing of what was done: nothing of it stays.
+    /// Sends the operations of a `bulkWrite`, one at a time and all of them on the same side of
+    /// the transaction; `inside` and `call` are as in [`Shared::send`]. An error that does not
+    /// end the statement stops it when it is ordered; else the others run, and the first error is
+    /// the one thrown. In a transaction it always stops there, and says nothing of what was done:
+    /// nothing of it stays.
     pub(super) fn write_bulk<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -103,6 +104,13 @@ impl Shared {
         inside: Option<bool>,
         call: &Call<'_>,
     ) -> rquickjs::Result<Value<'js>> {
+        let inside = match (inside, bulk.any_op()) {
+            (None, Some(op)) => {
+                let comment = self.comment();
+                Some(self.io(ctx, self.tx.place(op, &comment))?)
+            }
+            (inside, _) => inside,
+        };
         let mut totals = BulkTotals::default();
         let mut done = 0;
         let mut first_error = None;

@@ -509,7 +509,7 @@ impl TxControl {
     /// Whether the transaction takes `op`, which may be the write that opens it: `false` when
     /// `op` would run outside, for [`TxControl::write_at`]. In autocommit everything does.
     ///
-    /// The type of the collection is looked up as before a write, and kept: one that fails with
+    /// The type of the collection is looked up as before a write: one that fails with
     /// a transaction open ends it, and is the error. With none open there is nothing to lose,
     /// and the answer is `false`: nobody knows that it would stay inside.
     pub async fn stays_inside(&self, op: &WriteOp, comment: &str) -> Result<bool, DbError> {
@@ -537,7 +537,7 @@ impl TxControl {
         ns.is_some_and(|ns| self.lock().takes_writes.get(ns) == Some(&TxWrites::Capped))
     }
 
-    /// [`TxControl::write`] where [`TxControl::stays_inside`] said: `inside` the transaction,
+    /// [`TxControl::write`] where [`TxControl::stays_inside`] or [`TxControl::place`] said: `inside` the transaction,
     /// where the server fails it if it no longer takes it, or outside, after committing the
     /// open one. `method` is what the script called, for the log ([`WriteOp::written`]).
     pub async fn write_at(
@@ -812,8 +812,9 @@ impl TxControl {
     }
 
     /// Whether `op` goes in the transaction, which is then open. Before one that does not, the
-    /// transaction is committed.
-    async fn place(&self, op: &WriteOp, comment: &str) -> Result<bool, DbError> {
+    /// transaction is committed. The operations of one call that write to one collection all go
+    /// where the first one does, with [`TxControl::write_at`].
+    pub async fn place(&self, op: &WriteOp, comment: &str) -> Result<bool, DbError> {
         self.leftover_undone().await;
         if !self.is_active() {
             return Ok(false);
@@ -926,12 +927,14 @@ impl TxControl {
         Ok(takes == TxWrites::Taken)
     }
 
-    /// Whether the type of `ns` lets a transaction write to it, asked once for each collection
-    /// until a write to it fails.
+    /// Whether the type of `ns` lets a transaction write to it. That it does is asked once for
+    /// each collection until a write to it fails: if it changed, the server refuses the next one.
+    /// That it does not is asked each time: nothing would refuse a write sent outside, which
+    /// commits what is open and which no rollback undoes.
     async fn type_takes_writes(&self, ns: &Ns, comment: &str) -> Result<TxWrites, DbError> {
         let known = self.lock().takes_writes.get(ns).copied();
-        if let Some(takes) = known {
-            return Ok(takes);
+        if known == Some(TxWrites::Taken) {
+            return Ok(TxWrites::Taken);
         }
         let takes = self.backend.takes_tx_writes(ns, comment).await?;
         self.lock().takes_writes.insert(ns.clone(), takes);
