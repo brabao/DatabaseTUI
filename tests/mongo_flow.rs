@@ -15,6 +15,7 @@ use databasetui::app::layout::Focus;
 use databasetui::app::ssh::PromptReply;
 use databasetui::app::tx::AfterTx;
 use databasetui::app::{App, Control};
+use databasetui::config::settings::Keymap;
 use databasetui::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
 use databasetui::db::types::{Product, ServerVersion, StatementKind, TxMode, TxState};
 use databasetui::db::worker::SessionEvent;
@@ -2494,7 +2495,8 @@ fn the_status_forgets_a_transaction_that_a_later_statement_ended() {
     close_tab(&mut t);
     until_tx(&mut t, TxState::Idle);
     t.plain(KeyCode::Char('c'));
-    assert_eq!(status(&t).as_deref(), Some(tr(Msg::NoTransaction)));
+    // Nothing was lost: it says what saved it.
+    assert_eq!(status(&t), Some(saved_by("db.c.createIndex")));
     assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
 }
 
@@ -2595,6 +2597,15 @@ fn warnings(t: &TestApp) -> Vec<String> {
     warnings.map(|e| e.sql.clone()).collect()
 }
 
+/// Waits for the writer to show the warnings, which are then `want`.
+fn until_warnings(t: &mut TestApp, want: &[String]) {
+    t.pump_until("the warnings", TIMEOUT, |a| {
+        let entries = a.output().entries.iter();
+        entries.filter(|e| e.status == RunStatus::Warning).count() >= want.len()
+    });
+    assert_eq!(warnings(t), want);
+}
+
 /// What the Output says when `op` commits the open transaction.
 fn saved_by(op: &str) -> String {
     trf(Msg::MongoTxSavedBy, &[("op", &op)])
@@ -2630,13 +2641,7 @@ fn the_output_says_which_operation_saved_the_transaction() {
         assert_eq!(warnings(&t), [""; 0], "{js}");
         retype(&mut t, js);
         run_to(&mut t, TxState::Idle);
-        t.pump_until("the warning", TIMEOUT, |a| {
-            a.output()
-                .entries
-                .iter()
-                .any(|e| e.status == RunStatus::Warning)
-        });
-        assert_eq!(warnings(&t), [saved_by(op)], "{js}");
+        until_warnings(&mut t, &[saved_by(op)]);
         t.plain(KeyCode::F(8));
         assert_eq!(status(&t).as_deref(), Some(tr(Msg::NoTransaction)), "{js}");
         assert!(server.docs("test", "c").contains(&doc! {"_id": 1}), "{js}");
@@ -2686,13 +2691,7 @@ fn a_cancelled_statement_says_that_it_saved_the_transaction() {
     });
     wait(&mut t, 100);
     t.plain(KeyCode::F(9));
-    t.pump_until("the warning", TIMEOUT, |a| {
-        a.output()
-            .entries
-            .iter()
-            .any(|e| e.status == RunStatus::Warning)
-    });
-    assert_eq!(warnings(&t), [saved_by("db.c.createIndex")]);
+    until_warnings(&mut t, &[saved_by("db.c.createIndex")]);
 }
 
 /// So does one that loses the connection after it.
@@ -2712,4 +2711,190 @@ fn a_lost_connection_does_not_hide_that_the_transaction_was_saved() {
     assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
     let said = status(&t).unwrap_or_default();
     assert!(!said.contains(tr(Msg::TxLost)), "{said}");
+}
+
+/// A script that goes on for a while before `then`.
+fn slow_then(then: &str) -> String {
+    format!("{{ const t = Date.now(); while (Date.now() - t < 400) {{}} {then} }}")
+}
+
+/// With the first page of a statement that saved the transaction, the tab no longer shows one
+/// and the Output says why: no question offers to undo what is saved.
+#[test]
+fn a_page_after_an_operation_that_saved_shows_no_transaction() {
+    let big = || (0..600).map(|i| doc! {"_id": i}).collect::<Vec<_>>();
+    let docs = |name: &str| {
+        FakeDocs::new(&format!("fake://mongo-flow-tx-saved-page-{name}")).collection(
+            "test",
+            "big",
+            big(),
+        )
+    };
+    let page = |t: &mut TestApp, js: &str| {
+        retype(t, js);
+        t.plain(KeyCode::F(5));
+        t.pump_until("the first page", TIMEOUT, |a| {
+            a.tabs().active().page_pending()
+        });
+    };
+    let (mut t, server) = open_tx(docs("alone"));
+    page(&mut t, "{ db.c.createIndex({a: 1}); db.big.find() }");
+    until_warnings(&mut t, &[saved_by("db.c.createIndex")]);
+    let tab = t.app.tabs().active();
+    assert_eq!((tab.tx, tab.has_open_tx()), (TxState::Idle, false));
+    let screen = t.screen();
+    assert!(screen.contains("console-1● MANUAL"), "{screen}");
+    t.plain(KeyCode::F(8));
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::NoTransaction)));
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+    // Said once, also when the page is let go.
+    t.plain(KeyCode::F(9));
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(warnings(&t).len(), 1);
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Quit
+    );
+
+    // What it wrote after that waits for the person.
+    let (mut t, server) = open_tx(docs("more"));
+    page(
+        &mut t,
+        "{ db.c.createIndex({a: 1}); db.c.insertOne({_id: 2}); db.big.find() }",
+    );
+    until_warnings(&mut t, &[saved_by("db.c.createIndex")]);
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
+    t.plain(KeyCode::F(8));
+    until_status(&mut t, tr(Msg::TxRolledBack));
+    until_tx(&mut t, TxState::Idle);
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+
+    // A page of a statement that is not the last says nothing of the next ones.
+    let (mut t, _server) = open_tx(docs("next"));
+    let script = format!(
+        "{{ db.c.createIndex({{a: 1}}); db.big.find() }}\n{}",
+        slow_then("db.c.insertOne({_id: 2})")
+    );
+    retype(&mut t, &script);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    until_warnings(&mut t, &[saved_by("db.c.createIndex")]);
+    assert!(t.app.tabs().active().has_open_tx());
+}
+
+/// The dialog's answer comes while the script runs, and the script then saves the work: the
+/// action that waited is given up, and the bar says what saved it. "Rollback" never quits or
+/// closes as if it had undone it.
+#[test]
+fn a_dialog_answered_before_the_work_is_saved_says_that_it_was() {
+    app_language();
+    let asks: [(&str, Act); 3] = [
+        ("close", Box::new(close_tab)),
+        ("quit", Box::new(quit)),
+        (
+            "mouse",
+            Box::new(|t| {
+                let (x, y) = t.find_on_screen("console-1");
+                t.middle_click(x, y);
+                assert_eq!(tx_close(&t.app), Some(&AfterTx::CloseTab));
+            }),
+        ),
+    ];
+    let index = "db.c.createIndex({a: 1})";
+    let want = saved_by("db.c.createIndex");
+    for (what, ask) in asks {
+        for (key, more) in [('r', false), ('c', false), ('r', true), ('c', true)] {
+            let name = format!("mongo-flow-tx-saved-asked-{what}-{key}-{more}");
+            let (mut t, server) = open_tx(FakeDocs::new(&format!("fake://{name}")));
+            let then = if more {
+                format!("{index}; db.c.insertOne({{_id: 2}})")
+            } else {
+                index.to_owned()
+            };
+            retype(&mut t, &slow_then(&then));
+            t.plain(KeyCode::F(5));
+            ask(&mut t);
+            assert!(server.docs("test", "c").is_empty(), "{name}");
+            assert_eq!(t.plain(KeyCode::Char(key)), Control::Continue);
+            t.pump_until(&want, TIMEOUT, |a| {
+                a.status_message().is_some_and(|(m, _)| m.contains(&want))
+            });
+            stays_open(&mut t);
+            until_tx(&mut t, TxState::Idle);
+            let said = status(&t).unwrap();
+            let kept = if (key, more) == ('c', true) {
+                // Both are saved.
+                let both = format!("{} · {want}", tr(Msg::TxCommitted));
+                assert_eq!(said, both, "{name}");
+                2
+            } else {
+                assert_eq!(said, want, "{name}");
+                1
+            };
+            assert_eq!(server.docs("test", "c").len(), kept, "{name}");
+            assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+            assert_eq!(t.app.tabs().active().title, "console-1");
+            until_warnings(&mut t, std::slice::from_ref(&want));
+        }
+    }
+}
+
+/// An app with the vim keymap and a transaction open, as [`open_tx`], and a second tab.
+fn vim_tx(name: &str) -> (TestApp, FakeDocsServer) {
+    let docs = FakeDocs::new(&format!("fake://{name}")).replica_set();
+    let toml = format!("{TOML}{MANUAL}").replace("fake://mongo-flow", docs.host());
+    let server = register_fake_docs(docs);
+    let mut t = TestApp::with_toml_and_settings(&toml, |s| s.keymap = Keymap::Vim);
+    bind(&mut t);
+    t.type_str("idb.c.insertOne({_id: 1})");
+    t.plain(KeyCode::Esc);
+    run_to(&mut t, TxState::Open);
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    (t, server)
+}
+
+/// Replaces the text of a vim tab with `script` and runs it.
+fn vim_rerun(t: &mut TestApp, script: &str) {
+    t.type_str("ggdGi");
+    t.type_str(script);
+    t.plain(KeyCode::Esc);
+    t.plain(KeyCode::F(5));
+}
+
+/// `:q` asks as `Ctrl+W` does. `:q!` asks nothing: when the script had saved the work already,
+/// the Output says so although the tab is gone.
+#[test]
+fn closing_a_vim_tab_does_not_hide_that_the_work_was_saved() {
+    app_language();
+    let want = saved_by("db.c.createIndex");
+    let (mut t, _) = vim_tx("mongo-flow-tx-saved-q");
+    vim_rerun(&mut t, &slow_then("db.c.createIndex({a: 1})"));
+    t.type_str(":q");
+    t.plain(KeyCode::Enter);
+    assert_eq!(tx_close(&t.app), Some(&AfterTx::CloseTab));
+    t.plain(KeyCode::Char('r'));
+    until_status(&mut t, &want);
+    assert_eq!(t.app.tabs().len(), 2);
+
+    let (mut t, server) = vim_tx("mongo-flow-tx-saved-q-force");
+    let key = t.app.tabs().active().key.clone();
+    vim_rerun(&mut t, "{ db.c.createIndex({a: 1}); while (true) {} }");
+    t.pump_until("the index", TIMEOUT, |_| {
+        server.ops().iter().any(|op| op.contains("command"))
+    });
+    wait(&mut t, 50);
+    assert_eq!(warnings(&t), [""; 0]);
+    t.type_str(":q!");
+    assert_eq!(t.plain(KeyCode::Enter), Control::Continue);
+    assert_eq!(t.app.tabs().len(), 1);
+    until_warnings(&mut t, &[want]);
+    // With the other lines of that tab.
+    let of_tab = |e: &&databasetui::output::HistoryEntry| e.tab_key.as_deref() == Some(&key);
+    let entries = t.app.output().entries.iter().filter(of_tab);
+    assert_eq!(
+        entries.filter(|e| e.status == RunStatus::Warning).count(),
+        1
+    );
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
 }

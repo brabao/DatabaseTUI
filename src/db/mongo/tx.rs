@@ -66,7 +66,7 @@ use super::outcome::Sent;
 use super::writes::{Ns, WriteError, WriteLog, WriteOp, WriteReply};
 use crate::db::journal::{TxFate, WriteJournal};
 use crate::db::types::{StatementKind, TxState};
-use crate::db::DbError;
+use crate::db::{DbError, TxSaved};
 use crate::i18n::{tr, trf, Msg};
 
 /// How long after the end of a transaction's lifetime the first check comes: the server looks
@@ -370,9 +370,18 @@ impl TxControl {
 
     /// The last operation of the statement that no transaction takes and that found writes in the
     /// open one, which it committed: they, and those before any other such operation, are saved.
-    /// Said once, and only with [`OpensOn::Write`], where nobody asked for that commit.
-    pub fn saved_by(&self) -> Option<String> {
-        self.lock().saved_by.take()
+    /// Said once, and only with [`OpensOn::Write`], where nobody asked for that commit. It can be
+    /// asked while the statement runs: one that reads after it is not waited for.
+    pub fn saved_by(&self) -> Option<TxSaved> {
+        let mut state = self.lock();
+        let op = state.saved_by.take()?;
+        let state = match state.over {
+            Some(End::CommitUnknown) => TxState::Unknown,
+            Some(End::Failed(_)) => TxState::Failed,
+            None if state.open => TxState::Open,
+            None => TxState::Idle,
+        };
+        Some(TxSaved { op, state })
     }
 
     /// The end of the statement that began last, given how it ended. It only does something with

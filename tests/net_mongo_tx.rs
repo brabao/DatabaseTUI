@@ -573,7 +573,7 @@ async fn the_agents_session_leaves_the_transaction_only_with_a_yes() {
         assert_eq!(ids(&t, &name).await, [1.into()], "{js}");
         assert!(ran().await, "{js}");
         // Its user knew: nobody has to say it again.
-        assert_eq!(agent.s.saved_by(), None, "{js}");
+        assert_eq!(agent.s.saved_by().take(), None, "{js}");
         let saved = "Saved, do not write again: what earlier statements wrote, 1. ";
         assert!(yes.told.starts_with(saved), "{js}: {}", yes.told);
         assert_eq!(yes.told.lines().count(), 1, "{js}: {}", yes.told);
@@ -727,7 +727,7 @@ async fn a_tab_is_told_which_operation_saved_its_work() {
     tab.connected();
     let told = |events: &[SessionEvent]| -> Vec<String> {
         let op = |e: &SessionEvent| match e {
-            SessionEvent::TxSavedBy { op } => Some(op.clone()),
+            SessionEvent::TxSavedBy { op, .. } => Some(op.clone()),
             _ => None,
         };
         events.iter().filter_map(op).collect()

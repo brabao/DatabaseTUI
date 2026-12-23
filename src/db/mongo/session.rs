@@ -119,7 +119,9 @@ use crate::db::types::{
     SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
     WriteCounts,
 };
-use crate::db::{CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, Session};
+use crate::db::{
+    CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, SavedHandle, Session,
+};
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{parse, ShellCommand};
 use crate::plan::{PlanFormat, PlanNote, RawPlan};
@@ -719,9 +721,13 @@ impl Session for MongoSession {
         self.tx.lifetime()
     }
 
-    fn saved_by(&mut self) -> Option<String> {
+    fn saved_by(&self) -> SavedHandle {
         // The agent's user said yes to each.
-        self.tx.saved_by().filter(|_| !self.policy.is_free_agent())
+        if self.policy.is_free_agent() {
+            return SavedHandle::new(|| None);
+        }
+        let tx = self.tx.clone();
+        SavedHandle::new(move || tx.saved_by())
     }
 
     fn tx_check_at(&self) -> Option<Instant> {

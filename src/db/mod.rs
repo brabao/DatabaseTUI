@@ -383,6 +383,32 @@ impl ReleaseHandle {
     }
 }
 
+/// What committed the open transaction of a running statement by itself
+/// ([`Session::saved_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxSaved {
+    /// The operation, e.g. `db.c.createIndex`.
+    pub op: String,
+    /// The transaction there is now: the statement may have opened another.
+    pub state: TxState,
+}
+
+/// Says what a statement saved, while it runs and once it ended.
+#[derive(Clone)]
+pub struct SavedHandle(Arc<dyn Fn() -> Option<TxSaved> + Send + Sync>);
+
+impl SavedHandle {
+    /// Answers what `f` does when asked.
+    pub fn new(f: impl Fn() -> Option<TxSaved> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// What was saved since the last time somebody asked, if anything.
+    pub fn take(&self) -> Option<TxSaved> {
+        (self.0)()
+    }
+}
+
 /// A database engine driver; creates sessions.
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -604,13 +630,13 @@ pub trait Session: Send {
     fn write_journal(&mut self) -> Option<WriteJournal> {
         None
     }
-    /// The operation of the last statement that committed by itself what the
-    /// open transaction held, which nobody asked for, e.g. `db.c.createIndex`
+    /// Says which operation of the statement that runs next committed by
+    /// itself what the open transaction held, e.g. `db.c.createIndex`
     /// (MongoDB runs no DDL in a transaction): the last one if they were many.
-    /// Taken once. `None` where a person was asked before (the AI agent's
-    /// session) or the server says nothing of it (the SQL engines).
-    fn saved_by(&mut self) -> Option<String> {
-        None
+    /// Nothing where a person always was asked before (the AI agent's session)
+    /// or the server says nothing of it (the SQL engines).
+    fn saved_by(&self) -> SavedHandle {
+        SavedHandle::new(|| None)
     }
     /// Lists databases.
     ///

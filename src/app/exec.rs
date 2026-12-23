@@ -706,6 +706,12 @@ impl App {
     /// Records a notice about connection `conn_id` as a [`RunStatus::Warning`]
     /// Output entry, through the same path as executions.
     pub(super) fn record_notice(&mut self, conn_id: &str, text: String) {
+        self.record_notice_of(conn_id, None, text);
+    }
+
+    /// [`App::record_notice`], of the tab with key `tab_key`: shown with the
+    /// tab's other entries.
+    fn record_notice_of(&mut self, conn_id: &str, tab_key: Option<String>, text: String) {
         let connection_name = self
             .store
             .get(conn_id)
@@ -721,12 +727,22 @@ impl App {
             partial: false,
             duration_ms: 0,
             error: None,
-            tab_key: None,
+            tab_key,
             stmt_offset: None,
             error_pos: None,
             database: None,
             source: RunSource::User,
         });
+    }
+
+    /// [`App::record_notice_of`] tab `id`, about its connection.
+    fn record_tab_notice(&mut self, id: u64, text: String) {
+        let Some(tab) = self.tabs.get(id) else {
+            return;
+        };
+        if let Some(conn) = tab.connection_id.clone() {
+            self.record_notice_of(&conn, Some(tab.key.clone()), text);
+        }
     }
 
     /// Sends a command to the history writer task.
@@ -743,6 +759,12 @@ impl App {
     /// at their first page (the worker reports nothing after `Close`).
     /// Every session close goes through here.
     pub(super) fn close_sessions(&mut self, which: impl Fn(&EditorTab) -> bool) {
+        for t in self.tabs.iter().filter(|t| which(t) && t.has_open_tx()) {
+            if let (Some(s), Some(conn)) = (&t.session, &t.connection_id) {
+                self.closed_in_tx
+                    .insert(s.id, (conn.clone(), t.key.clone()));
+            }
+        }
         let cmds: Vec<HistoryCommand> = self
             .tabs
             .iter_mut()
@@ -1024,7 +1046,13 @@ impl App {
             return self.on_ai_session(id, ev);
         }
         let Some(tab) = self.tabs.by_session(id) else {
-            return Control::Continue; // the tab was closed
+            // The tab was closed. What was saved is not undone with it.
+            if let SessionEvent::TxSavedBy { op, .. } = &ev {
+                if let Some((conn, key)) = self.closed_in_tx.get(&id).cloned() {
+                    self.record_notice_of(&conn, Some(key), tx_saved_by(op));
+                }
+            }
+            return Control::Continue;
         };
         let tab_id = tab.id;
         if let (Some(v), Some(conn)) = (&version, &tab.connection_id) {
@@ -1101,11 +1129,13 @@ impl App {
             }
             ev => ev,
         };
-        if let SessionEvent::TxSavedBy { op } = &ev {
-            let tab = self.tabs.get(tab_id);
-            if let Some(conn) = tab.and_then(|t| t.connection_id.clone()) {
-                self.record_notice(&conn, trf(Msg::MongoTxSavedBy, &[("op", op)]));
+        if let SessionEvent::TxSavedBy { run_id, op } = &ev {
+            let text = tx_saved_by(op);
+            self.asked_tx_saved(tab_id, &text);
+            if let Some(run) = self.tabs.get_mut(tab_id).and_then(|t| t.run_mut(*run_id)) {
+                run.tells_tx();
             }
+            self.record_tab_notice(tab_id, text);
             return Control::Continue;
         }
         let done = match &ev {
@@ -1277,6 +1307,11 @@ impl App {
             self.set_status(warnings.join(" · "), MessageLevel::Warning);
         }
     }
+}
+
+/// What the Output says when operation `op` committed the open transaction.
+fn tx_saved_by(op: &str) -> String {
+    trf(Msg::MongoTxSavedBy, &[("op", &op)])
 }
 
 /// The oldest supported version of `product` ([`Product::minimum`], the

@@ -91,6 +91,9 @@ pub(super) struct AskedTx {
     /// The statement that just ended was a typed `COMMIT` or `ROLLBACK`: the
     /// end reported next is the user's.
     typed_end: bool,
+    /// It ended because an operation of a script committed it: nothing of it
+    /// can be undone.
+    saved: bool,
     /// What its session last put in the status bar: once it ended, why.
     said: Option<(String, MessageLevel)>,
     /// A later statement started since it ended: what the session says now
@@ -473,6 +476,7 @@ impl App {
                 TxState::Open | TxState::Unknown => Fate::Open,
             },
             typed_end: false,
+            saved: false,
             said: None,
             said_all: false,
             another: false,
@@ -510,6 +514,17 @@ impl App {
         let asked = self.tx_asked.iter_mut();
         for a in asked.filter(|a| a.is(tab, TxTarget::Editor)) {
             a.typed_end = true;
+        }
+    }
+
+    /// An operation of a script committed the editor's transaction of tab
+    /// `tab` by itself, as `text` says.
+    pub(super) fn asked_tx_saved(&mut self, tab: u64, text: &str) {
+        let asked = self.tx_asked.iter_mut();
+        for a in asked.filter(|a| a.is(tab, TxTarget::Editor) && a.unsettled()) {
+            a.fate = Fate::Ended;
+            a.saved = true;
+            a.said = Some((text.to_owned(), MessageLevel::Warning));
         }
     }
 
@@ -790,14 +805,15 @@ impl App {
             }
             return Control::Continue;
         }
-        // The transaction asked about ended while the Commit waited for a
-        // statement: that saved nothing of it, but maybe another one.
+        // The transaction asked about ended while the command waited for a
+        // statement: a Commit saved nothing of it, but maybe another one, and
+        // a Rollback undid nothing of one that the statement had saved.
         let (mut lost, mut committed) = (false, false);
         if let (TxOp::Commit | TxOp::Rollback, Ok(())) = (op, result) {
             for a in self.tx_asked.iter_mut().filter(|a| a.is(tab_id, target)) {
                 if a.fate == Fate::Ended {
-                    lost = op == TxOp::Commit;
-                    committed = lost && a.another;
+                    lost = op == TxOp::Commit || a.saved;
+                    committed = op == TxOp::Commit && a.another;
                     a.another = false;
                 } else {
                     a.fate = Fate::Settled;

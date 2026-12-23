@@ -100,6 +100,10 @@ pub struct PendingRun {
     /// What the current statement, about to fail, wrote and stays, or may:
     /// the strongest kind ([`SessionEvent::Wrote`](crate::db::worker::SessionEvent::Wrote)).
     pub wrote: Option<StatementKind>,
+    /// The session said which transaction the last statement leaves, before
+    /// its end ([`SessionEvent::TxSavedBy`](crate::db::worker::SessionEvent::TxSavedBy)):
+    /// what is left of the run only reads.
+    pub tx_told: bool,
     /// The user cancelled the run (`F9`): the worker ends it after the
     /// statement it reports next, even one that is not the last.
     pub cancel_requested: bool,
@@ -149,6 +153,7 @@ impl PendingRun {
             rows_seen: 0,
             rows_complete: false,
             wrote: None,
+            tx_told: false,
             cancel_requested: false,
             buffer_version: 0,
             database: None,
@@ -233,6 +238,12 @@ impl PendingRun {
         self.statements
             .get(index)
             .map_or(StatementKind::Other, |s| classify(&s.sql, self.lang))
+    }
+
+    /// The session said which transaction the statement that started last
+    /// leaves. Only the last of the run says something of the rest of it.
+    pub fn tells_tx(&mut self) {
+        self.tx_told = self.current.is_some_and(|i| i + 1 == self.statements.len());
     }
 
     /// Whether the statement that started last has not said how it ended.
@@ -834,11 +845,14 @@ impl EditorTab {
 
     /// A manual-mode run is going on (executing, or holding a page). On
     /// MongoDB also one stopped with `F9` until it says how it ended: it
-    /// may have written before the page it held.
+    /// may have written before the page it held. Not one that already said
+    /// what it leaves ([`PendingRun::tx_told`]).
     fn tx_pending_report(&self) -> bool {
-        let stopping = |r: &PendingRun| r.lang == Language::MongoShell && r.in_flight();
+        let told = self.pending.as_ref().is_some_and(|r| r.tx_told);
+        let stopping =
+            |r: &PendingRun| r.lang == Language::MongoShell && r.in_flight() && !r.tx_told;
         self.tx_mode == TxMode::Manual
-            && (self.running.is_some() || self.stale.iter().any(stopping))
+            && (self.running.is_some() && !told || self.stale.iter().any(stopping))
     }
 
     /// Stops the worker (if any) and forgets the run state. The worker

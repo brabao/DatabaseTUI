@@ -248,6 +248,10 @@ pub struct App {
     connect_test_ssh: Option<String>,
     /// Id of the last connection test started.
     next_connect_test: u64,
+    /// The sessions closed with a transaction that may have been open, each
+    /// with the connection and the key of the tab it was of: what a script
+    /// had saved by then is still said.
+    closed_in_tx: HashMap<SessionId, (String, String)>,
     /// Connections whose server was reported older than supported (the
     /// warning shows once per connection per process).
     version_warned: HashSet<String>,
@@ -538,6 +542,7 @@ impl App {
             connect_test: None,
             connect_test_ssh: None,
             next_connect_test: 0,
+            closed_in_tx: HashMap::new(),
             version_warned: HashSet::new(),
             kind_warned: HashSet::new(),
             pending_connect: None,

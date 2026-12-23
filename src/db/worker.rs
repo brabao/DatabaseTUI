@@ -231,6 +231,13 @@
 //! `Cancel` really cancels it, with no `ConfirmAbortTx`: who sent the one
 //! command sends the other knowing what it costs. A `Rollback` does too.
 //!
+//! # A transaction a statement saves
+//!
+//! Some operations of a MongoDB script commit what the open transaction held
+//! ([`Session::saved_by`]). The UI is told as soon as the statement can save
+//! nothing more: before its `Columns`, or once it ended. It gets `TxSavedBy`,
+//! then the `TxState` the statement left, changed or not.
+//!
 //! # Commands between runs
 //!
 //! `LoadMetadata`, `Commit`, `Rollback`, `SetTxMode` and `UseDatabase` are
@@ -304,7 +311,7 @@ use super::types::{
 };
 use super::{
     open_agent_session, open_session, side_session_reads_only, CancelHandle, ConnectContext,
-    DbError, Release, ReleaseHandle, Session,
+    DbError, Release, ReleaseHandle, SavedHandle, Session, TxSaved,
 };
 use crate::config::connections::ConnectionConfig;
 use crate::i18n::Msg;
@@ -631,11 +638,14 @@ pub enum SessionEvent {
     /// for the status bar: a `Commit` of a failed transaction rolled it back
     /// ([`Msg::TxFailedRolledBack`]).
     TxNotice(Msg),
-    /// Operation `op` of the statement that just ended, however it did,
-    /// committed what the open transaction held ([`Session::saved_by`]). The
-    /// `TxState` follows, if it changed, also before the `Disconnected` of a
-    /// connection that the statement lost.
+    /// Operation `op` of the running statement committed what the open
+    /// transaction held ([`Session::saved_by`]). Sent before the `Columns` of
+    /// the statement, when it has any (what comes after only reads), else once
+    /// it ended, however it did, also before the `Disconnected` of a
+    /// connection that it lost. The `TxState` it left always follows.
     TxSavedBy {
+        /// Run the statement belongs to.
+        run_id: u64,
         /// The operation, e.g. `db.c.createIndex`.
         op: String,
     },
@@ -1571,6 +1581,7 @@ impl<'a> Worker<'a> {
                 return self.not_started(run_id, index, abort);
             }
             let mut cancels = Cancels::new(session.cancel_handle(), session.cancel_retry());
+            let saved = session.saved_by();
             self.out.hold_failure(run_id, index);
             let end = match kind {
                 RunKind::Query => {
@@ -1587,6 +1598,7 @@ impl<'a> Worker<'a> {
                         kind,
                         query_may_write: self.lang == Language::MongoShell,
                         writes_done_before_rows: session.writes_done_before_rows(),
+                        saved: saved.clone(),
                         policy: session.release_handle(&sql),
                     };
                     // Before it can write: whatever stops it, the log is there.
@@ -1597,7 +1609,8 @@ impl<'a> Worker<'a> {
                         cmds: &mut self.cmds,
                         queue: &mut self.queue,
                     };
-                    stmt.run(session, &sql, inbox, &mut cancels).await
+                    stmt.run(session, &sql, inbox, &mut self.known, &mut cancels)
+                        .await
                 }
                 RunKind::Explain { analyze } => {
                     let report = Report {
@@ -1609,10 +1622,8 @@ impl<'a> Worker<'a> {
                         .await
                 }
             };
-            if let Some(op) = session.saved_by() {
-                self.out.emit(SessionEvent::TxSavedBy { op });
-                // Before a lost connection is reported, too: that transaction is not lost with
-                // it.
+            // Before a lost connection is reported, too: that transaction is not lost with it.
+            if report_saved(self.out, run_id, &saved, &mut self.known) {
                 self.report_state(session, None);
             }
             if let StmtEnd::Stop(end @ (RunEnd::Close | RunEnd::Lost(_))) = end {
@@ -1729,6 +1740,21 @@ impl<'a> Worker<'a> {
             (None, Err(error)) => report.failed(error, elapsed),
         }
     }
+}
+
+/// Reports what the statement of run `run_id` saved by itself since the last time, with the
+/// transaction it left. Whether there was anything.
+fn report_saved(out: &Emitter, run_id: u64, saved: &SavedHandle, known: &mut Known) -> bool {
+    let Some(TxSaved { op, state }) = saved.take() else {
+        return false;
+    };
+    out.emit(SessionEvent::TxSavedBy { run_id, op });
+    known.tx = state;
+    out.emit(SessionEvent::TxState {
+        state,
+        mode: known.mode,
+    });
+    true
 }
 
 /// The connection error in `res`, if it lost the connection.
@@ -2084,6 +2110,8 @@ struct Statement<'a> {
     query_may_write: bool,
     /// [`Session::writes_done_before_rows`] of the session.
     writes_done_before_rows: bool,
+    /// [`Session::saved_by`] of the statement.
+    saved: SavedHandle,
     /// [`Session::release_handle`] of the statement.
     policy: ReleaseHandle,
 }
@@ -2252,6 +2280,7 @@ impl Statement<'_> {
         session: &mut dyn Session,
         sql: &str,
         Inboxes { cmds, queue }: Inboxes<'_>,
+        known: &mut Known,
         cancels: &mut Cancels,
     ) -> StmtEnd {
         let mut clock = Clock::start();
@@ -2395,7 +2424,7 @@ impl Statement<'_> {
                         while let Ok(msg) = r.try_recv() {
                             // Nobody waits for the answer any more.
                             if !matches!(msg, SinkMsg::Confirm(_)) {
-                                self.accept(msg, &mut p);
+                                self.accept(msg, &mut p, known);
                             }
                         }
                     }
@@ -2414,7 +2443,7 @@ impl Statement<'_> {
                 // rows exist (and to drain a write that must finish).
                 msg = recv_sink(&mut p.rx), if p.carry.is_empty()
                     && (p.budget > 0 || (p.abort.is_none() && self.paging != Paging::OnDemand)) => match msg {
-                    Some(msg) => self.accept(msg, &mut p),
+                    Some(msg) => self.accept(msg, &mut p, known),
                     // The driver dropped the sink; its result follows.
                     None => p.rx = None,
                 },
@@ -2426,7 +2455,8 @@ impl Statement<'_> {
     /// once, rows wait in `carry`.
     /// Rows still in `carry` when late columns go out were sent before
     /// them, so they get [`Value::Missing`] for the new columns.
-    fn accept(&self, msg: SinkMsg, p: &mut Progress) {
+    /// Before the first columns goes what the statement saved, which is all it will.
+    fn accept(&self, msg: SinkMsg, p: &mut Progress, known: &mut Known) {
         // Late columns before any columns are a driver bug; they are taken
         // as the columns.
         debug_assert!(
@@ -2445,6 +2475,7 @@ impl Statement<'_> {
                 });
             }
             SinkMsg::Columns(columns) | SinkMsg::MoreColumns(columns) => {
+                report_saved(self.out, self.run_id, &self.saved, known);
                 p.columns_sent = true;
                 p.column_count = columns.len();
                 self.out.emit(SessionEvent::Columns {
