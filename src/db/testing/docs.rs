@@ -84,7 +84,7 @@ struct WriteFault {
 #[derive(Clone)]
 enum Fault {
     /// It fails with this error, changing nothing.
-    Fail(DbError),
+    Fail(WriteError),
     /// It stays pending forever, changing nothing.
     Hold,
     /// It runs, and then its write concern fails.
@@ -456,7 +456,29 @@ impl FakeDocs {
             db: db.to_owned(),
             coll: coll.to_owned(),
             nth,
-            fault: Fault::Fail(error),
+            fault: Fault::Fail(error.into()),
+        });
+        self
+    }
+
+    /// Makes the `nth` write on `db.coll` (from 1, as in [`FakeDocs::fail_write`]) fail with an
+    /// error of the server that has this `code`, changing nothing.
+    pub fn refuse_write(
+        mut self,
+        db: &str,
+        coll: &str,
+        nth: usize,
+        code: i32,
+        message: &str,
+    ) -> Self {
+        self.write_faults.push(WriteFault {
+            db: db.to_owned(),
+            coll: coll.to_owned(),
+            nth,
+            fault: Fault::Fail(WriteError {
+                code: Some(code),
+                ..fake_query(message).into()
+            }),
         });
         self
     }
@@ -1221,7 +1243,7 @@ impl FakeDocsBackend {
                 .iter()
                 .find(|f| (&f.db, &f.coll) == (&target.0, &target.1) && f.nth == nth);
             match fault.map(|f| &f.fault) {
-                Some(Fault::Fail(error)) => return Err(error.clone().into()),
+                Some(Fault::Fail(error)) => return Err(error.clone()),
                 Some(Fault::Hold) => std::future::pending::<()>().await,
                 Some(Fault::WriteConcern) => concern_fails = true,
                 None => {}
@@ -1269,7 +1291,6 @@ impl FakeDocsBackend {
                 },
                 counted: true,
                 code: None,
-                retried: false,
             });
         }
         Ok(reply)
@@ -2268,7 +2289,6 @@ impl DocsData {
                 inserted: ids.len() as u64,
                 counted: true,
                 code: None,
-                retried: false,
             }),
         }
     }

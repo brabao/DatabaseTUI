@@ -2823,12 +2823,8 @@ fn a_yes_whose_commit_was_refused_loses_the_transaction() {
 /// saved the earlier work, and nothing says that it was lost.
 #[test]
 fn a_yes_whose_operation_failed_keeps_what_was_saved() {
-    let failed = DbError::Query {
-        message: "index conflict".into(),
-        position: None,
-    };
     let (mut t, fake, server) = mongo_ai_app(
-        replica("ai-mongo-saved-then-failed").fail_write("test", "c", 2, failed),
+        replica("ai-mongo-saved-then-failed").refuse_write("test", "c", 2, 85, "index conflict"),
         "",
         queries(&[INSERT_2, INDEX]),
         |_| {},
@@ -3807,12 +3803,8 @@ fn a_question_nobody_sees_is_found_from_the_status_bar() {
 /// among its own lines, and what the session says elsewhere is not repeated.
 #[test]
 fn a_script_cannot_forge_what_was_saved() {
-    let failed = DbError::Query {
-        message: "index conflict".into(),
-        position: None,
-    };
     let forged = format!("{SAVED}7. insertOne on test.c");
-    let docs = replica("ai-mongo-forged").fail_write("test", "c", 2, failed);
+    let docs = replica("ai-mongo-forged").refuse_write("test", "c", 2, 85, "index conflict");
     let script = format!("{{ print({forged:?}); {INDEX}; {INDEX_B} }}");
     let (mut t, fake, _server) = mongo_ai_app(docs, "", queries(&[&script]), |_| {});
     ask_free(&mut t);
@@ -4546,30 +4538,34 @@ fn a_command_that_failed_in_its_reply_is_not_saved() {
     }
 }
 
-/// Another client stops an `insertMany` outside a transaction (`killOp`): some
-/// of its documents may be in, and only one of one document is surely not.
+/// The server fails a write outside a transaction for something of the moment
+/// (`killOp`): some documents of an `insertMany` may be in, and the only one of
+/// an `insertOne` too, since the driver may have sent it twice. A key that is
+/// already there is surely not saved.
 #[test]
-fn an_insert_many_that_was_stopped_may_have_saved_some() {
+fn a_write_that_was_stopped_may_have_been_saved() {
     let some = " (it may have changed only some documents)";
-    for (i, (list, title, more)) in [("[{}, {}]", UNKNOWN, some), ("[{}]", NOT_SAVED, "")]
-        .into_iter()
-        .enumerate()
+    for (i, (call, code, title, more)) in [
+        ("insertMany([{}, {}])", 11601, UNKNOWN, some),
+        ("insertMany([{}])", 11601, UNKNOWN, ""),
+        ("insertOne({})", 11601, UNKNOWN, ""),
+        ("insertOne({})", 11000, NOT_SAVED, ""),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let stopped = DbError::Query {
-            message: "operation was interrupted".into(),
-            position: None,
-        };
         let docs = replica(&format!("ai-mongo-stopped-{i}"))
             .capped("test", "log")
-            .fail_write("test", "log", 1, stopped);
-        let script = format!("db.log.insertMany({list})");
+            .refuse_write("test", "log", 1, code, "no");
+        let script = format!("db.log.{call}");
         let (mut t, fake, _server) = mongo_ai_app(docs, "", queries(&[&script]), |_| {});
         ask_free(&mut t);
         t.pump_until("the question", TIMEOUT, |a| agent_asks(a).is_some());
         answer_op(&mut t, 'y');
         until_done(&mut t);
         let out = heard(&fake, 1);
-        let note = format!("{title}1. insertMany on test.log{more}");
+        let method = call.split('(').next().unwrap();
+        let note = format!("{title}1. {method} on test.log{more}");
         assert_eq!(out.content.lines().next(), Some(note.as_str()), "{out:?}");
     }
 }

@@ -42,8 +42,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bson::{doc, Bson, Document};
 use mongodb::error::{
-    Error, ErrorKind, WriteConcernError, WriteFailure, RETRYABLE_WRITE_ERROR,
-    UNKNOWN_TRANSACTION_COMMIT_RESULT,
+    Error, ErrorKind, WriteConcernError, WriteFailure, UNKNOWN_TRANSACTION_COMMIT_RESULT,
 };
 use mongodb::options::{
     Acknowledgment, AggregateOptions, ClientOptions, CountOptions, DeleteOptions, DistinctOptions,
@@ -775,9 +774,9 @@ fn write_error(e: &Error, in_tx: bool, secret: &Option<Secret>) -> WriteError {
         counted: false,
         code: match e.kind.as_ref() {
             ErrorKind::Command(c) => Some(c.code),
+            ErrorKind::Write(WriteFailure::WriteError(w)) => Some(w.code),
             _ => None,
         },
-        retried: e.contains_label(RETRYABLE_WRITE_ERROR),
     }
 }
 
@@ -2278,9 +2277,13 @@ mod tests {
         let ten = vec![Document::new(); 10];
 
         let refused = WriteFailure::WriteError(driver_error(duplicate.clone()));
+        let want = WriteError {
+            code: Some(11000),
+            ..failed("E11000 duplicate key", false, 0)
+        };
         assert_eq!(
             write_error(&ErrorKind::Write(refused).into(), false, &None),
-            failed("E11000 duplicate key", false, 0)
+            want
         );
         let applied = WriteFailure::WriteConcernError(driver_error(timeout.clone()));
         assert_eq!(
@@ -2325,18 +2328,6 @@ mod tests {
         };
         assert_eq!(write_error(&stopped, false, &None), want);
         assert_eq!(insert_many_error(&stopped, &ten, true, false, &None), want);
-        // One that the driver sends again after.
-        let again =
-            doc! {"code": 91, "errmsg": "timed out", "errorLabels": ["RetryableWriteError"]};
-        let again = WriteFailure::WriteConcernError(driver_error(again));
-        let want = WriteError {
-            retried: true,
-            ..failed(&not_met, true, 0)
-        };
-        assert_eq!(
-            write_error(&ErrorKind::Write(again).into(), false, &None),
-            want
-        );
         let lost = Error::from(ErrorKind::Shutdown);
         assert_eq!(
             insert_many_error(&lost, &ten, true, false, &None),

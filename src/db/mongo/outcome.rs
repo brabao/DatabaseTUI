@@ -5,10 +5,9 @@
 //! only when the server confirmed all of it. Outside a transaction these, and no others, are
 //! known to have changed nothing:
 //!
-//! - what the driver refused to send, and what the server refuses before it runs anything
-//!   ([`NEVER_RAN`]);
-//! - an operation that failed and is on one document, or does all or nothing
-//!   ([`ALL_OR_NOTHING`]), unless the error is the one of a second try;
+//! - what the driver refused to send;
+//! - an operation that cannot be half done and failed for what it asked
+//!   ([`nothing_changed`]);
 //! - documents written one by one, when the server says which ones failed and counts none
 //!   ([`Items::none_changed`]).
 //!
@@ -39,10 +38,64 @@ const ALL_OR_NOTHING: &[&str] = &[
     "updateUser",
 ];
 
-/// The codes of a command that never began: `Unauthorized` and `CommandNotFound`. The others
-/// that sound like it (`BadValue`, `FailedToParse`, `TypeMismatch`, `InvalidNamespace`,
-/// `IDLUnknownField`) also come from an `applyOps` or a `$merge` that already wrote.
-const NEVER_RAN: &[i32] = &[13, 59];
+/// The codes of the errors that are about what was asked, never about the moment, by the names
+/// of the server. After any other one (an interruption, a change of state, a time limit) the
+/// write may be there.
+const ABOUT_THE_REQUEST: &[i32] = &[
+    2,     // BadValue
+    9,     // FailedToParse
+    11,    // UserNotFound
+    14,    // TypeMismatch
+    26,    // NamespaceNotFound
+    27,    // IndexNotFound
+    28,    // PathNotViable
+    31,    // RoleNotFound
+    40,    // ConflictingUpdateOperators
+    48,    // NamespaceExists
+    52,    // DollarPrefixedFieldName
+    54,    // NotSingleValueField
+    55,    // InvalidDBRef
+    56,    // EmptyFieldName
+    57,    // DottedFieldName
+    59,    // CommandNotFound
+    66,    // ImmutableField
+    67,    // CannotCreateIndex
+    68,    // IndexAlreadyExists
+    72,    // InvalidOptions
+    73,    // InvalidNamespace
+    85,    // IndexOptionsConflict
+    86,    // IndexKeySpecsConflict
+    121,   // DocumentValidationFailure
+    11000, // DuplicateKey
+    51002, // A role that already exists.
+    51003, // A user that already exists.
+];
+
+/// `Unauthorized`, which is about what was asked only when it was sent once: a permission can
+/// be taken away between two tries.
+const UNAUTHORIZED: i32 = 13;
+
+/// How far an operation can get before it fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// On one document. The driver sends it again when its answer is lost.
+    One,
+    /// A command on one document, or that does all or nothing. It is sent once.
+    Command,
+    /// It can be half done, or that is not known.
+    Parts,
+}
+
+/// Whether an operation of this `shape` that failed with the server's `code` surely changed
+/// nothing.
+fn nothing_changed(shape: Shape, code: Option<i32>) -> bool {
+    let about_the_request = code.is_some_and(|code| ABOUT_THE_REQUEST.contains(&code));
+    match shape {
+        Shape::One => about_the_request,
+        Shape::Command => about_the_request || code == Some(UNAUTHORIZED),
+        Shape::Parts => false,
+    }
+}
 
 /// The operation as this reads its answer: taken before it is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,8 +104,7 @@ pub(super) struct Sent {
     command: Option<String>,
     /// How many documents an `insertMany` has; `None` for the others.
     inserts: Option<u64>,
-    /// Whether it is on one document or does all or nothing.
-    whole: bool,
+    shape: Shape,
     /// The operations of a command that has a list of them.
     items: Option<Items>,
     /// Whether it asks the server for no answer (`w: 0`).
@@ -114,18 +166,21 @@ impl Sent {
             _ => None,
         };
         let items = command.and_then(|(name, cmd)| Items::of(name, cmd));
-        let whole = match op {
-            WriteOp::InsertOne { .. }
-            | WriteOp::Replace { .. }
-            | WriteOp::FindAndModify { .. }
-            | WriteOp::Drop { .. } => true,
-            WriteOp::Update { many, .. } | WriteOp::Delete { many, .. } => !many,
-            WriteOp::InsertMany { docs, .. } => docs.len() == 1,
-            WriteOp::Aggregate { .. } => false,
-            WriteOp::Command { .. } => {
-                let one = |items: &Items| items.count == 1 && items.first_many.is_none();
-                ALL_OR_NOTHING.contains(&op.name()) || items.as_ref().is_some_and(one)
+        let one_item = |items: &Items| items.count == 1 && items.first_many.is_none();
+        let shape = match op {
+            WriteOp::InsertOne { .. } | WriteOp::Replace { .. } | WriteOp::FindAndModify { .. } => {
+                Shape::One
             }
+            WriteOp::Update { many: false, .. } | WriteOp::Delete { many: false, .. } => Shape::One,
+            WriteOp::InsertMany { docs, .. } if docs.len() == 1 => Shape::One,
+            // The backend sends it as the command `drop`.
+            WriteOp::Drop { .. } => Shape::Command,
+            WriteOp::Command { .. }
+                if ALL_OR_NOTHING.contains(&op.name()) || items.as_ref().is_some_and(one_item) =>
+            {
+                Shape::Command
+            }
+            _ => Shape::Parts,
         };
         let options = command.map(|(_, cmd)| cmd).or(op.options());
         let concern = options.and_then(|options| options.get_document("writeConcern").ok());
@@ -135,7 +190,7 @@ impl Sent {
                 WriteOp::InsertMany { docs, .. } => Some(docs.len() as u64),
                 _ => None,
             },
-            whole,
+            shape,
             items,
             unacknowledged: concern.and_then(|c| number(c.get("w")?)) == Some(0.0),
         }
@@ -167,16 +222,14 @@ impl Sent {
         if !matches!(error.error, DbError::Query { .. }) {
             return None;
         }
-        let never_ran = error.refused || error.code.is_some_and(|c| NEVER_RAN.contains(&c));
-        // The ones of an `insertMany`, one by one.
-        let none_changed = self.inserts.is_some() && error.counted;
-        let nothing = never_ran || none_changed || (self.whole && !error.retried);
+        // `counted`: the documents of an `insertMany`, one by one, and none went in.
+        let nothing = error.refused || error.counted || nothing_changed(self.shape, error.code);
         Some(if tx || nothing {
             Outcome::Failed
-        } else if self.whole {
-            Outcome::Unconfirmed
-        } else {
+        } else if self.shape == Shape::Parts {
             Outcome::Partial
+        } else {
+            Outcome::Unconfirmed
         })
     }
 
@@ -507,16 +560,25 @@ mod tests {
     /// The errors of a server 8.0 for operations sent outside a transaction.
     #[test]
     fn an_error_says_what_is_known() {
-        use Outcome::{Failed, Partial};
+        use Outcome::{Failed, Partial, Unconfirmed};
         const INTERRUPTED: i32 = 11601;
+        const STATE_CHANGE: i32 = 11602;
+        const OUT_OF_TIME: i32 = 50;
         let cmd = |cmd: Document| WriteOp::Command {
             db: "test".into(),
             cmd,
+        };
+        let insert_one = || WriteOp::InsertOne {
+            ns: ns(),
+            doc: doc! {},
+            options: doc! {},
         };
         let one = || cmd(doc! {"insert": "c", "documents": [{}]});
         let two = || cmd(doc! {"insert": "c", "documents": [{}, {}]});
         let merge = || cmd(doc! {"aggregate": "c", "pipeline": [{"$merge": "copy"}], "cursor": {}});
         let apply = || cmd(doc! {"applyOps": []});
+        let index = || cmd(doc! {"createIndexes": "c"});
+        let drop = || WriteOp::Drop { ns: ns() };
         let change = |change| WriteOp::FindAndModify {
             ns: ns(),
             filter: doc! {},
@@ -536,38 +598,61 @@ mod tests {
             ..query()
         };
         let table = [
-            // On one document, or all or nothing.
-            (update(false), query(), Failed),
-            (delete(false), query(), Failed),
+            // On one document, or all or nothing, and the error is about what was asked.
+            (insert_one(), refused(11000), Failed),
+            (insert_one(), refused(121), Failed),
+            (update(false), refused(14), Failed),
+            (delete(false), refused(2), Failed),
             (change(Change::Delete), refused(2), Failed),
             (change(Change::Replace(doc! {})), refused(66), Failed),
-            (WriteOp::Drop { ns: ns() }, refused(INTERRUPTED), Failed),
-            (cmd(doc! {"createIndexes": "c"}), refused(11000), Failed),
+            (insert_many(1), refused(73), Failed),
+            (one(), refused(14), Failed),
             (cmd(doc! {"findAndModify": "c"}), refused(11000), Failed),
-            (one(), refused(40415), Failed),
-            (insert_many(1), refused(INTERRUPTED), Failed),
+            (index(), refused(11000), Failed),
+            (index(), refused(85), Failed),
+            (cmd(doc! {"createUser": "a"}), refused(51003), Failed),
+            // The driver sends a method again when its answer is lost: this can be the error of
+            // the second try, with the first one saved.
+            (insert_one(), refused(INTERRUPTED), Unconfirmed),
+            (insert_one(), refused(STATE_CHANGE), Unconfirmed),
+            (insert_one(), refused(OUT_OF_TIME), Unconfirmed),
+            (insert_one(), refused(13), Unconfirmed),
+            (insert_many(1), refused(INTERRUPTED), Unconfirmed),
+            (change(Change::Delete), refused(13), Unconfirmed),
+            // It sends a command once.
+            (one(), refused(13), Failed),
+            (index(), refused(13), Failed),
+            (drop(), refused(13), Failed),
+            // The server finishes the index after the primary steps down.
+            (index(), refused(STATE_CHANGE), Unconfirmed),
+            (drop(), refused(INTERRUPTED), Unconfirmed),
+            // A code that is not on the list, or none.
+            (one(), refused(40415), Unconfirmed),
+            (update(false), query(), Unconfirmed),
             // On many: 50 of 100 had changed.
-            (update(true), query(), Partial),
-            (delete(true), query(), Partial),
+            (update(true), refused(14), Partial),
+            (delete(true), refused(2), Partial),
             (out(), refused(2), Partial),
             (merge(), refused(2), Partial),
             (merge(), refused(14), Partial),
             // Stopped by another client (`killOp`): 6,500 and 4,500 documents were in.
             (insert_many(3), refused(INTERRUPTED), Partial),
             (two(), refused(INTERRUPTED), Partial),
+            // The permission was taken away after the first batch: 100,000 documents were in.
+            (insert_many(3), refused(13), Partial),
             // The driver says which documents of an `insertMany` failed.
             (insert_many(3), inserted(true, 0), Failed),
             (insert_many(3), inserted(true, 2), Partial),
-            // These codes come before anything runs, whatever the command.
-            (merge(), refused(13), Failed),
-            (insert_many(3), refused(13), Failed),
-            (cmd(doc! {"nope": 1}), refused(59), Failed),
-            // These do not: `applyOps` had done its first operation.
+            (insert_many(1), inserted(true, 0), Failed),
+            // What can be half done is never judged by the code: `applyOps` had done its first
+            // operation.
             (apply(), refused(2), Partial),
             (apply(), refused(9), Partial),
             (apply(), refused(14), Partial),
             (apply(), refused(73), Partial),
             (apply(), refused(40415), Partial),
+            (merge(), refused(13), Partial),
+            (cmd(doc! {"nope": 1}), refused(59), Partial),
             // The driver never sent it.
             (
                 update(true),
@@ -590,28 +675,6 @@ mod tests {
         }
         let lost = Err(DbError::ConnectionLost("gone".into()).into());
         assert_eq!(Sent::new(&update(false)).outcome(&lost, false), None);
-    }
-
-    /// The first try saved the document and its answer was lost, and this is the error of the
-    /// second one, as a server 8.0 that changes state gives it.
-    #[test]
-    fn the_error_of_a_second_try_says_nothing_of_the_first() {
-        use Outcome::{Failed, Partial, Unconfirmed};
-        let again = |code: i32| {
-            Err(WriteError {
-                retried: true,
-                ..refused(code)
-            })
-        };
-        let insert_one = Sent::new(&WriteOp::InsertOne {
-            ns: ns(),
-            doc: doc! {},
-            options: doc! {},
-        });
-        assert_eq!(insert_one.outcome(&again(11602), false), Some(Unconfirmed));
-        let many = Sent::new(&insert_many(3));
-        assert_eq!(many.outcome(&again(11602), false), Some(Partial));
-        assert_eq!(insert_one.outcome(&again(11602), true), Some(Failed));
     }
 
     /// Only the write concern failed: they are in, and may not stay.
