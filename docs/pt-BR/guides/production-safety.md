@@ -31,8 +31,8 @@ o statement que ele executa. Commit e rollback nunca perguntam.
 
 Não dá para saber o que um script vai fazer antes de ele rodar, então numa conexão MongoDB a
 pergunta vem no meio: o script para logo antes de cada operação destrutiva ou administrativa
-(veja [Segurança](mongodb.md#segurança)), e o diálogo mostra a operação com os valores
-reais.
+(veja [Segurança](mongodb.md#segurança)), e antes de qualquer operação que salvaria o que
+espera na sua transação. O diálogo mostra a operação com os valores reais.
 
 ```js
 for (const name of ["old_a", "old_b"]) db.getCollection(name).drop()
@@ -57,8 +57,13 @@ segunda pergunta não muda nada na primeira.
   aparecem quando o `bulkWrite` inteiro roda fora da transação no modo manual, e todas mesmo
   quando ele é administrativo.)
 
-O diálogo pode ter mais duas linhas:
+O diálogo pode ter mais linhas:
 
+- `Isto roda fora da transação e não pode ser desfeito.` No modo manual, para uma operação que
+  não cabe numa transação.
+- `Também salva o que você escreveu antes.` A transação guarda escritas anteriores, e um `y` faz
+  o commit delas: o `F8` não as desfaz mais. Depois de um `n` elas continuam lá para o `F7` ou o
+  `F8`.
 - `MongoDB standalone: sem transações, cada escrita é salva na hora.` O que você permitir não
   pode ser desfeito.
 - `Coleção capped: documentos novos apagam os mais antigos.` A operação escreve numa coleção com
@@ -69,11 +74,14 @@ confirmação`, e o diálogo abre quando você vai para aquela aba. A espera nã
 statement.
 
 No modo manual, atualizações e remoções esperam na transação como qualquer outra escrita,
-também depois de um `y`. Um `drop` e as outras operações que não cabem numa transação rodam
-fora, e antes fazem o commit do que ela guarda (veja [Transações](transactions.md#mongodb)).
+também depois de um `y`, e o diálogo não tem nenhuma dessas duas linhas. Um `drop` e as outras
+operações que não cabem numa transação rodam fora, e antes fazem o commit do que ela guarda
+(veja [Transações](transactions.md#mongodb)). Como no modo manual nada é salvo sem o seu sim,
+cada uma delas pergunta quando há algo para confirmar, também um `createIndex`, um `$out`, um
+`$merge` ou uma inserção numa coleção capped.
 
-Inserções, atualizações e remoções com filtro, `createIndex`, `$out` e `$merge` rodam sem
-pergunta, menos em `admin`, `config`, `local` ou numa coleção `system.*`, onde toda escrita
+Sem nada para confirmar, inserções, atualizações e remoções com filtro, `createIndex`, `$out` e
+`$merge` rodam sem pergunta, menos em `admin`, `config`, `local` ou numa coleção `system.*`, onde toda escrita
 pergunta. Na linha de comando e no MCP ninguém pode responder, então o que aqui pergunta lá
 é recusado (veja [Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb)).
 

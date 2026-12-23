@@ -28,9 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     whether the one that failed may have changed some documents.
   - **Transactions:** manual mode with `F7` and `F8` on a replica set or a sharded cluster,
     where production connections start in it. The first write opens the transaction, and the
-    status bar says when the server ended it (after about 60 seconds). `createIndex`, `drop`,
-    `$out` and the other operations that do not fit in one first commit what it holds, and the
-    Output says so. A standalone server has no transactions: its tabs stay in autocommit.
+    status bar and the Output say when the server ended it (after about 60 seconds).
+    `createIndex`, `drop`, `$out` and the other operations that do not fit in one first commit
+    what it holds, and the Output says so. A standalone server has no transactions: its tabs stay in autocommit.
   - **EXPLAIN:** `Ctrl+E` and `Alt+E` show the plan of a `find` or an `aggregate` as a tree and
     never write; `cursor.explain()` returns it as a document in scripts, the command line and
     MCP.
@@ -38,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     set or a sharded cluster, its writes wait for your `F7` or `F8`; it asks before each
     operation that a transaction does not take, and the AI tab says which writes were saved,
     which were not and which nobody knows.
-  - **Production:** the script stops before each destructive or administrative operation and
-    asks. `y` runs it; `n` or `Esc` ends the script there.
+  - **Production:** the script stops before each destructive or administrative operation, and
+    before any that would save what waits in the transaction, and asks. `y` runs it; `n` or `Esc` ends the script there.
   - **Databases tree:** databases and collections, with each collection's fields (inferred
     from a sample of its documents) and indexes (unique, TTL and partial marked).
   - **Command line:** `query` runs a whole script and returns the last statement's result,
@@ -52,7 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     administrative operations are always refused. On a replica set or a sharded cluster the
     script runs in one transaction. `atomic` in the answer is `false` when something ran
     outside it (a standalone server, changes to the structure (`createCollection`,
-    `createView`, `createIndex`, `dropIndex`, `renameCollection`, `drop`, `dropDatabase`),
+    `createView`, `createIndex`, `createIndexes`, `dropIndex`, `dropIndexes`,
+    `renameCollection`, `drop`, `dropDatabase`),
     `$out`, `$merge`, capped or time-series collections), so what a failed script wrote may
     stay.
   - **Settings:** `[mongodb]` in `config.toml` sets how many documents are sampled per

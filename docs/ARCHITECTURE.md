@@ -1103,21 +1103,24 @@ Stage 3 writes to MongoDB, from the TUI, the command line and the MCP server.
   also needs `CONFIRM_OP_Y_GRACE` (1 s) since the last `y` the app received anywhere, since a
   key held down repeats as new presses. `Esc` declines and `F9` cancels at any time. On a
   terminal too small to draw it, it keeps the keys from the editor and takes no yes.
-- **Transactions** (`db::mongo::tx::TxControl`). In autocommit each operation goes as it
-  is. In manual mode, which `headless::script` asks for and, since stage 4, a tab and the
-  AI agent too, an operation a transaction takes opens one: the first of all for a script
-  that runs whole, the first write for statements a person sends one at a time (`OpensOn`).
-  A write it does not take (`WriteOp::in_tx`: DDL, `$out`, `$merge`, anything in `admin`,
+- **Transactions** (`db::mongo::tx::TxControl`). In autocommit each operation goes as it is.
+  In manual mode, which `headless::script` asks for and, since stage 4, a tab and the AI
+  agent too, an operation a transaction takes opens one: the first of all for a script that
+  runs whole, the first write for statements a person sends one at a time (`OpensOn`). A
+  write it does not take (`WriteOp::in_tx`: DDL, `$out`, `$merge`, anything in `admin`,
   `config`, `local` or `system.*`; `takes_tx_writes`: capped and time-series collections)
   commits what came before and runs outside; a read it does not take (`reads_in_tx`) runs
-  outside and commits nothing. That a transaction takes the writes to a collection is
-  looked up once, until one fails; that it does not is looked up before each write, and
-  once for a whole `bulkWrite`, which goes to one side. A tab is not asked before such a
-  commit: the Output says, as a warning, which operation did it (`Session::saved_by`,
-  `SessionEvent::TxSavedBy`). Any failure of an operation in it ends it for good, whether
-  the script catches the error or not: the server ends it after most errors but not all,
-  and a script that goes on must not keep half of what it wrote. A cursor opened in a
-  transaction that ended fails and says to use `toArray()`.
+  outside and commits nothing. That a transaction takes the writes to a collection is looked
+  up once, until one fails; that it does not is looked up before each write, and once for a
+  whole `bulkWrite`, which goes to one side. A tab on a production connection is asked
+  before such a commit, whatever the class of the operation (`Policy::asks_before_saving`);
+  any other tab is not. In both the Output then says, as a warning, which operation did it
+  (`Session::saved_by`, `SessionEvent::TxSavedBy`): the worker reports it with the state it
+  left as soon as there is a page to show, so that a rollback asked for meanwhile never
+  seems to have undone it. Any failure of an operation in it ends it for good, whether the
+  script catches the error or not: the server ends it after most errors but not all, and a
+  script that goes on must not keep half of what it wrote. A cursor opened in a transaction
+  that ended fails and says to use `toArray()`.
 - **Closing a transaction** (`db::mongo::client`, `undo` and `outdate`). The driver takes a
   transaction for started once its first operation ends, so an operation dropped halfway
   leaves one the driver would not abort. The backend marks the transaction while an operation
@@ -1176,12 +1179,13 @@ agent, and fields in autocomplete.
   its way: that is how the agent's `max_rows` cuts a script that wrote.
 - **The time limit.** The server ends a transaction about a minute after it opens and tells
   nobody. The worker, when it has nothing else to do, sleeps until `Session::tx_check_at`
-  (one second after the lifetime, then every 10 s) and calls `Session::check_tx`, which reads
-  one document of the collection last written, inside the transaction. An ended one is undone
-  and reported with `TxNotice(MongoTxExpired)`. The check waits 2 s for an answer, and one
-  without an answer changes nothing; the server may still be running it, so a commit waits 2 s
-  for it and then says that it was not sent, with the transaction still open. A pending page
-  puts the check off.
+  (one second after the lifetime, then every 10 s) and calls `Session::check_tx`, which
+  reads one document of the collection last written, inside the transaction. An ended one is
+  undone and reported with `TxNotice(MongoTxExpired)`, which the app also records in the
+  Output: the next key clears the status bar. The check waits 2 s for an answer, and one
+  without an answer changes nothing; the server may still be running it, so a commit waits 2
+  s for it and then says that it was not sent, with the transaction still open. A pending
+  page puts the check off.
 - **Plans.** `Session::explain` evaluates the statement under `Policy::Explain`, which refuses
   whatever is not a read and asks nothing, with its reads outside the transaction (a failed
   read inside would end it). It needs a final value that is a cursor nobody read, and sends
@@ -1214,13 +1218,16 @@ agent, and fields in autocomplete.
   operation there or fails, whatever changed meanwhile. In Read-only mode the session has
   `Policy::ReadOnly`; Free mode needs transactions.
 - **The agent's question** (`Modal::AiConfirm` with `AiConfirmKind::MongoOp`). The same
-  dialog and the same waits as a tab's question, with lines for leaving the transaction,
-  for saving what came before and for a capped collection. Nothing the question is about is
-  cut, with two exceptions. The documents of an ordinary insert are summed up: how many,
-  their size and the first, its texts past 80 characters cut. And a `bulkWrite` asked about
-  for its destructive items shows those and the first insert, and only counts the others:
-  they need no question, and in the agent's transaction they can still be rolled back.
-  (Outside the transaction, which is asked about for all of them, all but the inserts
+  dialog, the same waits and the same lines (`OpNotes`) as a tab's question: that it leaves
+  the transaction, that it saves what came before, that the collection is capped. A tab in
+  manual mode decides the place before the question as the agent does (`Shared::place`),
+  only when it will ask or has something to save; when the type of the collection cannot be
+  found out and nothing is open, the operation counts as one outside. Nothing the question
+  is about is cut, with two exceptions. The documents of an ordinary insert are summed up:
+  how many, their size and the first, its texts past 80 characters cut. And a `bulkWrite`
+  asked about for its destructive items shows those and the first insert, and only counts
+  the others: they need no question, and in the agent's transaction they can still be rolled
+  back. (Outside the transaction, which is asked about for all of them, all but the inserts
   show.) An operation of more than 4,000 characters is an error for the agent, not a
   question. In a tab, where a person wrote the script, the dialog shows the start and says
   that it is a part. The question waits while the AI tab has no focus, and that time does
@@ -1232,11 +1239,12 @@ agent, and fields in autocomplete.
   `db::mongo::outcome` decides the `Outcome`. `ai::fates` sorts the writes into saved, not
   saved, unknown and waiting, once, for the model and for the user (`app::ai::mongo` keeps
   the stories the model has not heard yet).
-- **Why "not saved" needs a shape and a code.** Inside a transaction a failed write shares its
-  fate. Outside, an error alone proves little: an operation on many documents may have changed
-  some, and an interruption, a change of primary or a time limit may come after the write was
-  applied. So `outcome::nothing_changed` asks for both: an operation that cannot be half done
-  (`Shape`), and a code that is about what was asked, never about the moment
+- **Why "not saved" needs a shape and a code.** Inside a transaction a failed write shares
+  its fate. Outside, an error alone proves little: an operation on many documents may have
+  changed some, and an interruption, a change of primary or a time limit may come after the
+  write was applied. So `outcome::nothing_changed` asks for both: an operation that cannot
+  be half done (`Shape`; `createIndexes`, `dropIndexes` and `collMod` can, on the shards of
+  a cluster), and a code that is about what was asked, never about the moment
   (`ABOUT_THE_REQUEST`). Whatever is missing from either list falls on the safe side: nobody
   knows, check the data.
 - **Losing the agent's transaction.** There is no savepoint to go back to, so after any

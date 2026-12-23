@@ -47,7 +47,9 @@ A production connection starts that way, as on the other databases.
 - **It does not wait for long.** The server ends a transaction about 60 seconds after it
   opens, whatever you do in it, unless its administrator chose another limit. databasetui
   notices by itself a little later and says `The server ended the transaction (60 s by
-  default): nothing in it was saved.` For another tab, its name comes first.
+  default): nothing in it was saved.` For another tab, its name comes first. The status bar
+  loses that at the next key, so the [Output](output-history.md) gets it as a line too: the
+  statements that wrote in that transaction still show there without an error.
 - **When something fails.** There are no savepoints. If the statement that opened the
   transaction fails or you cancel it, databasetui undoes the transaction by itself. If the
   transaction already held the work of earlier statements, the label turns to `TX!` and none
@@ -62,9 +64,10 @@ A production connection starts that way, as on the other databases.
   `renameCollection`), `$out`, `$merge`, administrative commands, writes to capped or
   time-series collections and writes to `admin`, `config`, `local` or a `system.*` collection
   run outside. **They first commit what the transaction holds**, and `F8` can no longer undo
-  that. When there was something to commit, the [Output](output-history.md) gets a line:
-  `db.orders.createIndex cannot run in a transaction: what was written before it is now
-  committed.`
+  that. On a production connection databasetui asks before it does so, whatever the operation
+  is (see [Production safety](production-safety.md#mongodb)). When there was something to
+  commit, the Output gets a line: `db.orders.createIndex saved what was written before it: it
+  cannot run in a transaction.`
 - **Reads that stay outside.** `estimatedDocumentCount`, `getIndexes`, `stats`,
   `runCommand`, `db.aggregate`, stages such as `$unionWith` or `$collStats`, and `distinct`
   on a sharded cluster may not see what the transaction wrote. A read in the transaction
@@ -92,6 +95,8 @@ its connection, switching its mode and quitting ask first when its transaction i
 (`TX`, `TX!` or `TX?`): `C` commits, `R` rolls back, `Esc` cancels. Quitting asks once per
 tab, in tab order. The action goes on only after the commit or rollback succeeds (10 seconds
 at most); a failed commit keeps the tab open and shows the error, and so does a MongoDB
-transaction that the server ended in the meantime. `:q!` rolls back without asking (it is
+transaction that the server ended in the meantime. If a MongoDB script that is still running
+saves the transaction before your answer takes effect, the tab stays open too, and the status
+bar says which operation did it. `:q!` rolls back without asking (it is
 vim's "discard"). Closing the terminal does not ask: the connection drops and the server
 rolls the transaction back (MongoDB, at the latest when its time limit passes).

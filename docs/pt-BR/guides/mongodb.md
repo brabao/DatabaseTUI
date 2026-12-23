@@ -148,7 +148,8 @@ transação, o `F7` faz commit e o `F8` faz rollback.
 
 O servidor encerra uma transação cerca de 60 segundos depois que ela abre, e não há savepoints:
 uma operação que falha nela perde tudo o que ela guarda. Um `createIndex`, um `drop` ou um
-`$out` não cabe numa transação e antes faz o commit do que está lá. Um servidor standalone não
+`$out` não cabe numa transação e antes faz o commit do que está lá, o que uma conexão de
+produção pergunta antes. Um servidor standalone não
 tem transações, e salva cada escrita na hora. Todas as regras estão em
 [Transações](transactions.md#mongodb).
 
@@ -187,7 +188,8 @@ O que acontece então depende de onde ela roda:
 
 A linha de comando e o MCP só leem sem `--write`, e em produção também sem
 `--allow-production`. Uma recusa vem antes de a operação chegar ao servidor, diz qual e por
-quê, e encerra o script mesmo dentro de `try`/`catch`. Como a TUI pergunta está em
+quê, e encerra o script mesmo dentro de `try`/`catch`. Em produção, uma escrita que não cabe
+na transação aberta também pergunta, porque salva o que está lá. Como a TUI pergunta está em
 [Segurança em produção](production-safety.md#mongodb), e o que o agente de IA pode fazer, em
 [Agente de IA](ai-agent.md#mongodb).
 

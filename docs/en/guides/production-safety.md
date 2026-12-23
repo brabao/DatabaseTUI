@@ -31,8 +31,9 @@ the statement it runs. Commit and rollback are never asked about.
 
 Nobody can tell what a script will do before it runs, so on a MongoDB connection the
 question comes in the middle: the script stops right before each destructive or
-administrative operation (see [Safety](mongodb.md#safety)), and the dialog shows the
-operation with its real values.
+administrative operation (see [Safety](mongodb.md#safety)), and before any operation that
+would save what waits in your transaction. The dialog shows the operation with its real
+values.
 
 ```js
 for (const name of ["old_a", "old_b"]) db.getCollection(name).drop()
@@ -57,8 +58,12 @@ question changes nothing in the first.
   are cut. (All but the inserts show when the whole `bulkWrite` runs outside the transaction
   in manual mode, and every one when it is administrative.)
 
-Two more lines may come in the dialog:
+More lines may come in the dialog:
 
+- `This runs outside the transaction and cannot be rolled back.` In manual mode, for an
+  operation that does not fit in a transaction.
+- `It also saves what you wrote before it.` The transaction holds earlier writes, which a `y`
+  commits: `F8` can no longer undo them. After a `n` they are still there for `F7` or `F8`.
 - `Standalone MongoDB server: no transactions, writes are saved at once.` What you allow
   cannot be rolled back.
 - `Capped collection: new documents remove the oldest ones.` The operation writes to a
@@ -69,12 +74,15 @@ confirmation`, and the dialog opens once you go to that tab. The wait does not c
 statement's time.
 
 In manual mode, updates and deletes wait in the transaction like any other write, also after a
-`y`. A `drop` and the other operations that do not fit in one run outside, and first commit
-what the transaction holds (see [Transactions](transactions.md#mongodb)).
+`y`, and the dialog has none of those two lines. A `drop` and the other operations that do not
+fit in one run outside, and first commit what the transaction holds (see
+[Transactions](transactions.md#mongodb)). As nothing in manual mode is saved without your yes,
+each of them asks when there is something to commit, also a `createIndex`, a `$out`, a
+`$merge` or an insert into a capped collection.
 
-Inserts, updates and deletes with a filter, `createIndex`, `$out` and `$merge` run without a
-question, except in `admin`, `config`, `local` or a `system.*` collection, where every write
-asks. In the command line and MCP nobody can answer, so what would ask here is refused there
+With nothing to commit, inserts, updates and deletes with a filter, `createIndex`, `$out` and
+`$merge` run without a question, except in `admin`, `config`, `local` or a `system.*`
+collection, where every write asks. In the command line and MCP nobody can answer, so what would ask here is refused there
 (see [Writing to MongoDB](cli.md#writing-to-mongodb)).
 
 ## Errors and positions

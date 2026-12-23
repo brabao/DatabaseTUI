@@ -103,8 +103,8 @@ Um comando encerrado por qualquer outro sinal deixa a transação aberta até es
 dela fica. Algumas coisas rodam sem transação:
 
 - toda escrita num servidor standalone, que não tem transações;
-- `createCollection`, `createView`, `createIndex`, `drop`, `dropIndex`, `dropDatabase`,
-  `renameCollection`, `$out` e `$merge`;
+- `createCollection`, `createView`, `createIndex`, `createIndexes`, `drop`, `dropIndex`,
+  `dropIndexes`, `dropDatabase`, `renameCollection`, `$out` e `$merge`;
 - escritas em coleções capped e time-series.
 
 O que o script escreveu antes de uma dessas é confirmado primeiro, então um script que as

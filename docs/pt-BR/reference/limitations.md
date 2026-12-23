@@ -74,6 +74,8 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   campo `b` dentro do documento `a`, na árvore e na descrição da coleção.
 - O autocomplete não sugere os estágios que só o Atlas (`$search`, `$vectorSearch`…) ou um
   cluster shardado (`$shardedDataDistribution`) tem, e não há snippets.
+- Uma coleção criada pela primeira inserção nela não é sugerida até os metadados recarregarem
+  (`R` no painel Bancos, ou "Recarregar metadados").
 - As transações pedem um replica set ou um cluster shardado: num servidor standalone a aba fica
   em autocommit. O servidor encerra uma cerca de 60 segundos depois que ela abre, e uma operação
   que falha nela perde tudo o que ela guarda, porque não há savepoints. Mudanças de estrutura,

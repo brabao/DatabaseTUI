@@ -103,8 +103,8 @@ signal leaves its transaction open until that limit; nothing of it is kept. Some
 without one:
 
 - every write on a standalone server, which has no transactions;
-- `createCollection`, `createView`, `createIndex`, `drop`, `dropIndex`, `dropDatabase`,
-  `renameCollection`, `$out` and `$merge`;
+- `createCollection`, `createView`, `createIndex`, `createIndexes`, `drop`, `dropIndex`,
+  `dropIndexes`, `dropDatabase`, `renameCollection`, `$out` and `$merge`;
 - writes to capped and time-series collections.
 
 What the script wrote before one of these is committed first, so a script that mixes them

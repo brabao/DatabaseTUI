@@ -146,7 +146,8 @@ transaction, `F7` commits it and `F8` rolls it back.
 
 The server ends a transaction about 60 seconds after it opens, and there are no savepoints:
 an operation that fails in it loses all of it. A `createIndex`, a `drop` or an `$out` does not
-fit in one and first commits what is there. A standalone server has no transactions, and saves
+fit in one and first commits what is there, which a production connection asks about before.
+A standalone server has no transactions, and saves
 each write at once. All the rules are in [Transactions](transactions.md#mongodb).
 
 ## Query plans
@@ -184,7 +185,8 @@ What happens then depends on where it runs:
 
 The command line and MCP only read without `--write`, and on production without
 `--allow-production` too. A refusal comes before the operation reaches the server, says
-which one and why, and ends the script even inside `try`/`catch`. How the TUI asks is in
+which one and why, and ends the script even inside `try`/`catch`. On production, a write that
+does not fit in the open transaction asks too, since it saves what is there. How the TUI asks is in
 [Production safety](production-safety.md#mongodb), and what the AI agent may do, in [AI
 agent](ai-agent.md#mongodb).
 

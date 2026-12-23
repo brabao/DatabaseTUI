@@ -73,6 +73,8 @@ Things databasetui does not do, or does differently from what you might expect, 
   the field `b` inside the document `a`, in the tree and in the collection's description.
 - Autocomplete does not suggest the stages that only Atlas (`$search`, `$vectorSearch`…) or a
   sharded cluster (`$shardedDataDistribution`) has, and there are no snippets.
+- A collection that its first insert creates is not suggested until the metadata reloads
+  (`R` in the Databases panel, or "Reload metadata").
 - Transactions need a replica set or a sharded cluster: on a standalone server the tab stays
   in autocommit. The server ends one about 60 seconds after it opens, and an operation that
   fails in it loses all of it, since there are no savepoints. Changes to the structure,

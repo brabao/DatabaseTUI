@@ -769,16 +769,22 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
 - **a pergunta do agente usa o diálogo dele** (`Modal::AiConfirm`), com a regra de silêncio do `y`,
   e a espera não conta no limite de tempo do statement;
 - **nada do que a pergunta decide é cortado**, em nenhuma sessão, porque qualquer corte é um lugar
-  para esconder um efeito. Há duas exceções. Dos documentos de um insert comum aparecem quantos são,
-  o tamanho e o primeiro, com os textos cortados em 80 caracteres. E um `bulkWrite` que pergunta
-  por causa dos itens destrutivos mostra esses e a primeira inserção, e só conta os outros: eles
-  não precisam de pergunta e, na transação do agente, ainda podem ser desfeitos (fora da
-  transação, todos aparecem, menos as outras inserções). Custo da segunda: alguém aprova um lote
-  sem ler os itens comuns. Acima de 4.000 caracteres a chamada do agente é recusada, e a aba, onde a
-  própria pessoa escreveu o script, mostra o começo e avisa que é uma parte. A pergunta também
-  diz quando a coleção é capped, que os documentos mais antigos dela saem, e quando o servidor
-  não tem transações. Custo: perguntas longas, e o agente não faz uma única operação muito longa
-  que precise de aprovação;
+  para esconder um efeito. Há duas exceções. Dos documentos de um insert comum aparecem quantos
+  são, o tamanho e o primeiro, com os textos cortados em 80 caracteres. E um `bulkWrite` que
+  pergunta por causa dos itens destrutivos mostra esses e a primeira inserção, e só conta os
+  outros: eles não precisam de pergunta e, na transação do agente, ainda podem ser desfeitos (fora
+  da transação, todos aparecem, menos as outras inserções). Custo da segunda: alguém aprova um
+  lote sem ler os itens comuns. Acima de 4.000 caracteres a chamada do agente é recusada, e a aba,
+  onde a própria pessoa escreveu o script, mostra o começo e avisa que é uma parte. A pergunta
+  também diz quando a coleção é capped, que os documentos mais antigos dela saem, e quando o
+  servidor não tem transações. **A pergunta de uma aba no modo manual diz o mesmo que a do
+  agente**: que a operação roda fora da transação e não pode ser desfeita, que também salva o que
+  a pessoa escreveu antes, e todos os itens de um `bulkWrite` que roda fora. O lugar é decidido
+  antes da pergunta, como no agente; se o tipo da coleção não pode ser descoberto e nada está
+  aberto, a operação conta como fora. Custo: um `listCollections` antes da pergunta, perguntas
+  longas, e o agente não faz uma única operação muito longa que precise de aprovação;
+- **em produção, no modo manual, o que faria commit das escritas anteriores pergunta**, seja qual
+  for a classe (`Policy::asks_before_saving`, §7.11);
 - **`find`, `findOne`, `countDocuments` e `distinct` recusam uma opção desconhecida**, como as
   escritas. Custo: um script que passava uma opção ignorada passa a falhar, com a lista das
   aceitas.)
@@ -968,8 +974,16 @@ etapa 3, para o CLI e o MCP: `db::mongo::tx::TxControl`, por trás de
   um `TX` que mente faz a pessoa crer que ainda pode confirmar. Custo: quem escreve sem poder ler
   perde a transação na checagem; uma página pendente a adia;
 - **ao abrir, a barra de status diz o prazo**; e quando uma operação faz commit do que veio antes
-  (`createIndex`, `drop`, `$out`, coleção capped), a aba não pergunta, e o painel Saída diz qual
-  foi. Custo: uma linha a mais;
+  (`createIndex`, `drop`, `$out`, coleção capped), o painel Saída diz qual foi. Custo: uma linha a
+  mais;
+- **em produção essa operação pergunta antes** (o plano dizia que a aba não perguntava), com a
+  linha de que também salva o que foi escrito antes. Motivo: o modo manual é o padrão de produção,
+  e promete que nada é salvo sem um sim. Um não para o script e deixa o trabalho anterior aberto.
+  Sem nada para confirmar, só pergunta o que já perguntava; fora de produção, no CLI e no MCP nada
+  muda. Custo: um `y` a mais;
+- **a transação que o servidor encerrou fica no painel Saída**, além da barra de status, que a
+  próxima tecla limpa. Motivo: os statements dela continuam lá sem erro, e o commit seguinte
+  pareceria tê-los salvo;
 - **só se guarda de uma coleção que ela aceita escritas em transação**; que é capped ou
   time-series é perguntado antes de cada escrita, porque um "capped" velho gravaria o que a pessoa
   não confirmou. Custo: um `listCollections` por escrita nessas coleções.)

@@ -50,7 +50,9 @@ modo manual guarda o que você escreve numa transação até você teclar `F7` p
 - **Ela não espera muito.** O servidor encerra uma transação cerca de 60 segundos depois que
   ela abre, faça você o que fizer nela, a não ser que o administrador tenha escolhido outro
   limite. O databasetui percebe sozinho um pouco depois e diz `O servidor encerrou a transação
-  (limite de 60 s): nada dela foi salvo.` Quando é de outra aba, o nome dela vem antes.
+  (60 s por padrão): nada dela foi salvo.` Quando é de outra aba, o nome dela vem antes. A
+  barra de status perde isso na próxima tecla, então a [Saída](output-history.md) também
+  recebe uma linha: os statements que escreveram naquela transação continuam lá sem erro.
 - **Quando algo falha.** Não há savepoints. Se o statement que abriu a transação falha ou você
   o cancela, o databasetui desfaz a transação sozinho. Se ela já guardava o trabalho de
   statements anteriores, o rótulo vira `TX!` e nada dela pode mais ser salvo: tecle `F8` (o
@@ -64,10 +66,11 @@ modo manual guarda o que você escreve numa transação até você teclar `F7` p
   `dropIndexes`, `createCollection`, `createView`, `drop`, `dropDatabase`, `renameCollection`),
   `$out`, `$merge`, comandos administrativos, escritas em coleções capped ou time-series e
   escritas em `admin`, `config`, `local` ou numa coleção `system.*` rodam fora. **Antes, elas
-  fazem o commit do que a transação guarda**, e o `F8` não desfaz mais isso. Quando havia algo
-  para confirmar, a [Saída](output-history.md) recebe uma linha:
-  `db.orders.createIndex não pode rodar em uma transação: o que foi escrito antes já está
-  salvo.`
+  fazem o commit do que a transação guarda**, e o `F8` não desfaz mais isso. Numa conexão de
+  produção o databasetui pergunta antes, seja qual for a operação (veja
+  [Segurança em produção](production-safety.md#mongodb)). Quando havia algo para confirmar, a
+  Saída recebe uma linha: `db.orders.createIndex salvou o que foi escrito antes: não pode rodar
+  em uma transação.`
 - **Leituras que ficam fora.** `estimatedDocumentCount`, `getIndexes`, `stats`, `runCommand`,
   `db.aggregate`, estágios como `$unionWith` ou `$collStats`, e o `distinct` num cluster
   shardado podem não ver o que a transação escreveu. Uma leitura dentro da transação não aceita
@@ -94,6 +97,8 @@ dela, trocar o modo e sair do app perguntam antes quando a transação dela est�
 `TX!` ou `TX?`): `C` faz commit, `R` faz rollback, `Esc` cancela. Sair pergunta uma vez por
 aba, na ordem das abas. A ação só continua depois que o commit ou o rollback dá certo (10
 segundos no máximo); um commit que falha mantém a aba aberta e mostra o erro, e o mesmo vale
-para uma transação do MongoDB que o servidor encerrou nesse meio-tempo. `:q!` faz rollback
+para uma transação do MongoDB que o servidor encerrou nesse meio-tempo. Se um script do
+MongoDB que ainda está rodando salva a transação antes de a sua resposta valer, a aba também
+continua aberta, e a barra de status diz qual operação fez isso. `:q!` faz rollback
 sem perguntar (é o "descartar" do vim). Fechar o terminal não pergunta: a conexão cai e o
 servidor desfaz a transação (o MongoDB, no máximo quando o limite de tempo dela passa).
