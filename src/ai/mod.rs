@@ -9,6 +9,7 @@
 pub mod agent;
 pub mod anthropic;
 pub mod conversation;
+pub mod fates;
 pub mod guard;
 pub mod prompt;
 pub mod provider;

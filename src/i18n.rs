@@ -1074,6 +1074,38 @@ pub enum Msg {
     AiTxPartLost,
     /// The agent's MongoDB script saved what came before `{op}`, and nobody knows about the rest.
     AiTxPartUnknown,
+    /// A list in the AI tab: the writes of the agent's MongoDB script that were saved.
+    AiWritesSaved,
+    /// The same: the ones that were not.
+    AiWritesNotSaved,
+    /// The same: the ones nobody knows about.
+    AiWritesUnknown,
+    /// The same: the ones in the transaction that is still open.
+    AiWritesWaiting,
+    /// In one of those lists, what the statements before this one wrote.
+    AiWritesEarlier,
+    /// In one of those lists, what one statement wrote, too much to list.
+    AiWritesOneStatement,
+    /// The same for `{n}` statements.
+    AiWritesStatements,
+    /// In one of those lists, a call of `{method}` on the collection `{place}`.
+    AiWritesOn,
+    /// After one that stands for `{n}` equal ones.
+    AiWritesTimes,
+    /// After one that failed halfway.
+    AiWritesPartial,
+    /// In one of those lists, `{n}` of the writes `{from}` to `{to}`, which are too many.
+    AiWritesMore,
+    /// Status bar: `{counts}` of the agent's writes had each fate, and `{key}` shows the lists.
+    AiWritesStatus,
+    /// The same when the server ended the only transaction, with `{n}` writes in it.
+    AiWritesExpired,
+    /// One of the counts of [`Msg::AiWritesStatus`].
+    AiWritesCountSaved,
+    /// One of the counts of [`Msg::AiWritesStatus`].
+    AiWritesCountLost,
+    /// One of the counts of [`Msg::AiWritesStatus`].
+    AiWritesCountUnknown,
     /// The agent of tab `{title}` waits for an answer and its AI tab is not focused: `{key}` are
     /// the keys that show the question.
     AiQuestionWaiting,
@@ -3338,6 +3370,46 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiTxPartUnknown) => {
             "Agente: salvo antes de {op}; o resto é incerto: confira."
         }
+        (Locale::En, Msg::AiWritesSaved) => "Saved",
+        (Locale::PtBr, Msg::AiWritesSaved) => "Salvas",
+        (Locale::En, Msg::AiWritesNotSaved) => "Not saved",
+        (Locale::PtBr, Msg::AiWritesNotSaved) => "Não salvas",
+        (Locale::En, Msg::AiWritesUnknown) => "Nobody knows whether these were saved: check the data",
+        (Locale::PtBr, Msg::AiWritesUnknown) => "Ninguém sabe se estas foram salvas: confira os dados",
+        (Locale::En, Msg::AiWritesWaiting) => "In the open transaction",
+        (Locale::PtBr, Msg::AiWritesWaiting) => "Na transação aberta",
+        (Locale::En, Msg::AiWritesEarlier) => "what earlier statements wrote",
+        (Locale::PtBr, Msg::AiWritesEarlier) => "o que comandos anteriores escreveram",
+        (Locale::En, Msg::AiWritesOneStatement) => "what one statement wrote",
+        (Locale::PtBr, Msg::AiWritesOneStatement) => "o que um comando escreveu",
+        (Locale::En, Msg::AiWritesStatements) => "what {n} statements wrote",
+        (Locale::PtBr, Msg::AiWritesStatements) => "o que {n} comandos escreveram",
+        (Locale::En, Msg::AiWritesOn) => "{method} on {place}",
+        (Locale::PtBr, Msg::AiWritesOn) => "{method} em {place}",
+        (Locale::En, Msg::AiWritesTimes) => "{n} times",
+        (Locale::PtBr, Msg::AiWritesTimes) => "{n} vezes",
+        (Locale::En, Msg::AiWritesPartial) => "it may have changed only some documents",
+        (Locale::PtBr, Msg::AiWritesPartial) => "pode ter mudado só alguns documentos",
+        (Locale::En, Msg::AiWritesMore) => "{n} more between {from} and {to}, not listed",
+        (Locale::PtBr, Msg::AiWritesMore) => "mais {n} entre {from} e {to}, fora da lista",
+        (Locale::En, Msg::AiWritesStatus) => {
+            "Agent's writes: {counts}. AI tab: {key}."
+        }
+        (Locale::PtBr, Msg::AiWritesStatus) => {
+            "Escritas do agente: {counts}. Aba IA: {key}."
+        }
+        (Locale::En, Msg::AiWritesExpired) => {
+            "The server ended the transaction (60 s). Lost writes: {n}. AI tab: {key}."
+        }
+        (Locale::PtBr, Msg::AiWritesExpired) => {
+            "O servidor encerrou a transação (60 s). Perdidas: {n}. Aba IA: {key}."
+        }
+        (Locale::En, Msg::AiWritesCountSaved) => "saved {n}",
+        (Locale::PtBr, Msg::AiWritesCountSaved) => "salvas {n}",
+        (Locale::En, Msg::AiWritesCountLost) => "lost {n}",
+        (Locale::PtBr, Msg::AiWritesCountLost) => "perdidas {n}",
+        (Locale::En, Msg::AiWritesCountUnknown) => "unknown {n}",
+        (Locale::PtBr, Msg::AiWritesCountUnknown) => "incertas {n}",
         (Locale::En, Msg::AiQuestionWaiting) => "{key}: {title}'s agent waits for you",
         (Locale::PtBr, Msg::AiQuestionWaiting) => "{key}: agente de {title} espera você",
         (Locale::En, Msg::AiStatusRunningScript) => "running the script…",
@@ -4489,11 +4561,13 @@ mod tests {
         let commit = keys.key_hint(crate::app::keys::Action::Commit);
         let rollback = keys.key_hint(crate::app::keys::Action::Rollback);
         // The longest method that may run outside a transaction.
-        let args: [(&str, &dyn Display); 4] = [
+        let args: [(&str, &dyn Display); 6] = [
             ("commit", &commit),
             ("rollback", &rollback),
             ("secs", &60),
             ("op", &"findOneAndReplace"),
+            ("n", &999),
+            ("key", &"Alt+5"),
         ];
         for l in [Locale::En, Locale::PtBr] {
             for msg in [
@@ -4505,11 +4579,23 @@ mod tests {
                 Msg::AiTxDiscarded,
                 Msg::AiTxPartLost,
                 Msg::AiTxPartUnknown,
+                Msg::AiWritesExpired,
             ] {
                 let said = format_template(text(l, msg), &args);
                 let width = crate::result::text_width(&said);
                 assert!(width <= 76, "{width}: {said}");
             }
+            let counts = [
+                Msg::AiWritesCountSaved,
+                Msg::AiWritesCountLost,
+                Msg::AiWritesCountUnknown,
+            ];
+            let counts = counts.map(|msg| format_template(text(l, msg), &args));
+            let args: [(&str, &dyn Display); 2] =
+                [("counts", &counts.join(", ")), ("key", &"Alt+5")];
+            let said = format_template(text(l, Msg::AiWritesStatus), &args);
+            let width = crate::result::text_width(&said);
+            assert!(width <= 76, "{width}: {said}");
         }
     }
 
