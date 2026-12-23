@@ -76,7 +76,7 @@ authentication (the tests connect with no user and no password), and `mongo80` h
 standalone server does not have: the tests of a write that is all or nothing need it. Its
 health check creates the replica set, whose member is `localhost:27081`: the driver goes
 on to that address, so the container listens on the published port. The MongoDB tests
-(`tests/net_mongo.rs`) work in collections named after the test and the process id, which
+(`tests/net_mongo*.rs`) work in collections named after the test and the process id, which
 they drop at the end; `tests/net_cli.rs` and `tests/net_mcp.rs` also run against the three
 of them (`scripts/it.sh mongo60 mongo80 mongo80-rs`). The two SSH servers
 (`tests/net_ssh.rs`) are OpenSSH on Alpine, built by Compose the first time they start:

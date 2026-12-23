@@ -11,7 +11,7 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bson::{doc, Bson, DateTime, Document};
@@ -21,25 +21,22 @@ use databasetui::config::connections::{
 use databasetui::db::mongo::barrier::Policy;
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
-use databasetui::db::{open_session, ConnectContext, DbError, Session};
+use databasetui::db::{open_session, DbError, Session};
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::ssh::tunnel::socks::SocksFront;
 use databasetui::ssh::tunnel::LeaseRequest;
 use mongodb::options::IndexOptions;
-use mongodb::{Client, IndexModel};
+use mongodb::IndexModel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc as tmpsc;
 
 use common::bastion::BastionHome;
 use common::mongo::{
-    assert_no_transaction_left, busy_filter, client, docs, ids, seed, LostAnswer, Scratch, DB,
+    assert_no_transaction_left, busy_filter, client, docs, ids, seed, targets, LostAnswer, Scratch,
+    DB,
 };
-use common::net::{
-    config, ctx, ctx_with, enabled, running, service_running, Target, MONGO, MONGO_AUTH, MONGO_RS,
-};
-
-const CONNECT: Duration = Duration::from_secs(10);
+use common::mongo_session::*;
+use common::net::{config, ctx, ctx_with, service_running, Target, MONGO_AUTH, MONGO_RS};
 
 /// The test CA that signed the certificate of `mongo80`.
 const TEST_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
@@ -54,90 +51,15 @@ fn inner_port(t: &Target) -> u16 {
     }
 }
 
-/// The running MongoDB targets, or none when the tests are skipped.
-fn targets() -> Vec<Target> {
-    if enabled() {
-        running(&MONGO)
-    } else {
-        Vec::new()
-    }
-}
-
 /// `mongo80` when it runs (the server with authentication and TLS).
 fn secured() -> Option<Target> {
     targets().into_iter().find(|t| t.name == MONGO_AUTH)
-}
-
-/// `mongo80-rs` when it runs (the server with transactions).
-fn replica_set() -> Option<Target> {
-    targets().into_iter().find(|t| t.name == MONGO_RS)
 }
 
 /// The version prefix a target runs, from its service name (`mongo80-rs` -> `8.0`).
 fn version_prefix(t: &Target) -> String {
     let digits = t.name.trim_start_matches("mongo").trim_end_matches("-rs");
     format!("{}.{}", &digits[..1], &digits[1..])
-}
-
-async fn open_with(
-    cfg: &ConnectionConfig,
-    database: Option<&str>,
-    ctx: &ConnectContext,
-    read_only: bool,
-) -> Box<dyn Session> {
-    open_session(cfg, database, ctx, CONNECT, read_only)
-        .await
-        .unwrap_or_else(|e| panic!("{}: {e}", cfg.name))
-}
-
-async fn open(t: &Target) -> Box<dyn Session> {
-    open_with(&config(t), None, &ctx(), false).await
-}
-
-/// What one statement sent: its printed lines, columns (the late ones appended), rows and
-/// questions (their details).
-#[derive(Debug, Default)]
-struct Output {
-    log: Vec<String>,
-    columns: Vec<String>,
-    rows: Vec<Vec<Value>>,
-    questions: Vec<String>,
-}
-
-/// Runs `js`, collecting the sink while `execute` runs, and answers a no to every question.
-async fn run(s: &mut Box<dyn Session>, js: &str) -> Result<Output, DbError> {
-    let (out, ended) = run_answering(s, js, false).await;
-    ended.map(|_| out)
-}
-
-/// Runs `js`, collecting the sink while `execute` runs, and answers `allow` to every
-/// question.
-async fn run_answering(
-    s: &mut Box<dyn Session>,
-    js: &str,
-    allow: bool,
-) -> (Output, Result<ExecSummary, DbError>) {
-    let (tx, mut rx) = tmpsc::channel(4);
-    let collect = async move {
-        let mut out = Output::default();
-        while let Some(m) = rx.recv().await {
-            match m {
-                SinkMsg::Log(t) => out.log.push(t),
-                SinkMsg::Columns(c) | SinkMsg::MoreColumns(c) => {
-                    out.columns.extend(c.into_iter().map(|c| c.name))
-                }
-                SinkMsg::Rows(r) => out.rows.extend(r),
-                SinkMsg::Wrote(_) => {}
-                SinkMsg::Confirm(q) => {
-                    q.answer(allow);
-                    out.questions.push(q.detail);
-                }
-            }
-        }
-        out
-    };
-    let (ended, out) = tokio::join!(s.execute(js, tx), collect);
-    (out, ended)
 }
 
 /// Runs `db.runCommand({ping: 1}).ok` on `s` and checks that it is 1.
@@ -151,24 +73,6 @@ async fn ping(s: &mut Box<dyn Session>, what: &str) {
         "{what}: {:?}",
         out.rows
     );
-}
-
-/// `cfg` with `f` applied to its network fields.
-fn with(
-    mut cfg: ConnectionConfig,
-    f: impl FnOnce(&mut String, &mut u16, &mut TlsMode, &mut Option<PathBuf>),
-) -> ConnectionConfig {
-    if let ConnectionParams::Network {
-        host,
-        port,
-        tls,
-        tls_ca,
-        ..
-    } = &mut cfg.params
-    {
-        f(host, port, tls, tls_ca);
-    }
-    cfg
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -198,57 +102,6 @@ async fn wrong_password_is_auth_failed() {
         Err(e) => panic!("{}: {e:?}", t.name),
         Ok(_) => panic!("{}: connected with a wrong password", t.name),
     }
-}
-
-type Events = Receiver<(SessionId, SessionEvent)>;
-
-/// Receives events until `pred` matches one (inclusive); panics on timeout.
-fn collect_until(
-    rx: &Events,
-    mut pred: impl FnMut(&SessionEvent) -> bool,
-    timeout: Duration,
-) -> Vec<SessionEvent> {
-    let deadline = Instant::now() + timeout;
-    let mut out = Vec::new();
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok((_, ev)) => {
-                let stop = pred(&ev);
-                out.push(ev);
-                if stop {
-                    return out;
-                }
-            }
-            Err(e) => panic!("{e:?} waiting for event; got so far: {out:#?}"),
-        }
-    }
-}
-
-/// Collects events until `target` rows arrived in `Rows` events.
-fn collect_rows(rx: &Events, target: usize) -> Vec<SessionEvent> {
-    let mut n = 0;
-    collect_until(
-        rx,
-        |e| {
-            if let SessionEvent::Rows { rows, .. } = e {
-                n += rows.len();
-            }
-            n >= target
-        },
-        CONNECT,
-    )
-}
-
-/// The rows of the `Rows` events in `evs`, in order.
-fn rows_of(evs: &[SessionEvent]) -> Vec<Vec<Value>> {
-    evs.iter()
-        .filter_map(|e| match e {
-            SessionEvent::Rows { rows, .. } => Some(rows.clone()),
-            _ => None,
-        })
-        .flatten()
-        .collect()
 }
 
 /// The names of the columns of the `Columns` (`late` false) or `MoreColumns` (`late`
@@ -533,24 +386,6 @@ async fn socks_front_refuses_wrong_credentials_and_destination() {
     assert_eq!(socks_connect(&mut s, t.name, inner_port(&t)).await, 0x00);
     drop((s, front));
     home.tunnels().shutdown().await;
-}
-
-/// The operations running on `t` against collection `name` whose comment starts with
-/// `dbtui:`, as the test's own client sees them.
-async fn dbtui_ops(client: &Client, name: &str) -> usize {
-    let pipeline = [
-        doc! {"$currentOp": {"allUsers": true}},
-        doc! {"$match": {
-            "ns": format!("{DB}.{name}"),
-            "command.comment": {"$regex": "^dbtui:"},
-        }},
-    ];
-    let mut cursor = client.database("admin").aggregate(pipeline).await.unwrap();
-    let mut n = 0;
-    while cursor.advance().await.unwrap() {
-        n += 1;
-    }
-    n
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -891,47 +726,11 @@ async fn the_sample_size_is_honored() {
     }
 }
 
-/// The context of a session somebody attends, as the TUI's tabs.
-fn attended() -> ConnectContext {
-    ConnectContext {
-        attended: true,
-        ..ctx()
-    }
-}
-
-/// [`config`] with these options in the URI's query string.
-fn with_options(t: &Target, options: &str) -> ConnectionConfig {
-    let mut cfg = config(t);
-    if let ConnectionParams::Network {
-        mongo: Some(mongo), ..
-    } = &mut cfg.params
-    {
-        mongo.options = options.to_owned();
-    }
-    cfg
-}
-
 /// A session on `t` whose operations run in a transaction, as those of a CLI script do.
 async fn open_manual(t: &Target) -> Box<dyn Session> {
     let mut s = open(t).await;
     s.set_tx_mode(TxMode::Manual).await.unwrap();
     s
-}
-
-/// The message of a query error, without the `Error: ` of a script that threw it.
-fn message(e: DbError) -> String {
-    match e {
-        DbError::Query { message, .. } => match message.strip_prefix("Error: ") {
-            Some(m) => m.to_owned(),
-            None => message,
-        },
-        other => panic!("not a query error: {other:?}"),
-    }
-}
-
-/// `msg` up to its first placeholder: how every text made from it starts.
-fn start_of(msg: Msg) -> &'static str {
-    tr(msg).split('{').next().unwrap()
 }
 
 /// Runs each `(expression, answer)` on `s` and compares the answers as JSON. `$c` in an
@@ -1693,45 +1492,6 @@ async fn summaries_and_counts_of_what_a_session_wrote() {
         s.reset_context();
         assert_eq!(s.write_counts(), WriteCounts::default(), "{}", t.name);
     }
-}
-
-/// Runs `js` on `s` and cancels it as soon as `ready` completes; how it ended. A cancel must
-/// end it long before the 30 s of [`busy_filter`].
-async fn cancel_when(
-    s: &mut Box<dyn Session>,
-    js: &str,
-    ready: impl std::future::Future<Output = ()>,
-) -> DbError {
-    let cancel = s.cancel_handle();
-    let canceller = async {
-        ready.await;
-        let at = Instant::now();
-        cancel.cancel().await.unwrap();
-        at
-    };
-    let (ended, at) = tokio::join!(run(s, js), canceller);
-    let took = at.elapsed();
-    assert!(took < Duration::from_secs(10), "{js}: {took:?}");
-    ended.unwrap_err()
-}
-
-/// Waits until `check` is true.
-async fn wait_for<F: std::future::Future<Output = bool>>(what: &str, check: impl Fn() -> F) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !check().await {
-        assert!(Instant::now() < deadline, "never happened: {what}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-/// Four documents, the third of which keeps [`busy_filter`] busy.
-fn with_a_slow_one() -> Vec<Document> {
-    vec![
-        doc! {"_id": 1},
-        doc! {"_id": 2},
-        doc! {"_id": 3, "slow": true},
-        doc! {"_id": 4},
-    ]
 }
 
 #[tokio::test(flavor = "multi_thread")]

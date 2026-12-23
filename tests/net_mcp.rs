@@ -17,9 +17,10 @@ use databasetui::db::types::DriverKind;
 use serde_json::{json, Value};
 
 use common::mongo::{
-    assert_no_transaction_left, busy_filter, client, ids, mongo_toml, seed, Scratch, DB,
+    assert_no_transaction_left, busy_filter, client, ids, mongo_toml, seed,
+    targets as mongo_targets, Scratch, DB,
 };
-use common::net::{enabled, running, Target, MONGO, MONGO_RS, MY, PASSWORD, PG};
+use common::net::{enabled, running, Target, MONGO_RS, MY, PASSWORD, PG};
 
 fn kind(t: &Target) -> &'static str {
     match t.kind {
@@ -269,7 +270,7 @@ fn mysql_execute_commits() {
 
 #[test]
 fn mongo_mcp_fresh_context_and_execute_writes() {
-    for t in targets(&MONGO) {
+    for t in mongo_targets() {
         let scratch = Scratch::new(&t, "mcp_fresh_context_and_read_only");
         let docs = (0..3).map(|i| doc! {"_id": i}).collect();
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -310,7 +311,7 @@ fn mongo_mcp_fresh_context_and_execute_writes() {
 /// nothing open in it, and what it says is of itself alone.
 #[test]
 fn mongo_mcp_a_failed_script_does_not_reach_the_next() {
-    for t in targets(&MONGO) {
+    for t in mongo_targets() {
         let in_tx = t.name == MONGO_RS;
         let scratch = Scratch::new(&t, "mcp_failed");
         let name = scratch.name();
@@ -360,7 +361,7 @@ async fn operations(t: &Target, name: &str) -> usize {
 /// operation, and undoes the script where there are transactions.
 #[test]
 fn mongo_mcp_closing_the_client_undoes_the_script() {
-    for t in targets(&MONGO) {
+    for t in mongo_targets() {
         let scratch = Scratch::new(&t, "mcp_closed");
         let name = scratch.name();
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -392,7 +393,7 @@ fn mongo_mcp_closing_the_client_undoes_the_script() {
 
 #[test]
 fn mongo_mcp_production_rules() {
-    for t in targets(&MONGO) {
+    for t in mongo_targets() {
         let scratch = Scratch::new(&t, "mcp_production");
         let name = scratch.name();
         let rt = tokio::runtime::Runtime::new().unwrap();

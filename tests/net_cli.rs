@@ -19,9 +19,9 @@ use serde_json::{json, Value};
 
 use common::mongo::{
     assert_no_transaction_left, busy_filter, client, docs, ids, mongo_toml, mongo_url, seed,
-    LostAnswer, Scratch, DB,
+    targets as mongo_targets, LostAnswer, Scratch, DB,
 };
-use common::net::{enabled, running, service_running, Target, MONGO, MONGO_RS, MY, PASSWORD, PG};
+use common::net::{enabled, running, service_running, Target, MONGO_RS, MY, PASSWORD, PG};
 
 /// The test-only key of user `dbtui` on the SSH servers.
 const USER_KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ssh/id_ed25519");
@@ -170,14 +170,6 @@ fn pg_targets() -> Vec<Target> {
 fn my_targets() -> Vec<Target> {
     if enabled() {
         running(&MY)
-    } else {
-        Vec::new()
-    }
-}
-
-fn mongo_targets() -> Vec<Target> {
-    if enabled() {
-        running(&MONGO)
     } else {
         Vec::new()
     }

@@ -9,19 +9,101 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use bson::{doc, Bson, Document};
 use mongodb::options::{ClientOptions, Credential, ServerAddress};
 use mongodb::Client;
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use databasetui::config::connections::ConnectionParams;
 
-use super::net::{config, Target, MONGO_AUTH, PASSWORD};
+use super::net::{config, enabled, running, Target, MONGO, MONGO_AUTH, MONGO_RS, PASSWORD};
 
 /// The database every test works in.
 pub const DB: &str = "dbtui";
+
+/// How long a server keeps a transaction open unless it is told otherwise.
+const TX_LIFETIME: Duration = Duration::from_secs(60);
+
+/// The running MongoDB targets, or none when the tests are skipped. The first call of a process
+/// gives the replica set its own limit of a transaction's life back: a test that lowers it
+/// ([`ShortLife`]) may have been killed in an earlier run.
+pub fn targets() -> Vec<Target> {
+    static RESTORED: Once = Once::new();
+    if !enabled() {
+        return Vec::new();
+    }
+    let targets = running(&MONGO);
+    if let Some(t) = targets.iter().find(|t| t.name == MONGO_RS) {
+        RESTORED.call_once(|| set_tx_lifetime(t, TX_LIFETIME).unwrap());
+    }
+    targets
+}
+
+/// Sets how long `t` keeps a transaction open, from a thread of its own: the test's runtime
+/// may be gone (or be unwinding).
+fn set_tx_lifetime(t: &Target, lifetime: Duration) -> std::thread::Result<()> {
+    let opts = client_options(t);
+    let seconds = i32::try_from(lifetime.as_secs()).unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let admin = Client::with_options(opts).unwrap().database("admin");
+            let cmd = doc! {"setParameter": 1, "transactionLifetimeLimitSeconds": seconds};
+            admin.run_command(cmd).await.unwrap();
+        });
+    })
+    .join()
+}
+
+/// Whoever has a transaction on the replica set, which is the whole server's, or shortens its
+/// life ([`ShortLife`]).
+static LIFETIME: RwLock<()> = RwLock::const_new(());
+
+/// For a test with transactions that may last: while it is held, no test of this process
+/// shortens their life.
+pub async fn long_life() -> RwLockReadGuard<'static, ()> {
+    LIFETIME.read().await
+}
+
+/// While it lives, the server ends a transaction three seconds after it opened. No other
+/// test of this process that said so ([`long_life`]) runs meanwhile; the other processes run
+/// one after the other. The limit is put back at the end, also when the test panics.
+pub struct ShortLife {
+    target: Target,
+    _alone: RwLockWriteGuard<'static, ()>,
+}
+
+impl ShortLife {
+    /// The limit.
+    pub const LIMIT: Duration = Duration::from_secs(3);
+
+    /// Waits for the tests that have transactions, and lowers the limit of `t`.
+    pub async fn on(t: &Target) -> ShortLife {
+        let alone = LIFETIME.write().await;
+        // Made first: whatever happens to the change, it is undone.
+        let short = ShortLife {
+            target: *t,
+            _alone: alone,
+        };
+        set_tx_lifetime(t, ShortLife::LIMIT).unwrap();
+        short
+    }
+}
+
+impl Drop for ShortLife {
+    fn drop(&mut self) {
+        let restored = set_tx_lifetime(&self.target, TX_LIFETIME);
+        if restored.is_err() && !std::thread::panicking() {
+            panic!("could not restore the lifetime of the transactions");
+        }
+    }
+}
 
 /// Driver options for the test's own client on `t`: straight to the published port,
 /// as `dbtui` (in `admin`) when the server has authentication.
@@ -189,9 +271,9 @@ pub fn busy_filter() -> &'static str {
      while (this.slow && Date.now() - t < 30000) {} return true }\"}"
 }
 
-/// The transactions open on `t`, each by its session and number, whether an operation of it
-/// runs now or not.
-async fn open_transactions(client: &Client) -> Vec<Document> {
+/// The transactions open on the server of `client`, each by its session and number, whether an
+/// operation of it runs now or not.
+pub async fn open_transactions(client: &Client) -> Vec<Document> {
     let pipeline = [
         doc! {"$currentOp": {"allUsers": true, "idleSessions": true}},
         doc! {"$match": {"transaction.parameters.autocommit": false}},

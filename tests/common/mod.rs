@@ -2,8 +2,9 @@
 //! headless [`app::TestApp`], the
 //! bastion home for tunnel tests ([`bastion`]), the screen helpers ([`screen`]), the scripted [`fake_session::FakeSession`], the
 //! helpers of the completion tests ([`completion`]), the
-//! integration servers ([`net`]), the MongoDB helpers on them ([`mongo`]) and the
-//! in-process SSH server ([`ssh_server`]). Each test crate uses only part of them.
+//! integration servers ([`net`]), the MongoDB helpers on them ([`mongo`], and
+//! [`mongo_session`] for the app's sessions) and the in-process SSH server
+//! ([`ssh_server`]). Each test crate uses only part of them.
 #![allow(dead_code)]
 
 pub mod app;
@@ -13,6 +14,7 @@ pub mod docs;
 pub mod fake_session;
 pub mod heavy_home;
 pub mod mongo;
+pub mod mongo_session;
 pub mod net;
 pub mod screen;
 pub mod ssh_server;

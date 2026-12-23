@@ -882,7 +882,7 @@ A MongoDB connection (`DriverKind::Mongodb`) speaks the JavaScript of the MongoD
   for everything else, the transaction's begin, commit and abort, and `kill_ops`).
   `db::mongo::client` implements it over the official driver's `Client`; `db::testing` has a
   fake document server (`FakeDocs`, `register_fake_docs`) that runs the engine, the barrier
-  and cancelling without Docker, and `tests/net_mongo.rs` runs against MongoDB 6.0 and 8.0.
+  and cancelling without Docker, and `tests/net_mongo*.rs` run against MongoDB 6.0 and 8.0.
 
 ## MongoDB (stage 2b)
 
