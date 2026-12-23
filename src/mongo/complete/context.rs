@@ -399,8 +399,9 @@ struct Reading {
 }
 
 impl Reading {
-    /// Reads `line`; `None` when its string is not closed. After a `key` go a `:`, a `,` or a
-    /// `}`; after a value, whatever ends or continues an expression.
+    /// Reads `line`; `None` when its string is not closed. After a `key` go a `:`, a `,`, a
+    /// `}` or a spread (the `,` before it still to be typed); after a value, whatever ends or
+    /// continues an expression.
     fn of(line: &str, key: bool) -> Option<Reading> {
         // The space ends up inside the string that the line leaves open.
         let probe = format!("{line} ");
@@ -415,6 +416,7 @@ impl Reading {
         let next = next.map_or(Next::Nothing, |t| {
             let fits = match (t.kind, &probe[t.start..t.end]) {
                 (TokenKind::Punct, "," | "}") => true,
+                (TokenKind::Operator, "...") => true,
                 (TokenKind::Punct, ":") => key,
                 (TokenKind::Punct, ")" | "]" | ".") => !key,
                 (TokenKind::Operator | TokenKind::Semicolon, _) => !key,

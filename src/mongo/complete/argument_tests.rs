@@ -858,6 +858,17 @@ fn accepting_before_a_spread_leaves_it() {
             client,
             "db.pedidos.find({\"cliente\"...base, \"b\": 1})",
         ),
+        // A quote after the spread, before what can follow a key.
+        (
+            "db.pedidos.find({\"cli|...base, a: \":\"})",
+            client,
+            "db.pedidos.find({\"cliente\"...base, a: \":\"})",
+        ),
+        (
+            "db.pedidos.find({\"cli|...f(\"}\")})",
+            client,
+            "db.pedidos.find({\"cliente\"...f(\"}\")})",
+        ),
     ] {
         for tab in [false, true] {
             assert_eq!(accepted(src, label, tab), want, "{src:?} tab: {tab}");
