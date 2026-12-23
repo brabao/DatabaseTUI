@@ -1,20 +1,21 @@
 //! The agent's session on a MongoDB connection: its transaction and its
 //! questions.
 //!
-//! **The transaction.** Only what the worker reports says what became of it:
-//! its state ([`TxState`]) and, for a script, which may end one transaction
-//! and open another, each step ([`TxStep`], kept in [`StmtTx`]). The answer
-//! to a question, and whether a transaction was open before the script, say
-//! nothing about that. The model and the person hear of each part: what a
-//! commit saved, what was lost after it, and what nobody knows.
+//! **The transaction.** The session keeps a log of what each statement
+//! wrote and of what became of its transactions ([`WriteJournal`]), and only
+//! that says what was saved: not the answer to a question, nor whether a
+//! transaction was open before. With what waits from earlier statements
+//! ([`Waiting`]) and how it all ended it makes a [`Story`], from which
+//! [`fates`] tells the model and the person. Whatever ends a statement or a
+//! transaction (its own end, an error, `F9`, the time limit, the server, a
+//! lost session, the user's Commit or Rollback) only adds a story, or the end
+//! of one that the model has not heard yet.
 //!
 //! There is no savepoint: an error or a statement
 //! that takes too long loses everything the user has not confirmed, so the
 //! app rolls back after any of them, even when the session still reports
 //! the transaction open. A declined question is no error: it leaves the
-//! transaction as it was. Why a transaction ended may only be known when the
-//! statement that was running fails, so a state reported meanwhile waits for
-//! it ([`MongoTx::reported`]).
+//! transaction as it was.
 //!
 //! When the user already asked for the end of the transaction, what a failed
 //! script wrote may still be committed: the model gets its error once that
@@ -31,19 +32,18 @@
 use std::time::{Duration, Instant};
 
 use super::{AgentSession, PendingCall, PendingKind, SqlRun};
-use crate::ai::conversation::{
-    tx_saved, AfterSaved, CallNote, TX_COMMIT_NOT_SENT, TX_COMMIT_REFUSED, TX_MAYBE_SAVED,
-    TX_PART_EXPIRED, TX_ROLLED_BACK, TX_USER_COMMITTED, TX_USER_ROLLED_BACK,
-};
+use crate::ai::conversation::CallNote;
+use crate::ai::fates::{fates, Cause, End, Fates, Waiting};
 use crate::app::keys::Action;
 use crate::app::App;
+use crate::db::journal::{StatementWrites, TxFate, WriteJournal};
 use crate::db::mongo::barrier::OpClass;
 use crate::db::mongo::session::AGENT_STANDALONE;
 use crate::db::mongo::tx::{commit_failure, CommitFailure};
-use crate::db::types::{ExecSummary, StatementKind, TxState, TxStep};
+use crate::db::types::TxState;
 use crate::db::worker::{SessionCommand, SessionEvent, TxOp};
 use crate::db::DbError;
-use crate::i18n::{text, tr, trf, Locale, Msg};
+use crate::i18n::{locale, tr, Msg};
 use crate::ui::modal::{AgentOp, AiConfirmKind, OpNotes, OpWait};
 use crate::ui::statusbar::MessageLevel;
 
@@ -54,98 +54,70 @@ pub(super) struct MongoTx {
     /// only sent: what the one before did to the transaction may be reported
     /// after that.
     running: Option<u64>,
-    /// The state reported while it runs, other than open: what it means, the
-    /// end of the statement says.
+    /// The state reported while it runs, for its end.
     reported: Option<TxState>,
-    /// What the running statement, or the last one, did to the transaction.
-    stmt: StmtTx,
+    /// The log of the running statement, or of the last one.
+    log: WriteJournal,
+    /// What the statements that ended wrote in the transaction that is open.
+    waiting: Waiting,
     /// Why the state reported next is what it is, as the status bar says.
     noticed: Option<Msg>,
-    /// The state reported next is that of a commit of the user which failed,
-    /// and everybody knows how.
-    told: bool,
     /// The user already asked for the end of the transaction (a Commit or a
     /// Rollback), and the worker did not answer yet.
     pub(super) user_ends: Option<TxOp>,
 }
 
-/// What a statement did to the transaction, from the steps its session
-/// reported.
-#[derive(Debug, Default)]
-struct StmtTx {
-    /// One was open when it started.
-    held: bool,
-    /// One is open now, or was until something in it failed.
-    open: bool,
-    /// The operations whose way each commit made, in order.
-    saved: Vec<String>,
-    /// The one of the commit that was sent and has no answer.
-    committing: Option<String>,
-    /// The server had ended the transaction that was open.
-    expired: bool,
+/// What became of the writes of a statement, or of the ones that waited after
+/// it, until the model hears of it.
+#[derive(Debug)]
+pub(super) struct Story {
+    /// The log of the statement; of none, when only the transaction ended.
+    log: StatementWrites,
+    /// What waited before it.
+    before: Waiting,
+    /// How the transaction that the log leaves open ended, so far.
+    end: End,
+    /// Why, when that came later.
+    cause: Option<Cause>,
+    /// Where the transcript shows it, if it does.
+    item: Option<usize>,
 }
 
-impl StmtTx {
-    /// A statement that finds a transaction open, or none.
-    fn starts(held: bool) -> StmtTx {
-        StmtTx {
-            held,
-            open: held,
-            ..StmtTx::default()
+impl Story {
+    fn new(log: StatementWrites, before: Waiting, end: End) -> Story {
+        Story {
+            log,
+            before,
+            end,
+            cause: None,
+            item: None,
         }
     }
 
-    fn step(&mut self, step: TxStep) {
-        match step {
-            TxStep::Opened => {
-                self.open = true;
-                self.expired = false;
-            }
-            TxStep::Committing { before } => self.committing = Some(before),
-            TxStep::Committed => {
-                self.saved.extend(self.committing.take());
-                self.open = false;
-            }
-            TxStep::Refused => self.committing = None,
-            // As one that never says anything more.
-            TxStep::Unanswered => {}
-            TxStep::Expired => self.expired = true,
-        }
+    fn fates(&self) -> Fates {
+        fates(&self.log, &self.before, self.end, self.cause)
     }
 
-    /// Whether everything it, and the ones before it, wrote in a transaction
-    /// was committed.
-    fn all_saved(&self) -> bool {
-        !self.saved.is_empty() && !self.open
+    /// What the model is told.
+    pub(super) fn for_model(&self) -> String {
+        self.fates().for_model()
     }
 
-    /// Whether it opened the one that is open now.
-    fn opened(&self) -> bool {
-        self.open && (!self.held || !self.saved.is_empty())
+    /// Whether what it tells still depends on the transaction that is open.
+    fn is_open(&self) -> bool {
+        self.end == End::Open && self.log.open_tx().is_some()
     }
+}
 
-    /// What the model is told of what its commits saved, if there were any,
-    /// and of what came `after`.
-    fn saved_note(&self, after: AfterSaved) -> Option<String> {
-        let method = self.saved.last()?;
-        Some(tx_saved(method, self.saved.len() > 1, after))
-    }
-
-    /// The end of what was open last, which was not saved, or nobody knows
-    /// (`unknown`): `whole` when there was no commit before.
-    fn lost(&self, unknown: bool, whole: Msg) -> TxLoss {
-        match self.saved.last() {
-            Some(method) => TxLoss::Part {
-                method: method.clone(),
-                again: self.saved.len() > 1,
-                unknown,
-                expired: self.expired,
-            },
-            None if unknown => TxLoss::Because(Msg::MongoCommitUnknown),
-            None if self.expired => TxLoss::Because(Msg::MongoTxExpired),
-            None => TxLoss::Because(whole),
-        }
-    }
+/// Where the user reads of a [`Story`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Nowhere: nothing is lost, or it is what they asked for.
+    No,
+    /// In the transcript: the status bar says something else about it.
+    List,
+    /// In the transcript, and the status bar counts the writes.
+    Count,
 }
 
 /// An operation of the agent's script that waits for the user's yes. The
@@ -168,99 +140,12 @@ pub(super) struct AskedOp {
     at: Instant,
 }
 
-/// How an agent's transaction ended without the user's commit or rollback.
-pub(super) enum TxLoss {
-    /// The server undid it, or its session is gone.
-    Server,
-    /// As this message, which the status bar already shows, says.
-    Noticed(Msg),
-    /// As this message says.
-    Because(Msg),
-    /// A script committed what came before a call of `method`, the last of
-    /// several when `again`, and what it wrote after that was lost, or nobody
-    /// knows whether it was saved (`unknown`).
-    Part {
-        method: String,
-        again: bool,
-        unknown: bool,
-        expired: bool,
-    },
-}
-
-/// What became of the transactions of a MongoDB session that is gone.
-pub(super) enum SessionTx {
-    /// The last one was lost, or nobody knows.
-    Lost(TxLoss),
-    /// All were committed: what the model is told.
-    Saved(String),
-}
-
-impl TxLoss {
-    /// What the model is told of it, in the app's words alone: it may be read
-    /// as an instruction, so nothing that a server said is in it.
-    pub(super) fn for_model(&self) -> String {
-        let expired = || text(Locale::En, Msg::MongoTxExpired);
-        match self {
-            TxLoss::Because(Msg::MongoCommitUnknown) => TX_MAYBE_SAVED.to_string(),
-            TxLoss::Because(Msg::MongoTxExpired) => format!("{TX_ROLLED_BACK} {}", expired()),
-            TxLoss::Noticed(msg) => format!("{TX_ROLLED_BACK} {}", text(Locale::En, *msg)),
-            TxLoss::Server | TxLoss::Because(_) => TX_ROLLED_BACK.to_string(),
-            TxLoss::Part {
-                method,
-                again,
-                unknown: true,
-                ..
-            } => tx_saved(method, *again, AfterSaved::Unknown),
-            TxLoss::Part {
-                method,
-                again,
-                expired,
-                ..
-            } => {
-                let said = tx_saved(method, *again, AfterSaved::RolledBack);
-                if *expired {
-                    format!("{said} {TX_PART_EXPIRED}")
-                } else {
-                    said
-                }
-            }
-        }
-    }
-
-    /// What the status bar says of it, unless it already does.
-    pub(super) fn for_status(&self) -> Option<String> {
-        Some(match self {
-            TxLoss::Server => tr(Msg::TxLost).to_string(),
-            TxLoss::Noticed(_) => return None,
-            TxLoss::Because(msg) => tr(*msg).to_string(),
-            TxLoss::Part {
-                method, unknown, ..
-            } => {
-                let msg = if *unknown {
-                    Msg::AiTxPartUnknown
-                } else {
-                    Msg::AiTxPartLost
-                };
-                trf(msg, &[("op", method)])
-            }
-        })
-    }
-}
-
 impl SqlRun {
     /// How long, until `now`, it waited for answers of the user.
     pub(super) fn waited_until(&self, now: Instant) -> Duration {
         let open = self.question.as_ref();
         self.waited + open.map_or(Duration::ZERO, |q| now.saturating_duration_since(q.at))
     }
-}
-
-/// Whether statements of this kind write.
-fn writes(kind: StatementKind) -> bool {
-    matches!(
-        kind,
-        StatementKind::Insert | StatementKind::Update | StatementKind::Delete | StatementKind::Ddl
-    )
 }
 
 impl App {
@@ -287,22 +172,21 @@ impl App {
         let Some(m) = &mut s.mongo else {
             return;
         };
+        m.noticed = match ev {
+            SessionEvent::TxState { .. } => return,
+            SessionEvent::TxNotice(msg) => Some(*msg),
+            _ => None,
+        };
         match ev {
-            SessionEvent::TxState { .. } => {}
-            SessionEvent::TxNotice(msg) => m.noticed = Some(*msg),
-            _ => {
-                m.noticed = None;
-                m.told = false;
-                match ev {
-                    SessionEvent::Started { run_id, .. } => {
-                        m.running = Some(*run_id);
-                        m.reported = None;
-                        m.stmt = StmtTx::starts(s.tx != TxState::Idle);
-                    }
-                    SessionEvent::TxStep { step, .. } => m.stmt.step(step.clone()),
-                    _ => {}
-                }
+            SessionEvent::Started { run_id, .. } => {
+                m.running = Some(*run_id);
+                m.reported = None;
+                // Until its own comes: it may end before that.
+                let found = (!m.waiting.is_empty()).then_some(TxFate::Open);
+                m.log = WriteJournal::begin(found);
             }
+            SessionEvent::Writes { log, .. } => m.log = log.clone(),
+            _ => {}
         }
     }
 
@@ -311,83 +195,73 @@ impl App {
         let Some(s) = self.ai_session_mut(tab_id) else {
             return;
         };
+        let held = s.held_tx();
         let Some(m) = &mut s.mongo else {
             return;
         };
         let noticed = m.noticed.take();
-        let told = std::mem::take(&mut m.told);
-        if state == TxState::Open {
-            m.reported = None;
-            s.tx = state;
-            s.writes = s.writes.max(1);
-            return;
-        }
-        if m.running.is_some() && noticed.is_none() {
+        if m.running.is_some() {
             m.reported = Some(state);
             return;
         }
-        // The end of a statement already said what its commits saved
-        // (`App::ai_mongo_done`), and then nothing is held.
-        let lost = match state {
-            TxState::Idle => s.held_tx(),
-            TxState::Failed => true,
-            TxState::Open | TxState::Unknown => false,
-        };
         s.tx = state;
-        if state == TxState::Idle {
-            s.writes = 0;
+        match state {
+            TxState::Open | TxState::Unknown => return,
+            TxState::Idle => s.writes = 0,
+            TxState::Failed => s.discard(),
         }
-        if state == TxState::Failed {
-            s.discard();
-        }
-        if lost && told {
+        // The end of a statement, or of the user's commit, already told what
+        // became of it, and then nothing waits.
+        let waiting = s.mongo.as_mut().map(|m| std::mem::take(&mut m.waiting));
+        let waiting = waiting.unwrap_or_default();
+        let (cause, shown) = match noticed {
+            Some(Msg::MongoTxExpired) => (Cause::Expired, Shown::List),
+            Some(_) => (Cause::Failed, Shown::List),
+            None => (Cause::Failed, Shown::Count),
+        };
+        let told = self.ai_writes_ended(tab_id, waiting, End::Undone, cause, shown);
+        if held {
             self.ai_tx_ended(tab_id);
-            self.asked_agent_tx_lost(tab_id, false);
-        } else if lost {
-            self.ai_tx_lost(tab_id, noticed.map_or(TxLoss::Server, TxLoss::Noticed));
+            // What the status bar says already, the transactions asked about
+            // heard with the event that said it.
+            self.asked_agent_tx_lost(tab_id, told && shown == Shown::Count);
         }
     }
 
     /// The Commit or Rollback `op` that the user asked for ended the
-    /// transaction of tab `tab_id`'s agent, or did not: the model hears how
-    /// it went. The status bar says it with the text of the server, which is
-    /// not for the model.
+    /// transaction of tab `tab_id`'s agent, or did not. The status bar says
+    /// it with the text of the server, which is not for the model.
     pub(super) fn ai_mongo_user_ended(
         &mut self,
         tab_id: u64,
         op: TxOp,
         result: &Result<(), DbError>,
     ) {
-        let Some(s) = self.ai_session_mut(tab_id) else {
-            return;
-        };
-        let unknown = s.tx == TxState::Unknown;
-        let Some(m) = &mut s.mongo else {
-            return;
-        };
-        m.told = result.is_err();
-        let said = match (op, result) {
-            (TxOp::Commit, Ok(())) => TX_USER_COMMITTED.to_string(),
-            // It heard that nobody knows, and this does not tell.
-            (TxOp::Rollback, _) if unknown => return,
+        let (end, cause, shown) = match (op, result) {
+            (TxOp::Commit, Ok(())) => (End::Confirmed, Cause::UserCommitted, Shown::No),
             // One that failed is over all the same.
-            (TxOp::Rollback, _) => TX_USER_ROLLED_BACK.to_string(),
+            (TxOp::Rollback, _) => (End::Undone, Cause::UserRolledBack, Shown::No),
             (TxOp::Commit, Err(e)) => match commit_failure(e) {
-                CommitFailure::NotSent => TX_COMMIT_NOT_SENT.to_string(),
-                CommitFailure::Unknown => TX_MAYBE_SAVED.to_string(),
-                CommitFailure::Expired => {
-                    let why = text(Locale::En, Msg::MongoTxExpired);
-                    format!("{TX_COMMIT_REFUSED} {why}")
-                }
-                CommitFailure::Refused => TX_COMMIT_REFUSED.to_string(),
+                CommitFailure::NotSent => (End::Open, Cause::CommitNotSent, Shown::No),
+                CommitFailure::Unknown => (End::Unknown, Cause::CommitUnanswered, Shown::List),
+                CommitFailure::Expired => (End::Undone, Cause::Expired, Shown::List),
+                CommitFailure::Refused => (End::Undone, Cause::CommitRefused, Shown::List),
             },
             (TxOp::SetMode | TxOp::UseDatabase, _) => return,
         };
-        self.ai_note_tx(tab_id, &said);
+        let Some(m) = self.ai_session_mut(tab_id).and_then(|s| s.mongo.as_mut()) else {
+            return;
+        };
+        let waiting = if end == End::Open {
+            m.waiting.clone()
+        } else {
+            std::mem::take(&mut m.waiting)
+        };
+        self.ai_writes_ended(tab_id, waiting, end, cause, shown);
     }
 
     /// Statement `run_id` of tab `tab_id`'s agent session ended well.
-    pub(super) fn ai_mongo_done(&mut self, tab_id: u64, run_id: u64, summary: &ExecSummary) {
+    pub(super) fn ai_mongo_done(&mut self, tab_id: u64, run_id: u64) {
         let Some(s) = self.ai_session_mut(tab_id) else {
             return;
         };
@@ -396,39 +270,33 @@ impl App {
         };
         m.running = None;
         m.reported = None;
-        let stmt = &m.stmt;
-        if !stmt.saved.is_empty() {
-            // What came before is saved. Another one may be open since.
-            s.writes = 0;
-            s.tx = TxState::Idle;
-        }
-        if stmt.opened() {
-            // Its first write, whether the state came before this or comes
-            // later.
-            s.tx = TxState::Open;
-            s.writes = 1;
-        } else if s.tx != TxState::Idle && writes(summary.kind) {
-            s.writes += 1;
-        }
-        let after = if stmt.open {
-            AfterSaved::Open
-        } else {
-            AfterSaved::Nothing
-        };
-        if let Some(said) = stmt.saved_note(after) {
-            self.ai_note_tx(tab_id, &said);
+        let log = m.log.read();
+        let before = m.waiting.clone();
+        m.waiting = before.clone().after(&log);
+        let statements = m.waiting.statements;
+        s.waits(statements);
+        // What a write that worked leaves is what the prompt says.
+        let story = Story::new(log, before, End::Open);
+        let told = story.fates();
+        if !told.only_waiting() {
+            let shown = if told.any_unknown() {
+                Shown::Count
+            } else {
+                Shown::No
+            };
+            self.ai_tell_writes(tab_id, story, shown);
         }
     }
 
     /// Statement `run_id` of tab `tab_id`'s agent session failed with
-    /// `error`, before the model is told: what became of the transaction.
-    /// Whether that is still to come, because the user asked for its end.
+    /// `error`, before the model is told: what became of its writes.
+    /// Whether that is still to come, because the user asked for the end of
+    /// the transaction.
     pub(super) fn ai_mongo_failed(&mut self, tab_id: u64, run_id: u64, error: &DbError) -> bool {
         let waits = self.ai_run_mut(tab_id, run_id).is_some();
         let Some(s) = self.ai_session_mut(tab_id) else {
             return false;
         };
-        let held = s.tx != TxState::Idle;
         let Some(m) = s.mongo.as_mut() else {
             return false;
         };
@@ -437,51 +305,139 @@ impl App {
             return false;
         }
         m.running = None;
-        // One that was cancelled before it started is an error too.
-        let stmt = if started {
-            std::mem::take(&mut m.stmt)
+        let before = std::mem::take(&mut m.waiting);
+        let log = if started {
+            m.log.read()
         } else {
-            StmtTx::starts(held)
+            // Cancelled before it started, which is an error too.
+            StatementWrites::begin((!before.is_empty()).then_some(TxFate::Open))
         };
         let state = m.reported.take().unwrap_or(s.tx);
         let user_ends = m.user_ends.is_some();
-        s.tx = state;
-        if state == TxState::Idle || !stmt.saved.is_empty() {
-            s.writes = 0;
-        }
         // Declined, or stopped by the user: not an error. And a Commit or a
         // Rollback on its way is the user's word.
         let declined = matches!(error, DbError::OpDeclined { .. });
-        if state == TxState::Open {
-            s.writes = s.writes.max(1);
+        let open = log.open_tx().is_some();
+        let stays = open && (declined || !waits || user_ends);
+        if stays {
+            m.waiting = before.clone().after(&log);
         }
-        if state == TxState::Open && (declined || !waits || user_ends) {
-            if let Some(said) = stmt.saved_note(AfterSaved::Open) {
-                self.ai_note_tx(tab_id, &said);
-            }
-            return waits && user_ends;
-        }
-        if state != TxState::Idle && !user_ends {
+        let statements = m.waiting.statements;
+        s.waits(statements);
+        if !stays && !user_ends && (open || state != TxState::Idle) {
             s.discard();
         }
-        let unknown = state == TxState::Unknown || stmt.committing.is_some();
-        if state == TxState::Idle && !stmt.open {
-            // Nothing was open, or all of it was saved.
-            if let Some(said) = stmt.saved_note(AfterSaved::Nothing) {
-                self.ai_note_tx(tab_id, &said);
+        let end = if stays { End::Open } else { End::Undone };
+        let ended = !stays && !log.txs.is_empty() && !log.all_committed();
+        let story = Story::new(log, before, end);
+        let told = story.fates();
+        let shown = if told.only_waiting() {
+            Shown::No
+        } else {
+            Shown::Count
+        };
+        if !told.is_empty() {
+            self.ai_tell_writes(tab_id, story, shown);
+        }
+        if ended {
+            self.asked_agent_tx_lost(tab_id, shown == Shown::Count);
+        }
+        waits && user_ends && stays
+    }
+
+    /// Session `s` of tab `tab_id`'s agent, already taken from it, is gone:
+    /// what became of what its statements wrote. The one that is running
+    /// says it in its log, as far as anybody knows.
+    pub(super) fn ai_mongo_gone(&mut self, tab_id: u64, s: &mut AgentSession) {
+        let Some(m) = s.mongo.as_mut().filter(|_| !s.read_only) else {
+            return;
+        };
+        let waiting = std::mem::take(&mut m.waiting);
+        let told = if m.running.take().is_some() {
+            let story = Story::new(m.log.read(), waiting, End::Undone);
+            let told = !story.fates().is_empty();
+            if told {
+                self.ai_tell_writes(tab_id, story, Shown::Count);
             }
+            told
+        } else {
+            // The user's commit was sent, and nobody says how it went.
+            let (end, cause) = if m.user_ends == Some(TxOp::Commit) {
+                (End::Unknown, Cause::CommitUnanswered)
+            } else {
+                (End::Undone, Cause::SessionGone)
+            };
+            self.ai_writes_ended(tab_id, waiting, end, cause, Shown::Count)
+        };
+        if told {
+            self.asked_agent_tx_lost(tab_id, true);
+        }
+    }
+
+    /// The transaction of tab `tab_id`'s agent, where the writes `waiting`
+    /// were, ended as `end` because of `cause`, or did not ([`End::Open`]):
+    /// whether there was anything to tell. A story that the model has not
+    /// heard yet ends so; else the writes have one of their own.
+    fn ai_writes_ended(
+        &mut self,
+        tab_id: u64,
+        waiting: Waiting,
+        end: End,
+        cause: Cause,
+        shown: Shown,
+    ) -> bool {
+        let Some(c) = self.ai.convs.get_mut(&tab_id) else {
+            return false;
+        };
+        if waiting.is_empty() {
             return false;
         }
-        let loss = stmt.lost(unknown, Msg::AiTxDiscarded);
-        // Only its own work, which it had not even finished.
-        let own = !stmt.held && stmt.saved.is_empty() && !unknown;
-        if own && declined {
-            // The answer to the call says it.
-            self.ai_tx_ended(tab_id);
-        } else {
-            self.ai_tx_lost(tab_id, loss);
+        let last = c.stories.iter().rposition(Story::is_open);
+        let mut story = match last {
+            Some(i) => c.stories.remove(i),
+            None => {
+                let nothing = StatementWrites::begin(Some(TxFate::Open));
+                Story::new(nothing, waiting, end)
+            }
+        };
+        story.end = end;
+        story.cause = Some(cause);
+        self.ai_tell_writes(tab_id, story, shown);
+        true
+    }
+
+    /// Keeps `story` for the model of tab `tab_id`, and shows it to the user.
+    fn ai_tell_writes(&mut self, tab_id: u64, mut story: Story, shown: Shown) {
+        let told = story.fates();
+        let key = self.bindings.key_hint(Action::ToggleAi);
+        let Some(c) = self.ai.convs.get_mut(&tab_id) else {
+            return;
+        };
+        // What an earlier one said of the same transaction, which the model
+        // did not hear yet, ends with it.
+        let found = story.log.txs.first().filter(|_| story.log.held);
+        let end = match found {
+            Some(TxFate::Open) | None => story.end,
+            Some(TxFate::Committed) => End::Confirmed,
+            Some(TxFate::Undone) => End::Undone,
+            Some(TxFate::Unknown) => End::Unknown,
+        };
+        if found.is_some() {
+            for earlier in c.stories.iter_mut().filter(|s| s.is_open()) {
+                earlier.end = end;
+                if earlier.item.is_some() {
+                    c.conv.show_writes(earlier.item, earlier.fates());
+                }
+            }
         }
-        false
+        if shown != Shown::No || story.item.is_some() {
+            story.item = Some(c.conv.show_writes(story.item, told.clone()));
+        }
+        c.stories.push(story);
+        if shown == Shown::Count {
+            let said = told.for_status(locale(), &key);
+            self.set_status(said, MessageLevel::Error);
+        }
     }
 
     /// The script `run_id` of tab `tab_id`'s agent asks whether an operation
@@ -633,33 +589,21 @@ impl App {
 
 impl AgentSession {
     /// Whether the last thing its statement did was to commit everything in
-    /// the transaction, as the session reported. On MongoDB only.
+    /// the transaction, as its log says. On MongoDB only.
     pub(super) fn mongo_all_saved(&self) -> bool {
-        self.mongo.as_ref().is_some_and(|m| m.stmt.all_saved())
+        let m = self.mongo.as_ref();
+        m.is_some_and(|m| m.log.all_committed())
     }
 
-    /// What was lost with a MongoDB session that is gone, if anything: by a
-    /// statement that never ended, or after the last one. `worker_tx_lost`
-    /// is what the worker says of its transaction.
-    pub(super) fn mongo_lost_with_session(&self, worker_tx_lost: bool) -> Option<SessionTx> {
-        let m = self.mongo.as_ref()?;
-        if m.running.is_some() {
-            let unknown = m.stmt.committing.is_some();
-            return if unknown || m.stmt.open {
-                Some(SessionTx::Lost(m.stmt.lost(unknown, Msg::TxLost)))
-            } else {
-                let said = m.stmt.saved_note(AfterSaved::Nothing);
-                said.map(SessionTx::Saved)
-            };
-        }
-        let open = self.held_tx() || (worker_tx_lost && !self.read_only && !self.discarding);
-        // The user's commit was sent, and nobody says how it went.
-        let loss = if m.user_ends == Some(TxOp::Commit) {
-            TxLoss::Because(Msg::MongoCommitUnknown)
+    /// This many statements wrote in the transaction that is open; without
+    /// any, none is.
+    fn waits(&mut self, statements: u64) {
+        self.tx = if statements > 0 {
+            TxState::Open
         } else {
-            TxLoss::Server
+            TxState::Idle
         };
-        open.then_some(SessionTx::Lost(loss))
+        self.writes = usize::try_from(statements).unwrap_or(usize::MAX);
     }
 
     /// Rolls back a transaction that cannot, or must not, be confirmed: its

@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
 use crate::config::settings::MongoSettings;
@@ -34,7 +33,7 @@ use crate::ssh::{ConnectStage, Prompter, SshError, TunnelLease, Tunnels};
 use journal::WriteJournal;
 use types::{
     DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, StatementKind,
-    SyncedState, TableColumns, TableDetail, TableInfo, TxMode, TxState, TxStep, WriteCounts,
+    SyncedState, TableColumns, TableDetail, TableInfo, TxMode, TxState, WriteCounts,
 };
 
 /// Errors produced by drivers.
@@ -603,14 +602,6 @@ pub trait Session: Send {
     /// ([`WriteJournal`]); `None` when nobody has to be told what became of
     /// each write.
     fn write_journal(&mut self) -> Option<WriteJournal> {
-        None
-    }
-    /// Where the session reports, from now on, what its statements do to its
-    /// transaction ([`TxStep`]); `None` when there is nothing that the state
-    /// after the statement does not say. Everything a statement did is there
-    /// when [`Session::execute`] returns. The worker takes it once, as it
-    /// starts, and never waits for it.
-    fn tx_steps(&mut self) -> Option<UnboundedReceiver<TxStep>> {
         None
     }
     /// Lists databases.

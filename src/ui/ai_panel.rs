@@ -149,6 +149,11 @@ impl AiPanel<'_> {
                     line: Line::styled(self.t(Msg::AiInterrupted), Style::default().fg(th.dim)),
                     item: Some(i),
                 }),
+                Item::Writes(fates) => notice(
+                    &mut out,
+                    format!("⚠ {}", fates.for_user(self.locale)),
+                    Style::default().fg(th.warning),
+                ),
                 Item::Notice(m) => notice(
                     &mut out,
                     format!("⚠ {}", self.t(*m)),

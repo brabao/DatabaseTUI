@@ -1068,12 +1068,6 @@ pub enum Msg {
     AiConfirmLeavesTx,
     /// Confirmation of the agent's MongoDB operation: it commits the agent's transaction first.
     AiConfirmSavesEarlier,
-    /// An error of the agent's MongoDB script made the app undo its transaction.
-    AiTxDiscarded,
-    /// The agent's MongoDB script saved what came before `{op}` and lost the rest.
-    AiTxPartLost,
-    /// The agent's MongoDB script saved what came before `{op}`, and nobody knows about the rest.
-    AiTxPartUnknown,
     /// A list in the AI tab: the writes of the agent's MongoDB script that were saved.
     AiWritesSaved,
     /// The same: the ones that were not.
@@ -3352,24 +3346,6 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::AiConfirmSavesEarlier) => "It also saves what the agent wrote before it.",
         (Locale::PtBr, Msg::AiConfirmSavesEarlier) => "Também salva o que o agente escreveu antes.",
-        (Locale::En, Msg::AiTxDiscarded) => {
-            "The agent's script failed: nothing it had written was saved."
-        }
-        (Locale::PtBr, Msg::AiTxDiscarded) => {
-            "O script do agente falhou: nada do que ele tinha escrito foi salvo."
-        }
-        (Locale::En, Msg::AiTxPartLost) => {
-            "Agent: what came before {op} was saved; the rest was lost."
-        }
-        (Locale::PtBr, Msg::AiTxPartLost) => {
-            "Agente: o que veio antes de {op} foi salvo; o resto se perdeu."
-        }
-        (Locale::En, Msg::AiTxPartUnknown) => {
-            "Agent: saved before {op}; the rest is unknown: check it."
-        }
-        (Locale::PtBr, Msg::AiTxPartUnknown) => {
-            "Agente: salvo antes de {op}; o resto é incerto: confira."
-        }
         (Locale::En, Msg::AiWritesSaved) => "Saved",
         (Locale::PtBr, Msg::AiWritesSaved) => "Salvas",
         (Locale::En, Msg::AiWritesNotSaved) => "Not saved",
@@ -3572,10 +3548,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "Este cursor era lido numa transação que terminou; leia-o inteiro antes, com toArray()."
         }
         (Locale::En, Msg::MongoCommitUnknown) => {
-            "The server did not confirm the commit: the script may have been applied. Check the data before you run it again."
+            "The server did not confirm the commit: what was in the transaction may have been saved. Check the data before you run it again."
         }
         (Locale::PtBr, Msg::MongoCommitUnknown) => {
-            "O servidor não confirmou o commit: o script pode ter sido aplicado. Confira os dados antes de rodar de novo."
+            "O servidor não confirmou o commit: o que estava na transação pode ter sido salvo. Confira os dados antes de rodar de novo."
         }
         (Locale::En, Msg::MongoTxCommitNotSent) => {
             "Commit not sent: the server is not answering. Try again, or roll back."
@@ -3590,16 +3566,16 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::MongoTxInterrupted) => "an operation in it was interrupted",
         (Locale::PtBr, Msg::MongoTxInterrupted) => "uma operação dela foi interrompida",
         (Locale::En, Msg::MongoTxExpired) => {
-            "Nothing saved: the server ended the transaction (60 s limit by default)."
+            "The server ended the transaction (60 s by default): nothing in it was saved."
         }
         (Locale::PtBr, Msg::MongoTxExpired) => {
-            "Nada foi salvo: o servidor encerrou a transação (limite padrão de 60 s)."
+            "O servidor encerrou a transação (limite de 60 s): nada dela foi salvo."
         }
         (Locale::En, Msg::MongoTxCheckFailed) => {
-            "Nothing saved: the transaction failed and was undone."
+            "The transaction failed and was undone: nothing in it was saved."
         }
         (Locale::PtBr, Msg::MongoTxCheckFailed) => {
-            "Nada foi salvo: a transação falhou e foi desfeita."
+            "A transação falhou e foi desfeita: nada dela foi salvo."
         }
         (Locale::En, Msg::MongoNotBound) => "'{name}' must be called on {kind}.",
         (Locale::PtBr, Msg::MongoNotBound) => "'{name}' precisa ser chamado em {kind}.",
@@ -4576,9 +4552,6 @@ mod tests {
                 Msg::MongoTxExpired,
                 Msg::MongoTxCheckFailed,
                 Msg::MongoTxCommitNotSent,
-                Msg::AiTxDiscarded,
-                Msg::AiTxPartLost,
-                Msg::AiTxPartUnknown,
                 Msg::AiWritesExpired,
             ] {
                 let said = format_template(text(l, msg), &args);

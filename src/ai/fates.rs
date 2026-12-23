@@ -349,11 +349,6 @@ impl Fates {
         self.count(Part::Waiting) == self.counts.iter().sum::<u64>()
     }
 
-    /// Whether some write was lost, or may have been.
-    pub fn any_lost(&self) -> bool {
-        self.count(Part::NotSaved) + self.count(Part::Unknown) > 0
-    }
-
     /// Whether nobody knows the fate of some write.
     pub fn any_unknown(&self) -> bool {
         self.count(Part::Unknown) > 0

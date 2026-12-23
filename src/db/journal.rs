@@ -118,6 +118,11 @@ impl WriteJournal {
         self.lock().clone()
     }
 
+    /// [`StatementWrites::all_committed`], without a copy.
+    pub fn all_committed(&self) -> bool {
+        self.lock().all_committed()
+    }
+
     /// A transaction was opened.
     pub fn opened(&self) {
         self.lock().txs.push(TxFate::Open);

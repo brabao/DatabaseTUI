@@ -117,7 +117,7 @@ use crate::db::net::READ_ONLY_MANUAL;
 use crate::db::types::{
     ColumnInfo, ExecSummary, ForeignKey, OpQuestion, Product, RowSink, SchemaInfo, ServerVersion,
     SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
-    TxStep, WriteCounts,
+    WriteCounts,
 };
 use crate::db::{CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, Session};
 use crate::i18n::{tr, trf, Msg};
@@ -605,6 +605,10 @@ impl Session for MongoSession {
             }
             Err(e) if !e.is_cancelled() => {
                 let stays = writes.kept > 0 || writes.in_flight();
+                // The agent and its user are told of each write, from its log.
+                if self.policy.is_free_agent() {
+                    return Err(e);
+                }
                 if stays || writes.may_be_partial || writes.commit_unknown {
                     let kind = writes.kind.unwrap_or(StatementKind::Other);
                     out.send(SinkMsg::Wrote(kind)).await;
@@ -688,17 +692,6 @@ impl Session for MongoSession {
     fn write_journal(&mut self) -> Option<WriteJournal> {
         let told = self.policy.is_free_agent();
         told.then(|| self.tx.journal_statement())
-    }
-
-    /// Only in the AI agent's Free mode: its scripts are asked about one operation at a time, and
-    /// the model hears what each one did. The engine that runs already does not report.
-    fn tx_steps(&mut self) -> Option<UnboundedReceiver<TxStep>> {
-        if !self.policy.is_free_agent() {
-            return None;
-        }
-        let (steps, reported) = unbounded_channel();
-        self.tx = self.tx.reporting_to(steps);
-        Some(reported)
     }
 
     fn server_version(&self) -> &ServerVersion {

@@ -31,7 +31,7 @@ mod session;
 
 use key::KeyLookup;
 pub use key::AI_KEY_ID;
-use mongo::{AskedOp, MongoTx};
+use mongo::{AskedOp, MongoTx, Story};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -176,6 +176,8 @@ pub(super) struct AiConv {
     /// has not heard of yet: the next tool result (or else the next
     /// question) says so.
     tx_note: Option<String>,
+    /// The same on MongoDB: what became of the writes of its scripts.
+    stories: Vec<Story>,
     /// The system prompt, built once with the conversation's first
     /// question and sent unchanged with every later one (the provider's
     /// prompt cache needs identical bytes). A new conversation builds
@@ -200,9 +202,19 @@ impl AiConv {
             session: None,
             confirm: None,
             tx_note: None,
+            stories: Vec::new(),
             system: None,
             prompt_db: None,
         }
+    }
+}
+
+impl AiConv {
+    /// What the model has not heard yet of the agent's transactions, once.
+    fn take_tx_note(&mut self) -> Option<String> {
+        let mut said: Vec<String> = self.tx_note.take().into_iter().collect();
+        said.extend(self.stories.drain(..).map(|s| s.for_model()));
+        (!said.is_empty()).then(|| said.join("\n"))
     }
 }
 
@@ -290,9 +302,6 @@ pub(super) struct SqlRun {
     question: Option<AskedOp>,
     /// What it printed, and the replies of its writes (MongoDB).
     log: String,
-    /// What the session says of the writes of a statement about to fail
-    /// (MongoDB): never cut, as what the script printed may be.
-    kept: Option<String>,
     /// How long it waited for the answers given so far (MongoDB).
     waited: Duration,
     /// How it failed and after how long, while the end of the transaction
@@ -601,7 +610,7 @@ impl App {
             .or_insert_with(|| AiConv::new(id, conn_id));
         entry.id = id;
         entry.label = provider.label();
-        if let Some(said) = entry.tx_note.take() {
+        if let Some(said) = entry.take_tx_note() {
             entry.conv.note = Some(add_note(entry.conv.note.take(), &said));
         }
         let was = std::mem::replace(&mut entry.conv.language, cx.language);

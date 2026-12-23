@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 
-use super::mongo::{MongoTx, SessionTx, TxLoss};
+use super::mongo::MongoTx;
 use super::{AgentSession, Answer, Called, PendingCall, PendingKind, RunEnd, SqlRun};
 use crate::ai::agent::ToolReply;
 use crate::ai::conversation::CallNote;
@@ -96,7 +96,8 @@ impl App {
         }
         let old = c.session.take();
         let conn_id = c.connection_id.clone();
-        if let Some(old) = old {
+        if let Some(mut old) = old {
+            self.ai_mongo_gone(tab_id, &mut old);
             self.ai_close_session(&conn_id, old);
         }
         let id = self.next_session_id();
@@ -179,7 +180,7 @@ impl App {
         };
         if let Some((error, elapsed)) = &run.failed {
             // It was over: only the user's commit goes on.
-            let end = self.ai_failure(run, error, None).end(*elapsed);
+            let end = self.ai_failure(run, error).end(*elapsed);
             let entry = self.ai_entry(&c.connection_id, s, run, end);
             self.record(entry);
             return;
@@ -321,7 +322,6 @@ impl App {
             timed_out: false,
             question: None,
             log: String::new(),
-            kept: None,
             waited: Duration::ZERO,
             failed: None,
             enough: false,
@@ -384,25 +384,16 @@ impl App {
             SessionEvent::Log { run_id, text } => {
                 let max = self.ai_limits().max_bytes;
                 if let Some(run) = self.ai_run_mut(tab_id, run_id) {
-                    match &mut run.kept {
-                        Some(kept) => {
-                            kept.push_str(&text);
-                            kept.push('\n');
-                        }
-                        // More than the model gets is not kept.
-                        None if run.log.len() > max => {}
-                        None => {
-                            run.log.push_str(&text);
-                            run.log.push('\n');
-                        }
+                    // More than the model gets is not kept.
+                    if run.log.len() <= max {
+                        run.log.push_str(&text);
+                        run.log.push('\n');
                     }
                 }
             }
-            SessionEvent::Wrote { run_id, .. } => {
-                if let Some(run) = self.ai_run_mut(tab_id, run_id) {
-                    run.kept.get_or_insert_default();
-                }
-            }
+            // The agent's writes are told from their log
+            // (`App::ai_mongo_event`).
+            SessionEvent::Wrote { .. } => {}
             SessionEvent::MoreColumns { run_id, columns } => {
                 if let Some(run) = self.ai_run_mut(tab_id, run_id) {
                     // Rows kept so far have no value for the new columns.
@@ -434,7 +425,7 @@ impl App {
                         s.writes += 1;
                     }
                 }
-                self.ai_mongo_done(tab_id, run_id, &summary);
+                self.ai_mongo_done(tab_id, run_id);
                 self.ai_done(tab_id, run_id, &summary, elapsed);
             }
             SessionEvent::Failed {
@@ -489,14 +480,14 @@ impl App {
                     }
                 }
                 if lost {
-                    self.ai_tx_lost(tab_id, TxLoss::Server);
+                    self.ai_tx_lost(tab_id);
                 }
             }
             SessionEvent::TxDone { op, result } => return self.ai_tx_done(tab_id, op, &result),
             SessionEvent::TxNotice(msg) => self.set_status(tr(msg), MessageLevel::Warning),
             ev @ SessionEvent::ConfirmOp { .. } => self.ai_op_asked(tab_id, ev),
             // Kept for the end of the statement (`App::ai_mongo_event`).
-            SessionEvent::TxStep { .. } | SessionEvent::Writes { .. } => {}
+            SessionEvent::Writes { .. } => {}
             SessionEvent::Connecting { .. }
             | SessionEvent::Started { .. }
             | SessionEvent::Plan { .. }
@@ -547,13 +538,9 @@ impl App {
         let conn_id = c.connection_id.clone();
         s.handle.send(SessionCommand::Close);
         if s.mongo.is_some() {
-            match s.mongo_lost_with_session(worker_tx_lost) {
-                Some(SessionTx::Lost(loss)) => self.ai_tx_lost(tab_id, loss),
-                Some(SessionTx::Saved(said)) => self.ai_note_tx(tab_id, &said),
-                None => {}
-            }
+            self.ai_mongo_gone(tab_id, &mut s);
         } else if s.held_tx() || (worker_tx_lost && !s.read_only) {
-            self.ai_tx_lost(tab_id, TxLoss::Server);
+            self.ai_tx_lost(tab_id);
         }
         let Some(mut p) = s.pending.take() else {
             return;
@@ -561,7 +548,7 @@ impl App {
         if let PendingKind::Sql(run) = &mut p.kind {
             // It had failed already, and only waited for the user's commit.
             if let Some((error, elapsed)) = run.failed.take() {
-                let failure = self.ai_failure(run, &error, None);
+                let failure = self.ai_failure(run, &error);
                 let entry = self.ai_entry(&conn_id, &s, run, failure.end(elapsed));
                 self.record(entry);
                 return self.ai_reply_pending(tab_id, p, failure.answer);
@@ -736,8 +723,7 @@ impl App {
             // The worker stops: the next call opens another session.
             return self.ai_session_lost(tab_id, CallNote::Db(error.localized()));
         }
-        let tx_open = self.ai_session_mut(tab_id).is_some_and(|s| s.held_tx());
-        self.ai_tell_failed(tab_id, &error, elapsed, Some(tx_open));
+        self.ai_tell_failed(tab_id, &error, elapsed);
     }
 
     /// The end of the transaction that the user asked for was answered: the
@@ -749,44 +735,31 @@ impl App {
             PendingKind::Metadata(_) => None,
         });
         if let Some((error, elapsed)) = failed {
-            self.ai_tell_failed(tab_id, &error, elapsed, None);
+            self.ai_tell_failed(tab_id, &error, elapsed);
         }
     }
 
     /// Answers the call that waits for tab `tab_id`'s session: its statement
-    /// failed with `error`. `tx_open` is as in [`CallNote::OpDeclined`].
-    fn ai_tell_failed(
-        &mut self,
-        tab_id: u64,
-        error: &DbError,
-        elapsed: Duration,
-        tx_open: Option<bool>,
-    ) {
+    /// failed with `error`.
+    fn ai_tell_failed(&mut self, tab_id: u64, error: &DbError, elapsed: Duration) {
         let Some(p) = self.ai_take_pending(tab_id) else {
             return;
         };
         let PendingKind::Sql(run) = &p.kind else {
             return;
         };
-        let failure = self.ai_failure(run, error, tx_open);
+        let failure = self.ai_failure(run, error);
         self.ai_record_run(tab_id, run, failure.end(elapsed));
         self.ai_reply_pending(tab_id, p, failure.answer);
     }
 
     /// What the model and the history get of `run`, which failed with
-    /// `error`. `tx_open` is as in [`CallNote::OpDeclined`].
-    fn ai_failure(&self, run: &SqlRun, error: &DbError, tx_open: Option<bool>) -> Failure {
+    /// `error`; not what became of its writes, which is told apart.
+    fn ai_failure(&self, run: &SqlRun, error: &DbError) -> Failure {
         let timed_out = run.timed_out && error.is_cancelled();
         let note = match error {
-            // What it had written, and stays.
-            DbError::CancelledAfterWrites { .. } if timed_out => {
-                self.ai_timeout(Some(error.localized()))
-            }
             _ if timed_out => self.ai_timeout(None),
-            DbError::OpDeclined { op } => CallNote::OpDeclined {
-                op: op.clone(),
-                tx_open,
-            },
+            DbError::OpDeclined { op } => CallNote::OpDeclined { op: op.clone() },
             _ => CallNote::Db(error.localized()),
         };
         let said = note.text(crate::i18n::locale());
@@ -796,10 +769,6 @@ impl App {
             Answer::failed(note)
         };
         let limits = self.ai_limits();
-        // The session's own word, so not among the lines a script printed.
-        if let Some(kept) = &run.kept {
-            answer.content.insert_str(0, kept);
-        }
         answer.content = tools::with_printed(&run.log, answer.content, &limits);
         Failure { said, answer }
     }

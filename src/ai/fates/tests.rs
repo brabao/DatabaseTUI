@@ -312,5 +312,5 @@ fn the_user_reads_how_many_had_each_fate() {
     let said = told.for_status(Locale::En, "Alt+5");
     let expired = "The server ended the transaction (60 s). Lost writes: 2. AI tab: Alt+5.";
     assert_eq!(said, expired);
-    assert!(told.any_lost() && !told.any_unknown());
+    assert!(!told.any_unknown() && !told.only_waiting());
 }

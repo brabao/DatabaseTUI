@@ -10,9 +10,8 @@
 //! read-write); going back to Read-only with a transaction open asks about
 //! it first ([`AfterTx::AiReadOnly`]).
 
-use super::mongo::TxLoss;
 use super::{AgentSession, AiConv, Answer, Called, Confirm, PendingCall, PendingKind};
-use crate::ai::conversation::CallNote;
+use crate::ai::conversation::{CallNote, TX_ROLLED_BACK};
 use crate::ai::guard::AgentMode;
 use crate::app::keys::Action;
 use crate::app::tx::{AfterTx, TxTarget};
@@ -198,32 +197,17 @@ impl App {
     }
 
     /// Tab `tab_id`'s agent transaction ended without the user's commit
-    /// or rollback (its session was lost, or the server rolled it back; on
-    /// MongoDB also as `loss` says): the status says so, the header no
-    /// longer shows it, and the model hears of it with the next tool result
-    /// or question.
-    pub(super) fn ai_tx_lost(&mut self, tab_id: u64, loss: TxLoss) {
+    /// or rollback (its session was lost, or the server rolled it back): the
+    /// status says so, the header no longer shows it, and the model hears of
+    /// it with the next tool result or question. Not on MongoDB, which tells
+    /// what became of each write ([`App::ai_mongo_gone`] and the others).
+    pub(super) fn ai_tx_lost(&mut self, tab_id: u64) {
         self.ai_tx_ended(tab_id);
-        self.ai_note_tx(tab_id, &loss.for_model());
-        // The transactions asked about heard what the status bar says already
-        // with the event that said it.
-        let news = loss.for_status();
-        let said = news.is_some();
-        if let Some(news) = news {
-            self.set_status(news, MessageLevel::Error);
-        }
-        self.asked_agent_tx_lost(tab_id, said);
-    }
-
-    /// Keeps `said`, about tab `tab_id`'s agent transaction, for the model.
-    pub(super) fn ai_note_tx(&mut self, tab_id: u64, said: &str) {
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
-            c.tx_note = Some(match c.tx_note.take() {
-                None => said.to_string(),
-                Some(n) if n.contains(said) => n,
-                Some(n) => format!("{n}\n{said}"),
-            });
+            c.tx_note = Some(TX_ROLLED_BACK.to_string());
         }
+        self.set_status(tr(Msg::TxLost), MessageLevel::Error);
+        self.asked_agent_tx_lost(tab_id, true);
     }
 
     /// Tab `tab_id`'s agent transaction ended: nothing is pending in it
@@ -321,7 +305,9 @@ impl App {
         }
         let old = c.session.take();
         let conn_id = c.connection_id.clone();
-        if let Some(s) = old {
+        if let Some(mut s) = old {
+            // A statement that the user stopped may not have ended yet.
+            self.ai_mongo_gone(tab_id, &mut s);
             self.ai_close_session(&conn_id, s);
         }
     }

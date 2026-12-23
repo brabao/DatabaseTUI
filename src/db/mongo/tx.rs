@@ -45,12 +45,7 @@
 //! It counts the writes as it sends them, in the session's [`WriteLog`]. After
 //! [`TxControl::journal_statement`] it also keeps the log of the next statement: each write, where
 //! it ran, and what became of each transaction. [`TxControl::end_statement`] closes it: what the
-//! caller does later with the transaction is not in it. With
-//! [`TxControl::reporting_to`] it also says, as it happens, that a transaction was opened, what
-//! became of each commit that made way for a write from outside, and that the server had ended
-//! the transaction ([`TxStep`]). A statement may do all of that more than once, and the state
-//! it leaves tells only the last.
-
+//! caller does later with the transaction is not in it.
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -59,7 +54,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bson::{Bson, Document};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc::UnboundedSender, watch};
+use tokio::sync::watch;
 
 use super::backend::{
     CommitError, CursorRequest, DocStream, MongoBackend, TxSupport, TxWrites, DEFAULT_TX_LIFETIME,
@@ -68,7 +63,7 @@ use super::barrier::is_reserved;
 use super::client::validate_read;
 use super::writes::{Ns, WriteError, WriteLog, WriteOp, WriteReply};
 use crate::db::journal::{Outcome, TxFate, WriteJournal, WriteName};
-use crate::db::types::{StatementKind, TxState, TxStep};
+use crate::db::types::{StatementKind, TxState};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 
@@ -106,8 +101,6 @@ pub struct TxControl {
     opens_on: OpensOn,
     /// Whether the reads never go in the transaction ([`TxControl::outside`]).
     outside: bool,
-    /// Who is told what happens to the transactions ([`TxControl::reporting_to`]).
-    steps: Option<UnboundedSender<TxStep>>,
     state: Arc<Mutex<State>>,
 }
 
@@ -217,7 +210,6 @@ impl TxControl {
             writes,
             opens_on,
             outside: false,
-            steps: None,
             state: Arc::default(),
         }
     }
@@ -227,22 +219,6 @@ impl TxControl {
         TxControl {
             writes,
             ..self.clone()
-        }
-    }
-
-    /// The same transaction, telling `steps` what the statements do to it. Not what the caller's
-    /// own commits and rollbacks do, which answer the caller.
-    pub fn reporting_to(&self, steps: UnboundedSender<TxStep>) -> TxControl {
-        TxControl {
-            steps: Some(steps),
-            ..self.clone()
-        }
-    }
-
-    fn report(&self, step: TxStep) {
-        if let Some(steps) = &self.steps {
-            // Nobody listens any more: nothing to do.
-            let _ = steps.send(step);
         }
     }
 
@@ -562,7 +538,7 @@ impl TxControl {
 
     /// [`TxControl::write`] where [`TxControl::stays_inside`] said: `inside` the transaction,
     /// where the server fails it if it no longer takes it, or outside, after committing the
-    /// open one. `method` is what the script called ([`TxStep::Committing`]).
+    /// open one. `method` is what the script called, for the log ([`WriteName`]).
     pub async fn write_at(
         &self,
         op: WriteOp,
@@ -572,7 +548,7 @@ impl TxControl {
         comment: &str,
     ) -> Result<WriteReply, WriteError> {
         self.leftover_undone().await;
-        self.put(&op, inside, method).await?;
+        self.put(&op, inside).await?;
         self.send(op, kind, inside, method, comment).await
     }
 
@@ -768,7 +744,6 @@ impl TxControl {
         let answer = self.in_flight(op).await.map_err(|e| self.own(e));
         if let Err(e) = &answer {
             if matches!(e, DbError::TxExpired(_)) {
-                self.report(TxStep::Expired);
                 if let Some(journal) = self.journal() {
                     journal.expired();
                 }
@@ -852,13 +827,12 @@ impl TxControl {
             Some(ns) => self.takes_writes(ns, comment).await?,
             None => false,
         };
-        self.put(op, inside, op.name()).await?;
+        self.put(op, inside).await?;
         Ok(inside)
     }
 
-    /// Makes the transaction ready for `op`, called as `method`: open when it goes `inside`,
-    /// else committed.
-    async fn put(&self, op: &WriteOp, inside: bool, method: &str) -> Result<(), DbError> {
+    /// Makes the transaction ready for `op`: open when it goes `inside`, else committed.
+    async fn put(&self, op: &WriteOp, inside: bool) -> Result<(), DbError> {
         self.check_not_over()?;
         if inside {
             self.join().await?;
@@ -867,16 +841,7 @@ impl TxControl {
         }
         if self.lock().open {
             self.ready_to_commit().await?;
-            self.report(TxStep::Committing {
-                before: method.to_owned(),
-            });
-            let committed = self.send_commit().await;
-            self.report(match &committed {
-                Ok(()) => TxStep::Committed,
-                Err(End::Failed(_)) => TxStep::Refused,
-                Err(End::CommitUnknown) => TxStep::Unanswered,
-            });
-            committed.map_err(|end| end.error())?;
+            self.send_commit().await.map_err(|end| end.error())?;
         }
         if op.documents_of().is_none() {
             // It may change the type of a collection.
@@ -898,7 +863,6 @@ impl TxControl {
                 journal.opened();
             }
             drop(state);
-            self.report(TxStep::Opened);
         }
         Ok(())
     }
@@ -948,9 +912,6 @@ impl TxControl {
             Err(CommitError::Refused(why)) => {
                 self.writes.not_committed();
                 let expired = matches!(why, DbError::TxExpired(_));
-                if expired {
-                    self.report(TxStep::Expired);
-                }
                 match &state.journal {
                     Some(journal) if expired => journal.expired(),
                     Some(journal) => journal.now(TxFate::Undone),

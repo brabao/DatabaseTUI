@@ -1623,7 +1623,6 @@ fn statement_event(
         | SessionEvent::TxState { .. }
         | SessionEvent::TxDone { .. }
         | SessionEvent::TxNotice(_)
-        | SessionEvent::TxStep { .. }
         | SessionEvent::Writes { .. }
         | SessionEvent::Draining { .. }
         | SessionEvent::CancelFailed { .. }

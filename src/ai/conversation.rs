@@ -6,6 +6,7 @@
 //! failure or a cancel stays in the transcript (marked
 //! [`Msg::AiInterrupted`]) but never enters the history.
 
+use crate::ai::fates::Fates;
 use crate::ai::guard::{AgentMode, Rejection};
 use crate::ai::prompt::mode_message;
 use crate::ai::tools::{parse, ToolInput};
@@ -22,77 +23,6 @@ pub const CANCELLED_BY_USER: &str = "cancelled by the user";
 pub const TX_ROLLED_BACK: &str = "The open transaction was rolled back: every change you made \
                                   in it is undone. Nothing of it was committed.";
 
-/// What became of what a MongoDB script wrote in a transaction after the last
-/// commit it caused ([`tx_saved`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AfterSaved {
-    /// It wrote nothing more there.
-    Nothing,
-    /// It waits for the user, in the open transaction.
-    Open,
-    /// It was rolled back.
-    RolledBack,
-    /// Its own commit got no answer.
-    Unknown,
-}
-
-/// What the model is told when operations the user allowed, which a MongoDB
-/// transaction does not take, committed what came before them: the last one
-/// is a call of `method` (`again`: not the only one). What came `after` it is
-/// told apart, since it may have ended otherwise.
-pub fn tx_saved(method: &str, again: bool, after: AfterSaved) -> String {
-    let last = if again { "the last " } else { "" };
-    let after = match after {
-        AfterSaved::Nothing => "",
-        AfterSaved::Open => {
-            " What you wrote after it is in the open transaction, which the user has not \
-             confirmed yet: it is still open."
-        }
-        AfterSaved::RolledBack => {
-            " What you wrote after it was rolled back: nothing of that part was saved."
-        }
-        AfterSaved::Unknown => {
-            " But nobody knows whether what you wrote after it was saved: that commit may have \
-             been applied. Check the data before you write that part again."
-        }
-    };
-    format!(
-        "Everything you wrote before {last}{method} is saved: running that operation, which the \
-         user allowed, committed it, and it can no longer be rolled back.{after}"
-    )
-}
-
-/// Why what came after it was rolled back, when the server ended that
-/// transaction by itself.
-pub const TX_PART_EXPIRED: &str = "The server ended that transaction by itself (60 s limit by \
-                                   default).";
-
-/// What the model is told when the user commits its MongoDB transaction.
-pub const TX_USER_COMMITTED: &str = "The user committed the open transaction: everything you \
-                                     wrote in it is saved, even if your last statement failed \
-                                     after writing. Do not write it again.";
-
-/// What the model is told when the user rolls its MongoDB transaction back.
-pub const TX_USER_ROLLED_BACK: &str = "The user rolled back the open transaction: nothing you \
-                                       wrote in it was saved.";
-
-/// What the model is told when the user's commit of its MongoDB transaction
-/// is refused.
-pub const TX_COMMIT_REFUSED: &str = "The user tried to commit the open transaction and it could \
-                                     not be committed: every change you made in it is undone.";
-
-/// What the model is told when the user's commit of its MongoDB transaction
-/// could not be sent.
-pub const TX_COMMIT_NOT_SENT: &str = "The user tried to commit the open transaction, but the \
-                                      server is not answering: it is still open, with what you \
-                                      wrote in it, and the user may try again.";
-
-/// What the model is told when nobody knows whether that commit, or the
-/// user's, took effect.
-pub const TX_MAYBE_SAVED: &str = "The open transaction is over, and nobody knows whether what you \
-                                  wrote in it was saved: the commit may have been applied. \
-                                  Check the data before you write it again.";
-
 /// One entry of the transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -106,6 +36,8 @@ pub enum Item {
     Call(CallItem),
     /// A note of the app (a refusal, an interruption, ...).
     Notice(Msg),
+    /// What became of the writes of a MongoDB script.
+    Writes(Fates),
 }
 
 /// A tool call as the transcript shows it.
@@ -158,9 +90,6 @@ pub enum CallNote {
     OpDeclined {
         /// The operation, e.g. `db.c.drop`.
         op: String,
-        /// Whether the agent's transaction is open, as it was before; `None`
-        /// when the user ended it meanwhile, which another note tells.
-        tx_open: Option<bool>,
     },
     /// The Free mode does not exist on a standalone MongoDB server.
     Standalone,
@@ -206,20 +135,8 @@ impl CallNote {
         match self {
             CallNote::Rejected(r, lang) => r.message(*lang).to_string(),
             CallNote::Declined => "the user declined".to_string(),
-            CallNote::OpDeclined { op, tx_open } => {
-                let said =
-                    format!("the user declined {op}: it did not run and the script stopped there");
-                match tx_open {
-                    Some(true) => format!(
-                        "{said}. The transaction is still open with everything written in it \
-                         so far, waiting for the user"
-                    ),
-                    Some(false) => format!(
-                        "{said}. No transaction is open: what the script had written in one \
-                         of its own before that was undone"
-                    ),
-                    None => said,
-                }
+            CallNote::OpDeclined { op } => {
+                format!("the user declined {op}: it did not run and the script stopped there")
             }
             CallNote::Standalone => "this MongoDB server is standalone: it has no transactions, \
                                      so nothing you write could wait for the user to confirm it. \
@@ -251,7 +168,7 @@ impl CallNote {
         match self {
             CallNote::Rejected(r, _) => text(l, rejection_msg(*r)).to_string(),
             CallNote::Declined => text(l, Msg::AiCallDeclined).to_string(),
-            CallNote::OpDeclined { op, .. } => textf(l, Msg::MongoOpDeclined, &[("op", op)]),
+            CallNote::OpDeclined { op } => textf(l, Msg::MongoOpDeclined, &[("op", op)]),
             CallNote::Standalone => text(l, Msg::AiMongoStandalone).to_string(),
             CallNote::Cancelled => text(l, Msg::AiCallCancelled).to_string(),
             CallNote::Timeout { secs, detail } => {
@@ -488,6 +405,21 @@ impl Conversation {
         }
         self.answered.retain(|o| o.call_id != output.call_id);
         self.answered.push(output.clone());
+    }
+
+    /// Shows what became of the writes of a script: at transcript index `at`,
+    /// which already said it, or in a new item. Its index is returned.
+    pub fn show_writes(&mut self, at: Option<usize>, fates: Fates) -> usize {
+        match at.and_then(|i| Some((i, self.items.get_mut(i)?))) {
+            Some((i, item)) => {
+                *item = Item::Writes(fates);
+                i
+            }
+            None => {
+                self.items.push(Item::Writes(fates));
+                self.items.len() - 1
+            }
+        }
     }
 
     /// The results of the last assistant message's calls: they enter the

@@ -178,7 +178,7 @@ impl App {
         let mut content = a.content;
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
             // A transaction lost since the last answer comes first.
-            if let Some(said) = c.tx_note.take() {
+            if let Some(said) = c.take_tx_note() {
                 content = format!("{said}\n{content}");
             }
         }
