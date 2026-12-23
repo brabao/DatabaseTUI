@@ -834,6 +834,12 @@ async fn what_was_confirmed_inside_never_runs_outside() {
     assert_eq!(thrown(ended), why);
     assert_eq!(server.docs("test", "c"), [doc! {"_id": 5}]);
     assert_eq!(s.write_counts().outside, 0);
+    // The next write to it goes where one goes now.
+    let js = "db.c.insertOne({_id: 6})";
+    let (questions, ended) = run_as(&mut s, &server, js, || true).await;
+    assert_eq!(questions.len(), 1);
+    ended.unwrap();
+    assert_eq!(server.docs("test", "c").len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

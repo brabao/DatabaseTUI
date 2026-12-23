@@ -564,6 +564,7 @@ impl TxControl {
     ) -> Result<WriteReply, WriteError> {
         let one_document = matches!(op, WriteOp::InsertOne { .. });
         let halfway = op.may_fail_halfway();
+        let ns = op.documents_of().cloned();
         let journal = self.journal().map(|journal| {
             journal.sent(op.written(method), tx);
             (journal, Sent::new(&op))
@@ -586,7 +587,13 @@ impl TxControl {
         };
         match &answer {
             Ok(reply) => self.writes.done(affected(reply), tx),
-            Err(e) => count_failure(&self.writes, one_document, halfway, e, tx),
+            Err(e) => {
+                count_failure(&self.writes, one_document, halfway, e, tx);
+                if let Some(ns) = &ns {
+                    // Its type may be another now, which no transaction takes writes to.
+                    self.lock().takes_writes.remove(ns);
+                }
+            }
         }
         if let Some((journal, sent)) = journal {
             if let Some(outcome) = sent.outcome(&answer, tx) {
@@ -919,7 +926,8 @@ impl TxControl {
         Ok(takes == TxWrites::Taken)
     }
 
-    /// Whether the type of `ns` lets a transaction write to it, asked once for each collection.
+    /// Whether the type of `ns` lets a transaction write to it, asked once for each collection
+    /// until a write to it fails.
     async fn type_takes_writes(&self, ns: &Ns, comment: &str) -> Result<TxWrites, DbError> {
         let known = self.lock().takes_writes.get(ns).copied();
         if let Some(takes) = known {
