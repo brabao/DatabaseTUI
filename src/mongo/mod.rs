@@ -3,11 +3,12 @@
 //!
 //! The module is pure: it reads text and does no I/O. Lexing lives in
 //! [`lexer`]; the rest of the shell's text handling joins it here, autocomplete
-//! included ([`complete`], over the method lists of [`methods`]).
+//! included ([`complete`], over the lists of [`methods`] and [`operators`]).
 
 pub mod complete;
 pub mod lexer;
 pub mod methods;
+pub mod operators;
 pub mod shell;
 pub mod split;
 pub mod starts;
