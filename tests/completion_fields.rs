@@ -679,6 +679,41 @@ fn ctrl_space_goes_on_with_the_sample_after_the_password() {
     assert_eq!((server.connections(), samples(&server)), (1, 1));
 }
 
+/// The sample that goes on after the password is the one that was asked for, wherever the cursor
+/// went before the dialog came up: nobody asked for the documents of another collection.
+#[test]
+fn the_password_goes_on_with_the_collection_that_was_asked_for() {
+    let host = "fake://the_password_goes_on_with_the_collection_that_was_asked_for";
+    let behaviour = |password: &str| fields_behaviour(host).password(password);
+    let answer = |t: &mut TestApp, password: &str| {
+        t.pump_until("the password dialog", TIMEOUT, |a| {
+            matches!(a.modal(), Some(Modal::Password { .. }))
+        });
+        t.type_str(password);
+        t.plain(KeyCode::Enter);
+    };
+    let _first = register_fake(DriverKind::Mongodb, behaviour("old"));
+    let toml = mongo_toml(host).replace("\"none\"", "\"ask\"");
+    let mut t = mongo_tab_on(&toml, Some("test"));
+    let tab = t.app.tabs().active().id;
+    t.app.ensure_completion_metadata(tab, Trigger::Explicit);
+    answer(&mut t, "old");
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    lose_worker(&mut t);
+    let server = register_fake(DriverKind::Mongodb, behaviour("new"));
+    t.type_str("db.pedidos.find({");
+    ctrl_space(&mut t);
+    retype(&mut t, "db.clientes.find({");
+    answer(&mut t, "new");
+    let sampled = |a: &App, coll: &str| a.metadata().table(&mongo_key(), "test", coll).is_some();
+    t.pump_until("the fields", TIMEOUT, |a| {
+        sampled(a, "pedidos") || sampled(a, "clientes")
+    });
+    t.pump_for(Duration::from_millis(50));
+    let both = ["pedidos", "clientes"].map(|coll| sampled(&t.app, coll));
+    assert_eq!((both, samples(&server)), ([true, false], 1));
+}
+
 /// A list that failed and loads again once a worker connects does not send again the sample
 /// that worker has.
 #[test]

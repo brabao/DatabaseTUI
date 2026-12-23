@@ -772,8 +772,14 @@ impl App {
     }
 
     /// The password dialog brought a password for an explicit load of
-    /// `key`: it loads again, now able to ask.
-    pub(in crate::app) fn completion_resume(&mut self, key: &MetaKey) {
+    /// `key`: it loads again, now able to ask. So do the `samples` that a
+    /// `Ctrl+Space` asked for, by (database, collection), wherever the
+    /// cursor is now.
+    pub(in crate::app) fn completion_resume(
+        &mut self,
+        key: &MetaKey,
+        samples: &[(String, String)],
+    ) {
         let active = self.tabs.active().id;
         let path = match self.completion_catalog(active) {
             Some((k, path)) if k == *key => path,
@@ -783,12 +789,13 @@ impl App {
         load.ask_password = true;
         load.explicit = true;
         self.load_key(key, path, true, Retry::All);
-        // The sample a `Ctrl+Space` asked for goes on too.
         if self
             .completion_catalog(active)
             .is_some_and(|(k, _)| k == *key)
         {
-            self.ensure_fields_at_cursor(active, Trigger::Explicit);
+            for (database, collection) in samples {
+                self.ensure_fields(active, key, (database, collection), Trigger::Explicit);
+            }
         }
     }
 

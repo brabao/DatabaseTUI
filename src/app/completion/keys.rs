@@ -838,19 +838,6 @@ impl App {
         })
     }
 
-    /// Samples the fields that the cursor of tab `tab_id` asks for, as
-    /// `trigger` says (see [`App::ensure_fields`]).
-    pub(super) fn ensure_fields_at_cursor(&mut self, tab_id: u64, trigger: Trigger) {
-        let catalog = self.completion_catalog(tab_id);
-        let Some(analyzed) = self.analyze_at(tab_id) else {
-            return;
-        };
-        let sampled = analyzed.sampled(path_database(catalog.as_ref()));
-        if let (Some(sample), Some((key, _))) = (sampled, &catalog) {
-            self.ensure_fields(tab_id, key, sample, trigger);
-        }
-    }
-
     /// Loads the schemas `c` names that did not load: quietly, or as the
     /// user's own request after `Ctrl+Space` (`manual`).
     fn ensure_named_schemas(&mut self, c: &Computed, manual: bool) {

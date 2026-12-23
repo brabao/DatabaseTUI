@@ -57,6 +57,9 @@ pub enum PendingConnect {
     Completion {
         /// The connection and database the metadata is about.
         key: MetaKey,
+        /// The collections whose fields were asked for and that the worker
+        /// did not sample, by (database, collection).
+        samples: Vec<(String, String)>,
     },
 }
 
@@ -579,8 +582,8 @@ impl App {
                     None => self.run_after_pick = None,
                 }
             }
-            PendingConnect::Completion { key } => {
-                self.completion_resume(&key);
+            PendingConnect::Completion { key, samples } => {
+                self.completion_resume(&key, &samples);
             }
             // Handled by `submit_password` (it needs the password).
             PendingConnect::Test(_) => {}

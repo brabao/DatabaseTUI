@@ -723,7 +723,14 @@ impl App {
                     // asked by a picker that is gone.
                     let free = self.modal.is_none() && self.pending_connect.is_none();
                     if let (true, true, Some(name)) = (completion, free, name) {
-                        let action = PendingConnect::Completion { key: key.clone() };
+                        let samples = asked.into_iter().filter_map(|a| match a.request {
+                            MetadataRequest::Table { schema, table } => Some((schema, table)),
+                            _ => None,
+                        });
+                        let action = PendingConnect::Completion {
+                            key: key.clone(),
+                            samples: samples.collect(),
+                        };
                         // Asked once: `completion_worker_failed` reset the
                         // flag, until the next explicit load.
                         self.ask_password(&key.conn, &name, &e, action);
