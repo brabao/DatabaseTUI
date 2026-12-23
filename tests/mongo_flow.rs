@@ -2957,3 +2957,41 @@ fn a_production_tab_asks_before_an_operation_that_saves_the_work() {
     assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
     until_warnings(&mut t, &[saved_by("db.c.createIndex")]);
 }
+
+/// The bar's notice of a transaction that the server ended goes with the next key, and the
+/// statement that wrote in it is an Ok of the Output: a line there says that nothing was saved.
+#[test]
+fn the_output_says_that_a_transaction_was_lost() {
+    app_language();
+    let short = |docs: FakeDocs| docs.tx_lifetime(Duration::from_millis(50));
+    let expired = tr(Msg::MongoTxExpired);
+
+    let (mut t, server) = open_tx(short(FakeDocs::new("fake://mongo-flow-lost-expired")));
+    server.expire_tx();
+    until_status(&mut t, expired);
+    until_warnings(&mut t, &[expired.to_owned()]);
+    let line = t.app.output().entries.iter().find(|e| e.sql == expired);
+    let key = Some(t.app.tabs().active().key.clone());
+    assert_eq!(line.unwrap().tab_key, key);
+    // What comes next is saved alone, and the line is still there.
+    retype(&mut t, "db.c.insertOne({_id: 2})");
+    run_to(&mut t, TxState::Open);
+    t.plain(KeyCode::F(7));
+    until_status(&mut t, tr(Msg::TxCommitted));
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 2}]);
+    assert_eq!(warnings(&t), [expired]);
+
+    // Whatever the check found, and while another tab is the active one.
+    let refused = DbError::Query {
+        message: "not authorized".into(),
+        position: None,
+    };
+    let docs = FakeDocs::new("fake://mongo-flow-lost-check").fail_tx_checks(refused);
+    let (mut t, _server) = open_tx(short(docs));
+    let key = Some(t.app.tabs().active().key.clone());
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let failed = tr(Msg::MongoTxCheckFailed);
+    until_warnings(&mut t, &[failed.to_owned()]);
+    let line = t.app.output().entries.iter().find(|e| e.sql == failed);
+    assert_eq!(line.unwrap().tab_key, key);
+}

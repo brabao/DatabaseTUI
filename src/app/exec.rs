@@ -1140,6 +1140,11 @@ impl App {
             self.record_tab_notice(tab_id, text);
             return Control::Continue;
         }
+        if let SessionEvent::TxNotice(msg @ (Msg::MongoTxExpired | Msg::MongoTxCheckFailed)) = &ev {
+            // The bar says it too, until the next key. The statements that
+            // wrote in it stay as Ok in the Output.
+            self.record_tab_notice(tab_id, tr(*msg).to_owned());
+        }
         let done = match &ev {
             SessionEvent::TxDone { op, result } => Some((*op, result.clone())),
             _ => None,
