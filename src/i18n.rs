@@ -3386,10 +3386,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "Escritas do agente: {counts}. Aba IA: {key}."
         }
         (Locale::En, Msg::AiWritesExpired) => {
-            "The server ended the transaction (60 s). Lost writes: {n}. AI tab: {key}."
+            "The server ended the transaction. Lost writes: {n}. AI tab: {key}."
         }
         (Locale::PtBr, Msg::AiWritesExpired) => {
-            "O servidor encerrou a transação (60 s). Perdidas: {n}. Aba IA: {key}."
+            "O servidor encerrou a transação. Perdidas: {n}. Aba IA: {key}."
         }
         (Locale::En, Msg::AiWritesCountSaved) => "saved {n}",
         (Locale::PtBr, Msg::AiWritesCountSaved) => "salvas {n}",
@@ -3580,7 +3580,7 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "The server ended the transaction (60 s by default): nothing in it was saved."
         }
         (Locale::PtBr, Msg::MongoTxExpired) => {
-            "O servidor encerrou a transação (limite de 60 s): nada dela foi salvo."
+            "O servidor encerrou a transação (60 s por padrão): nada dela foi salvo."
         }
         (Locale::En, Msg::MongoTxCheckFailed) => {
             "The transaction failed and was undone: nothing in it was saved."
