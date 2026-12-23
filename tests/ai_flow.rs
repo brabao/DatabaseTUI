@@ -3437,7 +3437,9 @@ fn a_long_read_keeps_the_agents_writes() {
             said.ends_with("-- 200 rows shown; more rows exist\n"),
             "{said}"
         );
-        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a).is_some());
+        // Known as soon as the model was answered.
+        assert_eq!(agent_tx(&t.app), Some(1));
+        assert!(server.killed().is_empty(), "{:?}", server.killed());
         t.pump_for(Duration::from_millis(100));
         assert_eq!(agent_tx(&t.app), Some(1));
         t.plain(KeyCode::F(7));
@@ -3445,6 +3447,153 @@ fn a_long_read_keeps_the_agents_writes() {
             status_is(a, tr(Msg::TxCommitted))
         });
         assert_eq!(ids(&server), [2]);
+    }
+}
+
+/// Reads more than the model gets, in the scripts of [`stalled_read`].
+const BIG: &str = "db.big.find()";
+
+/// An agent whose read is past `max_rows` and whose next batch does not come:
+/// after an insert of its own (`own`: in the same script), and before `then`.
+/// Also how many requests the model made until then.
+fn stalled_read(
+    name: &str,
+    own: bool,
+    then: &[&str],
+) -> (TestApp, Arc<FakeProvider>, FakeDocsServer, usize) {
+    let docs: Vec<_> = (1..=1000).map(|i| doc! {"_id": i}).collect();
+    let docs = FakeDocs::new(&format!("fake://{name}"))
+        .collection("test", "big", docs)
+        .collection("test", "c", vec![])
+        .replica_set()
+        .hold_batch("test", "big", 4);
+    let both = format!("{{ {INSERT_2}; {BIG} }}");
+    let mut script = if own {
+        vec![both.as_str()]
+    } else {
+        vec![INSERT_2, BIG]
+    };
+    let asked = script.len();
+    script.extend(then);
+    let mut steps = queries(&script);
+    steps.push(FakeStep::Reply(text("entendi")));
+    let (mut t, fake, server) = mongo_ai_app(docs, "", steps, |s| {
+        s.ai.agent.query_timeout = Duration::from_secs(30)
+    });
+    ask_free(&mut t);
+    t.pump_until("the batch", TIMEOUT, |_| {
+        server.batches_asked("test.big") == 4
+    });
+    t.pump_for(Duration::from_millis(100));
+    // The call waits: until the read ends nobody knows how it left the
+    // transaction.
+    assert_eq!(fake.requests().len(), asked, "{name}");
+    (t, fake, server, asked)
+}
+
+/// The rows of [`stalled_read`], as the model gets them.
+fn cut_at_200(out: &ToolOutput) {
+    assert!(!out.is_error, "{out:?}");
+    let end = "-- 200 rows shown; more rows exist\n";
+    assert!(out.content.ends_with(end), "{out:?}");
+}
+
+/// The batch comes: the read stops there, and the transaction goes on, for
+/// the next call and for the user.
+#[test]
+fn a_stalled_read_waits_and_keeps_the_transaction() {
+    for own in [false, true] {
+        let name = format!("ai-mongo-stalled-next-{own}");
+        let (mut t, fake, server, asked) = stalled_read(&name, own, &[INSERT_3]);
+        server.answer_batches();
+        until_done(&mut t);
+        cut_at_200(&heard(&fake, asked));
+        assert!(!heard(&fake, asked + 1).is_error);
+        t.pump_until("both writes", TIMEOUT, |a| agent_tx(a) == Some(2));
+        assert_eq!(ids(&server), [] as [i32; 0]);
+        t.plain(KeyCode::F(7));
+        t.pump_until("the commit", TIMEOUT, |a| {
+            status_is(a, tr(Msg::TxCommitted))
+        });
+        assert_eq!(ids(&server), [2, 3], "{name}");
+        // Stopped, not read to its end, and nothing was killed.
+        assert!(server.batches("test.big") <= 5, "{name}");
+        assert!(server.killed().is_empty(), "{name}: {:?}", server.killed());
+    }
+}
+
+/// `F7` while the read waits for its batch: the commit comes after it.
+#[test]
+fn a_commit_during_a_stalled_read_waits_for_it() {
+    for own in [false, true] {
+        let name = format!("ai-mongo-stalled-f7-{own}");
+        let (mut t, fake, server, asked) = stalled_read(&name, own, &[]);
+        t.plain(KeyCode::F(7));
+        t.pump_for(Duration::from_millis(100));
+        assert!(!status_is(&t.app, tr(Msg::NoTransaction)), "{name}");
+        assert_eq!(ids(&server), [] as [i32; 0], "{name}");
+        server.answer_batches();
+        t.pump_until("the commit", TIMEOUT, |a| {
+            status_is(a, tr(Msg::TxCommitted))
+        });
+        until_done(&mut t);
+        cut_at_200(&heard(&fake, asked));
+        assert_eq!(ids(&server), [2], "{name}");
+        assert_eq!(agent_tx(&t.app), None, "{name}");
+        assert!(server.killed().is_empty(), "{name}: {:?}", server.killed());
+    }
+}
+
+/// `F9`, or the time limit, while the read waits for its batch: a
+/// cancellation, which ends the transaction, as the user and the model hear.
+#[test]
+fn cancelling_a_stalled_read_loses_the_transaction_and_says_so() {
+    for own in [false, true] {
+        for how in ["f9", "timeout"] {
+            let name = format!("ai-mongo-stalled-{how}-{own}");
+            let (mut t, fake, server, asked) = stalled_read(&name, own, &[]);
+            let discarded = Some(tr(Msg::AiTxDiscarded).to_string());
+            let told = if how == "f9" {
+                t.plain(KeyCode::F(9));
+                assert_eq!(t.app.ai_conversation().unwrap().status, Status::Idle);
+                t.pump_until("the cancel", TIMEOUT, |_| !server.killed().is_empty());
+                t.pump_until("the end", TIMEOUT, |a| a.status_message().is_some());
+                assert_eq!(said(&t.app), discarded, "{name}");
+                next_note(&mut t, &fake)
+            } else {
+                t.app.poll_timers(Instant::now() + Duration::from_secs(31));
+                until_done(&mut t);
+                let out = heard(&fake, asked);
+                assert!(out.content.contains("timed out"), "{name}: {out:?}");
+                assert_eq!(said(&t.app), discarded, "{name}");
+                out.content
+            };
+            assert!(told.starts_with(TX_ROLLED_BACK), "{name}: {told}");
+            assert_eq!(agent_tx(&t.app), None, "{name}");
+            assert_eq!(ids(&server), [] as [i32; 0], "{name}");
+        }
+    }
+}
+
+/// Closing the tab while the read waits for its batch asks about the
+/// transaction, also about one that the running script opened.
+#[test]
+fn closing_the_tab_during_a_stalled_read_asks() {
+    for own in [false, true] {
+        for (key, kept) in [('c', vec![2]), ('r', vec![])] {
+            let name = format!("ai-mongo-stalled-close-{key}-{own}");
+            let (mut t, _fake, server, _) = stalled_read(&name, own, &[]);
+            let id = t.app.tabs().active().id;
+            t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+            let asked = tx_close(&t.app).map(|(tab, target, _)| (tab, target));
+            assert_eq!(asked, Some((id, TxTarget::Agent)), "{name}");
+            t.plain(KeyCode::Char(key));
+            if key == 'c' {
+                server.answer_batches();
+            }
+            t.pump_until("the tab to close", TIMEOUT, |a| a.tabs().active().id != id);
+            assert_eq!(ids(&server), kept, "{name}");
+        }
     }
 }
 

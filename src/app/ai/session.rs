@@ -14,7 +14,7 @@ use crate::ai::tools::{self, Limits};
 use crate::app::App;
 use crate::app::Control;
 use crate::config::connections::ConnectionConfig;
-use crate::db::types::{DriverKind, ExecSummary, StatementKind, TxMode, TxState, Value};
+use crate::db::types::{DriverKind, ExecSummary, StatementKind, TxState, Value};
 use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionHandle, SessionId, SessionSpec, PAGE_SIZE,
 };
@@ -324,6 +324,7 @@ impl App {
             kept: None,
             waited: Duration::ZERO,
             failed: None,
+            enough: false,
         };
         self.ai_set_pending(tab_id, call.pending(PendingKind::Sql(Box::new(run))));
     }
@@ -614,6 +615,9 @@ impl App {
         if run.run_id != run_id {
             return;
         }
+        if run.enough {
+            return;
+        }
         run.page += rows.len();
         let room = (max_rows + 1).saturating_sub(run.rows.len());
         run.rows.extend(rows.into_iter().take(room));
@@ -629,13 +633,16 @@ impl App {
         // would undo it (its savepoint, or the transaction): the worker
         // reads the rest before the next command.
         // On MongoDB a cancel could undo what the script wrote before it
-        // read, and the transaction with it. The next command releases the
-        // rest; one that changes nothing goes now, since until then the
-        // session reports neither what the script did to its transaction nor
-        // that the server ended it.
+        // read, and the transaction with it: the reading stops without one,
+        // which may have to wait for the documents on their way. The call
+        // waits too, with its time limit, until the session says how the
+        // script left the transaction (`App::ai_done`).
         if s.mongo.is_some() && !s.read_only {
-            s.handle.send(SessionCommand::SetTxMode(TxMode::Manual));
-        } else if s.read_only || classify(&run.sql, lang) == StatementKind::Select {
+            run.enough = true;
+            s.handle.send(SessionCommand::StopReading { run_id });
+            return;
+        }
+        if s.read_only || classify(&run.sql, lang) == StatementKind::Select {
             s.handle.send(SessionCommand::Cancel);
         }
         let Some(p) = s.pending.take() else {
@@ -686,14 +693,16 @@ impl App {
         if self.ai_run_mut(tab_id, run_id).is_none() {
             return;
         }
-        let Some(p) = self.ai_take_pending(tab_id) else {
+        let Some(mut p) = self.ai_take_pending(tab_id) else {
             return;
         };
-        let PendingKind::Sql(run) = &p.kind else {
+        let PendingKind::Sql(run) = &mut p.kind else {
             return;
         };
+        let partial = run.enough;
+        run.rows.truncate(self.ai.settings.agent.max_rows);
         let (text, rows) = if run.has_result {
-            let text = self.ai_rows_text(run, false);
+            let text = self.ai_rows_text(run, partial);
             (text, u64::try_from(run.rows.len()).ok())
         } else {
             let text = tools::format_write(summary);
@@ -704,7 +713,7 @@ impl App {
             status: RunStatus::Ok,
             kind: summary.kind,
             rows,
-            partial: false,
+            partial,
             duration: elapsed,
             error: None,
         };

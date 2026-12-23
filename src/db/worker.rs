@@ -60,7 +60,8 @@
 //! A `Failed` waits for step 6: it comes after the `TxState` and
 //! `DatabaseChanged` the failure caused, so whoever acts on it at once (the
 //! agent answers the model) already knows the transaction it left. A `Done`
-//! keeps its place before them.
+//! keeps its place before them, unless the reading was stopped
+//! ([`SessionCommand::StopReading`]).
 //!
 //! A result whose size is an exact multiple of [`PAGE_SIZE`] completes without
 //! an extra `FetchMore` when the driver has already finished.
@@ -217,6 +218,18 @@
 //! reports `Done` with the rows delivered (and what the statement wrote, when
 //! it says so); one released by a `Cancel` reports
 //! `Failed { error: Cancelled }`.
+//!
+//! # Stopping a result that is enough
+//!
+//! [`SessionCommand::StopReading`] releases the session in the same way, but
+//! at once, with a page that is not full or a batch still on its way too: with
+//! a transaction open that batch is waited for, never cancelled, and without
+//! one it is. The run ends there: the statement reports `Done` with the rows
+//! delivered. That `Done` comes, like a `Failed`, after the `TxState` and
+//! `DatabaseChanged` it caused: whoever waits for it then knows the
+//! transaction the statement left. Until then the statement is running, and a
+//! `Cancel` really cancels it, with no `ConfirmAbortTx`: who sent the one
+//! command sends the other knowing what it costs. A `Rollback` does too.
 //!
 //! # Commands between runs
 //!
@@ -408,6 +421,13 @@ pub enum SessionCommand {
     /// the reported outcome). While a pending result is drained without
     /// cancelling, it only asks for [`SessionCommand::ConfirmAbortTx`].
     Cancel,
+    /// Stops reading the result of run `run_id`, whose rows so far are
+    /// enough, and keeps the open transaction (see the module docs). Ignored
+    /// unless that run's rows are being delivered.
+    StopReading {
+        /// The run whose result it is.
+        run_id: u64,
+    },
     /// Confirms cancelling a result being drained, which aborts the open
     /// transaction. Ignored otherwise.
     ConfirmAbortTx,
@@ -863,13 +883,13 @@ pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 struct Emitter {
     id: SessionId,
     tx: Sender<(SessionId, SessionEvent)>,
-    /// The `Failed` of the statement running, held until the state it left
-    /// was reported ([`Emitter::hold_failure`]).
+    /// The end of the statement running, held until the state it left was
+    /// reported ([`Emitter::hold_failure`], [`Emitter::hold_done`]).
     held: Mutex<Hold>,
 }
 
 /// Whether [`Emitter`] holds back the `Failed` of a statement (its run and
-/// index), and the one it holds.
+/// index), or its `Done` too, and the one it holds.
 #[derive(Default)]
 enum Hold {
     #[default]
@@ -877,7 +897,8 @@ enum Hold {
     On {
         run_id: u64,
         index: usize,
-        failed: Option<Box<SessionEvent>>,
+        done: bool,
+        end: Option<Box<SessionEvent>>,
     },
 }
 
@@ -891,22 +912,23 @@ impl Emitter {
     }
 
     fn emit(&self, ev: SessionEvent) {
-        if let SessionEvent::Failed {
-            run_id: run,
-            index: at,
-            ..
-        } = &ev
-        {
+        let ends = match &ev {
+            SessionEvent::Failed { run_id, index, .. } => Some((*run_id, *index, false)),
+            SessionEvent::Done { run_id, index, .. } => Some((*run_id, *index, true)),
+            _ => None,
+        };
+        if let Some((run, at, well)) = ends {
             // Only the statement's own: a run it cancels (queued behind a
             // drain) is reported at once.
             if let Hold::On {
                 run_id,
                 index,
-                failed,
+                done,
+                end,
             } = &mut *self.hold_lock()
             {
-                if (run, at) == (&*run_id, &*index) {
-                    *failed = Some(Box::new(ev));
+                if (run, at) == (*run_id, *index) && (*done || !well) {
+                    *end = Some(Box::new(ev));
                     return;
                 }
             }
@@ -915,23 +937,29 @@ impl Emitter {
     }
 
     /// From now on the `Failed` of statement `index` of run `run_id` waits
-    /// for [`Emitter::release_failure`], so that the `TxState` the failure
+    /// for [`Emitter::release_end`], so that the `TxState` the failure
     /// caused goes out before it.
     fn hold_failure(&self, run_id: u64, index: usize) {
         *self.hold_lock() = Hold::On {
             run_id,
             index,
-            failed: None,
+            done: false,
+            end: None,
         };
     }
 
-    /// Sends the `Failed` held since [`Emitter::hold_failure`], if any, and
-    /// stops holding.
-    fn release_failure(&self) {
-        if let Hold::On {
-            failed: Some(ev), ..
-        } = std::mem::take(&mut *self.hold_lock())
-        {
+    /// From now on the `Done` of the statement of [`Emitter::hold_failure`]
+    /// waits too.
+    fn hold_done(&self) {
+        if let Hold::On { done, .. } = &mut *self.hold_lock() {
+            *done = true;
+        }
+    }
+
+    /// Sends the end of the statement held since [`Emitter::hold_failure`],
+    /// if any, and stops holding.
+    fn release_end(&self) {
+        if let Hold::On { end: Some(ev), .. } = std::mem::take(&mut *self.hold_lock()) {
             let _ = self.tx.send((self.id, *ev));
         }
     }
@@ -1392,8 +1420,8 @@ impl<'a> Worker<'a> {
             match queueable(cmd) {
                 Ok(q) => self.queue.push_back(q),
                 Err(SessionCommand::Close) => return,
-                // FetchMore, Cancel, ConfirmAbortTx and ConfirmOpAnswer:
-                // nothing to act on.
+                // FetchMore, StopReading, Cancel, ConfirmAbortTx and
+                // ConfirmOpAnswer: nothing to act on.
                 Err(_) => {}
             }
         }
@@ -1598,7 +1626,7 @@ impl<'a> Worker<'a> {
                 }
             };
             if let StmtEnd::Stop(end @ (RunEnd::Close | RunEnd::Lost(_))) = end {
-                self.out.release_failure();
+                self.out.release_end();
                 return end;
             }
             // A cancellation still in flight could reach whatever runs next.
@@ -1607,7 +1635,7 @@ impl<'a> Worker<'a> {
                 Err(e) => Err(e),
             };
             // A failure goes out after the state it left (`after_statement`).
-            self.out.release_failure();
+            self.out.release_end();
             if let Err(e) = settled {
                 return RunEnd::Lost(e);
             }
@@ -1766,6 +1794,9 @@ enum Abort {
         /// A `Rollback` is waiting: cancel whatever the policy says.
         rollback: bool,
     },
+    /// The rows delivered are enough: release the session without cancelling
+    /// what a transaction reads, and end the run.
+    StopReading,
     /// The user cancelled: report the outcome and end the run.
     Cancel,
     /// A new run replaces this one: report the outcome (unless it was a
@@ -1779,7 +1810,7 @@ impl Abort {
     fn rank(&self) -> u8 {
         match self {
             Abort::Cut => 0,
-            Abort::Release { .. } => 1,
+            Abort::Release { .. } | Abort::StopReading => 1,
             Abort::Cancel => 2,
             Abort::Supersede(_) => 3,
             Abort::Close => 4,
@@ -1789,7 +1820,9 @@ impl Abort {
     /// How the run ends once the statement it stopped is over.
     fn run_end(self) -> RunEnd {
         match self {
-            Abort::Cut | Abort::Release { .. } | Abort::Cancel => RunEnd::Finished,
+            Abort::Cut | Abort::Release { .. } | Abort::StopReading | Abort::Cancel => {
+                RunEnd::Finished
+            }
             Abort::Supersede(req) => RunEnd::Superseded(req),
             Abort::Close => RunEnd::Close,
         }
@@ -1823,6 +1856,11 @@ enum MidCommand {
     FetchMore,
     /// Stop this statement.
     Abort(Abort),
+    /// Stop reading the result of this run.
+    StopReading {
+        /// The run whose result it is.
+        run_id: u64,
+    },
     /// Cancel a result being drained.
     Confirm,
     /// Answer the statement's question.
@@ -1864,6 +1902,7 @@ fn mid_command(cmd: Option<SessionCommand>, queue: &mut VecDeque<Queued>) -> Mid
         }
         Err(SessionCommand::FetchMore) => MidCommand::FetchMore,
         Err(SessionCommand::Cancel) => MidCommand::Abort(Abort::Cancel),
+        Err(SessionCommand::StopReading { run_id }) => MidCommand::StopReading { run_id },
         Err(SessionCommand::ConfirmAbortTx) => MidCommand::Confirm,
         Err(SessionCommand::ConfirmOpAnswer {
             run_id,
@@ -2152,7 +2191,8 @@ impl Statement<'_> {
     fn stop(&self, p: &mut Progress, next: Abort, cancels: &mut Cancels) {
         let pending = self.pending_page(p);
         let first = p.abort.is_none();
-        let release = first && (pending || matches!(next, Abort::Cut));
+        let release = first && (pending || matches!(next, Abort::Cut | Abort::StopReading));
+        let stopping = matches!(p.abort, Some(Abort::StopReading));
         if first {
             p.quiet = pending
                 && self.kind == StatementKind::Select
@@ -2165,7 +2205,9 @@ impl Statement<'_> {
             // cancelled run's again, reported even for a pending page.
             p.quiet = false;
         }
-        let forced = matches!(next, Abort::Close | Abort::Release { rollback: true });
+        // One that stops reading already knows what a cancel costs.
+        let forced = matches!(next, Abort::Close | Abort::Release { rollback: true })
+            || (user_cancel && stopping);
         p.abort = Some(merge_abort(self.out, p.abort.take(), next));
         p.carry.clear();
         p.budget = 0;
@@ -2352,6 +2394,12 @@ impl Statement<'_> {
                     }
                     MidCommand::None => {}
                     MidCommand::Abort(next) => self.stop(&mut p, next, cancels),
+                    MidCommand::StopReading { run_id } => {
+                        if run_id == self.run_id && p.columns_sent && p.abort.is_none() {
+                            self.out.hold_done();
+                            self.stop(&mut p, Abort::StopReading, cancels);
+                        }
+                    }
                     MidCommand::Confirm => self.confirm(&mut p, cancels),
                     MidCommand::Answer { run_id, question, allow } => {
                         self.answer(&mut p, run_id, question, allow);
@@ -2481,7 +2529,7 @@ impl Statement<'_> {
         let (next, released) = match abort {
             Abort::Close => return StmtEnd::Stop(RunEnd::Close),
             Abort::Cut => (StmtEnd::Next, true),
-            Abort::Release { .. } => (StmtEnd::Stop(RunEnd::Finished), true),
+            Abort::Release { .. } | Abort::StopReading => (StmtEnd::Stop(RunEnd::Finished), true),
             Abort::Cancel => (StmtEnd::Stop(RunEnd::Finished), false),
             Abort::Supersede(req) => (StmtEnd::Stop(RunEnd::Superseded(req)), false),
         };

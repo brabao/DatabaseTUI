@@ -118,6 +118,11 @@ impl StmtTx {
         !self.saved.is_empty() && !self.open
     }
 
+    /// Whether it opened the one that is open now.
+    fn opened(&self) -> bool {
+        self.open && (!self.held || !self.saved.is_empty())
+    }
+
     /// What the model is told of what its commits saved, if there were any,
     /// and of what came `after`.
     fn saved_note(&self, after: AfterSaved) -> Option<String> {
@@ -396,10 +401,12 @@ impl App {
             s.writes = 0;
             s.tx = TxState::Idle;
         }
-        if stmt.open && s.tx == TxState::Idle {
+        if stmt.opened() {
+            // Its first write, whether the state came before this or comes
+            // later.
             s.tx = TxState::Open;
-        }
-        if s.tx != TxState::Idle && writes(summary.kind) {
+            s.writes = 1;
+        } else if s.tx != TxState::Idle && writes(summary.kind) {
             s.writes += 1;
         }
         let after = if stmt.open {
@@ -470,9 +477,6 @@ impl App {
         if own && declined {
             // The answer to the call says it.
             self.ai_tx_ended(tab_id);
-        } else if own && !waits {
-            self.ai_tx_ended(tab_id);
-            self.ai_note_tx(tab_id, &loss.for_model());
         } else {
             self.ai_tx_lost(tab_id, loss);
         }

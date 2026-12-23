@@ -3117,6 +3117,105 @@ fn the_agents_session_reports_each_step_of_its_transaction() {
     assert_eq!(steps, []);
 }
 
+/// An agent's session whose script `js` reads `test.big`, with the first 300 rows delivered and
+/// the batch after them on its way: a page that is not full.
+fn mongo_partial_page(
+    rt: &Runtime,
+    host: &str,
+    js: &str,
+) -> (FakeDocsServer, SessionHandle, Events) {
+    let big = (0..1200).map(|i| bson::doc! {"_id": i}).collect();
+    let docs = FakeDocs::new(host)
+        .collection("test", "big", big)
+        .replica_set()
+        .hold_batch("test", "big", 4);
+    let server = register_fake_docs(docs);
+    let (h, rx, _) = open_spec(rt, mongo_agent(host, false));
+    exec(&h, 1, &[js]);
+    collect_rows(&rx, 1, 300);
+    let started = Instant::now();
+    while server.batches_asked("test.big") < 4 {
+        assert!(started.elapsed() < TIMEOUT);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (server, h, rx)
+}
+
+const WRITES_AND_READS: &str = "{ db.c.insertOne({_id: 1}); db.big.find() }";
+
+/// Stopping a result that is enough waits for the batch on its way, and says how the statement
+/// left the transaction before it says that it ended.
+#[test]
+fn stopping_the_reading_keeps_the_transaction() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-stop-reading";
+    let (server, h, rx) = mongo_partial_page(&rt, host, WRITES_AND_READS);
+    // Another run's.
+    h.send(SessionCommand::StopReading { run_id: 7 });
+    assert_quiet(&rx);
+    h.send(SessionCommand::StopReading { run_id: 1 });
+    let evs = collect_until(&rx, |_| true, TIMEOUT);
+    assert_eq!(evs, [SessionEvent::Draining { run_id: 1 }]);
+    assert_quiet(&rx);
+    server.answer_batches();
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert_eq!(evs[0], tx_state(TxState::Open, TxMode::Manual), "{evs:?}");
+    assert!(
+        matches!(&evs[1], SessionEvent::Done { rows_fetched: 300, summary, .. }
+            if summary.kind == StatementKind::Insert),
+        "{evs:?}"
+    );
+    assert_eq!(evs.len(), 2, "{evs:?}");
+    assert!(server.killed().is_empty(), "{:?}", server.killed());
+    // The cursor was closed, and the rest was not read.
+    assert_eq!(server.ops().last().unwrap(), "close test.big");
+    assert_eq!(server.batches_asked("test.big"), 4);
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, is_commit, TIMEOUT);
+    assert_eq!(evs, [committed(Ok(()))]);
+    assert_eq!(server.docs("test", "c").len(), 1);
+}
+
+/// While that batch does not come, a cancel is one: the transaction ends, with nobody asked.
+#[test]
+fn a_cancel_while_the_reading_stops_ends_the_transaction() {
+    let rt = Runtime::new().unwrap();
+    let rollback = SessionCommand::Rollback;
+    for (i, cmd) in [SessionCommand::Cancel, rollback].into_iter().enumerate() {
+        let host = format!("fake://worker-mongo-stop-cancel-{i}");
+        let (server, h, rx) = mongo_partial_page(&rt, &host, WRITES_AND_READS);
+        h.send(SessionCommand::StopReading { run_id: 1 });
+        h.send(cmd.clone());
+        let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+        let end = evs.last().unwrap();
+        if cmd == SessionCommand::Cancel {
+            let cancelled = DbError::Cancelled;
+            assert!(
+                matches!(end, SessionEvent::Failed { error, .. } if *error == cancelled),
+                "{evs:?}"
+            );
+        } else {
+            assert!(is_done(end, 1), "{evs:?}");
+        }
+        assert_eq!(server.killed().len(), 1);
+        h.send(SessionCommand::Commit);
+        collect_until(&rx, is_commit, TIMEOUT);
+        assert!(server.docs("test", "c").is_empty());
+    }
+}
+
+/// Without a transaction to lose, the batch is not waited for.
+#[test]
+fn stopping_a_read_outside_a_transaction_cancels_it() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-stop-outside";
+    let (server, h, rx) = mongo_partial_page(&rt, host, "db.big.find()");
+    h.send(SessionCommand::StopReading { run_id: 1 });
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(is_done(evs.last().unwrap(), 1), "{evs:?}");
+    assert_eq!(server.killed().len(), 1);
+}
+
 #[test]
 fn commit_behind_a_pending_page_commits() {
     let rt = Runtime::new().unwrap();

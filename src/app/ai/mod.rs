@@ -299,6 +299,9 @@ pub(super) struct SqlRun {
     /// that the user asked for is on its way (MongoDB): the model hears of
     /// both at once.
     failed: Option<(DbError, Duration)>,
+    /// It has more rows than the model gets, and the session was asked to
+    /// stop reading them (MongoDB): the end of the statement follows.
+    enough: bool,
 }
 
 /// A structure tool waiting for one metadata answer.

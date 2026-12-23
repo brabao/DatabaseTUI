@@ -169,6 +169,7 @@ pub struct FakeDocs {
     held_lookups: Vec<(String, String)>,
     rejections: Vec<(String, String, DbError)>,
     batch_faults: Vec<(String, usize, DbError)>,
+    held_batches: Vec<(String, usize)>,
     hold_reads: bool,
     deny_list_databases: bool,
     /// What `kill_ops` fails with, if anything.
@@ -209,6 +210,7 @@ impl FakeDocs {
             held_lookups: Vec::new(),
             rejections: Vec::new(),
             batch_faults: Vec::new(),
+            held_batches: Vec::new(),
             hold_reads: false,
             deny_list_databases: false,
             kill_ops_error: None,
@@ -338,6 +340,13 @@ impl FakeDocs {
     /// is read in, if any, goes on.
     pub fn fail_batch(mut self, db: &str, coll: &str, nth: usize, error: DbError) -> Self {
         self.batch_faults.push((format!("{db}.{coll}"), nth, error));
+        self
+    }
+
+    /// Makes the `nth` batch (from 1) read of `db.coll` wait for
+    /// [`FakeDocsServer::answer_batches`], as a `getMore` that takes long.
+    pub fn hold_batch(mut self, db: &str, coll: &str, nth: usize) -> Self {
+        self.held_batches.push((format!("{db}.{coll}"), nth));
         self
     }
 
@@ -533,6 +542,8 @@ struct DocsState {
     expiries: Arc<AtomicU64>,
     /// [`FakeDocsServer::answer_tx_checks`] was called.
     checks_answered: AtomicBool,
+    /// [`FakeDocsServer::answer_batches`] was called.
+    batches_answered: AtomicBool,
 }
 
 impl DocsState {
@@ -599,6 +610,17 @@ impl FakeDocsServer {
         self.0.checks_answered.store(true, Ordering::SeqCst);
     }
 
+    /// Lets the batches [`FakeDocs::hold_batch`] holds, and the later ones, answer.
+    pub fn answer_batches(&self) {
+        self.0.batches_answered.store(true, Ordering::SeqCst);
+    }
+
+    /// How many batches the cursors over `ns` (`db.coll`) were asked for, answered or not.
+    pub fn batches_asked(&self, ns: &str) -> usize {
+        let log = lock(&self.0.log);
+        log.batches_asked.get(ns).copied().unwrap_or(0)
+    }
+
     /// What the server was asked to decide what runs in a transaction, in order: `hello` (once
     /// per backend), `listCollections db.coll` for the type of a collection, and `getParameter`
     /// for the time a transaction may stay open. Kept apart
@@ -656,6 +678,7 @@ pub fn register_fake_docs(docs: FakeDocs) -> FakeDocsServer {
         log: Mutex::default(),
         expiries: Arc::default(),
         checks_answered: AtomicBool::new(false),
+        batches_answered: AtomicBool::new(false),
     });
     lock(docs_registry()).insert(state.spec.host.clone(), state.clone());
     FakeDocsServer(state)
@@ -1636,6 +1659,12 @@ impl FakeDocStream {
                 lock(slot).spare();
             }
             return Err(error.clone());
+        }
+        let mut held = self.state.spec.held_batches.iter();
+        if held.any(|(ns, n)| *ns == self.ns && *n == nth) {
+            while !self.state.batches_answered.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
         let batch: Vec<Document> = self.docs.by_ref().take(max).collect();
         if !batch.is_empty() {
