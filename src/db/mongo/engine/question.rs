@@ -243,8 +243,9 @@ fn inserts(data: &Bson) -> String {
 }
 
 /// The `items` of a `bulkWrite`: how many there are, of which kinds, the size of the documents it
-/// inserts and, each with its position, the ones that the question is about: the destructive ones when it is because of them, else
-/// all. Of the inserts only the first one is there, except in a collection of the server's own.
+/// inserts and, each with its position, the ones that the question is about: the destructive ones
+/// when it is because of them, else all. Of the inserts only the first one is there, except in a
+/// collection of the server's own.
 fn bulk(items: &[Bson], class: OpClass, leaves_tx: bool) -> String {
     let is = |item: &Bson, kind: &str| item.as_document().is_some_and(|d| d.contains_key(kind));
     let kinds = BULK_OPERATIONS.iter().filter_map(|kind| {

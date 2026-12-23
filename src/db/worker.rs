@@ -278,10 +278,12 @@
 //! A check without an answer by then is given up and changes nothing, but
 //! the server may still run it, and what comes next in the transaction waits
 //! for its end. A statement waits until a `Cancel`, which leaves the check
-//! alone. A `Commit` waits two seconds more, and then it was not sent: its
-//! `TxDone` has the error of [`Msg::MongoTxCommitNotSent`], the transaction
-//! stays `Open`, and another `Commit` tries again. A `Rollback` and a `Close`
-//! do not wait for the check.
+//! alone; when an operation of the transaction was what waited, it counts as
+//! interrupted, and that ends the transaction. A `Commit` waits two seconds
+//! more, and then it was not sent: its `TxDone` has the error of
+//! [`Msg::MongoTxCommitNotSent`], the transaction stays `Open`, and another
+//! `Commit` tries again. A `Rollback` and a `Close` do not wait for the
+//! check.
 //!
 //! # Losing the session
 //!
