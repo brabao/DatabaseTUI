@@ -2,7 +2,8 @@
 
 Data: 2026-12-12
 Status: aprovado (2026-12-12); etapa 1 implementada; etapa 2a implementada (2026-12-13); etapa 2b
-implementada (2026-12-20); etapa 2c implementada (2026-12-21); etapa 3 implementada (2026-12-22)
+implementada (2026-12-20); etapa 2c implementada (2026-12-21); etapa 3 implementada (2026-12-22);
+etapa 4 implementada (2026-12-23)
 Base: v0.12.0 (`89cb511`).
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§5.2, 7.3, 7.4).
 Specs relacionados: M4 (`2026-11-30-m4-bancos-de-rede-design.md`), MCP
@@ -631,6 +632,23 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
   seria errado. `show ` → `collections`, `databases`, `dbs`, `tables` entra também.)
 - **Autocomplete, etapa 4:** dentro de um filtro ou de um estágio de pipeline, os campos
   da coleção e os operadores `$` que cabem naquela posição.
+  (Emenda 4, 2026-12-23, decisões 15 e 16 do plano da etapa 4:
+  - a análise fica em `src/mongo/complete/` (uma pasta) e os nomes dos estágios e operadores em
+    `src/mongo/operators.rs`;
+  - **só a coleção citada é amostrada**, uma vez por coleção e conexão, pelo mesmo pedido da
+    árvore (`MetadataRequest::Table`) e no mesmo worker de metadados: quem pedir primeiro serve
+    aos dois. Só se ela está na lista já carregada, porque a amostra lê documentos da pessoa e um
+    nome pela metade não é uma coleção; e não enquanto a aba conecta nem depois de a sessão cair.
+    Custo: um `$sample` de `sample_size` documentos por coleção usada;
+  - **digitar nunca abre conexão para uma amostra**; `Ctrl+Space` pode abrir, e também repete uma
+    amostra que falhou. A que parou por falta de conexão é repetida quando ela volta, e um DDL ou
+    um recarregar esquecem a anterior. Custo: um `Ctrl+Space` a mais;
+  - **depois de um estágio que troca os documentos** (`$group`, `$bucket`, `$bucketAuto`,
+    `$sortByCount`, `$count`, `$replaceRoot`, `$replaceWith`, `$facet`), valem só os campos que ele
+    e os seguintes nomeiam no texto; `$project`, `$addFields`, `$set`, `$lookup` e `$unwind` somam.
+    Custo: depois de `$replaceRoot` a lista pode ficar vazia;
+  - os estágios que só o Atlas ou um cluster shardado têm não são oferecidos, e rodam se escritos
+    à mão. Custo: quem usa o Atlas digita cinco nomes inteiros.)
 
 ### 7.8 Segurança: a barreira por operação
 
@@ -731,6 +749,36 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
   `w: 0`), por `client::validate(&WriteOp)`, para a pergunta nunca ser sobre algo que não
   rodaria. Custo: as opções são lidas duas vezes.)
 
+(Emenda 4, 2026-12-23, decisões 12, 13 e 17 do plano da etapa 4:
+- **o agente de IA em modo Livre tem duas políticas**, `Agent` e `AgentProduction`, que olham
+  também onde a operação roda. "Fora" é o que a transação não leva, o tipo da coleção incluído
+  (capped e time-series):
+
+  | Classe | dentro da transação | fora dela |
+  |---|---|---|
+  | `Read` | roda | roda |
+  | `Write` | roda | pergunta |
+  | `Destructive` | roda; em produção pergunta | pergunta |
+  | `Admin` | — | pergunta |
+
+  Motivo: o que está na transação ainda espera o commit da pessoa, e o que está fora não volta.
+  Custo: um `createIndex` do agente sempre para numa pergunta. O lugar é decidido antes da
+  pergunta, e a operação roda nele ou falha: um sim nunca vale para outro lugar;
+- **`Explain`** é a política de um statement que está sendo explicado, em qualquer sessão: só
+  leituras, sem perguntar (§7.12);
+- **a pergunta do agente usa o diálogo dele** (`Modal::AiConfirm`), com a regra de silêncio do `y`,
+  e a espera não conta no limite de tempo do statement;
+- **nada da operação é cortado na pergunta**, em nenhuma sessão, menos os dados de um insert
+  comum (quantos documentos, o tamanho e o primeiro), porque qualquer corte é um lugar para
+  esconder um efeito. Acima de 4.000 caracteres a chamada do agente é recusada, e a aba, onde a
+  própria pessoa escreveu o script, mostra o começo e avisa que é uma parte. A pergunta também
+  diz quando a coleção é capped, que os documentos mais antigos dela saem, e quando o servidor
+  não tem transações. Custo: perguntas longas, e o agente não faz uma única operação muito longa
+  que precise de aprovação;
+- **`find`, `findOne`, `countDocuments` e `distinct` recusam uma opção desconhecida**, como as
+  escritas. Custo: um script que passava uma opção ignorada passa a falhar, com a lista das
+  aceitas.)
+
 ### 7.9 Cancelamento
 
 - **No motor:** o `CancelHandle` liga uma flag que o interrupt handler do QuickJS lê, o
@@ -753,7 +801,17 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
 - `maxTimeMS` não é posto por padrão. O tempo limite do agente de IA e do MCP usa o
   mesmo cancelamento.
 - `cancel_retry` é `None`; `release_policy` é `CancelThenDrain` (sem transação aberta,
-  cancelar só descarta o cursor).
+  cancelar só descarta o cursor). (Emenda 4, 2026-12-23, decisão 3 do plano da etapa 4, como
+  ficou na execução: **com uma transação aberta a resposta é `DrainOnly`**, porque um
+  cancelamento a encerraria; sem nenhuma, `CancelThenDrain`, em modo manual também, porque uma
+  leitura fora dela não perde nada. O texto do script não diz se ele abre uma transação, então
+  o worker pergunta na hora de soltar a sessão. "Drenar" não lê o resto da coleção: o envio
+  para assim que ninguém mais recebe. Custo: soltar uma página espera o lote em voo, de até 100
+  documentos.)
+- `SessionCommand::StopReading` (emenda 4, 2026-12-23): encerra um resultado que já basta sem
+  cancelar o que a transação lê, e o statement termina como feito. Existe para o limite de
+  linhas do agente, porque um cancelamento perderia o que o script escreveu antes de ler. Custo:
+  mais um comando do worker.
 
 ### 7.10 CLI e MCP (etapa 2c, escrita na etapa 3)
 
@@ -876,6 +934,41 @@ etapa 3, para o CLI e o MCP: `db::mongo::tx::TxControl`, por trás de
   quem escreve sem poder ler a coleção e uma transação que só usou o banco inteiro; a transação
   reaberta nunca é confirmada, só segura as travas até o servidor encerrá-la.)
 
+(Emenda 4, 2026-12-23, decisões 1, 2, 4, 5, 6 e 7 do plano da etapa 4:
+- **na TUI e no agente a transação abre na primeira escrita**, não na primeira operação; uma
+  leitura só entra numa já aberta. Motivo: o servidor encerra uma transação cerca de 60 s depois
+  de aberta, e em produção o modo manual é o padrão: quem só consulta veria erros a cada minuto.
+  O CLI e o MCP seguem abrindo na primeira operação. Custo: um script da TUI que lê e depois
+  escreve não tem as duas coisas no mesmo snapshot;
+- **falhou o statement que abriu a transação, a sessão a desfaz sozinha**, cancelar incluído: nada
+  de outro statement se perde. Com trabalho anterior nela, a falha de qualquer operação de dentro
+  (leituras e falhas capturadas também), ou o cancelamento de um statement que escreveu, a deixa em
+  `TxState::Failed`, e só a pessoa a termina. Um `throw`, uma pergunta recusada ou uma falha fora
+  dela a deixam aberta. Uma escrita que não casou com nada conta como escrita. Quando a sessão
+  desfaz por conta própria, o próximo commit responde com o motivo em vez de "confirmado". Custo:
+  um rollback que ninguém pediu, sempre do que já não podia ser confirmado; cancelar um laço que
+  escreve perde o trabalho anterior;
+- **o app pergunta à sessão se há modo manual** (`Session::manual_tx`), e `Connected` leva a
+  resposta e o prazo. Num servidor standalone a aba abre em autocommit, com o motivo no indicador
+  e um aviso ao conectar, e a pergunta de produção também diz isso; a sessão Livre do agente falha
+  ao abrir, porque ela promete que só a pessoa confirma. Um servidor que não respondeu não é
+  chamado de standalone. Custo: em produção standalone, "manual" vira autocommit;
+- **`initial_tx_mode` vale para o Mongo como para os outros bancos**. Custo: em produção num
+  replica set, uma escrita na TUI espera o F7, com 60 s de prazo. O erro possível é perder a
+  escrita, nunca gravar sem querer;
+- **o worker vigia o prazo**: com a sessão parada, lê um documento na transação a partir do prazo
+  (`transactionLifetimeLimitSeconds`, ou 60 s se o servidor não deixar ler) e depois a cada 10 s,
+  porque o servidor varre com atraso. Cada checagem tem 2 s; sem resposta, nada muda, e um commit
+  espera por ela mais 2 s e então diz que não foi enviado, com a transação ainda aberta. Motivo:
+  um `TX` que mente faz a pessoa crer que ainda pode confirmar. Custo: quem escreve sem poder ler
+  perde a transação na checagem; uma página pendente a adia;
+- **ao abrir, a barra de status diz o prazo**; e quando uma operação faz commit do que veio antes
+  (`createIndex`, `drop`, `$out`, coleção capped), a aba não pergunta, e o painel Saída diz qual
+  foi. Custo: uma linha a mais;
+- **só se guarda de uma coleção que ela aceita escritas em transação**; que é capped ou
+  time-series é perguntado antes de cada escrita, porque um "capped" velho gravaria o que a pessoa
+  não confirmou. Custo: um `listCollections` por escrita nessas coleções.)
+
 ### 7.12 Explain (etapa 4)
 
 `Session::explain` roda o comando `explain` com verbosidade `queryPlanner` ou, com
@@ -883,7 +976,28 @@ etapa 3, para o CLI e o MCP: `db::mongo::tx::TxControl`, por trás de
 conversor `plan::mongo` transforma `winningPlan`/`executionStats` (estágios `COLLSCAN`,
 `IXSCAN`, `FETCH`, `SORT`, `PROJECTION_*`, `$lookup` etc.) na árvore `Plan` que a
 tela de plano já desenha, com documentos examinados e devolvidos como métricas.
-`analyze` de uma escrita é recusado; o Mongo executaria a escrita.
+`analyze` de uma escrita é recusado; ~~o Mongo executaria a escrita~~ (emenda 4: medido, o
+`explain` de uma escrita não aplica nada; a recusa fica, pelo primeiro item abaixo).
+
+(Emenda 4, 2026-12-23, decisões 8, 9, 10 e 11 do plano da etapa 4:
+- **vale para o `find` ou o `aggregate` com que o statement termina, ainda sem nenhuma leitura
+  dele.** O statement roda no motor com `Policy::Explain`, porque o cursor pode depender de um
+  `findOne` anterior, e por isso toda escrita é recusada. Outro valor final é um erro que diz o que
+  fazer. Custo: quem quer o plano de um `updateMany` escreve o `find` com o mesmo filtro;
+- **roda fora da transação**, porque o servidor não aceita um `explain` dentro dela (erro 263), e
+  não a encerra; as leituras que vêm antes dele no statement também, porque uma que falhasse a
+  encerraria. Custo: nem elas nem as medidas veem o que a transação escreveu, e uma nota no plano
+  diz isso;
+- **`cursor.explain(verbosidade)`** devolve o documento, com `queryPlanner` como padrão e as três
+  verbosidades do servidor, também no CLI e no MCP. `db.<coleção>.explain()` não existe. Um
+  `aggregate` com `$out` ou `$merge` já rodou quando o `.explain()` é chamado, como no mongosh: a
+  mensagem diz que a escrita foi feita. Custo: quem queria só o plano ganha a escrita;
+- **a árvore vem do que o servidor escolheu**, com as medidas de `executionStats`. Medidas de uma
+  execução que falhou são o erro do statement, embora o servidor responda `ok: 1`
+  (`cursor.explain("executionStats")` devolve o documento). No motor SBE cada nó recebe os números
+  do primeiro estágio com o seu `planNodeId`; um nó medido em blocos fica sem linhas medidas. Cada
+  estágio de pipeline leva o próprio conteúdo como propriedade. Custo: `docsExamined` por nó pode
+  faltar em SBE, e os totais ficam na raiz do plano; detalhes mais longos.)
 
 ### 7.13 Agente de IA (etapa 4)
 
@@ -891,6 +1005,23 @@ As ferramentas de estrutura respondem com coleções e campos inferidos; `run_sq
 ganha o sinônimo `run_query`, e o prompt de sistema diz que a conexão fala JavaScript
 do shell e lista os métodos aceitos. O modo Leitura usa a barreira de §7.8. O aviso de
 primeiro uso não muda.
+
+(Emenda 4, 2026-12-23, decisões 2, 12, 13 e 14 do plano da etapa 4:
+- numa conexão MongoDB a ferramenta **se chama `run_query`** (campo `query`), e `run_sql` é
+  sinônimo; é um statement por chamada. O texto impresso e a resposta das escritas vão para o
+  modelo, com o mesmo teto dos resultados;
+- **o modo Livre pede transações** (replica set ou cluster shardado). O que pergunta está na tabela
+  da emenda 4 em §7.8. Sem savepoint, qualquer erro ou tempo esgotado desfaz tudo o que a pessoa
+  ainda não confirmou, e o prompt diz isso; uma pergunta recusada não desfaz nada;
+- **o modelo e a pessoa recebem o destino de cada escrita**: salva, não salva, ninguém sabe, ou à
+  espera da pessoa. Uma única função monta a lista (`ai::fates`), a partir de um registro que a
+  sessão faz enquanto tudo acontece (`db::journal`), e não de deduções do app: frases montadas a
+  partir de sinais estavam erradas. Custo: respostas mais longas em scripts mistos;
+- **"não salva" só quando é certo que nada mudou**, e fora da transação isso pede duas coisas: uma
+  operação que não pode ficar pela metade e um código de erro sobre o que foi pedido, por listas
+  fechadas. Uma interrupção ou uma troca de primário pode vir depois da escrita. Dentro da
+  transação, a escrita tem o destino dela. Motivo: o modelo repete o que lê como não salvo. Custo:
+  algumas falhas certas aparecem como "ninguém sabe".)
 
 ## 8. Etapa 5: SQL→Mongo
 
@@ -1060,6 +1191,23 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
     que veio antes e roda fora, com `atomic: false` (§7.10).
 38. **O rollback fecha a transação também no servidor**, com `killSessions` e uma transação mais
     nova, quando uma operação ficou sem resposta (§7.11).
+39. **Na TUI e no agente a transação abre na primeira escrita**, e a que falhou no statement que a
+    abriu é desfeita pela sessão (§7.11).
+40. **O app nunca diz "confirmado" sem saber**: o worker vigia o prazo, um commit sem transação
+    aberta responde por que ela acabou, e o painel Saída diz qual operação salvou o que veio antes
+    (§7.11).
+41. **Standalone abre em autocommit, com aviso, e o agente Livre não abre** (§7.11, §7.13).
+42. **`DrainOnly` só com uma transação aberta**, e `StopReading` para parar de ler sem perdê-la
+    (§7.9).
+43. **O explain é de uma leitura, roda fora da transação e não aplica nada** (§7.12).
+44. **O agente Livre escreve sem perguntar só no que a pessoa ainda pode desfazer** (§7.8).
+45. **Nada é cortado numa pergunta**, menos os dados de um insert comum; longa demais, a chamada do
+    agente é recusada (§7.8).
+46. **O destino de cada escrita vem de um registro da sessão**, e "não salva" só com certeza
+    (§7.13).
+47. **O autocomplete amostra só a coleção citada e já listada**, com o cache e o worker da árvore
+    (§7.7).
+48. **As leituras recusam uma opção desconhecida**, como as escritas (§7.8).
 
 As demais decisões do plano da 2a (teclas, mensagens, formato do erro de método
 inexistente, certificados de teste, regras de divisão de statements) estão na seção
@@ -1096,3 +1244,8 @@ caminho de uma escrita e o `bulkWrite` (§7.8), a pergunta no meio do script e q
 resposta vale (§7.8), onde aparecem a resposta e o que ficou gravado (§7.5), o que roda dentro e
 fora da transação do CLI e do MCP, o campo `atomic` e o commit sem resposta (§7.10), e como um
 rollback fecha uma transação interrompida (§7.11).
+
+Resolvido no plano da etapa 4 (`docs/superpowers/plans/2026-12-22-mongodb-etapa-4.md`): quando a
+transação de uma aba abre, falha e expira (§7.11), o que o explain aceita e como a resposta vira
+árvore (§7.12), o que o agente faz sem perguntar e o que ele fica sabendo das suas escritas (§7.8,
+§7.13), e o que o autocomplete oferece nos argumentos e quando ele lê uma amostra (§7.7).

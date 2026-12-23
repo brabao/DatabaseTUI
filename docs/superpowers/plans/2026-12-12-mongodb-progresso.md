@@ -664,6 +664,110 @@ decididas:
 | 11. servidor real | concluída | `85a7793`, `6b6100e`, `82ad01f`, `b77d9fc`, `a6b519d` |
 | 12. documentação e verificação final | pendente | |
 
+Decisões do controlador na etapa 4 que continuam valendo, com o motivo e o custo se erradas (as do
+plano estão no próprio plano; as cinco acima também valem).
+
+Transação da aba:
+- a sessão desfaz a transação antes de contar o que ficou gravado, e uma escrita desfeita não conta
+  como "ficou" nem como parcial, salvo a que rodou fora — custo: uma linha "ficou" falsa;
+- "o statement que a abriu" segue a transação: a que abriu depois de um DDL do próprio statement é
+  desfeita pela sessão, porque o trabalho anterior já está salvo — custo: nenhum;
+- com trabalho anterior, um `throw` ou uma pergunta recusada deixa a transação aberta, porque nada
+  nela falhou e a pessoa decide — custo: um script pela metade espera o F8;
+- cancelar um statement que escreveu nela a encerra, e uma escrita que não casou com nada conta,
+  para nunca salvar meio laço sem saber — custo: perde-se o trabalho anterior;
+- depois de um commit sem resposta, todo commit seguinte repete "ninguém sabe", porque um
+  "confirmado" falso é a pior resposta — custo: nenhum;
+- `DrainOnly` só com uma transação aberta (muda a decisão 3 do plano), porque cancelar uma leitura
+  fora dela não perde nada — custo: um cancelamento que pega uma transação aberta nesse meio-tempo
+  (há testes);
+- só "aceita escritas em transação" fica guardado de uma coleção; "capped" e "time-series" são
+  perguntados antes de cada escrita, e um `bulkWrite` inteiro vai para um lado só, porque um "capped"
+  velho salva o que a pessoa não confirmou — custo: um `listCollections` por escrita nelas;
+- a aba ganha uma linha no painel Saída quando uma operação salva o que veio antes, e um F8 sem nada
+  aberto não diz "desfeita", porque o único sinal era o indicador sumir — custo: uma linha a mais;
+- a pergunta de produção diz que um servidor standalone não tem transações, porque a pessoa conta com
+  o F8 — custo: uma linha a mais no diálogo.
+
+Worker e prazo:
+- uma checagem que passa dos 2 s é uma leitura que não mudou nada, e a transação fica como estava —
+  custo: se o servidor a encerrou, a próxima operação ou checagem diz;
+- um commit espera no máximo 2 s por uma checagem sem resposta e então diz que não foi enviado, com a
+  transação aberta e o F8 livre — custo: um segundo F7 num servidor lento;
+- um comando de transação enviado depois de um statement novo espera por ele, em todos os bancos,
+  porque o F7 dizia "confirmado" com o insert ainda aberto — custo: metadados e troca de database
+  enviados atrás de um statement também esperam;
+- `Connected.manual_tx` tem um "não se sabe", para nunca chamar um replica set de standalone, e pedir
+  o modo manual pergunta de novo — custo: nenhum;
+- `StopReading` para de ler e guarda a transação; a chamada do agente espera a sessão confirmar —
+  custo: mais um comando do worker.
+
+Explain:
+- `aggregate([... $merge]).explain()` executa a escrita, como o mongosh, e a mensagem diz isso, porque
+  um `aggregate` preguiçoso mudaria quando todo pipeline que escreve roda — custo: quem queria o plano
+  ganha a escrita;
+- um nó medido em blocos não tem linhas medidas, e cada estágio de pipeline leva o conteúdo como
+  propriedade (muda a decisão 11 do plano) — custo: detalhes mais longos.
+
+Perguntas e agente:
+- nada é cortado numa pergunta, menos os dados de um insert comum; acima de 4.000 caracteres o agente é
+  recusado e a aba é avisada, porque qualquer corte esconde um efeito — custo: perguntas longas, e o
+  agente não faz uma operação muito longa que precise de aprovação;
+- a pergunta sobre uma coleção capped diz que os documentos mais antigos saem e o tamanho do que
+  entra, porque um insert ali apagou 500 documentos sem a pergunta dizer — custo: uma linha a mais;
+- o que o modelo lê é uma lista de escritas com o destino de cada uma, feita por uma função pura a
+  partir de um registro da sessão, porque um sim não é um resultado e as frases feitas de sinais
+  erraram duas vezes — custo: respostas mais longas em scripts mistos;
+- uma escrita de dentro da transação tem o destino dela, mesmo sem resposta; "ninguém sabe" é para as
+  de fora ou para um commit sem resposta — custo: nenhum conhecido;
+- "não salva" pede uma operação que não fica pela metade e um código de erro sobre o que foi pedido,
+  porque o modelo repete o que lê como não salvo — custo: algumas falhas certas ditas como "ninguém
+  sabe".
+
+Autocomplete:
+- a amostra sai com a sessão da aba aberta, ou quando nenhuma foi precisa ainda e o worker de metadados
+  está conectado; não enquanto conecta nem depois de a sessão cair. A sessão só abre na primeira
+  execução, e exigi-la esconderia os campos até lá — custo: uma linha em `connection_open`;
+- `Ctrl+Space` repete uma amostra que falhou e pode abrir a conexão de metadados; digitar nunca faz uma
+  coisa nem outra, em nenhuma aba — custo: uma leitura recusada, ou uma conexão aberta, por tecla
+  pedida;
+- a resposta sobre uma tabela não envelhece quando as listas são recarregadas, só com um DDL, em todos
+  os bancos — custo: uma descrição de logo antes de um recarregar fica até o próximo;
+- uma aba SQL deixada com o mouse enquanto a lista esperava não a abre na volta — custo: uma tecla a
+  mais;
+- os estágios que só o Atlas ou um cluster shardado têm não são oferecidos — custo: quem usa o Atlas
+  digita cinco nomes inteiros.
+
+Verificado em servidor real (`DBTUI_IT=1 scripts/it.sh` com `mongo60`, `mongo80` e `mongo80-rs`, na
+Task 11, tudo verde: `net_mongo` 36 testes, `net_mongo_tx` 17, `net_mongo_explain` 4, `net_cli` 14,
+`net_mcp` 9):
+- commit e rollback de uma aba, e um commit com uma página pendente, que salva;
+- com o prazo do servidor em 3 s, o fim da transação é avisado sozinho, e o commit seguinte diz que
+  ela expirou;
+- uma checagem sem resposta não perde nada: o commit diz que não foi enviado e o próximo salva (a
+  resposta foi segura por um proxy do teste);
+- um standalone não tem modo manual, e a sessão Livre do agente não abre nele;
+- o que o modelo lê de cada escrita bate com os documentos antes e depois, dentro e fora da transação;
+- o explain com medidas não muda nada (`dbHash` igual antes e depois, com seis escritas recusadas);
+- todo estágio e operador oferecido existe no 8.0; a conferência tirou da lista quatro estágios que só
+  o Atlas tem e um que só um cluster shardado tem.
+
+Não verificado: um cluster shardado (não há um no compose) e uma checagem que o próprio servidor demora
+a responder.
+
+Fica para depois (limites aceitos, sem etapa marcada):
+- quem pode escrever e não pode ler perde a transação na primeira checagem;
+- numa conexão de produção standalone, o indicador diz `MANUAL` até a primeira conexão;
+- um DDL do MySQL que faz o commit implícito enquanto a ação de fechar (ou sair) espera também a
+  interrompe, embora o trabalho esteja salvo; a barra diz que não há transação aberta;
+- `{0x10: …}` num documento é oferecido como o campo "0x10";
+- uma pergunta de muitos megabytes leva segundos para ser montada;
+- o driver (3.10.2, `connection_requester.rs:42`) entra em pânico quando o runtime termina logo depois
+  do último cliente: 2 vezes em 400, e 11 em 400 com uma transação aberta (e em 31 dos 400 a transação
+  ficou aberta no servidor, até o prazo dele). Nenhuma escrita confirmada se perdeu. Com 0,5 s antes do fim, ou com
+  `Client::shutdown()`, nenhum em 400. O app já termina com `shutdown_timeout(500ms)`, e o CLI não
+  mostrou nenhum em 750 execuções.
+
 ## Fork do driver
 
 Não é mais necessário (spec §4.3 e §7.3, decisão 2): o `mongodb` 3.10.x já usa `ring`, e as
