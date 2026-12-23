@@ -96,6 +96,11 @@ error, something may have stayed, so check the data before running the script ag
 the server does not confirm a commit, the error says so and has no `atomic`: the writes may
 have been applied.
 
+When the client closes the connection, the server interrupts the calls still running, undoes
+what they were writing in a transaction and exits. A script or a client of your own must keep
+the input open until the answers arrive: a call sent right before closing it is answered as
+interrupted.
+
 Other options:
 
 - `--group acme,globex` — the server sees only the connections of these
@@ -184,14 +189,15 @@ MongoDB script is refused only when it gets to the operation, so it is recorded,
 
 On MongoDB, `query` and `execute` take a mongosh-style script, as `script` or `sql`: its
 statements run in order, and the result is the last one's, with what `print` wrote in a
-`log` array. Each call starts with a fresh JavaScript context on the connection's
-database, so a variable or a `use` does not carry over to the next call. A reply's `log`
-keeps its first lines up to 16 KiB, then a line saying it was cut (in an error, the
-"Write operations completed before the error…" line may still follow that one).
-Documents come back as relaxed Extended JSON (`{"$oid": ...}`, `{"$date": ...}`), with
-their fields in the document's order. `describe_table` takes the whole collection name
-(`a.b` is the collection `a.b`, never `b` in a database `a`); the database goes in
-`schema` or `database`.
+`log` array. Each call starts with a fresh JavaScript context on the connection's database,
+so a variable or a `use` does not carry over to the next call. A reply's `log` keeps its
+first lines up to 16 KiB, then a line saying it was cut (in an error, the "Write operations
+completed before the error…" line may still follow that one). Documents come back as relaxed
+Extended JSON (`{"$oid": ...}`, `{"$date": ...}`), with their fields in the document's
+order. `describe_table` takes the whole collection name (`a.b` is the collection `a.b`,
+never `b` in a database `a`); the database goes in `schema` or `database`. To see how the
+server runs a query, the script can end with `cursor.explain()` (see
+[EXPLAIN](explain.md#mongodb)).
 
 The permissions stop an agent from writing where you did not allow it, and a password
 kept in the keyring or in the client's configuration stays out of the agent's

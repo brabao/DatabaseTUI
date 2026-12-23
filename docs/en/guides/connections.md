@@ -30,7 +30,7 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | SSH host, SSH user, SSH port, SSH key | With the tunnel on: an `ssh_config` alias or a host name, and optional overrides of what `~/.ssh/config` says |
 | SSH secrets | `keyring` (default), `ask` or `none`: where SSH passwords and key passphrases are kept |
 | Production | Marks the connection as production (see [Production connections](production-safety.md#production-connections)) |
-| Transactions | `default` (manual on production connections, autocommit otherwise), `auto` or `manual`; a MongoDB connection always starts in autocommit |
+| Transactions | `default` (manual on production connections, autocommit otherwise), `auto` or `manual`; a standalone MongoDB server is always in autocommit (see [Transactions](transactions.md#mongodb)) |
 
 ## Groups
 
@@ -167,8 +167,10 @@ that connection, so a late cancel never hits the next statement; if the extra co
 does not answer in 5 seconds, it closes the tab's connection instead (the next run
 reconnects). A failed cancel request is shown in the status bar and the query goes on.
 
-On MongoDB, what the script wrote before the cancel stays, and the message says how many
-write operations that is (see [Writing](mongodb.md#writing)).
+On MongoDB, what the script wrote before the cancel stays unless it was in a transaction, and
+the message says how many write operations that is (see [Writing](mongodb.md#writing)). In a
+transaction, cancelling a statement that wrote leaves nothing to commit (see
+[Transactions](transactions.md#mongodb)).
 
 A new run in a tab whose result still has rows to fetch first cancels that result on the
 server. Inside a PostgreSQL transaction, where a cancel would abort the whole transaction,

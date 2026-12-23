@@ -51,9 +51,32 @@ tab's database and the database methods; after a collection, its methods; after 
 methods; after `use `, the databases; at the start of a statement, `db`, `use`, `show` and the
 shell's functions (`ObjectId`, `ISODate`, `print`, ...). A collection whose name is not a plain
 JavaScript name (`order-items`, or one named like a method, such as `stats`) is written as
-`db.getCollection("order-items")`. Only collection names load in the background; fields and
-`$` operators inside filters and pipelines come in a later version, and MongoDB has no
-snippets yet.
+`db.getCollection("order-items")`. MongoDB has no snippets yet.
+
+Inside the arguments the list has the collection's fields, with their types, and the `$`
+operators that fit where the cursor is: in filters, updates, pipeline stages, accumulators
+and expressions.
+
+```js
+db.orders.find({status: "paid", "customer.city": {$in: ["Recife", "Natal"]}})
+db.orders.aggregate([{$match: {status: "paid"}}, {$group: {_id: "$customer.id", n: {$sum: 1}}}])
+```
+
+- A letter, `$` or a quote opens the list; `{` and `,` do not, and `Ctrl+Space` always does. A
+  name with a dot, such as `customer.city`, goes in with its quotes.
+- After a stage that builds new documents (`$group`, `$count`, `$replaceRoot`…), only the
+  fields named from that stage on are suggested.
+- The fields come from a sample of the collection's documents (`sample_size` under
+  [`[mongodb]`](../reference/config.md#mongodb)), so a field that few documents have may be
+  missing. Each collection is sampled the first time its fields are needed, and the Databases
+  tree uses the same sample. Operators show even when the fields cannot be read.
+- After a `createCollection`, a `drop` or another change to the structure, or after a reload
+  (`R` in the Databases panel, or "Reload metadata"), the fields are read again when next
+  needed.
+- If the sample fails, the footer says `metadata: error` and the Output has the reason. Typing
+  does not try again; `Ctrl+Space` does.
+- Stages that exist only in Atlas (`$search`, `$vectorSearch`…) are not suggested, but run if
+  you type them.
 
 ## Opening and closing
 
@@ -147,13 +170,14 @@ network. Rules worth knowing:
 - "Reload metadata" is one palette action. From the editor it reloads the active tab's
   metadata without touching the tree; from the Databases panel (`R` too) it reloads
   the selected node.
-- After a DDL statement succeeds the metadata reloads by itself: right away on MySQL
-  and MariaDB (DDL commits implicitly there) and, in manual transaction mode, after
+- After a DDL statement succeeds the metadata reloads by itself: right away on MySQL,
+  MariaDB and MongoDB (DDL is saved at once there) and, in manual transaction mode, after
   the Commit, including a typed `COMMIT` or `END`.
-- On PostgreSQL and SQLite the schemas searched are the server's `search_path`
-  (SQLite: `main` and the attached databases). On MySQL and MariaDB it is the tab's
-  database (the tab's `[connection/database]` label), or the connection's default
-  database before the tab picks or uses one; with neither, the databases are suggested.
+- On PostgreSQL and SQLite the schemas searched are the server's `search_path` (SQLite:
+  `main` and the attached databases). On MySQL, MariaDB and MongoDB it is the tab's database
+  (the tab's `[connection/database]` label), or the connection's default database before the
+  tab picks or uses one; with neither, the databases are suggested (on MongoDB, the database
+  is `test`, as in mongosh).
 - A connection that was only used for completion is closed when no open tab uses it.
 
 ## Configuration

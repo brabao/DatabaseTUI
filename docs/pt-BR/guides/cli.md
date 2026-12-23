@@ -151,13 +151,20 @@ Um script que tentou escrever diz qual foi o caso em `atomic`:
 A contagem é de operações completas. Quando um `updateMany`, um `deleteMany`, um `$out` ou
 um `$merge` falha fora de uma transação e o script termina em erro, o `log` termina com mais
 uma linha:
-`A operação que falhou pode ter mudado alguns documentos antes do erro.`
+`The operation that failed may have changed some documents before the error.`
 
-`atomic` não aparece quando o script não enviou nenhuma escrita, quando um commit ficou sem resposta
-(a mensagem então diz que as escritas podem ter sido aplicadas) e no SQL. Nos outros
-formatos, `false` vira uma nota: abaixo do resultado no `table` e no stderr nos demais, para
-que um pipe receba só os dados. Um erro com `atomic` igual a `true` vem seguido de
-`Nothing the script wrote was kept.`
+`atomic` não aparece quando o script não enviou nenhuma escrita, quando um commit ficou sem
+resposta (a mensagem então diz que as escritas podem ter sido aplicadas) e no SQL. Nos
+outros formatos, `false` vira uma nota: abaixo do resultado no `table` e no stderr nos
+demais, para que um pipe receba só os dados. Um erro com `atomic` igual a `true` vem seguido
+de `Nothing the script wrote was kept.` Um com `atomic` igual a `false` vem seguido de `Some
+of what the script wrote before the error may have stayed.`, mas só quando algo pode ter
+ficado: um script cuja única escrita falhou antes de mudar alguma coisa não traz essa linha.
+
+Para ver como o servidor roda uma consulta, termine o script com `cursor.explain()` (veja
+[EXPLAIN](explain.md#mongodb)). Ele lê, então não precisa de `--write`. Com `--write`, não o
+ponha depois de um `aggregate` com `$out` ou `$merge`: o pipeline escreve primeiro, o `explain`
+então termina em erro, e o `atomic` é `false` porque o que ele escreveu fica.
 
 Todo `query` que chega ao banco fica registrado no Output da TUI, marcado `[CLI]`.
 

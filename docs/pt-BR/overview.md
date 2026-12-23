@@ -5,8 +5,8 @@ description: O que é o DatabaseTUI, o que ele faz, em quais plataformas roda e 
 
 **Uma IDE SQL completa no seu terminal.**
 
-PostgreSQL, MySQL, MariaDB e SQLite — com autocomplete, planos EXPLAIN, túneis SSH e modo
-vim. MongoDB também, ainda sem agente nem EXPLAIN.
+PostgreSQL, MySQL, MariaDB, SQLite e MongoDB — com autocomplete, planos EXPLAIN, agente de IA,
+túneis SSH e modo vim.
 
 O DatabaseTUI é um cliente de banco de dados para o terminal, escrito em Rust com
 [ratatui](https://ratatui.rs). Ele tem um painel de Arquivos, um painel de Bancos (a árvore de
@@ -19,12 +19,12 @@ era `dbtui`; para continuar digitando o nome curto, `alias dbtui=databasetui`).
 - Painéis e editor: executar o statement sob o cursor ou a seleção, com conexões salvas, preenchendo os parâmetros de uma query colada do código, ou só a subquery ou o CTE sob o cursor; veja o [Editor](guides/editor.md).
 - Resultados: uma aba de resultado por statement, seleção de intervalo, copiar em oito formatos e exportar; veja [Resultados](guides/results.md).
 - Conexões: SQLite, PostgreSQL 13+, MySQL 8.0+ e MariaDB 10.6+, com TLS e cancelamento de verdade no servidor; veja [Conexões](guides/connections.md).
-- MongoDB 6.0+: scripts no estilo do mongosh no editor, documentos na grade ou em texto Extended JSON, escritas que, se destrutivas, perguntam antes em produção; veja [MongoDB](guides/mongodb.md).
+- MongoDB 6.0+: scripts no estilo do mongosh no editor, documentos na grade ou em texto Extended JSON, transações, planos de consulta e escritas que, se destrutivas, perguntam antes em produção; veja [MongoDB](guides/mongodb.md).
 - Túneis SSH: alcançar um banco por um bastion ou uma cadeia deles; veja [Túneis SSH](guides/ssh-tunnels.md).
 - Containers Docker: escolha um container de banco e a conexão vem preenchida, com a porta lida de novo a cada conexão; veja [Containers Docker](guides/connections.md#containers-docker).
 - Transações: modo autocommit ou manual por aba, com teclas de commit e rollback; veja [Transações](guides/transactions.md).
 - Segurança em produção: conexões de produção confirmam statements destrutivos; veja [Segurança em produção](guides/production-safety.md).
-- Autocomplete e snippets: palavras-chave, funções, schemas, tabelas, colunas, aliases e cláusulas `JOIN … ON`; veja [Autocomplete e snippets](guides/autocomplete-snippets.md).
+- Autocomplete e snippets: palavras-chave, funções, schemas, tabelas, colunas, aliases e cláusulas `JOIN … ON`, e os campos e operadores do MongoDB; veja [Autocomplete e snippets](guides/autocomplete-snippets.md).
 - EXPLAIN: o plano de um statement como árvore, com `EXPLAIN ANALYZE` que sempre desfaz; veja [EXPLAIN](guides/explain.md).
 - Formatar SQL: reorganiza o arquivo ou as linhas selecionadas, mudando só espaços e a caixa das palavras-chave; veja [Formatar SQL](guides/format-sql.md).
 - Saída e sessão: histórico de execução, e abas, conexões e cursores que voltam ao reabrir o app; veja [Saída e histórico](guides/output-history.md).

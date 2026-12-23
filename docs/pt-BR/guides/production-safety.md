@@ -3,7 +3,7 @@ title: Segurança em produção
 description: Marcar conexões como de produção e ver onde os erros aconteceram.
 ---
 
-Conexões de produção ganham um marcador vermelho, começam no modo manual (menos no MongoDB) e pedem confirmação antes de statements destrutivos. Esta página também explica como um statement que falha informa linha e coluna e como a Saída leva você até ele.
+Conexões de produção ganham um marcador vermelho, começam no modo manual e pedem confirmação antes de statements destrutivos. Esta página também explica como um statement que falha informa linha e coluna e como a Saída leva você até ele.
 
 ![Proteção de produção pedindo confirmação](../../media/production.gif)
 
@@ -17,7 +17,7 @@ Marque Produção no formulário de uma conexão e o databasetui:
 - mostra o `●` vermelho e `conexão/banco` em vermelho e negrito no cabeçalho do editor
   enquanto uma aba dela está ativa;
 - abre as abas dela no modo manual (a não ser que o campo Transações diga `auto`, ou que seja
-  uma conexão MongoDB, que ainda não tem modo manual);
+  um servidor MongoDB standalone, que não tem transações);
 - confere cada execução antes de enviá-la (`F5`, `Ctrl+Enter`, `<Space>r`, uma seleção)
   e, quando há um statement destrutivo, lista os statements perigosos e o motivo num
   diálogo "Conexão de produção": `Enter` executa tudo, `Esc` cancela tudo.
@@ -38,21 +38,36 @@ reais.
 for (const name of ["old_a", "old_b"]) db.getCollection(name).drop()
 ```
 
-Isso pergunta duas vezes, uma por coleção. Cada operação é salva assim que roda, então a
-resposta à segunda pergunta não muda nada na primeira.
+Isso pergunta duas vezes, uma por coleção. Um `drop` não pode ser desfeito, então a resposta à
+segunda pergunta não muda nada na primeira.
 
 - `y` (ou "Executar mesmo assim") roda a operação. `Enter` não faz nada aqui.
 - `n`, `Esc` ou um clique fora do diálogo recusa: a operação não roda e o script termina ali,
-  mesmo dentro de `try`/`catch`. O que ele fez antes fica.
+  mesmo dentro de `try`/`catch`. Em autocommit, o que ele fez antes fica. No modo manual, uma
+  transação com o trabalho de statements anteriores continua aberta para você fazer commit ou
+  rollback; uma que esse mesmo statement abriu é desfeita.
 - `F9` cancela o script.
 - O diálogo abre sozinho, talvez enquanto você digita, então só `Esc` e `F9` valem na hora: as
   outras respostas pedem 400 ms sem nenhuma tecla, e o `y` também um segundo desde o último
   `y` digitado em qualquer lugar.
-- `↑` e `↓` rolam uma operação longa.
+- `↑` e `↓` rolam uma operação longa. Uma com mais de 4.000 caracteres é cortada, e o diálogo
+  diz `Só uma parte desta operação é mostrada.` De um `bulkWrite` ele diz quantas operações há
+  de cada tipo, com as destrutivas por inteiro.
+
+O diálogo pode ter mais duas linhas:
+
+- `MongoDB standalone: sem transações, cada escrita é salva na hora.` O que você permitir não
+  pode ser desfeito.
+- `Coleção capped: documentos novos apagam os mais antigos.` A operação escreve numa coleção com
+  limite de tamanho, então o que ela insere pode empurrar para fora documentos mais antigos.
 
 Quando o script está em outra aba, a barra de status diz `uma operação espera a sua
 confirmação`, e o diálogo abre quando você vai para aquela aba. A espera não conta no tempo do
 statement.
+
+No modo manual, atualizações e remoções esperam na transação como qualquer outra escrita,
+também depois de um `y`. Um `drop` e as outras operações que não cabem numa transação rodam
+fora, e antes fazem o commit do que ela guarda (veja [Transações](transactions.md#mongodb)).
 
 Inserções, atualizações e remoções com filtro, `createIndex`, `$out` e `$merge` rodam sem
 pergunta, menos em `admin`, `config`, `local` ou numa coleção `system.*`, onde toda escrita

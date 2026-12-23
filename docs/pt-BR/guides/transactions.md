@@ -11,9 +11,8 @@ Cada aba roda em modo **autocommit** (o padrão) ou **manual**. O campo Transaç
 conexão define o modo inicial (`padrão` é manual em conexões de produção e autocommit nas
 outras), e "Alternar autocommit/manual" na paleta de comandos (`Ctrl+P`; não tem atalho)
 troca o da aba atual. Voltar para autocommit com uma transação aberta pede commit ou
-rollback antes. As abas do MongoDB por enquanto rodam sempre em autocommit: `F7`, `F8` e esse
-comando não têm o que fazer nelas (a linha de comando e o MCP, sim, rodam um script do MongoDB
-numa transação, veja [Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb)).
+rollback antes. As abas do MongoDB têm os mesmos dois modos e as mesmas teclas, com regras
+próprias: veja [MongoDB](#mongodb).
 
 - No modo manual a transação abre sozinha: PostgreSQL e SQLite recebem um `BEGIN` antes
   do primeiro statement de uma execução quando não há transação aberta, e MySQL e MariaDB
@@ -39,13 +38,59 @@ numa transação, veja [Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb)).
   executa e, no MySQL e no MariaDB, consulta o servidor depois de `CALL`,
   `SET … autocommit` e `USE`.
 
+## MongoDB
+
+Num replica set ou num cluster shardado (como são os clusters do Atlas), uma aba do MongoDB no
+modo manual guarda o que você escreve numa transação até você teclar `F7` para o commit ou
+`F8` para o rollback. Uma conexão de produção já começa assim, como nos outros bancos.
+
+- **Quando ela abre.** A primeira escrita abre a transação, e a barra de status avisa:
+  `Transação aberta por cerca de 60 s: F7 confirma, F8 desfaz.` Uma leitura antes disso não
+  abre nada; as leituras depois dela ficam na transação e veem o que ela escreveu.
+- **Ela não espera muito.** O servidor encerra uma transação cerca de 60 segundos depois que
+  ela abre, faça você o que fizer nela, a não ser que o administrador tenha escolhido outro
+  limite. O databasetui percebe sozinho um pouco depois e diz `O servidor encerrou a transação
+  (limite de 60 s): nada dela foi salvo.` Quando é de outra aba, o nome dela vem antes.
+- **Quando algo falha.** Não há savepoints. Se o statement que abriu a transação falha ou você
+  o cancela, o databasetui desfaz a transação sozinho. Se ela já guardava o trabalho de
+  statements anteriores, o rótulo vira `TX!` e nada dela pode mais ser salvo: tecle `F8` (o
+  `F7` também faz rollback, e diz por quê). Isso acontece quando qualquer operação da
+  transação falha, até uma leitura ou um erro que o script captura, e quando você cancela um
+  statement que escreveu nela. Um erro do próprio script, como um `throw` ou um argumento
+  errado, uma operação que você recusou ou uma que falhou fora da transação a deixa aberta.
+- **O que não cabe nela.** Mudanças de estrutura (`createIndex`, `createCollection`,
+  `createView`, `drop`, `dropDatabase`, `renameCollection`), `$out`, `$merge`, comandos
+  administrativos e escritas em coleções capped ou time-series rodam fora. **Antes, elas fazem
+  o commit do que a transação guarda**, e o `F8` não desfaz mais isso. A
+  [Saída](output-history.md) recebe uma linha sobre o caso:
+  `db.orders.createIndex não pode rodar em uma transação: o que foi escrito antes já está
+  salvo.`
+- **Leituras que ficam fora.** `estimatedDocumentCount`, `getIndexes`, `stats`, `runCommand`,
+  `db.aggregate`, estágios como `$unionWith` ou `$collStats`, e o `distinct` num cluster
+  shardado podem não ver o que a transação escreveu. Uma leitura dentro da transação não aceita
+  `readConcern`.
+- **Cursores.** Um cursor guardado numa variável termina junto com a transação em que era
+  lido: leia-o inteiro antes, com `toArray()`.
+- **Um commit sem resposta.** Se o servidor não confirma, o databasetui diz que o que estava
+  na transação pode ter sido salvo: confira os dados antes de rodar de novo. Se ele diz que a
+  confirmação não foi enviada, a transação continua aberta: tecle `F7` de novo, ou `F8`.
+
+Um servidor standalone não tem transações: a aba fica em autocommit, e cada operação é salva na
+hora. O databasetui avisa quando uma aba que deveria ficar no modo manual conecta, e quando você
+pede esse modo: `MongoDB standalone: sem transações, cada escrita é salva na hora.` Numa conexão
+de produção o cabeçalho do editor então mostra `AUTO`. Antes da primeira conexão ele ainda mostra
+`MANUAL`, porque o tipo do servidor não é conhecido.
+
+A linha de comando e o MCP rodam um script inteiro numa transação só: veja
+[Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb).
+
 ## Fechar com transação aberta
 
-Fechar a aba, `:q`, escolher outra conexão ou database
-para ela, editar ou excluir a conexão dela, trocar o modo e sair do app perguntam antes
-quando a transação dela está aberta (`TX`, `TX!` ou `TX?`): `C` faz commit, `R` faz
-rollback, `Esc` cancela. Sair pergunta uma vez por aba, na ordem das abas. A ação só
-continua depois que o commit ou o rollback dá certo (10 segundos no máximo); um commit
-que falha mantém a aba aberta e mostra o erro. `:q!` faz rollback sem perguntar (é o
-"descartar" do vim). Fechar o terminal não pergunta: a conexão cai e o servidor desfaz a
-transação.
+Fechar a aba, `:q`, escolher outra conexão ou database para ela, editar ou excluir a conexão
+dela, trocar o modo e sair do app perguntam antes quando a transação dela está aberta (`TX`,
+`TX!` ou `TX?`): `C` faz commit, `R` faz rollback, `Esc` cancela. Sair pergunta uma vez por
+aba, na ordem das abas. A ação só continua depois que o commit ou o rollback dá certo (10
+segundos no máximo); um commit que falha mantém a aba aberta e mostra o erro, e o mesmo vale
+para uma transação do MongoDB que o servidor encerrou nesse meio-tempo. `:q!` faz rollback
+sem perguntar (é o "descartar" do vim). Fechar o terminal não pergunta: a conexão cai e o
+servidor desfaz a transação (o MongoDB, no máximo quando o limite de tempo dela passa).

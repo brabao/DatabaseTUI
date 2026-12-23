@@ -90,7 +90,7 @@ Conexões MongoDB. Um valor inválido gera um aviso e fica o padrão.
 
 | Chave | Tipo | Padrão | Valores | Significado |
 |---|---|---|---|---|
-| `sample_size` | inteiro | `100` | 1 a 10000 | Documentos amostrados de cada coleção para inferir os campos na árvore de Databases |
+| `sample_size` | inteiro | `100` | 1 a 10000 | Documentos amostrados de cada coleção para inferir os campos, para a árvore de Bancos, o autocomplete e o agente de IA |
 | `memory_limit_mb` | inteiro | `256` | 16 a 4096 | Memória que o JavaScript de uma aba pode usar, em MB; passando dela o statement falha e a aba continua |
 | `stack_limit_kb` | inteiro | `1024` | 512 a 4096 | Pilha que o JavaScript de uma aba pode usar, em KB (recursão profunda falha passando dela) |
 

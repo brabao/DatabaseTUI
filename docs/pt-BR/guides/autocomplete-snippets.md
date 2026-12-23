@@ -52,9 +52,33 @@ métodos de banco; depois de uma coleção, os métodos dela; depois de `find(..
 cursor; depois de `use `, os bancos; no começo de um statement, `db`, `use`, `show` e as
 funções do shell (`ObjectId`, `ISODate`, `print`, ...). Uma coleção cujo nome não é um nome
 simples de JavaScript (`itens-pedido`, ou um nome de método, como `stats`) é escrita como
-`db.getCollection("itens-pedido")`. Só os nomes das coleções carregam em segundo plano; campos
-e operadores `$` dentro de filtros e pipelines chegam numa versão futura, e o MongoDB ainda não
-tem snippets.
+`db.getCollection("itens-pedido")`. O MongoDB ainda não tem snippets.
+
+Dentro dos argumentos a lista traz os campos da coleção, com os tipos, e os operadores `$` que
+cabem onde está o cursor: em filtros, atualizações, estágios de pipeline, acumuladores e
+expressões.
+
+```js
+db.orders.find({status: "paid", "customer.city": {$in: ["Recife", "Natal"]}})
+db.orders.aggregate([{$match: {status: "paid"}}, {$group: {_id: "$customer.id", n: {$sum: 1}}}])
+```
+
+- Uma letra, `$` ou aspas abrem a lista; `{` e `,` não, e `Ctrl+Space` sempre abre. Um nome com
+  ponto, como `customer.city`, entra com as aspas.
+- Depois de um estágio que monta documentos novos (`$group`, `$count`, `$replaceRoot`…), só os
+  campos nomeados desse estágio em diante são sugeridos.
+- Os campos vêm de uma amostra dos documentos da coleção (`sample_size` em
+  [`[mongodb]`](../reference/config.md#mongodb)), então um campo que poucos documentos têm pode
+  faltar. Cada coleção é amostrada na primeira vez que os campos dela são necessários, e a
+  árvore de Bancos usa a mesma amostra. Os operadores aparecem mesmo quando os campos não podem
+  ser lidos.
+- Depois de um `createCollection`, um `drop` ou outra mudança de estrutura, ou de recarregar (`R`
+  no painel Bancos, ou "Recarregar metadados"), os campos são lidos de novo quando forem
+  necessários.
+- Se a amostra falha, o rodapé diz `metadados: erro` e a Saída traz o motivo. Digitar não tenta
+  de novo; `Ctrl+Space` tenta.
+- Estágios que só existem no Atlas (`$search`, `$vectorSearch`…) não são sugeridos, mas rodam se
+  você os digitar.
 
 ## Abrir e fechar
 
@@ -146,13 +170,14 @@ plano numa conexão própria, então digitar nunca espera pela rede. O que vale 
 - "Recarregar metadados" é uma só ação da paleta. Pelo editor, recarrega os metadados da
   aba ativa sem mexer na árvore; pelo painel Bancos (`R` também), recarrega o nó
   selecionado.
-- Depois que um DDL tem sucesso os metadados recarregam sozinhos: na hora no MySQL e no
-  MariaDB (o DDL confirma implicitamente lá) e, no modo de transação manual, depois do
+- Depois que um DDL tem sucesso os metadados recarregam sozinhos: na hora no MySQL, no
+  MariaDB e no MongoDB (o DDL é salvo na hora lá) e, no modo de transação manual, depois do
   Commit, inclusive um `COMMIT` ou `END` digitado.
-- No PostgreSQL e no SQLite os schemas pesquisados são o `search_path` do servidor
-  (SQLite: `main` e os bancos anexados). No MySQL e no MariaDB é a database da aba (o
-  rótulo `[conexão/database]`), ou a database padrão da conexão antes de a aba escolher
-  ou usar uma; sem nenhuma das duas, as databases são sugeridas.
+- No PostgreSQL e no SQLite os schemas pesquisados são o `search_path` do servidor (SQLite:
+  `main` e os bancos anexados). No MySQL, no MariaDB e no MongoDB é a database da aba (o
+  rótulo `[conexão/database]`), ou a database padrão da conexão antes de a aba escolher ou
+  usar uma; sem nenhuma das duas, as databases são sugeridas (no MongoDB, a database é
+  `test`, como no mongosh).
 - Uma conexão usada só pelo autocomplete é fechada quando nenhuma aba aberta a usa.
 
 ## Configuração

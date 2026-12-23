@@ -16,16 +16,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     check the server's certificate by its name, and Docker containers.
   - **Editor:** a tab runs mongosh-style JavaScript in an embedded engine: queries,
     aggregations, `use`, `show dbs`, `show collections`, variables and loops, with documents
-    in the result grid. Autocomplete suggests collections, methods and databases.
+    in the result grid.
+  - **Autocomplete:** databases, collections and methods and, inside the arguments, the
+    collection's fields with their types (from a sample of its documents) and the `$`
+    operators of filters, updates, pipeline stages, accumulators and expressions.
   - **Writing:** inserts, updates, replacements and deletes, `bulkWrite`, `findOneAnd*`,
     indexes, collections and views, `$out` and `$merge`. The reply of a write to documents
-    opens as text, and the summary and the history count the documents written. Each
-    operation is saved on its own: a script that fails or is cancelled says how many write
-    operations had completed, since what they wrote stays, and whether the one that failed
-    may have changed some documents.
+    opens as text, and the summary and the history count the documents written.
+    Outside a transaction each operation is saved on its own: a script that fails or is
+    cancelled says how many write operations had completed, since what they wrote stays, and
+    whether the one that failed may have changed some documents.
+  - **Transactions:** manual mode with `F7` and `F8` on a replica set or a sharded cluster,
+    where production connections start in it. The first write opens the transaction, and the
+    status bar says when the server ended it (after about 60 seconds). `createIndex`, `drop`,
+    `$out` and the other operations that do not fit in one first commit what it holds, and the
+    Output says so. A standalone server has no transactions: its tabs stay in autocommit.
+  - **EXPLAIN:** `Ctrl+E` and `Alt+E` show the plan of a `find` or an `aggregate` as a tree and
+    never write; `cursor.explain()` returns it as a document in scripts, the command line and
+    MCP.
+  - **AI agent:** it writes shell scripts, read-only on any server. In Free mode, on a replica
+    set or a sharded cluster, its writes wait for your `F7` or `F8`; it asks before each
+    operation that a transaction does not take, and the AI tab says which writes were saved,
+    which were not and which nobody knows.
   - **Production:** the script stops before each destructive or administrative operation and
-    asks. `y` runs it; `n` or `Esc` ends the script there. MongoDB tabs always start in
-    autocommit.
+    asks. `y` runs it; `n` or `Esc` ends the script there.
   - **Databases tree:** databases and collections, with each collection's fields (inferred
     from a sample of its documents) and indexes (unique, TTL and partial marked).
   - **Command line:** `query` runs a whole script and returns the last statement's result,

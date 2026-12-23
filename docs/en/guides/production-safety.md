@@ -3,7 +3,7 @@ title: Production safety
 description: Mark connections as production and see where errors happened.
 ---
 
-Production connections get a red marker, start in manual mode (except on MongoDB) and ask before destructive statements run. This page also explains how failed statements report their line and column and how the Output takes you to them.
+Production connections get a red marker, start in manual mode and ask before destructive statements run. This page also explains how failed statements report their line and column and how the Output takes you to them.
 
 ![Production safety guard asking for confirmation](../../media/production.gif)
 
@@ -17,7 +17,7 @@ Mark a connection as Production in its form and databasetui:
 - shows the red `●` and `connection/database` in bold red in the editor's header while one
   of its tabs is active;
 - opens its tabs in manual mode (unless its Transactions field says `auto`, or it is a
-  MongoDB connection, which has no manual mode yet);
+  standalone MongoDB server, which has no transactions);
 - checks every run before sending it (`F5`, `Ctrl+Enter`, `<Space>r`, a selection) and,
   when a statement is destructive, lists the dangerous statements and why in a
   "Production connection" dialog: `Enter` runs the whole run, `Esc` cancels all of it.
@@ -38,21 +38,36 @@ operation with its real values.
 for (const name of ["old_a", "old_b"]) db.getCollection(name).drop()
 ```
 
-This asks twice, once per collection. Each operation is saved as soon as it runs, so the
-answer to the second question changes nothing in the first.
+This asks twice, once per collection. A `drop` cannot be undone, so the answer to the second
+question changes nothing in the first.
 
 - `y` (or "Run anyway") runs the operation. `Enter` does nothing here.
 - `n`, `Esc` or a click outside the dialog declines: the operation does not run and the
-  script ends there, even inside `try`/`catch`. What it did before stays.
+  script ends there, even inside `try`/`catch`. In autocommit, what it did before stays. In
+  manual mode, a transaction with the work of earlier statements stays open for you to commit
+  or roll back; one that this same statement opened is undone.
 - `F9` cancels the script.
 - The dialog opens by itself, maybe while you type, so only `Esc` and `F9` count at once:
   the other answers need 400 ms without any key, and `y` also a second since the last `y`
   you typed anywhere.
-- `↑` and `↓` scroll a long operation.
+- `↑` and `↓` scroll a long operation. One of more than 4,000 characters is cut, and the
+  dialog says `Only part of this operation is shown.` Of a `bulkWrite` it says how many
+  operations of each kind there are, with the destructive ones in full.
+
+Two more lines may come in the dialog:
+
+- `Standalone MongoDB server: no transactions, writes are saved at once.` What you allow
+  cannot be rolled back.
+- `Capped collection: new documents remove the oldest ones.` The operation writes to a
+  collection with a size limit, so what it inserts may push older documents out.
 
 When the script is in another tab, the status bar says `an operation is waiting for your
 confirmation`, and the dialog opens once you go to that tab. The wait does not count in the
 statement's time.
+
+In manual mode, updates and deletes wait in the transaction like any other write, also after a
+`y`. A `drop` and the other operations that do not fit in one run outside, and first commit
+what the transaction holds (see [Transactions](transactions.md#mongodb)).
 
 Inserts, updates and deletes with a filter, `createIndex`, `$out` and `$merge` run without a
 question, except in `admin`, `config`, `local` or a `system.*` collection, where every write

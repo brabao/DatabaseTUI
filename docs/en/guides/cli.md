@@ -158,7 +158,15 @@ more line:
 `atomic` is absent when the script sent no write, when a commit got no answer (the message
 then says the writes may have been applied) and on SQL. In the other formats, `false` is a
 note: below the result in `table`, on stderr in the rest, so a pipe gets only the data. An
-error whose `atomic` is `true` is followed by `Nothing the script wrote was kept.`
+error whose `atomic` is `true` is followed by `Nothing the script wrote was kept.` One whose
+`atomic` is `false` is followed by `Some of what the script wrote before the error may have
+stayed.`, but only when something may have: a script whose only write failed before it
+changed anything gets no such line.
+
+To see how the server runs a query, end the script with `cursor.explain()` (see
+[EXPLAIN](explain.md#mongodb)). It reads, so it needs no `--write`. With `--write`, do not put
+it after an `aggregate` with `$out` or `$merge`: the pipeline writes first, `explain` then ends
+in an error, and `atomic` is `false` because what it wrote stays.
 
 Every `query` that reaches the database is recorded in the TUI's Output, marked `[CLI]`.
 

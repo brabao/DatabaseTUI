@@ -1,12 +1,13 @@
 ---
 title: MongoDB
-description: Connect to MongoDB, run mongosh-style scripts, read documents as a grid or as text, write safely, and do the same from the command line and MCP.
+description: Connect to MongoDB, run mongosh-style scripts, read documents as a grid or as text, write in transactions, read query plans, and do the same from the command line and MCP.
 ---
 
 A MongoDB connection speaks the JavaScript of the MongoDB shell instead of SQL: you type
 `db.orders.find({status: "paid"})` as you would in mongosh, and the documents come back in
-the result grid. This page covers connecting, the editor, results, writing, what is allowed
-to run, and the command line and MCP server. MongoDB 6.0 or newer.
+the result grid. This page covers connecting, the editor, results, writing, transactions,
+query plans, the AI agent, what is allowed to run, and the command line and MCP server.
+MongoDB 6.0 or newer.
 
 ![A MongoDB connection: a collection's fields and indexes in the tree, a find completed and run into the grid, the documents as text, and a count from the command line](../../media/mongodb.gif)
 
@@ -68,16 +69,17 @@ db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
   `findOneAndDelete`, `bulkWrite`, `createIndex`, `createIndexes`, `dropIndex`,
   `dropIndexes`, `drop` and `renameCollection` (see [Writing](#writing)).
 - **Cursors:** `sort`, `limit`, `skip`, `project`, `batchSize`, `hint`, `maxTimeMS`,
-  `toArray`, `forEach`, `map`, `hasNext`, `next`, `count` and `pretty`.
+  `toArray`, `forEach`, `map`, `hasNext`, `next`, `count`, `explain` and `pretty`.
 - **Values:** `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`, `NumberDecimal`, `UUID`,
   `BinData`, `Timestamp`, `MinKey` and `MaxKey`.
 
-The methods take the arguments of the
-[MongoDB manual](https://www.mongodb.com/docs/manual/reference/method/). Calling a name that
-is not a method gives an error with the list of the real ones. Autocomplete suggests collections,
-methods and databases (see [Autocomplete](autocomplete-snippets.md#mongodb)). `F9` cancels a
-running statement, a loop that never ends included: the engine stops, and databasetui asks
-the server to kill the operation (`killOp`). A script that passes the memory or stack limit
+The methods take the arguments of the [MongoDB
+manual](https://www.mongodb.com/docs/manual/reference/method/). Calling a name that is not a
+method gives an error with the list of the real ones. Autocomplete suggests databases,
+collections and methods and, inside the arguments, the fields of the collection and the `$`
+operators (see [Autocomplete](autocomplete-snippets.md#mongodb)). `F9` cancels a running
+statement, a loop that never ends included: the engine stops, and databasetui asks the
+server to kill the operation (`killOp`). A script that passes the memory or stack limit
 fails and the tab goes on (see [Settings](#settings)).
 
 ## Results
@@ -108,33 +110,57 @@ db.orders.updateMany({status: "new", at: {$lt: ISODate("2026-01-01")}}, {$set: {
 db.orders.createIndex({status: 1, at: -1})
 ```
 
-In the TUI each operation is saved on its own, as in mongosh; there is no manual mode on
-MongoDB yet. The command line and MCP run the whole script in a transaction where the server
-has them (see [Command line and MCP](#command-line-and-mcp)).
+In autocommit each operation is saved on its own, as in mongosh. In manual mode, which is
+where production connections start, what you write waits in a transaction (see
+[Transactions](#transactions)). The command line and MCP run the whole script in a transaction
+where the server has them (see [Command line and MCP](#command-line-and-mcp)).
 
-- **Cancelling and errors:** what was already written stays, and databasetui says how many
-  operations had completed:
-  `Cancelled. Write operations completed: 3; what they wrote stays.` When one was still
-  running, it may have been applied, and the message says that too. A failed statement says
-  the same before its error. An `updateMany` that stops at a duplicate key has changed the
-  documents before it, and how many is not known: when an `updateMany`, a `deleteMany` (in a
-  `bulkWrite` too), an `$out` or a `$merge` fails and the statement ends in an error, one
-  more line says
-  `The operation that failed may have changed some documents before the error.`
-  In the [Output](output-history.md), the entry of a script that left something behind
-  starts with `partial:`.
+- **Cancelling and errors:** outside a transaction, what was already written stays, and
+  databasetui says how many operations had completed: `Cancelled. Write operations
+  completed: 3; what they wrote stays.` When one was still running, it may have been
+  applied, and the message says that too. A failed statement says the same before its error.
+  An `updateMany` that stops at a duplicate key has changed the documents before it, and how
+  many is not known: when an `updateMany`, a `deleteMany` (in a `bulkWrite` too), an `$out`
+  or a `$merge` fails and the statement ends in an error, one more line says `The operation
+  that failed may have changed some documents before the error.` In the
+  [Output](output-history.md), the entry of a script that left something behind starts with
+  `partial:`.
 - **`bulkWrite`** checks all its items before it sends the first one, then sends them one by
   one. In order, it stops at the first error, a failed write concern included. With
   `{ordered: false}` it runs the others and reports only the first error, with how many
-  completed: `(operations completed: 2 of 4)`. In the transaction of the command line and
-  MCP it stops at the first error too, and nothing of it stays.
+  completed: `(operations completed: 2 of 4)`. In a transaction it stops at the first error
+  too, and nothing of it stays.
 - **`undefined` in the filter** of a write is an error, since it is most likely a mistyped
   name, and as `null` it would match every document without the field.
-- **An unknown option** of a write to documents or of `aggregate` is an error that lists the
-  ones the method takes. The options of `createIndex`, `createCollection` and `createView`
-  go to the server, which checks them; `find`, `countDocuments` and `distinct` ignore the
-  ones they do not know. A write with `w: 0` is refused, as the server would not answer.
+- **An unknown option** of a read or of a write to documents is an error that lists the ones
+  the method takes, so a mistyped `limt` does not read the whole collection. The options of
+  `createIndex`, `createCollection` and `createView` go to the server, which checks them. A
+  write with `w: 0` is refused, as the server would not answer.
 - **16 MB** is the most the arguments of one call may add up to: split a large `insertMany`.
+
+## Transactions
+
+On a replica set or a sharded cluster, "Toggle autocommit/manual" in the command palette puts
+the tab in manual mode; a production connection starts in it. The first write then opens a
+transaction, `F7` commits it and `F8` rolls it back.
+
+The server ends a transaction about 60 seconds after it opens, and there are no savepoints:
+an operation that fails in it loses all of it. A `createIndex`, a `drop` or an `$out` does not
+fit in one and first commits what is there. A standalone server has no transactions, and saves
+each write at once. All the rules are in [Transactions](transactions.md#mongodb).
+
+## Query plans
+
+`Ctrl+E` shows the plan of the `find` or `aggregate` the statement ends with, and `Alt+E` also
+measures it. Nothing is written, so neither asks anything. In a script, `cursor.explain()`
+returns the plan as a document. See [EXPLAIN](explain.md#mongodb).
+
+## AI agent
+
+The [AI tab](ai-agent.md) works on MongoDB connections: ask in plain language and the agent
+explores the collections and runs shell scripts for you. In Read-only mode it only reads, on
+any server. In Free mode what it writes waits for your `F7` or `F8`, which needs a replica set
+or a sharded cluster. See [The agent on MongoDB](ai-agent.md#mongodb).
 
 ## Safety
 
@@ -159,7 +185,8 @@ What happens then depends on where it runs:
 The command line and MCP only read without `--write`, and on production without
 `--allow-production` too. A refusal comes before the operation reaches the server, says
 which one and why, and ends the script even inside `try`/`catch`. How the TUI asks is in
-[Production safety](production-safety.md#mongodb).
+[Production safety](production-safety.md#mongodb), and what the AI agent may do, in [AI
+agent](ai-agent.md#mongodb).
 
 The full guarantee is still a database user that cannot write. For the connections you
 only browse with databasetui, create one with the `read` role, in mongosh:
@@ -214,11 +241,11 @@ memory_limit_mb = 256   # memory a tab's JavaScript may use
 stack_limit_kb = 1024   # stack a tab's JavaScript may use
 ```
 
-The fields of a collection in the Databases tree come from a sample of its documents, so
-a field few documents have may be missing. The ranges are in the
-[configuration reference](../reference/config.md#mongodb).
+The fields of a collection, in the Databases tree, in autocomplete and for the AI agent,
+come from a sample of its documents, so a field few documents have may be missing. The
+ranges are in the [configuration reference](../reference/config.md#mongodb).
 
 ## Limitations
 
-What MongoDB does not do yet (manual transactions in the TUI, explain, the AI agent,
-autocomplete of fields) is listed in [Known limitations](../reference/limitations.md#mongodb).
+What does not work on MongoDB, or works in another way, is listed in
+[Known limitations](../reference/limitations.md#mongodb).

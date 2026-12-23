@@ -30,7 +30,7 @@ formulário.
 | SSH host, SSH usuário, SSH porta, SSH chave | Com o túnel ligado: um alias do `ssh_config` ou um nome de host, e substituições opcionais do que o `~/.ssh/config` diz |
 | Segredos SSH | `keyring` (padrão), `ask` ou `none`: onde ficam senhas SSH e passphrases de chave |
 | Produção | Marca a conexão como de produção (veja [Conexões de produção](production-safety.md#conexões-de-produção)) |
-| Transações | `padrão` (manual em conexões de produção, autocommit nas outras), `auto` ou `manual`; uma conexão MongoDB sempre começa em autocommit |
+| Transações | `padrão` (manual em conexões de produção, autocommit nas outras), `auto` ou `manual`; um servidor MongoDB standalone fica sempre em autocommit (veja [Transações](transactions.md#mongodb)) |
 
 ## Grupos
 
@@ -167,8 +167,10 @@ conexão extra não responder em 5 segundos, ele fecha a conexão da aba (a pró
 reconecta). Um pedido de cancelamento que falha aparece na barra de status e a consulta
 continua.
 
-No MongoDB, o que o script escreveu antes do cancelamento fica, e a mensagem diz quantas
-operações de escrita foram (veja [Escrita](mongodb.md#escrita)).
+No MongoDB, o que o script escreveu antes do cancelamento fica, a não ser que estivesse numa
+transação, e a mensagem diz quantas operações de escrita foram (veja
+[Escrita](mongodb.md#escrita)). Numa transação, cancelar um statement que escreveu não deixa
+nada para o commit (veja [Transações](transactions.md#mongodb)).
 
 Uma execução nova numa aba cujo resultado ainda tem linhas a buscar primeiro cancela esse
 resultado no servidor. Dentro de uma transação PostgreSQL, onde cancelar abortaria a

@@ -1,6 +1,6 @@
 ---
 title: Agente de IA
-description: Pergunte sobre os seus dados em linguagem natural; o agente explora o banco e roda SQL por você, só leitura ou dentro de uma transação que você decide.
+description: Pergunte sobre os seus dados em linguagem natural; o agente explora o banco e roda SQL, ou scripts do shell do MongoDB, por você, só leitura ou dentro de uma transação que você decide.
 ---
 
 A aba IA é um agente que conversa com você sobre o banco da aba do editor em que você está. Ele lê a estrutura, roda consultas, compara os resultados e responde. Dois usos o guiam: responder perguntas sobre os seus dados ("qual foi o faturamento deste mês?") e investigar um resultado ("por que essa soma deu X e não Y?"). Tudo o que ele executa aparece na aba e no histórico da Saída, e nada do que ele altera vira definitivo sem você dizer.
@@ -57,6 +57,8 @@ Abrir o SQL de uma chamada num console (`o`) deixa você rodá-lo e ver o grid c
 | Alterações | nenhuma chega a valer | ficam pendentes numa transação até **você** fazer commit ou rollback |
 | Cabeçalho | `● Leitura` | `● Livre · transação aberta (n alterações)` |
 
+O que vem a seguir vale para os bancos SQL; os dois modos no MongoDB estão em [MongoDB](#mongodb).
+
 O modo **nunca é salvo**: toda conversa nova e toda abertura do app começam em Leitura. Passar para Livre não pergunta nada; voltar para Leitura com uma transação aberta pergunta antes se é commit ou rollback. O modelo fica sabendo da troca por uma mensagem na conversa.
 
 Nos dois modos o agente roda **um comando por chamada**, e a sessão dele é preparada para o servidor ler o texto do mesmo jeito que o guarda de statements:
@@ -92,13 +94,57 @@ Isso protege os seus dados e o seu schema. **Não** cobre o que uma transação 
 - Fechar a aba do editor, sair, escolher outra conexão ou database para a aba, editar ou apagar a conexão, começar uma conversa nova ou voltar para Leitura com a transação do agente aberta pergunta antes se é commit ou rollback, como faz com a transação do próprio editor (veja [Transações](transactions.md#fechar-com-transação-aberta)).
 - Se a transação se perde sem uma decisão sua (o comando estourou o tempo e foi cancelado, a conexão caiu, o servidor a desfez ou a deixou falhada), a barra de status avisa e o agente é informado de que ela foi desfeita. Ela nunca termina em silêncio.
 
+## MongoDB
+
+Numa conexão MongoDB o agente escreve JavaScript do shell do MongoDB, com os métodos do [guia do MongoDB](mongodb.md#o-editor), um comando por chamada. As variáveis ficam para as próximas chamadas dele. A aba, as teclas e os dois modos são os mesmos; o que muda está abaixo.
+
+**Leitura** funciona em qualquer servidor. O agente só pode ler: uma escrita, uma mudança de estrutura ou um comando administrativo é recusado antes de chegar ao servidor. O MongoDB não tem sessão somente leitura, então quem recusa é o databasetui, e não o servidor: para uma garantia total, use uma conexão cujo usuário só tenha o papel `read` (veja [Segurança](mongodb.md#segurança)).
+
+**Livre** pede um replica set ou um cluster shardado. Num servidor standalone não há transação para você confirmar, então `Ctrl+L` continua em Leitura e diz `MongoDB standalone: sem transação para confirmar, use o modo Leitura.`
+
+### Confirme logo o que ele escreveu
+
+A primeira escrita do agente abre a transação, e `F7` faz commit ou `F8` faz rollback com a aba IA focada. O servidor encerra a transação **cerca de 60 segundos depois que ela abre**, e não depois de 10 minutos parada: leia a alteração e decida na hora. Se o tempo acaba, nada dela foi salvo, e a barra de status avisa.
+
+O MongoDB também não tem savepoints. Quando um comando do agente falha ou passa do `query_timeout`, tudo o que ainda não teve commit é desfeito, inclusive o que os comandos anteriores escreveram. O agente é avisado e pode escrever de novo. Uma operação que você recusa não desfaz nada.
+
+### Quando ele pergunta
+
+| O agente quer rodar | Conexão normal | Produção |
+|---|---|---|
+| uma escrita que cabe na transação | roda | roda |
+| `deleteMany({})`, `updateMany({}, …)` ou um `bulkWrite` com uma dessas | roda | pergunta |
+| o que não cabe nela: mudanças de estrutura (`createIndex`, `createCollection`, `drop`, `dropDatabase`, `renameCollection`…), `$out`, `$merge`, escritas em coleções capped ou time-series | pergunta | pergunta |
+| um comando administrativo, ou uma escrita em `admin`, `config`, `local` ou numa coleção `system.*` | pergunta | pergunta |
+
+O que não cabe na transação é definitivo assim que roda, e antes faz o commit do que o agente já tinha escrito. O diálogo diz cada uma dessas coisas numa linha:
+
+- `Isto roda fora da transação e não pode ser desfeito.`
+- `Também salva o que o agente escreveu antes.`
+- `Coleção capped: documentos novos apagam os mais antigos.`
+
+`y` roda a operação; `n` ou `Esc` recusa, e o script para ali. **`Enter` não faz nada** nesse diálogo, e o `y` só vale depois de um instante sem digitar, como em [Segurança em produção](production-safety.md#mongodb). O diálogo só abre enquanto a aba IA daquela aba do editor está com o foco. Até lá a barra de status mostra que teclas levam a ele: `Alt+5: agente de loja.js espera você`. A espera não conta no `query_timeout`. Ocultar o painel recusa.
+
+Você sempre vê a operação inteira, só que de muitos documentos a inserir ela mostra quantos são, o tamanho e o primeiro. O agente não consegue perguntar sobre uma operação com mais de 4.000 caracteres: ele é avisado para usar uma menor.
+
+### O que aconteceu com as escritas dele
+
+Quando algo dá errado, parte do que o agente escreveu pode estar salva e parte não. A aba IA lista cada escrita, e o agente recebe a mesma lista, para não escrever nada duas vezes:
+
+- `Salvas`: estão no banco.
+- `Não salvas`: nada delas ficou.
+- `Ninguém sabe se estas foram salvas: confira os dados`: a resposta do servidor não veio, ou a operação pode ter parado no meio. Olhe os documentos antes de pedir ao agente que continue.
+- `Na transação aberta`: esperam o seu `F7` ou `F8`.
+
+A barra de status traz a contagem, como `Escritas do agente: salvas 1, perdidas 2, incertas 1. Aba IA: Alt+5.`
+
 ## O que vai para o provedor
 
 Com o provedor Anthropic, cada pergunta envia:
 
 - O **prompt de sistema**: o papel, as regras de trabalho, o motor e a versão, o banco atual, o caminho de busca de schemas e, quando há no máximo 200 tabelas e views no cache, os nomes delas. Acima disso, o agente usa `list_tables`. Ele também traz o modo; uma troca posterior vai como mensagem.
 - As suas **perguntas** e as mensagens anteriores do próprio agente, inclusive o resumo do raciocínio.
-- Os **resultados das ferramentas**: schemas e tabelas (do cache de metadados); de cada tabela que ele descreve, as colunas, a chave primária, os índices (nomes e colunas), as chaves estrangeiras e as chaves estrangeiras de outras tabelas que apontam para ela; e as linhas de cada `run_sql`, cortadas como descrito [abaixo](#limites-e-custo). São linhas reais do seu banco.
+- Os **resultados das ferramentas**: schemas e tabelas (do cache de metadados); de cada tabela que ele descreve, as colunas, a chave primária, os índices (nomes e colunas), as chaves estrangeiras e as chaves estrangeiras de outras tabelas que apontam para ela; e as linhas de cada `run_sql`, cortadas como descrito [abaixo](#limites-e-custo). São linhas reais do seu banco. No MongoDB eles são, de cada coleção que ele descreve, os campos com os tipos (de uma amostra dos documentos) e os índices, e, de cada `run_query`, os documentos, o que o script imprimiu e as respostas às escritas.
 - O **contexto do editor**, só quando o agente o pede (`get_editor_context`): o statement sob o cursor ou a seleção, e o último executado na aba, com um resumo do resultado.
 
 A chave de API vai como credencial do pedido e em mais nenhum lugar. Não há mascaramento de colunas nem restrição por conexão: o que o usuário da conexão consegue ler, o agente consegue enviar. Na primeira pergunta numa conexão, um aviso diz o provedor e o modelo e pede para aceitar (`Enter`). A aceitação é salva junto da conexão como `ai_notice_accepted = true` no `connections.toml` e não é perguntada de novo; recusar (`Esc`) não envia nada e mantém o texto que você digitou.

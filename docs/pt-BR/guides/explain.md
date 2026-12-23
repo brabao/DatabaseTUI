@@ -26,6 +26,7 @@ seu statement, não para o texto `EXPLAIN …` que o databasetui enviou.
 | MySQL antes do 8.0.16 | `EXPLAIN FORMAT=JSON`: só o texto bruto | o mesmo, com uma nota |
 | MariaDB 10.6+ | `EXPLAIN FORMAT=JSON` | `ANALYZE FORMAT=JSON` |
 | SQLite | `EXPLAIN QUERY PLAN` | o plano estimado, com uma nota (o SQLite não mede) |
+| MongoDB 6.0+ | `explain` com `queryPlanner` | `explain` com `executionStats` (veja [MongoDB](#mongodb)) |
 
 ## O `EXPLAIN ANALYZE` sempre é desfeito
 
@@ -37,7 +38,8 @@ que não seja um `SELECT` somente de leitura, um diálogo avisa que o statement 
 verdade e será desfeito; numa conexão de produção é o diálogo de produção. O `Ctrl+E` simples
 nunca pergunta, porque não executa nada. A exceção são as **tabelas não transacionais do
 MySQL e do MariaDB (MyISAM, MEMORY)**: as escritas nelas não podem ser desfeitas, e o diálogo
-avisa. Uma transação aberta continua como estava; só o savepoint `dbtui_explain` vem e vai.
+avisa. Uma transação aberta continua como estava; só o savepoint `dbtui_explain` vem e vai. O
+MongoDB não precisa de nada disso: lá, um explain só lê.
 
 **A aba Plan** mostra as operações como uma árvore, com o objeto, o custo, as linhas
 (estimadas, e reais com o `Alt+E`), os loops, o tempo e a parcela de cada nó. O título diz
@@ -52,3 +54,38 @@ o texto TREE ou a árvore do SQLite; role-o, inclusive de lado, com as teclas de
 `←`/`→` ou `h`/`l`) e `y` o copia. O texto bruto não tem busca: copie-o com `y` para
 procurar em outro lugar. Se o databasetui não consegue ler um plano (uma versão nova do
 servidor), a aba mostra o texto bruto com uma nota.
+
+## MongoDB
+
+Termine o statement com um `find` ou um `aggregate` e use as mesmas teclas: `Ctrl+E` mostra o
+plano que o servidor escolheu, e `Alt+E` roda a consulta para medir os documentos, as chaves de
+índice e o tempo de cada estágio.
+
+```js
+db.orders.find({status: "paid"}).sort({at: -1})
+```
+
+- **A árvore** tem um nó por estágio do plano (`IXSCAN`, `FETCH`, `COLLSCAN`, …) e um por
+  estágio de um `aggregate`. Num cluster shardado, cada shard tem a sua parte. `v` mostra os
+  detalhes de um nó, e `r`, o documento que o servidor enviou.
+- **Ele só lê.** Nenhuma das duas teclas pergunta nada, nem em produção, e as duas funcionam
+  numa sessão somente leitura. Um statement que escreve para na escrita: `O explain só roda
+  leituras: db.orders.updateMany não foi executado.` Para ver o plano de um `updateMany` ou de
+  um `deleteMany`, peça o de um `find` com o mesmo filtro.
+- **O statement roda até o cursor.** Os laços e as leituras que vêm antes rodam normalmente; o
+  que ele imprime não aparece. Um cursor que algo já leu, com `toArray()` por exemplo, não tem
+  plano: `O explain precisa de um statement que termine com um find ou um aggregate, ainda não
+  lido.`
+- **Ele roda fora da transação aberta**, e a deixa como estava. O plano então diz `O plano não
+  vê o que a transação aberta escreveu.`
+
+Para usar o plano num script, chame `cursor.explain()`, que o devolve como documento. Ele aceita
+`"queryPlanner"` (o padrão), `"executionStats"` ou `"allPlansExecution"`, e funciona também na
+linha de comando e no MCP:
+
+```js
+db.orders.find({status: "paid"}).explain("executionStats").executionStats.totalDocsExamined
+```
+
+Não o ponha depois de um `aggregate` com `$out` ou `$merge`: esse pipeline roda e escreve assim
+que o `aggregate` é chamado, e o `explain` só dá um erro dizendo isso.

@@ -89,7 +89,7 @@ MongoDB connections. A bad value warns and keeps the default.
 
 | Key | Type | Default | Values | Meaning |
 |---|---|---|---|---|
-| `sample_size` | integer | `100` | 1 to 10000 | Documents sampled from each collection to infer its fields in the Databases tree |
+| `sample_size` | integer | `100` | 1 to 10000 | Documents sampled from each collection to infer its fields, for the Databases tree, autocomplete and the AI agent |
 | `memory_limit_mb` | integer | `256` | 16 to 4096 | Memory a tab's JavaScript may use, in MB; past it the statement fails and the tab goes on |
 | `stack_limit_kb` | integer | `1024` | 512 to 4096 | Stack a tab's JavaScript may use, in KB (deep recursion fails past it) |
 

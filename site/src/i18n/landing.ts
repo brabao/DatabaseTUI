@@ -41,7 +41,7 @@ export const landing = {
         name: 'TUI',
         tab: 'SQL IDE in the terminal',
         title: ['A complete ', 'SQL IDE', ' for your terminal.'],
-        sub: 'PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH tunnels and vim mode. MongoDB too, with no agent or EXPLAIN yet.',
+        sub: 'PostgreSQL, MySQL, MariaDB, SQLite and MongoDB — with an AI agent, autocomplete, EXPLAIN plans, SSH tunnels and vim mode.',
         video: 'databasetui at work: a query in the editor, completion of table names and the plan of an EXPLAIN ANALYZE',
       },
       cli: {
@@ -127,7 +127,7 @@ export const landing = {
         name: 'TUI',
         tab: 'IDE SQL no terminal',
         title: ['Uma ', 'IDE SQL', ' completa no seu terminal.'],
-        sub: 'PostgreSQL, MySQL, MariaDB e SQLite — com agente de IA, autocomplete, planos EXPLAIN, túneis SSH e modo vim. MongoDB também, ainda sem agente nem EXPLAIN.',
+        sub: 'PostgreSQL, MySQL, MariaDB, SQLite e MongoDB — com agente de IA, autocomplete, planos EXPLAIN, túneis SSH e modo vim.',
         video: 'O databasetui em uso: uma consulta no editor, o autocomplete de nomes de tabela e o plano de um EXPLAIN ANALYZE',
       },
       cli: {

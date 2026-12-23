@@ -24,10 +24,10 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
 ### TUI: a SQL IDE in your terminal
 
-PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH
-tunnels and vim mode. MongoDB too, with no agent or EXPLAIN yet. A SQL editor with tabs,
-surrounded by a Files panel, a Databases panel (the connection tree), an Output panel (the
-execution history) and a paged Result grid. [Overview](docs/en/overview.md)
+PostgreSQL, MySQL, MariaDB, SQLite and MongoDB — with an AI agent, autocomplete, EXPLAIN
+plans, SSH tunnels and vim mode. A SQL editor with tabs, surrounded by a Files panel, a
+Databases panel (the connection tree), an Output panel (the execution history) and a paged
+Result grid. [Overview](docs/en/overview.md)
 
 ![The SQL IDE: a query in the editor, completion of table names and the plan of an EXPLAIN ANALYZE](docs/media/overview.gif)
 
@@ -59,10 +59,12 @@ claude mcp add databasetui -- databasetui mcp
 
 A MongoDB connection speaks mongosh-style JavaScript: `db.orders.find({status: "paid"})` in
 the editor, the documents in the grid or as Extended JSON text, each collection's fields and
-indexes in the Databases tree, and the same scripts from the command line and MCP. It writes
-too: on production the TUI asks before an operation that drops or empties something, and the
-command line and MCP only write when you allow it. MongoDB 6.0 or newer, `mongodb+srv://`
-and SSH tunnels included.
+indexes in the Databases tree, and the same scripts from the command line and MCP. Autocomplete
+knows the fields and the `$` operators, `Ctrl+E` shows a query's plan, and the AI agent works
+there too. On a replica set, what you write can wait in a transaction until you commit it. On
+production the TUI asks before an operation that drops or empties something, and the command
+line and MCP only write when you allow it. MongoDB 6.0 or newer, `mongodb+srv://` and SSH
+tunnels included.
 [MongoDB](docs/en/guides/mongodb.md)
 
 ![A MongoDB connection: a collection's fields and indexes in the tree, a find completed and run into the grid, the documents as text, and a count from the command line](docs/media/mongodb.gif)
@@ -72,12 +74,12 @@ and SSH tunnels included.
 - **Editor:** tabs and consoles, run the statement under the cursor or a selection, query parameters (`${id}`, `:name`, `$1`, `?`) asked when a query pasted from code runs, run just the subquery or CTE under the cursor, find and replace, a command palette. [Editor](docs/en/guides/editor.md)
 - **Results:** one result tab per statement, range selection, copy in eight formats and export. [Results](docs/en/guides/results.md)
 - **Connections:** SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+, with TLS and a real server-side cancel. [Connections](docs/en/guides/connections.md)
-- **MongoDB:** MongoDB 6.0+ with mongosh-style scripts, documents in the grid or as Extended JSON text, and writes that ask first on production when they are destructive. [MongoDB](docs/en/guides/mongodb.md)
+- **MongoDB:** MongoDB 6.0+ with mongosh-style scripts, documents in the grid or as Extended JSON text, transactions, query plans, and writes that ask first on production when they are destructive. [MongoDB](docs/en/guides/mongodb.md)
 - **SSH tunnels:** reach a database through a bastion or a chain of them. [SSH tunnels](docs/en/guides/ssh-tunnels.md)
 - **Docker containers:** pick a PostgreSQL, MySQL, MariaDB or MongoDB container and the connection is filled in; its published port is looked up again on every connect. [Docker containers](docs/en/guides/connections.md#docker-containers)
 - **Transactions:** autocommit or manual mode per tab, with commit and rollback keys. [Transactions](docs/en/guides/transactions.md)
 - **Production safety:** production connections confirm destructive statements. [Production safety](docs/en/guides/production-safety.md)
-- **Autocomplete and snippets:** keywords, functions, schemas, tables, columns, aliases and `JOIN … ON` clauses. [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md)
+- **Autocomplete and snippets:** keywords, functions, schemas, tables, columns, aliases and `JOIN … ON` clauses, and the fields and operators of MongoDB. [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md)
 - **EXPLAIN:** the plan of a statement as a tree, with `EXPLAIN ANALYZE` that always rolls back. [EXPLAIN](docs/en/guides/explain.md)
 - **Format SQL:** lays out the file or the selected lines, changing only whitespace and keyword case. [Format SQL](docs/en/guides/format-sql.md)
 - **Output and session:** execution history, and tabs, connections and cursors that come back when you reopen the app. [Output and history](docs/en/guides/output-history.md)
@@ -127,7 +129,7 @@ this README, so read the pages there.
 **Guides**
 
 - [Connections](docs/en/guides/connections.md) — SQLite, PostgreSQL, MySQL, MariaDB and MongoDB: the connection form, TLS, passwords, testing a connection.
-- [MongoDB](docs/en/guides/mongodb.md) — connecting with a URI or Atlas, the shell's methods, documents as a grid or text, what may run, the command line and MCP.
+- [MongoDB](docs/en/guides/mongodb.md) — connecting with a URI or Atlas, the shell's methods, documents as a grid or text, transactions, query plans, the AI agent, what may run, the command line and MCP.
 - [SSH tunnels](docs/en/guides/ssh-tunnels.md) — reach a database through a bastion host with the built-in SSH client.
 - [Transactions](docs/en/guides/transactions.md) — autocommit and manual modes, commit, rollback and closing with a transaction open.
 - [Production safety](docs/en/guides/production-safety.md) — mark connections as production and see where errors happened.
