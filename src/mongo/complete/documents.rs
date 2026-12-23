@@ -34,8 +34,8 @@ impl Documents {
     /// `$group`, `$bucket`, `$bucketAuto`, `$sortByCount`, `$count`, `$replaceRoot`,
     /// `$replaceWith` and `$facet` replace the documents, so only the fields they and the
     /// stages after them name are left; `$project`, `$addFields`, `$set`, `$lookup`,
-    /// `$graphLookup`, `$setWindowFields`, `$geoNear` and `$unwind` add theirs. Anything else, an element
-    /// that is not a stage written out included, changes nothing.
+    /// `$graphLookup`, `$setWindowFields`, `$geoNear` and `$unwind` add theirs. Anything
+    /// else, an element that is not a stage written out included, changes nothing.
     pub(super) fn pass(&mut self, src: &str, toks: &[Token]) {
         for element in elements(src, toks) {
             let Some(stage) = object(src, element) else {

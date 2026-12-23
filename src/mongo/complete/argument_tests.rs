@@ -786,6 +786,99 @@ fn accepting_takes_the_rest_of_a_quoted_name() {
     }
 }
 
+/// A `.` is part of a path only between two names: a spread after the cursor stays.
+#[test]
+fn accepting_before_a_spread_leaves_it() {
+    let (client, city) = ("cliente", "endereco.cidade");
+    for (src, label, want) in [
+        // Right before it, after a space, at the start of the key.
+        (
+            "db.pedidos.deleteMany({cli|...base})",
+            client,
+            "db.pedidos.deleteMany({cliente...base})",
+        ),
+        (
+            "db.pedidos.deleteMany({cli| ...base})",
+            client,
+            "db.pedidos.deleteMany({cliente ...base})",
+        ),
+        (
+            "db.pedidos.deleteMany({|...base})",
+            client,
+            "db.pedidos.deleteMany({cliente...base})",
+        ),
+        (
+            "db.pedidos.deleteMany({ | ...base})",
+            client,
+            "db.pedidos.deleteMany({ cliente ...base})",
+        ),
+        (
+            "db.pedidos.find({|...base, a: 1})",
+            city,
+            "db.pedidos.find({\"endereco.cidade\"...base, a: 1})",
+        ),
+        (
+            "db.pedidos.find({en|...base, a: 1})",
+            city,
+            "db.pedidos.find({\"endereco.cidade\"...base, a: 1})",
+        ),
+        (
+            "db.pedidos.find({endereco.|...base})",
+            city,
+            "db.pedidos.find({\"endereco.cidade\"...base})",
+        ),
+        (
+            "db.pedidos.find({endereco.ci|...base})",
+            city,
+            "db.pedidos.find({\"endereco.cidade\"...base})",
+        ),
+        (
+            "db.pedidos.aggregate([{$sort: {_id: 1, |...order}}])",
+            client,
+            "db.pedidos.aggregate([{$sort: {_id: 1, cliente...order}}])",
+        ),
+        // In a string that is not closed.
+        (
+            "db.pedidos.aggregate([{$unset: [\"cli|...rest]}])",
+            client,
+            "db.pedidos.aggregate([{$unset: [\"cliente\"...rest]}])",
+        ),
+        (
+            "db.pedidos.aggregate([{$unset: [\"cli| ...rest]}])",
+            client,
+            "db.pedidos.aggregate([{$unset: [\"cliente\" ...rest]}])",
+        ),
+        (
+            "db.pedidos.aggregate([{$unset: [\"|...rest, \"b\"]}])",
+            client,
+            "db.pedidos.aggregate([{$unset: [\"cliente\"...rest, \"b\"]}])",
+        ),
+        (
+            "db.pedidos.find({\"cli|...base, \"b\": 1})",
+            client,
+            "db.pedidos.find({\"cliente\"...base, \"b\": 1})",
+        ),
+    ] {
+        for tab in [false, true] {
+            assert_eq!(accepted(src, label, tab), want, "{src:?} tab: {tab}");
+        }
+    }
+    // The dots inside a path go with it; one that ends it does not.
+    let tab = |src| accepted(src, city, true);
+    assert_eq!(
+        tab("db.pedidos.find({en|dereco.a.b: 1})"),
+        "db.pedidos.find({\"endereco.cidade\": 1})"
+    );
+    assert_eq!(
+        tab("db.pedidos.find({endereco|.a: 1})"),
+        "db.pedidos.find({\"endereco.cidade\": 1})"
+    );
+    assert_eq!(
+        tab("db.pedidos.find({en|dereco.: 1})"),
+        "db.pedidos.find({\"endereco.cidade\".: 1})"
+    );
+}
+
 #[test]
 fn fields_come_before_the_operators() {
     let c = completed("db.pedidos.find({|");

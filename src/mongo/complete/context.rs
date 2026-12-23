@@ -299,8 +299,11 @@ pub fn analyze(src: &str, cursor: usize) -> Context {
         None => {
             let field =
                 matches!(&context.want, Want::Argument { place, .. } if place.takes_fields());
-            let part = if field { is_path_part } else { is_ident_part };
-            context.word_end = name_end(src, cursor, part);
+            context.word_end = if field {
+                path_end(src, cursor)
+            } else {
+                name_end(src, cursor, is_ident_part)
+            };
         }
     }
     context
@@ -312,9 +315,21 @@ fn name_end(src: &str, cursor: usize, part: impl Fn(char) -> bool) -> usize {
     cursor + rest.find(|c| !part(c)).unwrap_or(rest.len())
 }
 
-/// Whether `c` can be in a path of names (`a.b`).
-fn is_path_part(c: char) -> bool {
-    is_ident_part(c) || c == '.'
+/// Where the path of names (`a.b`) around the cursor ends, from byte `cursor` of `src`. A `.`
+/// is part of it only between two chars of names: the ones of a spread (`{cli|...base}`) are
+/// not.
+fn path_end(src: &str, cursor: usize) -> usize {
+    let mut end = name_end(src, cursor, is_ident_part);
+    while src[..end].ends_with(is_ident_part) {
+        let Some(next) = src[end..].strip_prefix('.') else {
+            break;
+        };
+        if !next.starts_with(is_ident_part) {
+            break;
+        }
+        end = name_end(src, end + 1, is_ident_part);
+    }
+    end
 }
 
 /// The path of names that ends right before byte `start`, where the word at the cursor starts:
@@ -339,7 +354,7 @@ fn bare_path<'t>(src: &str, mut toks: &'t [Token], mut start: usize) -> (&'t [To
 /// them apart, the quote closes only if that leaves no string open and the other way does; in
 /// doubt it does not, and nothing past the name is taken.
 fn rest_of_string(src: &str, open: usize, cursor: usize, key: bool) -> (bool, usize) {
-    let name = name_end(src, cursor, is_path_part);
+    let name = path_end(src, cursor);
     let end = name_end(src, cursor, |c| !matches!(c, '\n' | '\r'));
     let Some(closed) = Reading::of(&src[open..end], key) else {
         return (false, name);
