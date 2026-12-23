@@ -2995,3 +2995,41 @@ fn the_output_says_that_a_transaction_was_lost() {
     let line = t.app.output().entries.iter().find(|e| e.sql == failed);
     assert_eq!(line.unwrap().tab_key, key);
 }
+
+/// The keys that end a transaction are those of its tab: another tab does not offer them,
+/// however it became the active one.
+#[test]
+fn a_click_on_another_tab_offers_no_keys_of_the_first_one() {
+    let (mut t, server) = open_tx(FakeDocs::new("fake://mongo-flow-tx-click"));
+    let first = t.app.tabs().active().id;
+    let slow = slow_then("db.c.createIndex({a: 1})");
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let click = |t: &mut TestApp, title: &str| {
+        t.screen();
+        let (x, y) = t.find_on_screen(title);
+        t.click(x, y);
+    };
+    click(&mut t, "console-1");
+    t.plain(KeyCode::F(8));
+    until_tx(&mut t, TxState::Idle);
+    retype(&mut t, "db.c.insertOne({_id: 1})");
+    run_to(&mut t, TxState::Open);
+    let says = opened(60);
+    until_status(&mut t, &says);
+    // A click on the tab that is there already changes nothing.
+    click(&mut t, "console-1");
+    assert_eq!(status(&t), Some(says.clone()));
+    click(&mut t, "console-2");
+    assert_ne!(t.app.tabs().active().id, first);
+    assert_eq!(status(&t), None);
+
+    // Nor when the transaction ends meanwhile.
+    click(&mut t, "console-1");
+    retype(&mut t, &slow);
+    t.plain(KeyCode::F(5));
+    click(&mut t, "console-2");
+    until_warnings(&mut t, &[saved_by("db.c.createIndex")]);
+    assert_eq!(server.docs("test", "c"), [doc! {"_id": 1}]);
+    let offers = |m: String| m.contains("F7");
+    assert!(!status(&t).is_some_and(offers), "{:?}", status(&t));
+}

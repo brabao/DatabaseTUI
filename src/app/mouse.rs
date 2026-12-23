@@ -170,6 +170,18 @@ impl App {
         if !self.mouse_enabled {
             return Control::Continue;
         }
+        let (tab, count) = (self.tabs.active().id, self.status_count);
+        let control = self.mouse_event(ev);
+        // What the bar said may be about the tab that was active (the keys
+        // that end its transaction), so it goes as it does with a key.
+        if self.tabs.active().id != tab && self.status_count == count {
+            self.status = None;
+        }
+        control
+    }
+
+    /// Does what [`App::on_mouse`] says.
+    fn mouse_event(&mut self, ev: MouseEvent) -> Control {
         let now = self.mouse_clock.unwrap_or_else(Instant::now);
         if self.modal.is_some() {
             return self.mouse_in_modal(ev, now);
