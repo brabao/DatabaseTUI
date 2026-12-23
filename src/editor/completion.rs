@@ -118,6 +118,13 @@ impl CompletionState {
         self.items.get(self.selected)
     }
 
+    /// Makes the next [`CompletionState::replace_items`] keep the selected
+    /// item, as if the user had moved to it: for items that join a list
+    /// already on the screen, whose first item `Enter` was about to accept.
+    pub fn hold_selection(&mut self) {
+        self.moved = self.selected_item().is_some();
+    }
+
     /// Replaces the items. When the user moved the selection
     /// ([`CompletionState::moved`]), the item with the same label, kind and
     /// detail stays selected if it is still there, else the one with the
@@ -211,6 +218,23 @@ mod tests {
         empty.page(-1);
         assert_eq!((empty.selected, empty.scroll), (0, 0));
         assert!(empty.selected_item().is_none());
+    }
+
+    #[test]
+    fn a_held_selection_stays_in_sight() {
+        let mut s = state(3);
+        s.hold_selection();
+        // Twenty better items join it.
+        let items = (0..20).map(|i| item(&format!("f{i}")));
+        let items = items.chain((0..3).map(|i| item(&format!("c{i}"))));
+        s.replace_items(items.collect(), MetaStatus::Ready);
+        assert_eq!(s.selected_item().map(|i| i.label.as_str()), Some("c0"));
+        assert_eq!((s.selected, s.scroll), (20, 11));
+        // Nothing to hold in an empty list: the best one is selected.
+        let mut empty = state(0);
+        empty.hold_selection();
+        empty.replace_items(vec![item("b"), item("c")], MetaStatus::Ready);
+        assert_eq!((empty.selected, empty.moved), (0, false));
     }
 
     #[test]

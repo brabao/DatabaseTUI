@@ -2481,3 +2481,684 @@ fn typing_db_dot_before_names_arrive_opens_when_they_do() {
     }
     assert_eq!(list(&t).unwrap().status, MetaStatus::Ready);
 }
+
+// ---- MongoDB fields (plan of stage 4, task 10) ----
+
+/// The request that samples `test.<collection>`, as the tree sends it.
+fn sample(collection: &str) -> MetadataRequest {
+    MetadataRequest::Table {
+        schema: "test".into(),
+        table: collection.into(),
+    }
+}
+
+/// The samples of any collection that `server` was asked for.
+fn samples(server: &FakeServer) -> usize {
+    let requests = server.metadata_requests();
+    let is_sample = |r: &&MetadataRequest| matches!(r, MetadataRequest::Table { .. });
+    requests.iter().filter(is_sample).count()
+}
+
+/// A MongoDB server at `host` with `test.pedidos` (`_id`, `cliente`, `total`) and
+/// `test.clientes` (`_id`, `nome`).
+fn fields_behaviour(host: &str) -> FakeBehaviour {
+    let pedidos = [
+        ("_id", "objectId"),
+        ("cliente", "string"),
+        ("total", "double"),
+    ];
+    let clientes = [("_id", "objectId"), ("nome", "string")];
+    FakeBehaviour::new(host)
+        .databases(&["test"])
+        .schemas(&["test"])
+        .columns("test", "pedidos", &pedidos)
+        .columns("test", "clientes", &clientes)
+}
+
+/// [`mongo_tab`] on `behaviour`, registered at `host`, with its collections listed.
+fn fields_tab(host: &str, behaviour: FakeBehaviour) -> (TestApp, FakeServer) {
+    let server = register_fake(DriverKind::Mongodb, behaviour);
+    let mut t = mongo_tab(host, Some("test"));
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    (t, server)
+}
+
+/// [`fields_tab`] on a server whose metadata answers wait for the `Notify`, one per signal.
+fn held_fields_tab(host: &str) -> (TestApp, FakeServer, Arc<Notify>) {
+    let hold = Arc::new(Notify::new());
+    let behaviour = fields_behaviour(host).meta_hold(hold.clone());
+    let server = register_fake(DriverKind::Mongodb, behaviour);
+    let mut t = mongo_tab(host, Some("test"));
+    release_until(&mut t, &hold, |a| {
+        loaded(a, &mongo_key(), "test") && a.metadata().schemas(&mongo_key()).is_some()
+    });
+    (t, server, hold)
+}
+
+/// Empties the active console and types `text`, the auto-open due after each key.
+fn retype(t: &mut TestApp, text: &str) {
+    ctrl(t, 'a');
+    t.plain(KeyCode::Delete);
+    type_slowly(t, text);
+}
+
+/// Types `text`, the auto-open due after each key.
+fn type_slowly(t: &mut TestApp, text: &str) {
+    for c in text.chars() {
+        t.plain(KeyCode::Char(c));
+        t.app.poll_timers(later());
+    }
+}
+
+fn has(app: &App, label: &str) -> bool {
+    labels_of(app).iter().any(|l| l == label)
+}
+
+fn status(t: &TestApp) -> Option<MetaStatus> {
+    list(t).map(|l| l.status)
+}
+
+/// Opens the node of the tree labelled `label`, from any focus.
+fn expand(t: &mut TestApp, label: &str) {
+    if t.app.focus() != Focus::Databases {
+        t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    }
+    t.select_tree_row(label);
+    t.plain(KeyCode::Enter);
+}
+
+/// Opens `test` in the tree.
+fn expand_test(t: &mut TestApp) {
+    expand(t, "mongo");
+    expand(t, "test");
+    t.pump_until("the tree's collections", TIMEOUT, |a| {
+        a.db_tree_rows().iter().any(|r| r.label == "pedidos")
+    });
+}
+
+fn focus_editor(t: &mut TestApp) {
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+}
+
+/// Review Focus 5: a name still being typed, or of no collection, samples nothing; a listed
+/// one is sampled once, whatever is typed after and in every tab of the connection.
+#[test]
+fn fields_are_asked_once_and_only_for_a_listed_collection() {
+    let host = "fake://fields_are_asked_once_and_only_for_a_listed_collection";
+    let (mut t, server) = fields_tab(host, fields_behaviour(host));
+    for unlisted in [
+        "db.pedido.find({n",
+        "db.Pedidos.find({n",
+        "db.nada.aggregate([{$match: {n",
+        "db.getCollection('pedid').find({n",
+        "db.getSiblingDB('outro').pedidos.find({n",
+        // Listed, where no field goes.
+        "db.pedidos.find({$a",
+        "db.pedidos.aggregate([{$m",
+        "db.pedidos.fi",
+    ] {
+        retype(&mut t, unlisted);
+        assert!(list(&t).is_some(), "{unlisted:?}: the rest shows");
+        ctrl_space(&mut t);
+        t.pump_for(Duration::from_millis(30));
+        assert!(!has(&t.app, "cliente"), "{unlisted:?}");
+        assert_eq!(samples(&server), 0, "{unlisted:?}");
+    }
+    // Typed at once: the list never opened where the fields go.
+    retype(&mut t, "");
+    t.type_str("db.pedidos.find({a: {$g");
+    t.app.poll_timers(later());
+    assert!(has(&t.app, "$gt"));
+    assert_eq!(samples(&server), 0);
+    retype(&mut t, "db.pedidos.find({c");
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+    let item = |t: &TestApp| list(t).unwrap().items[0].clone();
+    assert_eq!(
+        (item(&t).label.as_str(), item(&t).detail.as_str()),
+        ("cliente", "string")
+    );
+    assert_eq!(status(&t), Some(MetaStatus::Ready));
+    type_slowly(&mut t, "li");
+    t.plain(KeyCode::Backspace);
+    retype(&mut t, "db.pedidos.updateOne({_id: 1}, {$set: {to");
+    assert_eq!(labels(&t), ["total"]);
+    ctrl_space(&mut t);
+    // Another tab of the connection.
+    let first = t.app.tabs().active().id;
+    ctrl(&mut t, 't');
+    assert_ne!(t.app.tabs().active().id, first);
+    pick_first(&mut t);
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("test"));
+    type_slowly(&mut t, "db.pedidos.distinct('cl");
+    assert_eq!(labels(&t), ["cliente"]);
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(count(&server, &sample("pedidos")), 1);
+    assert_eq!(samples(&server), 1);
+}
+
+/// Moving the cursor into the arguments, or pasting them, samples nothing.
+#[test]
+fn moving_the_cursor_samples_nothing() {
+    let host = "fake://moving_the_cursor_samples_nothing";
+    let (mut t, server) = fields_tab(host, fields_behaviour(host));
+    t.send(AppEvent::Input(Event::Paste(
+        "db.pedidos.find({cli: 1})".into(),
+    )));
+    for key in [KeyCode::Left; 8].into_iter().chain([KeyCode::Right; 3]) {
+        t.plain(key);
+        t.app.poll_timers(later());
+        t.pump_for(Duration::from_millis(5));
+    }
+    assert!(list(&t).is_none());
+    assert_eq!(samples(&server), 0);
+}
+
+#[test]
+fn operators_show_while_the_fields_load() {
+    let host = "fake://operators_show_while_the_fields_load";
+    let (mut t, server, hold) = held_fields_tab(host);
+    t.type_str("db.pedidos.find({");
+    ctrl_space(&mut t);
+    assert_eq!(status(&t), Some(MetaStatus::Loading));
+    let operators = labels(&t);
+    assert!(
+        operators.iter().all(|l| l.starts_with('$')),
+        "{operators:?}"
+    );
+    // The item chosen stays when the fields come, above it.
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Down);
+    let chosen = selected_label(&t);
+    assert_eq!(chosen.as_deref(), Some(operators[2].as_str()));
+    release_until(&mut t, &hold, |a| has(a, "cliente"));
+    let all = [
+        &["_id", "cliente", "total"].map(String::from)[..],
+        &operators,
+    ]
+    .concat();
+    assert_eq!(labels(&t), all);
+    assert_eq!(selected_label(&t), chosen);
+    assert_eq!(status(&t), Some(MetaStatus::Ready));
+    assert_eq!(samples(&server), 1);
+    // So does the first one, which nobody moved to: `Enter` accepts what was on the screen.
+    retype(&mut t, "db.clientes.find({");
+    ctrl_space(&mut t);
+    let first = selected_label(&t);
+    assert_eq!(first.as_deref(), Some(operators[0].as_str()));
+    release_until(&mut t, &hold, |a| has(a, "nome"));
+    assert_eq!(selected_label(&t), first);
+    // A key typed selects the best again.
+    t.type_str("n");
+    assert_eq!(selected_label(&t).as_deref(), Some("nome"));
+}
+
+/// With nothing but fields to offer, the list opens when they come: also when it was open with
+/// an operator that the last key typed left out.
+#[test]
+fn the_list_opens_when_the_fields_it_waits_for_come() {
+    for typed in ["cli", "cl"] {
+        let host = format!("fake://the_list_opens_when_the_fields_it_waits_for_come_{typed}");
+        let (mut t, _server, hold) = held_fields_tab(&host);
+        type_slowly(&mut t, "db.pedidos.find({c");
+        assert_eq!(labels(&t), ["$comment", "$jsonSchema"]);
+        type_slowly(&mut t, &typed[1..]);
+        assert!(list(&t).is_none(), "{typed}: {:?}", labels(&t));
+        release_until(&mut t, &hold, |a| {
+            a.metadata()
+                .table(&mongo_key(), "test", "pedidos")
+                .is_some()
+        });
+        assert_eq!(labels(&t), ["cliente"], "{typed}");
+    }
+}
+
+/// Fields that come after the person closed the list, moved on or changed tab are kept, and
+/// open nothing.
+#[test]
+fn late_fields_open_nothing() {
+    for (how, key, mods) in [
+        ("esc", KeyCode::Esc, KeyModifiers::NONE),
+        ("move", KeyCode::Left, KeyModifiers::NONE),
+        ("tab", KeyCode::Char('t'), KeyModifiers::CONTROL),
+        ("focus", KeyCode::Char('2'), KeyModifiers::ALT),
+    ] {
+        // The list open with the operators, and still closed for want of an item.
+        for typed in ["db.pedidos.find({$nor: [{", "db.pedidos.find({cli"] {
+            let shows = typed.ends_with('{');
+            let host = format!("fake://late_fields_open_nothing_{how}_{shows}");
+            let (mut t, server, hold) = held_fields_tab(&host);
+            type_slowly(&mut t, typed);
+            if shows {
+                ctrl_space(&mut t);
+            }
+            assert_eq!(list(&t).is_some(), shows);
+            let tab = t.app.tabs().active().id;
+            t.key(key, mods);
+            release_until(&mut t, &hold, |a| {
+                a.metadata()
+                    .table(&mongo_key(), "test", "pedidos")
+                    .is_some()
+            });
+            let still = t.app.tabs().iter().find(|t| t.id == tab).unwrap();
+            assert!(still.completion.is_none(), "{how} {typed:?}");
+            assert!(list(&t).is_none(), "{how} {typed:?}");
+            assert_eq!(samples(&server), 1);
+        }
+    }
+}
+
+/// A tab left while its list waited for the fields does not open it once back there.
+#[test]
+fn a_tab_left_opens_nothing_once_back() {
+    let host = "fake://a_tab_left_opens_nothing_once_back";
+    let (mut t, _server, hold) = held_fields_tab(host);
+    let tab = t.app.tabs().active().id;
+    ctrl(&mut t, 't');
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    type_slowly(&mut t, "db.pedidos.find({cli");
+    // With the mouse: any key would drop the wait too.
+    for (title, first) in [("console-2", false), ("console-1", true)] {
+        let (x, y) = t.find_on_screen(title);
+        t.click(x, y);
+        assert_eq!(t.app.tabs().active().id == tab, first);
+    }
+    assert_eq!(t.app.focus(), Focus::Editor);
+    release_until(&mut t, &hold, |a| {
+        a.metadata()
+            .table(&mongo_key(), "test", "pedidos")
+            .is_some()
+    });
+    assert!(list(&t).is_none(), "{:?}", labels(&t));
+}
+
+#[test]
+fn a_failed_sample_is_not_retried_on_each_key() {
+    let host = "fake://a_failed_sample_is_not_retried_on_each_key";
+    let denied = DbError::Query {
+        message: "not authorized on test".into(),
+        position: None,
+    };
+    let docs = vec![bson::doc! {"_id": 1, "cliente": "a"}];
+    let server = register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "pedidos", docs)
+            .fail_batch("test", "pedidos", 1, denied.clone()),
+    );
+    let asked = || {
+        let ops = server.ops();
+        ops.iter()
+            .filter(|o| *o == "aggregate test.pedidos")
+            .count()
+    };
+    let mut t = mongo_tab(host, Some("test"));
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    t.type_str("db.pedidos.find({");
+    ctrl_space(&mut t);
+    t.pump_until("the failure", TIMEOUT, |a| {
+        let open = a.tabs().active().completion.as_ref();
+        open.is_some_and(|l| l.status == MetaStatus::Failed)
+    });
+    assert!(has(&t.app, "$and"), "the operators show");
+    assert!(t.screen().contains(tr(Msg::CompletionMetaFailed)));
+    let noted = |a: &App| warnings_about(a, "test.pedidos");
+    t.pump_until("the notice", TIMEOUT, |a| noted(a) == 1);
+    assert_eq!(asked(), 1);
+    type_slowly(&mut t, "co");
+    assert_eq!(status(&t), Some(MetaStatus::Failed));
+    t.plain(KeyCode::Backspace);
+    retype(&mut t, "db.pedidos.find({$or: [{e");
+    assert_eq!(status(&t), Some(MetaStatus::Failed));
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!((asked(), noted(&t.app)), (1, 1));
+    // Opening the collection in the tree asks again.
+    expand_test(&mut t);
+    expand(&mut t, "pedidos");
+    t.pump_until("the tree's fields", TIMEOUT, |a| {
+        a.metadata()
+            .table(&mongo_key(), "test", "pedidos")
+            .is_some()
+    });
+    focus_editor(&mut t);
+    retype(&mut t, "db.pedidos.find({c");
+    assert_eq!(labels(&t)[0], "cliente");
+    assert_eq!(status(&t), Some(MetaStatus::Ready));
+    assert_eq!(asked(), 2);
+}
+
+/// `Ctrl+Space` loads again what failed, as it does on SQL.
+#[test]
+fn ctrl_space_asks_a_failed_sample_again() {
+    let host = "fake://ctrl_space_asks_a_failed_sample_again";
+    let timeout = DbError::Query {
+        message: "operation exceeded time limit".into(),
+        position: None,
+    };
+    let docs = vec![bson::doc! {"_id": 1, "cliente": "a"}];
+    register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "pedidos", docs)
+            .fail_batch("test", "pedidos", 1, timeout),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    t.type_str("db.pedidos.find({");
+    ctrl_space(&mut t);
+    t.pump_until("the failure", TIMEOUT, |a| {
+        let open = a.tabs().active().completion.as_ref();
+        open.is_some_and(|l| l.status == MetaStatus::Failed)
+    });
+    ctrl_space(&mut t);
+    assert_eq!(status(&t), Some(MetaStatus::Loading));
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+}
+
+#[test]
+fn ddl_and_refresh_ask_again() {
+    let host = "fake://ddl_and_refresh_ask_again";
+    let ddl = "db.pedidos.createIndex({total: 1})";
+    let (mut t, server) = fields_tab(host, fields_behaviour(host).respond(ddl, FakeExec::Ddl));
+    let filter = "db.pedidos.find({c";
+    retype(&mut t, filter);
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+    assert_eq!(samples(&server), 1);
+    // After a DDL statement: when the fields are needed again, the old ones showing meanwhile.
+    ctrl(&mut t, 'a');
+    t.plain(KeyCode::Delete);
+    run_text(&mut t, ddl);
+    t.pump_until("the reload", TIMEOUT, |a| {
+        count(&server, &tables("test")) == 2 && loaded(a, &mongo_key(), "test")
+    });
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(samples(&server), 1, "nothing asked for them yet");
+    retype(&mut t, filter);
+    assert_eq!(labels(&t)[0], "cliente");
+    t.pump_until("the new fields", TIMEOUT, |a| {
+        let open = a.tabs().active().completion.as_ref();
+        samples(&server) == 2 && open.is_some_and(|l| l.status == MetaStatus::Ready)
+    });
+    type_slowly(&mut t, "l");
+    // The tree's reload drops them.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    t.select_tree_row("mongo");
+    t.plain(KeyCode::Char('R'));
+    t.pump_until("the names again", TIMEOUT, |a| {
+        count(&server, &tables("test")) == 3 && loaded(a, &mongo_key(), "test")
+    });
+    focus_editor(&mut t);
+    assert_eq!(samples(&server), 2);
+    retype(&mut t, filter);
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+    assert_eq!(samples(&server), 3);
+}
+
+#[test]
+fn the_tree_and_completion_share_the_fields() {
+    let host = "fake://the_tree_and_completion_share_the_fields";
+    let (mut t, server) = fields_tab(host, fields_behaviour(host));
+    // Sampled by the tree first.
+    expand_test(&mut t);
+    expand(&mut t, "pedidos");
+    t.pump_until("the tree's fields", TIMEOUT, |a| {
+        a.metadata()
+            .table(&mongo_key(), "test", "pedidos")
+            .is_some()
+    });
+    focus_editor(&mut t);
+    retype(&mut t, "db.pedidos.find({c");
+    assert_eq!(labels(&t)[0], "cliente");
+    // Then by completion.
+    retype(&mut t, "db.clientes.find({n");
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "nome"));
+    expand(&mut t, "clientes");
+    let folders = |a: &App| {
+        let rows = a.db_tree_rows();
+        rows.iter()
+            .filter(|r| r.label == tr(Msg::FolderFields))
+            .count()
+    };
+    assert_eq!(folders(&t.app), 2, "open at once");
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(count(&server, &sample("pedidos")), 1);
+    assert_eq!(count(&server, &sample("clientes")), 1);
+}
+
+/// A collection opened in the tree while completion samples it waits for that sample.
+#[test]
+fn the_tree_joins_a_sample_on_its_way() {
+    let host = "fake://the_tree_joins_a_sample_on_its_way";
+    let (mut t, server, hold) = held_fields_tab(host);
+    expand_test(&mut t);
+    focus_editor(&mut t);
+    type_slowly(&mut t, "db.pedidos.find({c");
+    t.pump_until("the sample asked", TIMEOUT, |_| samples(&server) == 1);
+    expand(&mut t, "pedidos");
+    release_until(&mut t, &hold, |a| {
+        a.db_tree_rows()
+            .iter()
+            .any(|r| r.label == tr(Msg::FolderFields))
+    });
+    hold.notify_one();
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(samples(&server), 1);
+}
+
+/// Two connections never share fields, also with equal names of database and collection.
+#[test]
+fn connections_do_not_share_fields() {
+    let hosts = ["f1", "f2"].map(|c| format!("fake://connections_do_not_share_fields_{c}"));
+    let servers = [("um", 0), ("dois", 1)].map(|(field, i): (&str, usize)| {
+        let behaviour = FakeBehaviour::new(&hosts[i]);
+        let behaviour = behaviour.columns("test", "pedidos", &[(field, "int")]);
+        register_fake(DriverKind::Mongodb, behaviour)
+    });
+    let second = mongo_toml(&hosts[1]).replace("f1", "f2");
+    let second = second.replace("\"mongo\"", "\"outra\"");
+    let session = "version = 1\nactive = 0\n\
+         [panels]\nfiles = false\ndatabases = false\nbottom = \"output\"\nfullscreen = false\n\
+         [[tabs]]\nkey = \"s1\"\ntitle = \"console-1\"\nconnection = \"f1\"\ntext = \"\"\n\
+         [[tabs]]\nkey = \"s2\"\ntitle = \"console-2\"\nconnection = \"f2\"\ntext = \"\"\n";
+    let toml = format!("{}{second}", mongo_toml(&hosts[0]));
+    let mut t = TestApp::with_connections_toml(&toml).restart(|p| {
+        std::fs::write(p.data_dir.join("session.toml"), session).unwrap();
+    });
+    for (i, field) in ["um", "dois"].into_iter().enumerate() {
+        let key = MetaKey::new(["f1", "f2"][i], None);
+        t.pump_until("the names", TIMEOUT, |a| loaded(a, &key, "test"));
+        type_slowly(&mut t, "db.pedidos.distinct('");
+        t.pump_until("the fields", TIMEOUT, |a| labels_of(a) == [field]);
+        assert_eq!(samples(&servers[i]), 1);
+        t.key(KeyCode::PageDown, KeyModifiers::CONTROL);
+    }
+    assert_eq!(samples(&servers[0]), 1);
+}
+
+/// Nothing is sampled while the tab's session is connecting, nor once it was lost, until one
+/// connects again.
+#[test]
+fn a_tab_without_its_connection_samples_nothing() {
+    let host = "fake://a_tab_without_its_connection_samples_nothing";
+    let hold = Arc::new(Notify::new());
+    let lose = FakeExec::Fail(DbError::ConnectionLost("eof".into()));
+    let behaviour = fields_behaviour(host)
+        .hold(hold.clone())
+        .respond("db.cair()", lose);
+    let server = register_fake(DriverKind::Mongodb, behaviour);
+    let mut t = mongo_tab(host, Some("test"));
+    release_until(&mut t, &hold, |a| loaded(a, &mongo_key(), "test"));
+    let quiet = |t: &mut TestApp, when: &str| {
+        for asks in ["c", "$"] {
+            retype(t, &format!("db.pedidos.find({{{asks}"));
+            ctrl_space(t);
+            t.pump_for(Duration::from_millis(30));
+            assert!(has(&t.app, "$comment"), "{when}: the operators show");
+            assert_eq!(status(t), Some(MetaStatus::Ready), "{when}");
+            assert_eq!(samples(&server), 0, "{when}");
+        }
+        ctrl(t, 'a');
+        t.plain(KeyCode::Delete);
+    };
+    run_text(&mut t, "db.cair()");
+    assert!(t.app.tabs().active().connecting);
+    quiet(&mut t, "connecting");
+    release_until(&mut t, &hold, |a| a.tabs().active().session.is_none());
+    quiet(&mut t, "lost");
+    run_text(&mut t, "db.x.find()");
+    release_until(&mut t, &hold, |a| {
+        let tab = a.tabs().active();
+        tab.session.is_some() && !tab.connecting && tab.running.is_none()
+    });
+    retype(&mut t, "db.pedidos.find({c");
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+    assert_eq!(samples(&server), 1);
+}
+
+/// A sample dropped with the worker of a connection no tab is on is as if never asked.
+#[test]
+fn a_sample_dropped_with_its_worker_is_forgotten() {
+    let host = "fake://a_sample_dropped_with_its_worker_is_forgotten";
+    let (mut t, server, _hold) = held_fields_tab(host);
+    let state = |a: &App| {
+        let cache = a.metadata();
+        cache.detail_state(&mongo_key(), "test", "pedidos").cloned()
+    };
+    type_slowly(&mut t, "db.pedidos.find({c");
+    t.pump_until("the sample asked", TIMEOUT, |_| samples(&server) == 1);
+    assert_eq!(state(&t.app), Some(LoadState::Pending));
+    close_tab(&mut t);
+    assert_eq!(t.app.metadata_session(&mongo_key()), None);
+    assert_eq!(state(&t.app), None);
+}
+
+/// A sample lost with its connection fails, and is asked again once the tab connects.
+#[test]
+fn a_sample_lost_with_its_connection_loads_once_the_tab_connects() {
+    let host = "fake://a_sample_lost_with_its_connection_loads_once_the_tab_connects";
+    let docs = vec![bson::doc! {"_id": 1, "cliente": "a"}];
+    let lost = DbError::ConnectionLost("eof".into());
+    register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "pedidos", docs)
+            .fail_batch("test", "pedidos", 1, lost),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    t.type_str("db.pedidos.find({");
+    ctrl_space(&mut t);
+    t.pump_until("the loss", TIMEOUT, |a| {
+        a.metadata_session(&mongo_key()).is_none()
+    });
+    assert_eq!(status(&t), Some(MetaStatus::Failed));
+    assert!(t.app.modal().is_none());
+    ctrl(&mut t, 'a');
+    t.plain(KeyCode::Delete);
+    run_text(&mut t, "db.pedidos.countDocuments()");
+    t.pump_until("the run", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        tab.session.is_some() && !tab.connecting && tab.running.is_none()
+    });
+    retype(&mut t, "db.pedidos.find({c");
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+}
+
+/// `$` and an opening quote ask for the list inside the arguments of a call, and keep it open.
+#[test]
+fn dollar_and_a_quote_open_the_list_inside_arguments() {
+    let host = "fake://dollar_and_a_quote_open_the_list_inside_arguments";
+    let (mut t, _server) = fields_tab(host, fields_behaviour(host));
+    t.type_str("db.pedidos.find({c");
+    t.app.poll_timers(later());
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+    let opens = |t: &mut TestApp, before: &str, key: char| {
+        ctrl(t, 'a');
+        t.plain(KeyCode::Delete);
+        t.type_str(before);
+        t.plain(KeyCode::Esc);
+        t.app.poll_timers(later());
+        assert!(list(t).is_none(), "{before:?}");
+        t.plain(KeyCode::Char(key));
+        t.app.poll_timers(later());
+        labels(t).first().cloned()
+    };
+    for (before, key, first) in [
+        ("db.pedidos.find({", '$', Some("$or")),
+        ("db.pedidos.find({", '"', Some("_id")),
+        ("db.pedidos.find({", '\'', Some("_id")),
+        ("db.pedidos.aggregate([{", '$', Some("$out")),
+        ("db.pedidos.aggregate([{$unwind: \"", '$', Some("$_id")),
+        ("db.getCollection(", '"', Some("clientes")),
+        // A closing quote, a value, and outside the arguments.
+        ("db.pedidos.find({\"cliente", '"', None),
+        ("db.pedidos.find({a: ", '"', None),
+        ("db.", '$', None),
+        ("print(", '"', None),
+        ("db.pedidos.find({a: 1})", '"', None),
+        // Neither asks for it anywhere, as in SQL.
+        ("db.pedidos.find(", '{', None),
+        ("db.pedidos.find({a: 1", ',', None),
+    ] {
+        assert_eq!(
+            opens(&mut t, before, key).as_deref(),
+            first,
+            "{before:?} {key}"
+        );
+    }
+    // An open list goes on while its context fits.
+    retype(&mut t, "");
+    t.type_str("db.pedidos.find({");
+    ctrl_space(&mut t);
+    for (key, first) in [('"', "_id"), ('t', "total"), ('o', "total")] {
+        t.plain(KeyCode::Char(key));
+        assert_eq!(labels(&t).first().map(String::as_str), Some(first), "{key}");
+    }
+    t.plain(KeyCode::Char('"'));
+    assert!(list(&t).is_none(), "the string is closed");
+    retype(&mut t, "");
+    t.type_str("db.pedidos.find({");
+    ctrl_space(&mut t);
+    t.plain(KeyCode::Char('$'));
+    assert!(labels(&t).iter().all(|l| l.starts_with('$')));
+    t.plain(KeyCode::Char('o'));
+    assert_eq!(selected_label(&t).as_deref(), Some("$or"));
+    t.plain(KeyCode::Enter);
+    assert_eq!(text(&t), "db.pedidos.find({$or");
+}
+
+/// In an SQL tab, `$` and a quote open nothing and close the list, as ever.
+#[test]
+fn dollar_and_a_quote_are_not_sql_triggers() {
+    let mut t = shop("dollar_and_a_quote_are_not_sql_triggers");
+    for key in ['$', '"', '\''] {
+        retype(&mut t, "");
+        t.type_str("SELECT * FROM orders WHERE ");
+        t.plain(KeyCode::Char(key));
+        t.app.poll_timers(later());
+        assert!(list(&t).is_none(), "{key}");
+        t.plain(KeyCode::Backspace);
+        ctrl_space(&mut t);
+        assert!(list(&t).is_some());
+        t.plain(KeyCode::Char(key));
+        assert!(list(&t).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn mongo_field_popup_80x24() {
+    let host = "fake://mongo_field_popup_80x24";
+    let fields = [
+        ("_id", "objectId"),
+        ("cliente", "string"),
+        ("endereco.cidade", "string"),
+        ("itens[].sku", "string"),
+        ("total", "mixed"),
+    ];
+    let behaviour = FakeBehaviour::new(host).columns("test", "pedidos", &fields);
+    let (mut t, _server) = fields_tab(host, behaviour);
+    t.type_str("db.pedidos.find({");
+    ctrl_space(&mut t);
+    t.pump_until("the fields", TIMEOUT, |a| has(a, "cliente"));
+    // Opened again with the fields there, the first item is the first field.
+    ctrl_space(&mut t);
+    let screen = t.screen_sized(80, 24);
+    insta::assert_snapshot!(screen);
+}

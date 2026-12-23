@@ -4,11 +4,11 @@ use std::collections::HashSet;
 
 use super::tests::{at, catalog_fixture, labels};
 use super::*;
-use crate::db::types::{ColumnInfo, TableColumns};
+use crate::db::types::{ColumnInfo, TableDetail, TableInfo, TableType};
 use crate::db::worker::MetadataResponse;
-use crate::metadata::{Catalog, MetaKey, MetadataCache};
+use crate::metadata::{Catalog, LoadState, MetaKey, MetadataCache};
 use crate::mongo::operators;
-use crate::sql::complete::{Completion, Insertion, ItemKind, MetaStatus};
+use crate::sql::complete::{Completion, Insertion, ItemKind, MetaStatus, MAX_ITEMS};
 
 /// The place at the cursor, with the collection it reads (`database/name`, the database only
 /// when the statement names one); `None` outside [`Want::Argument`].
@@ -293,6 +293,8 @@ fn the_collection_is_asked_only_where_fields_go() {
     let name = |src: &str| at(src).collection().map(|c| c.name.clone());
     assert_eq!(name("db.c.find({|").as_deref(), Some("c"));
     assert_eq!(name("db.c.distinct('|").as_deref(), Some("c"));
+    let path = "db.c.aggregate([{$project: {a: '$|";
+    assert_eq!(name(path).as_deref(), Some("c"));
     for src in [
         "db.c.find({a: {|",
         "db.c.aggregate([{|",
@@ -302,6 +304,9 @@ fn the_collection_is_asked_only_where_fields_go() {
         "db.c.aggregate([{$lookup: {foreignField: '|",
         "db.getCollection('|",
         "db.c.|",
+        // An operator is being typed.
+        "db.c.find({$|",
+        "db.c.find({\"$a|",
     ] {
         assert_eq!(name(src), None, "{src:?}");
     }
@@ -396,17 +401,32 @@ fn reshaping_stages_replace_the_fields() {
     assert!(c.extra_fields.is_empty());
 }
 
-/// [`catalog_fixture`] with the fields of `pedidos`.
-fn catalog_with_fields() -> (MetadataCache, MetaKey, Vec<String>) {
-    let (mut cache, key, path) = catalog_fixture();
-    let field = |(name, type_name): (&str, &str)| ColumnInfo {
-        name: name.into(),
-        type_name: type_name.into(),
+/// A sampled collection `test.name`.
+fn sampled(name: &str, fields: &[(&str, &str)]) -> MetadataResponse {
+    let field = |(name, type_name): &(&str, &str)| ColumnInfo {
+        name: (*name).into(),
+        type_name: (*type_name).into(),
         nullable: true,
         primary_key: false,
         generated: false,
     };
-    let columns = [
+    MetadataResponse::Table(TableDetail {
+        table: TableInfo {
+            schema: "test".into(),
+            name: name.into(),
+            kind: TableType::Table,
+            partition_of: None,
+        },
+        columns: fields.iter().map(field).collect(),
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+    })
+}
+
+/// [`catalog_fixture`] with the fields of `pedidos`.
+fn catalog_with_fields() -> (MetadataCache, MetaKey, Vec<String>) {
+    let (mut cache, key, path) = catalog_fixture();
+    let fields = [
         ("_id", "objectId"),
         ("cliente", "string"),
         ("endereco", "object"),
@@ -418,18 +438,7 @@ fn catalog_with_fields() -> (MetadataCache, MetaKey, Vec<String>) {
         ("$price", "int"),
         ("ref.$id", "int"),
     ];
-    let columns = vec![TableColumns {
-        table: "pedidos".into(),
-        columns: columns.into_iter().map(field).collect(),
-    }];
-    assert!(cache.apply(
-        &key,
-        0,
-        MetadataResponse::Columns {
-            schema: "test".into(),
-            columns
-        }
-    ));
+    assert!(cache.apply(&key, 0, sampled("pedidos", &fields)));
     (cache, key, path)
 }
 
@@ -994,6 +1003,78 @@ fn operators_show_without_the_fields() {
     let (filter, stage) = (format!("{far}find({{|"), format!("{far}aggregate([{{|"));
     assert_eq!(run(&filter, listed), (n, MetaStatus::Loading));
     assert_eq!(run(&stage, listed).1, MetaStatus::Ready);
+}
+
+/// The status is the one of the sample, once it was asked for.
+#[test]
+fn the_status_is_the_state_of_the_sample() {
+    let (mut cache, key, path) = catalog_fixture();
+    let run = |cache: &MetadataCache, src: &str| {
+        let c = complete(&Request {
+            context: &at(src),
+            catalog: Some(&Catalog::new(cache, &key, Some(&path))),
+            database: "test",
+            manual: false,
+        });
+        (c.items.len(), c.status)
+    };
+    let filter = "db.pedidos.find({|";
+    let operators = operators::QUERY_TOP.len();
+    let failed = LoadState::Failed("not authorized".into());
+    for (state, status) in [
+        (LoadState::Pending, MetaStatus::Loading),
+        (failed.clone(), MetaStatus::Failed),
+        (LoadState::NeedsLogin, MetaStatus::NeedsLogin),
+    ] {
+        cache.set_detail_state(&key, "test", "pedidos", state);
+        assert_eq!(run(&cache, filter), (operators, status));
+        // Another collection, and where no field goes.
+        assert_eq!(
+            run(&cache, "db.c.sub.find({|"),
+            (operators, MetaStatus::Ready)
+        );
+        assert_eq!(run(&cache, "db.pedidos.find({$|").1, MetaStatus::Ready);
+        assert_eq!(run(&cache, "db.pedidos.find({a: {|").1, MetaStatus::Ready);
+    }
+    assert!(cache.apply(&key, 0, sampled("pedidos", &[("a", "int")])));
+    assert_eq!(run(&cache, filter), (operators + 1, MetaStatus::Ready));
+    // Asked again: the fields known show meanwhile.
+    cache.set_detail_state(&key, "test", "pedidos", LoadState::Pending);
+    assert_eq!(run(&cache, filter), (operators + 1, MetaStatus::Loading));
+    // An empty collection has none.
+    assert!(cache.apply(&key, 0, sampled("c.sub", &[])));
+    let empty = run(&cache, "db.c.sub.find({|");
+    assert_eq!(empty, (operators, MetaStatus::Ready));
+}
+
+/// More fields than places leave room for the operators of the position.
+#[test]
+fn many_fields_leave_room_for_the_operators() {
+    let (mut cache, key, path) = catalog_fixture();
+    let names: Vec<String> = (0..300).map(|i| format!("campo{i:03}")).collect();
+    let fields: Vec<_> = names.iter().map(|n| (n.as_str(), "int")).collect();
+    for n in [300, MAX_ITEMS, MAX_ITEMS - 3, 5] {
+        assert!(cache.apply(&key, 0, sampled("pedidos", &fields[..n])));
+        let run = |src: &str| {
+            complete(&Request {
+                context: &at(src),
+                catalog: Some(&Catalog::new(&cache, &key, Some(&path))),
+                database: "test",
+                manual: false,
+            })
+        };
+        let c = run("db.pedidos.find({|");
+        let words = operators::QUERY_TOP.len();
+        let kept = n.min(MAX_ITEMS - words);
+        let list = labels(&c);
+        assert_eq!(list.len(), kept + words, "{n}");
+        assert!(list[..kept].iter().zip(&names).all(|(l, n)| l.0 == n));
+        let operators: Vec<_> = list[kept..].iter().map(|l| l.0).collect();
+        assert_eq!(operators, operators::QUERY_TOP, "{n}");
+        // No operator there, or a name typed: the fields take every place.
+        assert_eq!(run("db.pedidos.find({}, {|").items.len(), n.min(MAX_ITEMS));
+        assert_eq!(run("db.pedidos.find({cam|").items.len(), n.min(MAX_ITEMS));
+    }
 }
 
 /// The analysis runs at each key: it must stay linear in the statement. A quadratic one would

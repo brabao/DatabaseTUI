@@ -143,12 +143,25 @@ impl Context {
         }
     }
 
-    /// The collection whose fields the position asks for: `None` when it takes no fields,
-    /// has no collection, or comes after a stage that replaced the documents.
+    /// Whether fields are offered: the position takes them, and what is typed there does not
+    /// start an operator (a `$`, except in a field path).
+    pub fn takes_fields(&self) -> bool {
+        match &self.want {
+            Want::Argument { place, .. } => {
+                place.takes_fields()
+                    && (*place == Place::FieldPath || !self.prefix.starts_with('$'))
+            }
+            _ => false,
+        }
+    }
+
+    /// The collection whose fields the position asks for: `None` when it takes no fields
+    /// ([`Context::takes_fields`]), has no collection, or comes after a stage that replaced
+    /// the documents.
     pub fn collection(&self) -> Option<&CollRef> {
         match &self.want {
-            Want::Argument { coll, place }
-                if place.takes_fields() && self.source_fields && !coll.name.is_empty() =>
+            Want::Argument { coll, .. }
+                if self.takes_fields() && self.source_fields && !coll.name.is_empty() =>
             {
                 Some(coll)
             }

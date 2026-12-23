@@ -1,0 +1,28 @@
+---
+source: tests/completion_flow.rs
+expression: screen
+---
+ 📄  console-1●                                                                  
+╭ 🍃  mongo/test ───────────────────────────────────────────────────────────────╮
+│1  db.pedidos.find({╭────────────────────────────╮                            │
+│                    │c _id               objectId│                            │
+│                    │c cliente             string│                            │
+│                    │c endereco.cidade     string│                            │
+│                    │c itens[].sku         string│                            │
+│                    │c total                mixed│                            │
+│                    │k $and                      │                            │
+│                    │k $comment                  │                            │
+│                    │k $expr                     │                            │
+│                    │k $jsonSchema               │                            │
+│                    ╰ 1/14 ──────────────────────╯                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭───────────────────────────────────────────────────────── Result │ Saída │ IA ╮
+│Nenhuma consulta executada.                                                   │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ F12 / ? Ajuda   Ctrl+Q Sair   F5 / Ctrl+Enter Executar   F6 Escolher conexão  …

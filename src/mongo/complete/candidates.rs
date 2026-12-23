@@ -15,6 +15,9 @@ use crate::sql::complete::{
 
 use super::context::{cursor_methods, CollRef, Context, Place, Want, OWN_KEYS};
 
+/// The most places of the list that fields leave to the operators after them.
+const WORDS_KEPT: usize = 40;
+
 /// What `show` takes.
 const SHOW: &[&str] = &["collections", "databases", "dbs", "tables"];
 
@@ -50,17 +53,18 @@ pub struct Request<'a> {
 /// Except for globals, the candidates are the ones that fuzzy-match the prefix. Within a
 /// band, with an empty prefix, they are in alphabetical order; with one, the exact prefix
 /// (without case) first, then the matcher's score, the shorter and the alphabetical order.
-/// At most [`MAX_ITEMS`] are kept. Methods and functions insert `name()` with the cursor
-/// between the parentheses; a collection whose name is not valid after `db.` inserts
-/// `getCollection("name")`; the rest insert their name. As a key, a field that is not an
-/// identifier is quoted, and the marks of an array of documents go (`itens[].sku` inserts
+/// At most [`MAX_ITEMS`] are kept; in the arguments of a call with nothing typed, the fields
+/// leave room among them for the operators, at most 40. Methods and functions insert `name()`
+/// with the cursor between the parentheses; a collection whose name is not valid after `db.`
+/// inserts `getCollection("name")`; the rest insert their name. As a key, a field that is not
+/// an identifier is quoted, and the marks of an array of documents go (`itens[].sku` inserts
 /// `"itens.sku"`). Inside a string ([`Context::quoted`]) the name is escaped for its quote,
 /// which is written after it unless it is already there.
 ///
 /// The status follows the catalog's state of the database listed for [`Want::Database`] and
-/// [`Place::CollectionName`], or of the one of a collection whose fields are missing, is
-/// [`MetaStatus::Loading`] until the databases are listed for [`Want::UseDatabase`], and is
-/// [`MetaStatus::Ready`] for the rest.
+/// [`Place::CollectionName`]; for [`Context::collection`] that of the sample of its fields, or
+/// of its database's list while none was asked for. It is [`MetaStatus::Loading`] until the
+/// databases are listed for [`Want::UseDatabase`], and [`MetaStatus::Ready`] for the rest.
 pub fn complete(req: &Request) -> Completion {
     let ctx = req.context;
     let mut found = Found::new(ctx);
@@ -101,14 +105,10 @@ pub fn complete(req: &Request) -> Completion {
             if *place == Place::CollectionName {
                 status = found.collections(req.catalog, database);
             }
-            // A `$` starts an operator, except in a field path.
-            if place.takes_fields() && (*place == Place::FieldPath || !ctx.prefix.starts_with('$'))
-            {
-                let fields = source_fields(req, database, ctx.collection());
-                if let (Some([]), Some(cat)) = (fields, req.catalog) {
-                    status = MetaStatus::of(&cat.state(database));
-                }
-                found.fields(fields.unwrap_or_default());
+            if ctx.takes_fields() {
+                let (fields, state) = source_fields(req, database, ctx.collection());
+                status = state;
+                found.fields(fields);
             }
             found.all(1, ItemKind::Keyword, words(place));
         }
@@ -119,15 +119,24 @@ pub fn complete(req: &Request) -> Completion {
     }
 }
 
-/// The fields the catalog has of `coll`, in `database` (none yet: an empty list); `None`
-/// when the position asks for those of no collection.
+/// The sampled fields the catalog has of `coll`, in `database`, and how far they loaded: the
+/// state of the sample or, before one is asked for, of the list of collections (only one in it
+/// is sampled). No fields, and [`MetaStatus::Ready`], when the position asks for those of no
+/// collection.
 fn source_fields<'a>(
     req: &Request<'a>,
     database: &str,
     coll: Option<&CollRef>,
-) -> Option<&'a [ColumnInfo]> {
-    let coll = coll?;
-    Some(req.catalog?.columns(database, &coll.name))
+) -> (&'a [ColumnInfo], MetaStatus) {
+    let (Some(coll), Some(cat)) = (coll, req.catalog) else {
+        return (&[], MetaStatus::Ready);
+    };
+    let fields = cat.fields(database, &coll.name).unwrap_or_default();
+    let status = match cat.fields_state(database, &coll.name) {
+        Some(state) => MetaStatus::of(state),
+        None => MetaStatus::of(&cat.state(database)),
+    };
+    (fields, status)
 }
 
 /// The operators, stages or keys that `place` takes.
@@ -289,6 +298,16 @@ impl<'s> Found<'s> {
                 .then_with(tie)
         };
         let mut cands = std::mem::take(&mut self.cands);
+        if empty && matches!(self.ctx.want, Want::Argument { .. }) {
+            let words = cands.iter().filter(|c| c.band > 0).count();
+            let fields = cands.len() - words;
+            let room = MAX_ITEMS - words.min(WORDS_KEPT);
+            if fields > room {
+                // The fields are the best ones: the worst of them go.
+                cands.sort_unstable_by(order);
+                cands.drain(room..fields);
+            }
+        }
         if cands.len() > MAX_ITEMS {
             cands.select_nth_unstable_by(MAX_ITEMS - 1, order);
             cands.truncate(MAX_ITEMS);

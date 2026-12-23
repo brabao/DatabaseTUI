@@ -1041,6 +1041,7 @@ impl App {
                 tab.manual_tx = *manual_tx;
                 tab.tx_limit = *tx_limit;
                 tab.connecting = false;
+                tab.session_down = false;
                 tab.connecting_via = None;
                 tab.connecting_hop = None;
                 tab.session_database.clone_from(database);
@@ -1508,6 +1509,7 @@ fn session_ended(tab: &mut EditorTab, msg: String) -> (Vec<HistoryCommand>, Stat
     );
     // The worker is gone: nothing to close.
     tab.forget_session_state();
+    tab.session_down = true;
     (cmds, Some((msg, MessageLevel::Error)))
 }
 
@@ -1548,6 +1550,7 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
         .collect();
     tab.session = None;
     tab.connecting = false;
+    tab.session_down = true;
     tab.connecting_via = None;
     tab.connecting_hop = None;
     tab.use_pending = None;

@@ -565,8 +565,10 @@ impl App {
     /// [`App::meta_worker`]) at the cache's current generation, and tracks
     /// it until answered. The picker and completion do not ask what is
     /// already being loaded at that generation (the answer serves them
-    /// all); the tree always asks, as it always did. Returns whether a
-    /// worker took it (or the request it joined).
+    /// all); the tree always asks, as it always did, except for a table
+    /// completion already asked for (on MongoDB, a sample of the person's
+    /// documents): it takes that request over. Returns whether a worker
+    /// took it (or the request it joined).
     pub(super) fn send_meta(
         &mut self,
         key: &MetaKey,
@@ -584,10 +586,17 @@ impl App {
         let generation = self.cache.generation(key);
         let sent = self.meta_unanswered.entry(key.clone()).or_default();
         let asked = sent
-            .iter()
-            .any(|a| a.generation == generation && a.request == request);
-        if by != Asker::Tree && asked {
-            return true;
+            .iter_mut()
+            .find(|a| a.generation == generation && a.request == request);
+        if let Some(asked) = asked {
+            let sample = matches!(asked.request, MetadataRequest::Table { .. });
+            if by != Asker::Tree {
+                return true;
+            }
+            if sample && asked.by == Asker::Completion {
+                asked.by = by;
+                return true;
+            }
         }
         h.send(SessionCommand::LoadMetadata {
             generation,

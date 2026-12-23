@@ -439,6 +439,9 @@ pub struct EditorTab {
     /// Whether the session is still connecting (spawned, neither
     /// `Connected` nor `ConnectFailed` yet).
     pub connecting: bool,
+    /// Whether the tab's last session was lost, or could not connect, and
+    /// none connected since: completion samples no documents for the tab.
+    pub session_down: bool,
     /// While connecting: the SSH host (the connection's `ssh.host`) whose
     /// tunnel is being set up (plan decision 8); `None` once the database
     /// itself is being connected to, or without a tunnel.
@@ -545,6 +548,7 @@ impl EditorTab {
             draining: None,
             session: None,
             connecting: false,
+            session_down: false,
             connecting_via: None,
             connecting_hop: None,
             results: ResultTabs::default(),
@@ -788,6 +792,7 @@ impl EditorTab {
     pub fn forget_session_state(&mut self) {
         self.session = None;
         self.connecting = false;
+        self.session_down = false;
         self.connecting_via = None;
         self.connecting_hop = None;
         self.running = None;

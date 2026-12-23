@@ -18,7 +18,7 @@ use crate::editor::{Buffer, SessionStep, SnippetSession};
 use crate::i18n::{tr, Msg};
 use crate::lang::Language;
 use crate::metadata::{Catalog, LoadState, MetaKey};
-use crate::mongo::complete::{self as mongo_complete, Context as MongoContext};
+use crate::mongo::complete::{self as mongo_complete, Context as MongoContext, Want};
 use crate::snippets::SnippetStore;
 use crate::sql::complete::{
     analyze, complete, replace_range, Clause, Completion, Context, ContextKind, Insertion,
@@ -88,6 +88,13 @@ impl Analyzed {
         }
     }
 
+    /// Whether the cursor is inside the arguments of a call of the MongoDB
+    /// shell.
+    fn in_arguments(&self) -> bool {
+        matches!(&self.analysis, Analysis::Mongo(context)
+            if matches!(context.want, Want::Argument { .. }))
+    }
+
     /// The name typed before the cursor.
     fn typed(&self) -> &str {
         match &self.analysis {
@@ -107,9 +114,25 @@ struct Computed {
     schemas: Vec<String>,
 }
 
-/// Whether typing `c` asks for the list (a char of a name, or `.`).
+/// Whether typing `c` asks for the list (a char of a name, or `.`). In the
+/// MongoDB shell, see also [`App::typed_argument`].
 fn is_trigger(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '.'
+}
+
+/// Whether `c` starts a name in the arguments of a call of the MongoDB
+/// shell: the `$` of an operator or of a field path, or a quote.
+fn starts_argument(c: char) -> bool {
+    matches!(c, '$' | '"' | '\'')
+}
+
+/// What asks for metadata: `Ctrl+Space` (`manual`) is the user's request.
+fn trigger_of(manual: bool) -> Trigger {
+    if manual {
+        Trigger::Explicit
+    } else {
+        Trigger::Implicit
+    }
 }
 
 /// How much a status says something is missing (as the core ranks them).
@@ -314,6 +337,14 @@ impl App {
                 }
                 // Typing a name filters the list once typed.
                 KeyCode::Char(c) if ctrl == alt && is_trigger(c) => false,
+                // Whether the list goes on is known once it is typed.
+                KeyCode::Char(c)
+                    if ctrl == alt
+                        && starts_argument(c)
+                        && self.language_of(tab_id) == Language::MongoShell =>
+                {
+                    false
+                }
                 KeyCode::Backspace if plain => false,
                 // Anything else closes it, then does what it does.
                 _ => {
@@ -362,11 +393,24 @@ impl App {
         false
     }
 
+    /// Whether `c`, just typed in tab `tab_id`, starts a name in the
+    /// arguments of a call of the MongoDB shell: a `$` where an operator or a
+    /// field path fits, or the opening quote of a string where a name does.
+    /// Always `false` in SQL.
+    fn typed_argument(&mut self, tab_id: u64, c: char) -> bool {
+        if !starts_argument(c) || self.language_of(tab_id) != Language::MongoShell {
+            return false;
+        }
+        // A quote that closes its string leaves the cursor where nothing fits.
+        self.analyze_at(tab_id).is_some_and(|a| a.in_arguments())
+    }
+
     /// After a key the completion layer left to the editor: a name char or
-    /// `.` typed filters the open list, or asks for it to open after the
-    /// delay; `Backspace` filters the open list. Any other key closes the
-    /// list and cancels the auto-open it waited for (a paste, an undo, a
-    /// move).
+    /// `.` typed (in the arguments of a call of the MongoDB shell, also a `$`
+    /// or an opening quote) filters the open list, or asks for it to open
+    /// after the delay; `Backspace` filters the open list. Any other key
+    /// closes the list and cancels the auto-open it waited for (a paste, an
+    /// undo, a move).
     pub(in crate::app) fn completion_after_key(&mut self, k: &KeyEvent, w: KeyWatch) {
         let tab = self.tabs.active();
         if tab.id != w.tab || !self.completion_keys_active() {
@@ -376,9 +420,11 @@ impl App {
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let changed = tab.buffer.version() != w.version;
         // AltGr arrives as Ctrl+Alt and types.
-        let typed = changed && matches!(k.code, KeyCode::Char(c) if ctrl == alt && is_trigger(c));
+        let typed = changed
+            && matches!(k.code, KeyCode::Char(c)
+                if ctrl == alt && (is_trigger(c) || self.typed_argument(w.tab, c)));
         let erased = changed && k.code == KeyCode::Backspace && !ctrl && !alt;
-        let open = tab.completion.is_some();
+        let open = self.tabs.active().completion.is_some();
         let settings = &self.completion_settings;
         let due = (typed && !open && settings.auto_open)
             .then(|| Instant::now() + settings.auto_open_delay);
@@ -456,7 +502,10 @@ impl App {
             .iter()
             .filter(|t| {
                 t.id != active
-                    && (t.completion.is_some() || t.completion_due.is_some() || t.snippet.is_some())
+                    && (t.completion.is_some()
+                        || t.completion_due.is_some()
+                        || t.completion_await.is_some()
+                        || t.snippet.is_some())
             })
             .map(|t| t.id)
             .collect();
@@ -701,10 +750,28 @@ impl App {
     /// The completion list at the cursor of tab `tab_id` (`manual`: asked
     /// for with `Ctrl+Space`), with the state of the metadata behind it:
     /// the worst of the schemas it needs and, for a SQL context that needs
-    /// names, of the search path they come from.
-    fn compute_completion(&mut self, tab_id: u64, manual: bool) -> Option<Computed> {
+    /// names, of the search path they come from. The fields of the MongoDB
+    /// collection the statement names are asked for as `trigger` says, once
+    /// (see [`App::ensure_fields`]).
+    fn compute_completion(
+        &mut self,
+        tab_id: u64,
+        manual: bool,
+        trigger: Trigger,
+    ) -> Option<Computed> {
         let analyzed = self.analyze_at(tab_id)?;
         let catalog = self.completion_catalog(tab_id);
+        // The tab's path is its database (never empty on MongoDB).
+        let database = catalog
+            .as_ref()
+            .and_then(|(_, path)| path.as_deref()?.first().map(String::as_str))
+            .unwrap_or(crate::db::mongo::DEFAULT_DATABASE);
+        if let (Analysis::Mongo(context), Some((key, _))) = (&analyzed.analysis, &catalog) {
+            if let Some(coll) = context.collection() {
+                let database = coll.database.as_deref().unwrap_or(database);
+                self.ensure_fields(tab_id, key, (database, &coll.name), trigger);
+            }
+        }
         let view = catalog
             .as_ref()
             .map(|(key, path)| Catalog::new(&self.cache, key, path.as_deref()));
@@ -734,11 +801,6 @@ impl App {
                 (completion, schemas)
             }
             Analysis::Mongo(context) => {
-                // The tab's path is its database (never empty on MongoDB).
-                let database = catalog
-                    .as_ref()
-                    .and_then(|(_, path)| path.as_deref()?.first().map(String::as_str))
-                    .unwrap_or(crate::db::mongo::DEFAULT_DATABASE);
                 let completion = mongo_complete::complete(&mongo_complete::Request {
                     context,
                     catalog: view.as_ref(),
@@ -765,13 +827,22 @@ impl App {
         let Some(key) = &c.key else {
             return;
         };
-        let trigger = if manual {
-            Trigger::Explicit
-        } else {
-            Trigger::Implicit
-        };
+        let trigger = trigger_of(manual);
         for s in &c.schemas {
             self.ensure_schema(key, s, trigger);
+        }
+    }
+
+    /// Nothing to show yet in tab `tab_id` while the metadata of `c` loads:
+    /// the list opens when it arrives (see
+    /// [`App::completion_metadata_arrived`]).
+    fn await_metadata(&mut self, tab_id: u64, c: &Computed) {
+        let loading = c.completion.status == MetaStatus::Loading;
+        if !c.analyzed.fits() || !c.completion.items.is_empty() || !loading {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.completion_await = Some((tab.buffer.version(), c.analyzed.cursor));
         }
     }
 
@@ -785,7 +856,7 @@ impl App {
     fn open_list(&mut self, manual: bool) {
         let tab_id = self.tabs.active().id;
         self.close_list(tab_id);
-        let Some(c) = self.compute_completion(tab_id, manual) else {
+        let Some(c) = self.compute_completion(tab_id, manual, trigger_of(manual)) else {
             return;
         };
         // A schema the text names loads even when nothing shows yet.
@@ -797,14 +868,7 @@ impl App {
             let nothing_to_add =
                 matches!(items.as_slice(), [only] if only.label.eq_ignore_ascii_case(typed));
             if !fits || items.is_empty() || nothing_to_add {
-                // Nothing yet while a schema loads: the list opens when it
-                // arrives (see `App::completion_metadata_arrived`).
-                if fits && items.is_empty() && c.completion.status == MetaStatus::Loading {
-                    if let Some(tab) = self.tabs.get_mut(tab_id) {
-                        let at = (tab.buffer.version(), c.analyzed.cursor);
-                        tab.completion_await = Some(at);
-                    }
-                }
+                self.await_metadata(tab_id, &c);
                 return;
             }
         }
@@ -835,8 +899,9 @@ impl App {
     /// (`typed`: the best item is selected again, and the list closes once
     /// the cursor went back past where the name started or, unless asked
     /// for, nothing is left), or once metadata arrived (an item the user
-    /// moved to stays selected, else the best one is; an empty list asked
-    /// for keeps its "no suggestions").
+    /// moved to stays selected, else the best one is; in the arguments of a
+    /// call of the MongoDB shell the selected item always stays; an empty
+    /// list asked for keeps its "no suggestions").
     pub(in crate::app) fn refresh_list(&mut self, typed: bool) {
         let tab_id = self.tabs.active().id;
         let Some((manual, start)) = self
@@ -848,7 +913,7 @@ impl App {
         else {
             return;
         };
-        let Some(c) = self.compute_completion(tab_id, manual) else {
+        let Some(c) = self.compute_completion(tab_id, manual, Trigger::Implicit) else {
             self.close_list(tab_id);
             return;
         };
@@ -856,6 +921,10 @@ impl App {
         let gone_back = typed && c.analyzed.cursor < start;
         if gone_back || (!manual && (!fits || c.completion.items.is_empty())) {
             self.close_list(tab_id);
+            // The fields still loading may have what was typed.
+            if typed && !gone_back && c.analyzed.in_arguments() {
+                self.await_metadata(tab_id, &c);
+            }
             return;
         }
         if typed {
@@ -875,6 +944,9 @@ impl App {
             list.selected = 0;
             list.moved = false;
             list.scroll = 0;
+        } else if c.analyzed.in_arguments() {
+            // The fields join the operators already on the screen.
+            list.hold_selection();
         }
         list.replace_items(c.completion.items, c.completion.status);
         list.replace_start = c.analyzed.enter.start;
