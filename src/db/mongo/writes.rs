@@ -363,9 +363,17 @@ pub struct WriteError {
     /// too low when a batch after the first fails with another kind of error (the ones before
     /// it went in).
     pub inserted: u64,
-    /// Whether an [`WriteOp::InsertMany`] large enough for several batches failed with that
-    /// other kind of error: some documents may have gone in, whatever the count says.
-    pub uncounted: bool,
+    /// Whether the server said which documents of an [`WriteOp::InsertMany`] failed. Without
+    /// that, as when somebody stops it (`killOp`), any of them may have gone in, whatever the
+    /// count says.
+    pub counted: bool,
+    /// The server's code when it failed the operation as a whole, and not one of its documents
+    /// or its write concern.
+    pub code: Option<i32>,
+    /// Whether the driver sends the operation again after an error like this one, and may have
+    /// done it: this can be the error of the second try, with the first one saved and its answer
+    /// lost.
+    pub retried: bool,
 }
 
 impl From<DbError> for WriteError {
@@ -376,7 +384,9 @@ impl From<DbError> for WriteError {
             applied: false,
             refused: false,
             inserted: 0,
-            uncounted: false,
+            counted: false,
+            code: None,
+            retried: false,
         }
     }
 }

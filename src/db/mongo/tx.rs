@@ -1104,15 +1104,13 @@ fn check_concern(reply: WriteReply) -> Result<WriteReply, WriteError> {
     };
     let text = failed.as_document().and_then(|d| d.get_str("errmsg").ok());
     let text = text.map_or_else(|| failed.to_string(), str::to_string);
+    let error = DbError::Query {
+        message: trf(Msg::MongoWriteConcernFailed, &[("error", &text)]),
+        position: None,
+    };
     Err(WriteError {
-        error: DbError::Query {
-            message: trf(Msg::MongoWriteConcernFailed, &[("error", &text)]),
-            position: None,
-        },
         applied: true,
-        refused: false,
-        inserted: 0,
-        uncounted: false,
+        ..error.into()
     })
 }
 

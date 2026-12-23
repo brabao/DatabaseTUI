@@ -4484,6 +4484,44 @@ fn a_command_that_failed_in_its_reply_is_not_saved() {
             "bulkWrite on test.c",
             "",
         ),
+        // One operation on many documents stops at one of them: the reply does
+        // not count those that had changed.
+        (
+            "update",
+            "{update: 'c', updates: [{q: {}, u: {$inc: {v: 1}}, multi: true}]}",
+            doc! {"n": 0, "writeErrors": [error.clone()], "nModified": 0, "ok": 1.0},
+            UNKNOWN,
+            "update on test.c",
+            some,
+        ),
+        (
+            "delete",
+            "{delete: 'c', deletes: [{q: {}, limit: 0}]}",
+            doc! {"n": 0, "writeErrors": [error.clone()], "ok": 1.0},
+            UNKNOWN,
+            "delete on test.c",
+            some,
+        ),
+        (
+            "bulkWrite",
+            "{bulkWrite: 1, ops: [{delete: 0, filter: {}, multi: true}], nsInfo: [{ns: 'test.c'}]}",
+            doc! {"cursor": {"id": 0_i64, "firstBatch": [{"ok": 0.0, "idx": 0, "code": 2,
+            "errmsg": "can't $divide by zero", "n": 0}], "ns": "admin.$cmd.bulkWrite"},
+            "nErrors": 1, "nInserted": 0, "nMatched": 0, "nModified": 0, "nUpserted": 0,
+            "nDeleted": 0, "ok": 1.0},
+            UNKNOWN,
+            "bulkWrite on test.c",
+            some,
+        ),
+        // Nobody waited for its answer: a duplicate key says this too.
+        (
+            "insert",
+            "{insert: 'c', documents: [{_id: 1}], writeConcern: {w: 0}}",
+            doc! {"n": 0, "ok": 1.0},
+            UNKNOWN,
+            "insert on test.c",
+            "",
+        ),
         (
             "applyOps",
             "{applyOps: []}",
@@ -4505,6 +4543,34 @@ fn a_command_that_failed_in_its_reply_is_not_saved() {
         let out = heard(&fake, 1);
         let first = out.content.lines().next().unwrap();
         assert_eq!(first, note, "{i}: {out:?}");
+    }
+}
+
+/// Another client stops an `insertMany` outside a transaction (`killOp`): some
+/// of its documents may be in, and only one of one document is surely not.
+#[test]
+fn an_insert_many_that_was_stopped_may_have_saved_some() {
+    let some = " (it may have changed only some documents)";
+    for (i, (list, title, more)) in [("[{}, {}]", UNKNOWN, some), ("[{}]", NOT_SAVED, "")]
+        .into_iter()
+        .enumerate()
+    {
+        let stopped = DbError::Query {
+            message: "operation was interrupted".into(),
+            position: None,
+        };
+        let docs = replica(&format!("ai-mongo-stopped-{i}"))
+            .capped("test", "log")
+            .fail_write("test", "log", 1, stopped);
+        let script = format!("db.log.insertMany({list})");
+        let (mut t, fake, _server) = mongo_ai_app(docs, "", queries(&[&script]), |_| {});
+        ask_free(&mut t);
+        t.pump_until("the question", TIMEOUT, |a| agent_asks(a).is_some());
+        answer_op(&mut t, 'y');
+        until_done(&mut t);
+        let out = heard(&fake, 1);
+        let note = format!("{title}1. insertMany on test.log{more}");
+        assert_eq!(out.content.lines().next(), Some(note.as_str()), "{out:?}");
     }
 }
 

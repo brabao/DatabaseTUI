@@ -42,7 +42,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bson::{doc, Bson, Document};
 use mongodb::error::{
-    Error, ErrorKind, WriteConcernError, WriteFailure, UNKNOWN_TRANSACTION_COMMIT_RESULT,
+    Error, ErrorKind, WriteConcernError, WriteFailure, RETRYABLE_WRITE_ERROR,
+    UNKNOWN_TRANSACTION_COMMIT_RESULT,
 };
 use mongodb::options::{
     Acknowledgment, AggregateOptions, ClientOptions, CountOptions, DeleteOptions, DistinctOptions,
@@ -72,13 +73,6 @@ use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::secrets::Secret;
 use crate::ssh::tunnel::socks::SocksFront;
-
-/// The most documents the driver sends in one batch of an `insertMany`: what every server says.
-const MAX_BATCH_DOCUMENTS: usize = 100_000;
-
-/// The bytes that an `insertMany` of one batch surely has at most: under the 48,000,000 that
-/// every server says, for the head of the message, the options and the `_id`s the driver adds.
-const MAX_BATCH_BYTES: usize = 45_000_000;
 
 /// How long connecting waits when the options set no server selection limit.
 const DEFAULT_CONNECT_LIMIT: Duration = Duration::from_secs(30);
@@ -778,15 +772,13 @@ fn write_error(e: &Error, in_tx: bool, secret: &Option<Secret>) -> WriteError {
         ),
         refused: matches!(e.kind.as_ref(), ErrorKind::InvalidArgument { .. }),
         inserted: 0,
-        uncounted: false,
+        counted: false,
+        code: match e.kind.as_ref() {
+            ErrorKind::Command(c) => Some(c.code),
+            _ => None,
+        },
+        retried: e.contains_label(RETRYABLE_WRITE_ERROR),
     }
-}
-
-/// Whether the driver may send `docs` in more than one batch: by their number, or by their size
-/// with a margin for what it adds to the message.
-fn may_be_split(docs: &[Document]) -> bool {
-    let size = |doc: &Document| bson::serialize_to_vec(doc).map_or(0, |bytes| bytes.len());
-    docs.len() > MAX_BATCH_DOCUMENTS || docs.iter().map(size).sum::<usize>() > MAX_BATCH_BYTES
 }
 
 /// A failed `insertMany` of `docs` as [`WriteError`]: an ordered one stops at its
@@ -806,14 +798,13 @@ fn insert_many_error(
         },
         _ => 0,
     };
-    let uncounted = !matches!(e.kind.as_ref(), ErrorKind::InsertMany(_)) && may_be_split(docs);
     WriteError {
-        error: error_of(e, in_tx, secret),
         applied: inserted > 0,
         // Not after a batch that went.
         refused: false,
         inserted: inserted as u64,
-        uncounted,
+        counted: matches!(e.kind.as_ref(), ErrorKind::InsertMany(_)),
+        ..write_error(e, in_tx, secret)
     }
 }
 
@@ -2272,15 +2263,17 @@ mod tests {
         let duplicate = doc! {"index": 3, "code": 11000, "errmsg": "E11000 duplicate key"};
         let timeout = doc! {"code": 64, "codeName": "WriteConcernTimeout", "errmsg": "timed out"};
         let not_met = trf(Msg::MongoWriteConcernFailed, &[("error", &"timed out")]);
-        let failed = |message: &str, applied: bool, inserted: u64| WriteError {
-            error: DbError::Query {
-                message: message.to_owned(),
-                position: None,
-            },
-            applied,
-            refused: false,
-            inserted,
-            uncounted: false,
+        let failed = |message: &str, applied: bool, inserted: u64| {
+            let (message, position) = (message.to_owned(), None);
+            WriteError {
+                applied,
+                inserted,
+                ..DbError::Query { message, position }.into()
+            }
+        };
+        let counted = |message: &str, applied: bool, inserted: u64| WriteError {
+            counted: true,
+            ..failed(message, applied, inserted)
         };
         let ten = vec![Document::new(); 10];
 
@@ -2301,19 +2294,19 @@ mod tests {
         };
         assert_eq!(
             many(doc! {"writeErrors": [duplicate.clone()]}, true),
-            failed("E11000 duplicate key", true, 3)
+            counted("E11000 duplicate key", true, 3)
         );
         let two = doc! {"writeErrors": [duplicate.clone(), duplicate.clone()]};
-        assert_eq!(many(two, false), failed("E11000 duplicate key", true, 8));
+        assert_eq!(many(two, false), counted("E11000 duplicate key", true, 8));
         let mut first = duplicate.clone();
         first.insert("index", 0);
         assert_eq!(
             many(doc! {"writeErrors": [first]}, true),
-            failed("E11000 duplicate key", false, 0)
+            counted("E11000 duplicate key", false, 0)
         );
         assert_eq!(
             many(doc! {"writeConcernError": timeout}, true),
-            failed(&not_met, true, 10)
+            counted(&not_met, true, 10)
         );
         // What the driver never sends, as every write of a connection with `w=0`.
         let unsent = CollationStrength::try_from(9).unwrap_err();
@@ -2322,33 +2315,33 @@ mod tests {
             ErrorKind::InvalidArgument { .. }
         ));
         assert!(write_error(&unsent, false, &None).refused);
-        // Any other failure is what it is elsewhere, with nothing known to be written.
+        // The operation as a whole: with the server's code, and of an `insertMany` nothing
+        // about its documents.
+        let stopped = doc! {"code": 11601, "codeName": "Interrupted", "errmsg": "interrupted"};
+        let stopped = Error::from(ErrorKind::Command(driver_error(stopped)));
+        let want = WriteError {
+            code: Some(11601),
+            ..failed("interrupted", false, 0)
+        };
+        assert_eq!(write_error(&stopped, false, &None), want);
+        assert_eq!(insert_many_error(&stopped, &ten, true, false, &None), want);
+        // One that the driver sends again after.
+        let again =
+            doc! {"code": 91, "errmsg": "timed out", "errorLabels": ["RetryableWriteError"]};
+        let again = WriteFailure::WriteConcernError(driver_error(again));
+        let want = WriteError {
+            retried: true,
+            ..failed(&not_met, true, 0)
+        };
+        assert_eq!(
+            write_error(&ErrorKind::Write(again).into(), false, &None),
+            want
+        );
         let lost = Error::from(ErrorKind::Shutdown);
         assert_eq!(
             insert_many_error(&lost, &ten, true, false, &None),
             WriteError::from(op_error(&lost, &None))
         );
-    }
-
-    #[test]
-    fn an_insert_many_of_several_batches_may_have_begun() {
-        let command = doc! {"code": 13, "codeName": "Unauthorized", "errmsg": "no"};
-        let command = Error::from(ErrorKind::Command(driver_error(command)));
-        let uncounted = |e: &Error, docs: &[Document]| {
-            let e = insert_many_error(e, docs, true, false, &None);
-            assert!(!e.applied && !e.refused && e.inserted == 0, "{e:?}");
-            e.uncounted
-        };
-        let many = vec![Document::new(); MAX_BATCH_DOCUMENTS + 1];
-        assert!(uncounted(&command, &many));
-        assert!(!uncounted(&command, &many[1..]));
-        let large = vec![doc! {"s": "x".repeat(MAX_BATCH_BYTES / 4)}; 4];
-        assert!(uncounted(&command, &large));
-        assert!(!uncounted(&command, &large[1..]));
-        // This one says where it stopped.
-        let first = doc! {"writeErrors": [{"index": 0, "code": 11000, "errmsg": "E11000"}]};
-        let first = Error::from(ErrorKind::InsertMany(driver_error(first)));
-        assert!(!uncounted(&first, &many));
     }
 
     #[test]
@@ -2478,14 +2471,12 @@ mod tests {
         assert_eq!(
             write_error(&dropped(Ok(failed)).unwrap_err(), false, &None),
             WriteError {
-                error: DbError::Query {
+                applied: true,
+                ..DbError::Query {
                     message: trf(Msg::MongoWriteConcernFailed, &[("error", &"late")]),
                     position: None
-                },
-                applied: true,
-                refused: false,
-                inserted: 0,
-                uncounted: false,
+                }
+                .into()
             }
         );
     }

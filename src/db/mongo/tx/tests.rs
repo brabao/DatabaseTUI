@@ -865,11 +865,9 @@ fn a_failure_counts_what_it_changed() {
         let log = WriteLog::default();
         log.start(StatementKind::Insert, false);
         let given = WriteError {
-            error,
             applied,
-            refused: false,
             inserted,
-            uncounted: false,
+            ..error.into()
         };
         count_failure(&log, one, !one, &given, false);
         let counts = log.take();

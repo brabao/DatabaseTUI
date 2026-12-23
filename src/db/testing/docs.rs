@@ -1267,7 +1267,9 @@ impl FakeDocsBackend {
                     WriteReply::InsertedMany(ids) => ids.len() as u64,
                     _ => 0,
                 },
-                uncounted: false,
+                counted: true,
+                code: None,
+                retried: false,
             });
         }
         Ok(reply)
@@ -2264,7 +2266,9 @@ impl DocsData {
                 applied: !ids.is_empty(),
                 refused: false,
                 inserted: ids.len() as u64,
-                uncounted: false,
+                counted: true,
+                code: None,
+                retried: false,
             }),
         }
     }

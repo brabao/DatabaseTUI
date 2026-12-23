@@ -468,11 +468,9 @@ mod tests {
             ),
         ] {
             let given = WriteError {
-                error: query("dup"),
                 applied: inserted > 0,
-                refused: false,
                 inserted,
-                uncounted: false,
+                ..query("dup").into()
             };
             assert_eq!(error_of(given), shown);
         }
