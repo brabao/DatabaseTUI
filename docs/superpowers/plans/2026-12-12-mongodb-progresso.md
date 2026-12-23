@@ -662,7 +662,7 @@ decididas:
 | 9. autocomplete dentro dos argumentos | concluída | `f32a7ab`, `1677d89`, `e435222` |
 | 10. os campos no app | concluída | `33bc9fd`, `78d2da8`, `bc362ac`, `49d9c1c` |
 | 11. servidor real | concluída | `85a7793`, `6b6100e`, `82ad01f`, `b77d9fc`, `a6b519d` |
-| 12. documentação e verificação final | pendente | |
+| 12. documentação e verificação final | concluída | `d6506d9`, `218ba2e`, `1f74446`, `11b67d6`, `ba0e665`, `99622f6`, `9b28765` |
 
 Decisões do controlador na etapa 4 que continuam valendo, com o motivo e o custo se erradas (as do
 plano estão no próprio plano; as cinco acima também valem).
