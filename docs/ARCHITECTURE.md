@@ -15,14 +15,14 @@ section numbers below refer to it.
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `lang` | The language of a connection (`Language::Sql(Dialect)` or `Language::MongoShell`, picked with `Language::for_kind`): the single entry point for the text functions that depend on it (`tokenize`, `tokenize_from`, `split_statements`, `statement_at`, `classify`) and the neutral `TokenKind` and `LexState` the editor highlights with. For SQL it delegates to `sql`, for MongoDB to `mongo` |
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the SQL-only features (formatter input, `EXPLAIN`, parameters, the subquery under the cursor, production rules; callers get the dialect with `Language::sql_dialect()`), the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
-| `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let`/`class` rewrite (`mongo::split`), the statement starts an editor tab keeps across edits (`mongo::starts`), the shell commands `use`, `show` and `it` (`mongo::shell`), the method lists of the shell's objects and its global functions, one source for the "not a method" error and autocomplete (`mongo::methods`), the context and the candidates of autocomplete (`mongo::complete`) and the connection URI (`mongo::uri`: a pasted URI into form fields, the string the driver parses, without credentials or TLS options, and the masked drawing of a URI or of its options). See [MongoDB (stage 2a)](#mongodb-stage-2a) and [MongoDB (stage 2b)](#mongodb-stage-2b) |
-| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `structure` for the fields inferred from sampled documents and the conversion of indexes, `backend` for the server operations the shell needs, `writes` for the ones that change the server, their options and their counts, `tx` for which operations run in a transaction, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
+| `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let`/`class` rewrite (`mongo::split`), the statement starts an editor tab keeps across edits (`mongo::starts`), the shell commands `use`, `show` and `it` (`mongo::shell`), the method lists of the shell's objects and its global functions, one source for the "not a method" error and autocomplete (`mongo::methods`), the stages and `$` operators (`mongo::operators`), the context and the candidates of autocomplete (`mongo::complete`) and the connection URI (`mongo::uri`: a pasted URI into form fields, the string the driver parses, without credentials or TLS options, and the masked drawing of a URI or of its options). See [MongoDB (stage 2a)](#mongodb-stage-2a), [MongoDB (stage 2b)](#mongodb-stage-2b) and [MongoDB (stage 4)](#mongodb-stage-4) |
+| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`), the log of what a statement wrote (`db::journal`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `structure` for the fields inferred from sampled documents and the conversion of indexes, `backend` for the server operations the shell needs, `writes` for the ones that change the server, their options and their counts, `tx` for which operations run in a transaction, `outcome` for what is known of a write once it was answered, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
 | `headless` | The core of the command line and the MCP server, without UI: errors and exit codes (`CliError`, `ErrorCode`), the access rules (`headless::access`), connection targets and `--url` (`headless::target`), passwords (`headless::password`), and running statements (`headless::run`) and MongoDB scripts (`headless::script`). Its front ends are `cli` (the `databasetui` commands) and `mcp` (the MCP server); see [MongoDB (stage 2c)](#mongodb-stage-2c) and [MongoDB (stage 3)](#mongodb-stage-3) |
-| `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the key and notice) |
+| `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history), `ai::fates` (what became of the agent's writes on MongoDB) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, `app::ai::mongo` for a MongoDB one, the key and notice) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets; `ssh::tunnel::socks`, the SOCKS5 front of a lease for the MongoDB driver), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys), with generations and per-schema load state, and the indexed read-only `Catalog` view autocomplete queries |
-| `plan` | Query plans (M7): the neutral `Plan`/`PlanNode` tree, the converters from each database's `EXPLAIN` text (PostgreSQL JSON, MySQL TREE, MariaDB JSON, SQLite rows) and the derived metrics. Pure, no I/O |
+| `plan` | Query plans (M7): the neutral `Plan`/`PlanNode` tree, the converters from each database's `EXPLAIN` text (PostgreSQL JSON, MySQL TREE, MariaDB JSON, SQLite rows, MongoDB's reply) and the derived metrics. Pure, no I/O |
 | `format` | The SQL formatter (M7): `structure` (a shallow statement tree), `layout` (the "fits or breaks" engine), `phrases` (keyword phrases such as `WITH TIME ZONE`) and `guard` (the token check). Pure, no I/O |
 | `snippets` | Snippet bodies (`snippets::parse_body`), the built-ins and the `snippets.toml` store (`SnippetStore`) |
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
@@ -288,19 +288,20 @@ future channels are in [RELEASING.md](RELEASING.md).
   `AppEvent`s (terminal input from a dedicated input thread, worker events, history
   updates, ticks), updates the `App` and draws. It never performs database or network
   I/O and never blocks on a worker.
-- Each session (an editor tab bound to a connection) is a tokio task, the session worker in
-  `db::worker`, started by `spawn_session(SessionSpec)`. It receives `SessionCommand`s
-  (`Execute`, `Explain`, `FetchMore`, `Cancel`, `ConfirmAbortTx`, `LoadMetadata`, `Commit`,
-  `Rollback`, `SetTxMode`, `UseDatabase`, `ConfirmOpAnswer`, `Close`) and reports
-  `SessionEvent`s (`Connected` / `ConnectFailed`, then per statement `Started`, `Columns`,
-  `Rows` (with `MoreColumns` for keys that appear late, and for a MongoDB statement `Log`
-  for what it printed and `ConfirmOp` for an operation that waits for a yes), and `Done` or `Failed` (an explain emits `Plan` instead of `Columns` and `Rows`); `Metadata` and
-  `TxDone` answers; `TxState`, `DatabaseChanged` and `Draining` as the session changes;
-  `Disconnected` when the connection is lost). A second task watches the worker and reports
-  `WorkerDied` if it panics. The full event protocol (paging by 500 rows, which statement
-  waits for `FetchMore`, what a cancelled or superseded statement reports, how a pending
-  result is released, why a cancel is awaited before the next statement) is documented at
-  the top of [`src/db/worker.rs`](../src/db/worker.rs).
+- Each session (an editor tab bound to a connection) is a tokio task, the session worker
+  in `db::worker`, started by `spawn_session(SessionSpec)`. It receives `SessionCommand`s
+  (`Execute`, `Explain`, `FetchMore`, `StopReading`, `Cancel`, `ConfirmAbortTx`,
+  `LoadMetadata`, `Commit`, `Rollback`, `SetTxMode`, `UseDatabase`, `ConfirmOpAnswer`,
+  `Close`) and reports `SessionEvent`s (`Connected` / `ConnectFailed`, then per statement
+  `Started`, `Columns`, `Rows` (with `MoreColumns` for keys that appear late, and for a
+  MongoDB statement `Log` for what it printed and `ConfirmOp` for an operation that waits
+  for a yes), and `Done` or `Failed` (an explain emits `Plan` instead of `Columns` and
+  `Rows`); `Metadata` and `TxDone` answers; `TxState`, `DatabaseChanged` and `Draining` as
+  the session changes; `Disconnected` when the connection is lost). A second task watches
+  the worker and reports `WorkerDied` if it panics. The full event protocol (paging by 500
+  rows, which statement waits for `FetchMore`, what a cancelled or superseded statement
+  reports, how a pending result is released, why a cancel is awaited before the next
+  statement) is documented at the top of [`src/db/worker.rs`](../src/db/worker.rs).
 - Every tab owns its own physical connection, so transactions and session variables
   never leak between tabs. The Databases tree uses separate workers for metadata,
   keyed by `MetaKey` (connection, database): one per connection for MySQL, MariaDB,
@@ -353,7 +354,9 @@ of that conversation has focus). `F7`/`F8` with the AI tab focused send `Commit`
 `Rollback` to that session, and the agent's transaction takes part in `AfterTx` like the
 editor's (`TxTarget::Agent`). A statement past `[ai.agent] query_timeout` is cancelled by
 `poll_timers`; a session whose transaction is lost reports it (`TxLost`) and tells the
-model.
+model. On MongoDB the tool is `run_query`, the session's `Policy` takes the place of the
+statement guard, and what was saved comes from a log of the writes: see
+[MongoDB (stage 4)](#mongodb-stage-4).
 
 ## Driver trait (spec §7.4)
 
@@ -452,27 +455,28 @@ on the session; if it does not answer, the worker closes the connection and repo
 A session that still has a result pending (a new run, Commit, Rollback, `UseDatabase`, or
 the first-page cut of a non-last `SELECT`) is released by `Session::release_policy`:
 `CancelThenDrain` with no transaction open, on MySQL and MariaDB (where `KILL QUERY`
-undoes only the statement) and before a Rollback; `DrainOnly` for a PostgreSQL
+undoes only the statement) and before a Rollback; `DrainOnly` for a PostgreSQL or MongoDB
 transaction, where a cancel would abort it. The worker emits `Draining` while it reads
 the rest, and `SessionCommand::ConfirmAbortTx` lets the user cancel anyway.
 
 ### Transaction state
 
-`TxState` is `Idle`, `Open`, `Failed` (PostgreSQL: an error inside a transaction) or
-`Unknown`, and `TxMode` is `Auto` or `Manual`. SQLite reads its real state
-(`sqlite3_get_autocommit`). The network sessions own a `db::tx::Tracker`, a pure state
-machine fed with every statement (`before` decides whether to send the manual-mode
-`BEGIN` first or to refuse a statement that cannot run inside the open transaction;
-`after` applies its outcome). Rules live in `db::tx` and `sql::safety` and are tested as
-tables: `BEGIN`/`COMMIT`/`ROLLBACK`, PostgreSQL's `Failed` on error, MySQL implicit
-commits, manual mode on MySQL through `SET autocommit = 0`, and `CALL`/`DO`, which are
-deterministic on PostgreSQL. When the tracker cannot predict the outcome (MySQL and
-MariaDB after `CALL`, `SET … autocommit`, `USE`), `Session::sync_after` asks the worker
-to run `Session::sync_state` (`SELECT @@autocommit, DATABASE()`, plus `@@in_transaction`
-on MariaDB) before reporting; a changed autocommit flag becomes the tab's mode and a
-changed database the tab's database. Without `@@in_transaction`, MySQL reports
-`Unknown` after a `CALL`. A driver's own manual-mode `BEGIN` before a statement that
-fails is rolled back, so the state stays `Idle`.
+`TxState` is `Idle`, `Open`, `Failed` (PostgreSQL: an error inside a transaction; MongoDB:
+anything in it failed, or the server ended it) or `Unknown`, and `TxMode` is `Auto` or
+`Manual`. SQLite reads its real state (`sqlite3_get_autocommit`). The network sessions own
+a `db::tx::Tracker`, a pure state machine fed with every statement (`before` decides
+whether to send the manual-mode `BEGIN` first or to refuse a statement that cannot run
+inside the open transaction; `after` applies its outcome). Rules live in `db::tx` and
+`sql::safety` and are tested as tables (MongoDB has no tracker: `db::mongo::tx::TxControl`
+knows its transaction, because it opens and ends it): `BEGIN`/`COMMIT`/`ROLLBACK`,
+PostgreSQL's `Failed` on error, MySQL implicit commits, manual mode on MySQL through `SET
+autocommit = 0`, and `CALL`/`DO`, which are deterministic on PostgreSQL. When the tracker
+cannot predict the outcome (MySQL and MariaDB after `CALL`, `SET … autocommit`, `USE`),
+`Session::sync_after` asks the worker to run `Session::sync_state` (`SELECT @@autocommit,
+DATABASE()`, plus `@@in_transaction` on MariaDB) before reporting; a changed autocommit
+flag becomes the tab's mode and a changed database the tab's database. Without
+`@@in_transaction`, MySQL reports `Unknown` after a `CALL`. A driver's own manual-mode
+`BEGIN` before a statement that fails is rolled back, so the state stays `Idle`.
 
 The worker reports `TxState` whenever the state or mode changes. The app shows it on the
 tab (`app::tx`) and, before closing a tab, switching its connection or database, editing
@@ -506,7 +510,8 @@ Autocomplete is split so that the hard part is a pure function and everything wi
 or timing lives in the app. The design is in
 [`docs/superpowers/specs/2026-12-02-m6-autocomplete-snippets-design.md`](superpowers/specs/2026-12-02-m6-autocomplete-snippets-design.md).
 The MongoDB shell has its own pure analyzer, `mongo::complete`, over the same `Catalog`
-and list types; see [MongoDB (stage 2b)](#mongodb-stage-2b).
+and list types; see [MongoDB (stage 2b)](#mongodb-stage-2b) and, for fields and operators,
+[MongoDB (stage 4)](#mongodb-stage-4).
 
 ### `sql::complete`: the core
 
@@ -574,9 +579,10 @@ the list is computed. On MySQL and MariaDB the app supplies the search path from
   the Output as a warning (`RunStatus::Warning`).
 
 Completion-only background workers are released when no open tab is on their key. A
-successful DDL (`StatementKind::Ddl`, `App::after_ddl`) reloads the metadata:
-at once on MySQL and MariaDB, where DDL commits implicitly, and in manual transaction
-mode after the Commit, including a typed `COMMIT` or `END`).
+successful DDL (`StatementKind::Ddl`, `App::after_ddl`) reloads the metadata: at once on
+MySQL and MariaDB, where DDL commits implicitly, and on MongoDB, where it runs outside the
+transaction, and in manual transaction mode after the Commit, including a typed `COMMIT`
+or `END`).
 
 ### The editor side: list, marks and snippet sessions
 
@@ -654,7 +660,8 @@ When MySQL has no tree for a statement (`<not executable by iterator executor>`,
 single-table `UPDATE` or `DELETE`), the driver asks for `EXPLAIN FORMAT=JSON` inside the
 same undo and returns that estimate (`MysqlJson`, never analyzed).
 MySQL and MariaDB cannot undo writes to non-transactional tables (MyISAM, MEMORY); the app
-says so before running.
+says so before running. MongoDB undoes nothing, because there an explain only reads: see
+[MongoDB (stage 4)](#mongodb-stage-4).
 
 `SessionCommand::Explain { run_id, statements, analyze }` is a run like `Execute`: both
 become one run request (`RunKind::Query` or `RunKind::Explain { analyze }`, which
@@ -958,7 +965,8 @@ methods and databases; `config.toml` gets a `[mongodb]` table.
   points). `App::catalog_from_tab` is the one place that says which kinds take their
   catalog from the tab (MySQL, MariaDB and MongoDB). A MongoDB key is marked with
   `MetadataCache::set_tables_only`: only the collection names load (`Tables`), never
-  `Columns` or `ForeignKeys`, so opening a tab never samples a database.
+  `Columns` or `ForeignKeys`, so opening a tab never samples a database. Inside the arguments
+  of the other calls, stage 4 offers fields and operators.
 - **Only the cursor's statement is read** (`mongo::starts::StatementStarts`, one per editor
   tab). In the MongoDB shell the token cache gives the whole buffer as the completion
   window, and `analyze` from the buffer's start costs about 15 ms per key in 10,000 lines;
@@ -1060,11 +1068,13 @@ Stage 3 writes to MongoDB, from the TUI, the command line and the MCP server.
 
   | Policy | Session | Write | Destructive | Admin |
   |---|---|---|---|---|
-  | `ReadOnly` | the CLI and MCP without permission to write, metadata, exports, the AI agent | refuse | refuse | refuse |
+  | `ReadOnly` | the CLI and MCP without permission to write, metadata, exports, the AI agent in Read-only mode | refuse | refuse | refuse |
   | `Free` | a TUI tab | run | run | run |
   | `Ask` | a TUI tab on production | run | ask | ask |
   | `Unattended` | the CLI and MCP with `--write` | run | run | refuse |
   | `UnattendedProduction` | the same on production, with `--allow-production` | run | refuse | refuse |
+
+  Stage 4 adds `Explain` and the two of the AI agent's Free mode.
 
 - **The write path** (`db::mongo::engine::writes`, `bulk`, `ddl`). An operation that is not
   a read goes from `Shared::call` to `Shared::write`, in a fixed order: the refusal, the check
@@ -1093,21 +1103,21 @@ Stage 3 writes to MongoDB, from the TUI, the command line and the MCP server.
   also needs `CONFIRM_OP_Y_GRACE` (1 s) since the last `y` the app received anywhere, since a
   key held down repeats as new presses. `Esc` declines and `F9` cancels at any time. On a
   terminal too small to draw it, it keeps the keys from the editor and takes no yes.
-- **Transactions** (`db::mongo::tx::TxControl`). A tab runs in autocommit
-  (`ConnectionConfig::initial_tx_mode` says so for every MongoDB connection); only
-  `headless::script` asks for the manual mode. There, the first operation a transaction
-  takes opens one. A write it does not take (`WriteOp::in_tx`: DDL, `$out`, `$merge`,
-  anything in `admin`, `config`, `local` or `system.*`; `takes_tx_writes`: capped and
-  time-series collections) commits what came before and runs outside; a read it does not take
-  (`reads_in_tx`) runs outside and commits nothing. That a transaction takes the writes to a
-  collection is looked up once, until one fails; that it does not is looked up before each
-  write, and once for a whole `bulkWrite`, which goes to one side. A tab is not asked before
-  such a commit: the Output says, as a warning, which operation did it
-  (`Session::saved_by`, `SessionEvent::TxSavedBy`). Any failure of an
-  operation in it ends it for good, whether the script catches the error or not: the server
-  ends it after most errors but not all, and a script that goes on must not keep half of
-  what it wrote. A cursor opened in a transaction that ended fails and says to use
-  `toArray()`.
+- **Transactions** (`db::mongo::tx::TxControl`). In autocommit each operation goes as it
+  is. In manual mode, which `headless::script` asks for and, since stage 4, a tab and the
+  AI agent too, an operation a transaction takes opens one: the first of all for a script
+  that runs whole, the first write for statements a person sends one at a time (`OpensOn`).
+  A write it does not take (`WriteOp::in_tx`: DDL, `$out`, `$merge`, anything in `admin`,
+  `config`, `local` or `system.*`; `takes_tx_writes`: capped and time-series collections)
+  commits what came before and runs outside; a read it does not take (`reads_in_tx`) runs
+  outside and commits nothing. That a transaction takes the writes to a collection is
+  looked up once, until one fails; that it does not is looked up before each write, and
+  once for a whole `bulkWrite`, which goes to one side. A tab is not asked before such a
+  commit: the Output says, as a warning, which operation did it (`Session::saved_by`,
+  `SessionEvent::TxSavedBy`). Any failure of an operation in it ends it for good, whether
+  the script catches the error or not: the server ends it after most errors but not all,
+  and a script that goes on must not keep half of what it wrote. A cursor opened in a
+  transaction that ended fails and says to use `toArray()`.
 - **Closing a transaction** (`db::mongo::client`, `undo` and `outdate`). The driver takes a
   transaction for started once its first operation ends, so an operation dropped halfway
   leaves one the driver would not abort. The backend marks the transaction while an operation
@@ -1135,3 +1145,95 @@ Stage 3 writes to MongoDB, from the TUI, the command line and the MCP server.
   longer follows may still have written. When it ends, its history entry gets the final
   status and counts, and the status bar says what it did (`The stopped statement had
   completed: …`); it never touches the results of the run that replaced it.
+
+## MongoDB (stage 4)
+
+Stage 4 brings to MongoDB what the SQL tabs already had: manual transactions, plans, the AI
+agent, and fields in autocomplete.
+
+- **The mode of a tab.** `ConnectionConfig::initial_tx_mode` is the same rule for every
+  engine. The session finds out whether the server has transactions: from `hello`, not from
+  the driver, which goes by the version (`TxSupport`). The answer reaches the app in
+  `SessionEvent::Connected` (`manual_tx`, with the lifetime of a transaction in `tx_limit`)
+  and stays in `EditorTab::manual_tx`; a server that did not answer is asked again when the
+  user asks for the mode. Where a tab wants the manual mode and the server has none
+  (`App::lacks_manual_mode`), the indicator says `AUTO` and the status bar gives the reason
+  each time the tab connects.
+- **The transaction of a tab** (`OpensOn::Write`). The first write opens it, so whoever only
+  reads never has one. There are no savepoints, and `TxControl::end_statement` decides at the
+  end of each statement: a failure of the statement that opened the transaction undoes it,
+  since it holds nothing else; with the work of earlier statements in it, a failure of an
+  operation inside it, or the cancel of a statement that wrote in it, makes it
+  `TxState::Failed`, for the user to roll back. Everything else (a `throw`, a declined
+  question, a failure outside) leaves it open. An operation dropped before its end counts as
+  failed. A commit that comes after the app undid the transaction fails with the reason
+  instead of succeeding with nothing in it.
+- **Reading inside it.** A cancel would end the transaction, so a pending result is released
+  with `Release::DrainOnly`. Nobody can tell from a script whether it opens a transaction,
+  so the worker asks at the release (`Session::release_handle`), not before the run.
+  `SessionCommand::StopReading` ends a run whose rows are enough, waiting for the batch on
+  its way: that is how the agent's `max_rows` cuts a script that wrote.
+- **The time limit.** The server ends a transaction about a minute after it opens and tells
+  nobody. The worker, when it has nothing else to do, sleeps until `Session::tx_check_at`
+  (one second after the lifetime, then every 10 s) and calls `Session::check_tx`, which reads
+  one document of the collection last written, inside the transaction. An ended one is undone
+  and reported with `TxNotice(MongoTxExpired)`. The check waits 2 s for an answer, and one
+  without an answer changes nothing; the server may still be running it, so a commit waits 2 s
+  for it and then says that it was not sent, with the transaction still open. A pending page
+  puts the check off.
+- **Plans.** `Session::explain` evaluates the statement under `Policy::Explain`, which refuses
+  whatever is not a read and asks nothing, with its reads outside the transaction (a failed
+  read inside would end it). It needs a final value that is a cursor nobody read, and sends
+  the server's `explain` for it: `queryPlanner`, or `executionStats` for an analyze. An
+  execution that failed is an error, although the server answers `ok: 1`. The reply goes as
+  `PlanFormat::MongoJson` to the converter `plan::mongo`, whose module documentation lists the
+  forms of the reply. The server gives no cost and no estimated rows. `PlanNote::OutsideTx`
+  says that the plan does not see an open transaction. `cursor.explain()` of the shell takes
+  the same request and returns the document. A pipeline with `$out` or `$merge` has already
+  run when somebody calls it, and gets an error that says so.
+- **Fields and operators** (`mongo::complete`). `arguments::at` walks back from the cursor to
+  the call and reads the path of keys inwards: the method says what the argument is, each key
+  what its value is, and a path it does not know offers nothing. `documents` follows a
+  pipeline: its collection, or, after a stage that builds new documents, only the fields that
+  the stages before the cursor name. The names of stages and operators are in
+  `mongo::operators`, checked against what an 8.0 server registers.
+- **The sample of the fields** (`App::ensure_fields`). It is the request the tree sends when a
+  collection is opened (`MetadataRequest::Table`), on the same metadata worker and in the same
+  cache, so there is one per collection and connection, whoever asks first. It reads the
+  user's documents, so it is asked only for a collection in the loaded list, never for a name
+  half typed, and never while the tab connects or after its session was lost. Typing needs a
+  worker already connected; `Ctrl+Space` may start one. What asks again: a DDL statement and
+  a reload forget the sample, a connection that comes back retries the ones that stopped for
+  want of it, and only `Ctrl+Space` retries one the server refused.
+- **The agent's policies.** `Policy::verdict` also takes where the operation runs. In
+  `Policy::Agent` a write or a destructive operation inside the transaction runs, since the
+  user still commits it, and everything outside it is asked; `Policy::AgentProduction` asks
+  about destructive ones inside too. Administrative operations always ask. The place is
+  decided before the question (`TxControl::stays_inside`), and `TxControl::write_at` sends the
+  operation there or fails, whatever changed meanwhile. In Read-only mode the session has
+  `Policy::ReadOnly`; Free mode needs transactions.
+- **The agent's question** (`Modal::AiConfirm` with `AiConfirmKind::MongoOp`). The same dialog
+  and the same waits as a tab's question, with lines for leaving the transaction, for saving
+  what came before and for a capped collection. Nothing the user should see is cut: only the
+  documents of an ordinary insert are summed up (how many, their size, the first), and an
+  operation of more than 4,000 characters is an error for the agent, not a question. In a tab,
+  where a person wrote the script, the dialog shows the start and says that it is a part. The
+  question waits while the AI tab has no focus, and that time does not count in
+  `query_timeout`.
+- **What was saved.** An agent that repeats a write that did happen is worse than one that
+  stops, so three pieces answer one question. `db::journal` is a log the session fills as
+  things happen (`Session::write_journal`), readable even when the statement never ends: each
+  write, whether it ran inside, its `Outcome`, and the fate of each transaction (`TxFate`).
+  `db::mongo::outcome` decides the `Outcome`. `ai::fates` sorts the writes into saved, not
+  saved, unknown and waiting, once, for the model and for the user (`app::ai::mongo` keeps
+  the stories the model has not heard yet).
+- **Why "not saved" needs a shape and a code.** Inside a transaction a failed write shares its
+  fate. Outside, an error alone proves little: an operation on many documents may have changed
+  some, and an interruption, a change of primary or a time limit may come after the write was
+  applied. So `outcome::nothing_changed` asks for both: an operation that cannot be half done
+  (`Shape`), and a code that is about what was asked, never about the moment
+  (`ABOUT_THE_REQUEST`). Whatever is missing from either list falls on the safe side: nobody
+  knows, check the data.
+- **Losing the agent's transaction.** There is no savepoint to go back to, so after any error
+  or timeout of a statement the app rolls back everything the user had not committed. A
+  declined question is not an error and leaves the transaction as it was.
