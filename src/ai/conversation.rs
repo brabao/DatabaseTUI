@@ -8,8 +8,10 @@
 
 use crate::ai::guard::{AgentMode, Rejection};
 use crate::ai::prompt::mode_message;
+use crate::ai::tools::{parse, ToolInput};
 use crate::ai::types::{AssistantTurn, Delta, StopReason, ToolCall, ToolOutput, Turn, Usage};
 use crate::i18n::{text, textf, Locale, Msg};
+use crate::lang::Language;
 
 /// What a cancelled tool call answers the model.
 pub const CANCELLED_BY_USER: &str = "cancelled by the user";
@@ -19,6 +21,19 @@ pub const CANCELLED_BY_USER: &str = "cancelled by the user";
 /// the server rolled it back).
 pub const TX_ROLLED_BACK: &str = "The open transaction was rolled back: every change you made \
                                   in it is undone. Nothing of it was committed.";
+
+/// What the model is told when an operation the user allowed, which a
+/// MongoDB transaction does not take, committed what came before it.
+pub const TX_SAVED: &str = "What you wrote in the open transaction before the operation the user \
+                            allowed is saved: running that operation committed it, and it can \
+                            no longer be rolled back. (If your script caught an error of that \
+                            operation, check the data instead.)";
+
+/// What the model is told when nobody knows whether that commit, or the
+/// user's, took effect.
+pub const TX_MAYBE_SAVED: &str = "The open transaction is over, and nobody knows whether what you \
+                                  wrote in it was saved: the commit may have been applied. \
+                                  Check the data before you write it again.";
 
 /// One entry of the transcript.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,10 +90,21 @@ pub enum CallStatus {
 /// ([`CallNote::for_model`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallNote {
-    /// The guard refused the statement.
-    Rejected(Rejection),
+    /// The guard refused the statement, on a connection that speaks this
+    /// language.
+    Rejected(Rejection, Language),
     /// The user declined the statement.
     Declined,
+    /// The user declined an operation of a MongoDB script, which stopped
+    /// there.
+    OpDeclined {
+        /// The operation, e.g. `db.c.drop`.
+        op: String,
+        /// Whether the agent's transaction is open, as it was before.
+        tx_open: bool,
+    },
+    /// The Free mode does not exist on a standalone MongoDB server.
+    Standalone,
     /// The user cancelled the question.
     Cancelled,
     /// The statement ran past `query_timeout`; `detail`: why it could not
@@ -119,8 +145,28 @@ impl CallNote {
     /// What the model is told.
     pub fn for_model(&self) -> String {
         match self {
-            CallNote::Rejected(r) => r.message().to_string(),
+            CallNote::Rejected(r, lang) => r.message(*lang).to_string(),
             CallNote::Declined => "the user declined".to_string(),
+            CallNote::OpDeclined { op, tx_open } => {
+                let said =
+                    format!("the user declined {op}: it did not run and the script stopped there");
+                if *tx_open {
+                    format!(
+                        "{said}. The transaction is still open with everything written in it \
+                         so far, waiting for the user"
+                    )
+                } else {
+                    format!(
+                        "{said}. No transaction is open: what the script had written in one \
+                         of its own before that was undone"
+                    )
+                }
+            }
+            CallNote::Standalone => "this MongoDB server is standalone: it has no transactions, \
+                                     so nothing you write could wait for the user to confirm it. \
+                                     Nothing ran. Free mode does not work here: ask the user to \
+                                     switch back to Read-only mode"
+                .to_string(),
             CallNote::Cancelled => CANCELLED_BY_USER.to_string(),
             CallNote::Timeout { secs, detail } => {
                 let t = format!("query timed out after {secs} s");
@@ -144,8 +190,10 @@ impl CallNote {
     /// What the transcript (and the history) shows, in locale `l`.
     pub fn text(&self, l: Locale) -> String {
         match self {
-            CallNote::Rejected(r) => text(l, rejection_msg(*r)).to_string(),
+            CallNote::Rejected(r, _) => text(l, rejection_msg(*r)).to_string(),
             CallNote::Declined => text(l, Msg::AiCallDeclined).to_string(),
+            CallNote::OpDeclined { op, .. } => textf(l, Msg::MongoOpDeclined, &[("op", op)]),
+            CallNote::Standalone => text(l, Msg::AiMongoStandalone).to_string(),
             CallNote::Cancelled => text(l, Msg::AiCallCancelled).to_string(),
             CallNote::Timeout { secs, detail } => {
                 let t = textf(l, Msg::AiCallTimeout, &[("secs", secs)]);
@@ -208,6 +256,8 @@ pub struct Conversation {
     pub items: Vec<Item>,
     /// The history sent to the model (append-only, see the module docs).
     pub turns: Vec<Turn>,
+    /// The language its connection speaks.
+    pub language: Language,
     /// What it is doing.
     pub status: Status,
     /// The agent's mode.
@@ -243,11 +293,13 @@ impl Default for Conversation {
 }
 
 impl Conversation {
-    /// An empty conversation in Read-only mode.
+    /// An empty conversation in Read-only mode, about a connection that
+    /// speaks SQL (see [`Conversation::language`]).
     pub fn new() -> Conversation {
         Conversation {
             items: Vec::new(),
             turns: Vec::new(),
+            language: Language::GENERIC,
             status: Status::Idle,
             mode: AgentMode::ReadOnly,
             mode_changed: false,
@@ -274,7 +326,7 @@ impl Conversation {
         if self.mode_changed {
             let first = !self.turns.iter().any(|t| matches!(t, Turn::Assistant(_)));
             if !(first && self.mode == AgentMode::ReadOnly) {
-                parts.push(mode_message(self.mode));
+                parts.push(mode_message(self.mode, self.language));
                 sent_mode = true;
             }
             self.mode_changed = false;
@@ -356,7 +408,7 @@ impl Conversation {
     /// A tool call of the model: a new transcript item, whose index is
     /// returned (to update it once the call is over).
     pub fn on_call(&mut self, call: &ToolCall) -> usize {
-        let (sql_or_name, is_sql) = call_text(call);
+        let (sql_or_name, is_sql) = call_text(call, self.language);
         self.items.push(Item::Call(CallItem {
             sql_or_name,
             is_sql,
@@ -529,9 +581,15 @@ impl Conversation {
     }
 }
 
-/// The transcript text of a call: the SQL of `run_sql`, else the tool's
-/// name with its arguments.
-fn call_text(call: &ToolCall) -> (String, bool) {
+/// The transcript text of a call on a connection that speaks `lang`: the
+/// statement of `run_sql` (or `run_query`), else the tool's name with its
+/// arguments.
+fn call_text(call: &ToolCall, lang: Language) -> (String, bool) {
+    if lang == Language::MongoShell {
+        if let Ok(ToolInput::RunSql { sql }) = parse(call, lang) {
+            return (sql, true);
+        }
+    }
     if call.name == crate::ai::tools::RUN_SQL {
         if let Some(sql) = call.input.get("sql").and_then(|v| v.as_str()) {
             return (sql.to_string(), true);
@@ -632,7 +690,10 @@ mod tests {
         c.toggle_mode();
         c.note = Some("rolled back".into());
         c.ask("q1".into());
-        let both = format!("{}\n\nrolled back", mode_message(AgentMode::Free));
+        let both = format!(
+            "{}\n\nrolled back",
+            mode_message(AgentMode::Free, Language::GENERIC)
+        );
         assert_eq!(c.turns.last(), Some(&Turn::System(both.clone())));
         assert!(c.note.is_none());
         c.on_failed("x".into(), Usage::default());
@@ -758,8 +819,8 @@ mod tests {
     #[test]
     fn call_notes_are_localized_for_the_transcript_only() {
         let notes = [
-            CallNote::Rejected(Rejection::NotReadOnly),
-            CallNote::Rejected(Rejection::SessionSetting),
+            CallNote::Rejected(Rejection::NotReadOnly, Language::GENERIC),
+            CallNote::Rejected(Rejection::SessionSetting, Language::GENERIC),
             CallNote::Declined,
             CallNote::Cancelled,
             CallNote::Timeout {
@@ -792,8 +853,8 @@ mod tests {
             "no table app.x"
         );
         assert_eq!(
-            CallNote::Rejected(Rejection::Several).for_model(),
-            Rejection::Several.message()
+            CallNote::Rejected(Rejection::Several, Language::GENERIC).for_model(),
+            Rejection::Several.message(Language::GENERIC)
         );
         assert_eq!(
             CallNote::Timeout {

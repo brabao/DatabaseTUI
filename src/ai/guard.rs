@@ -1,6 +1,7 @@
 //! Statement guard: decides which SQL the agent may run in each mode.
 
 use crate::db::types::StatementKind;
+use crate::lang::Language;
 use crate::sql::safety::{
     destructive, implicit_commit, runs_outside_transaction, DestructiveReason,
 };
@@ -52,8 +53,20 @@ pub enum Rejection {
 }
 
 impl Rejection {
-    /// Text for the model (not the UI) saying why and what to do instead.
-    pub fn message(self) -> &'static str {
+    /// Text for the model (not the UI) saying why and what to do instead,
+    /// on a connection that speaks `lang`.
+    pub fn message(self, lang: Language) -> &'static str {
+        if lang == Language::MongoShell {
+            match self {
+                Rejection::Empty => return "No statement was given. Send exactly one statement.",
+                Rejection::Several => {
+                    return "Send exactly one statement per call; run the others in separate \
+                            calls. Steps that belong together can go in one block: { ... }."
+                }
+                // `check_script` refuses nothing else.
+                _ => {}
+            }
+        }
         match self {
             Rejection::Empty => "No SQL statement was given. Send exactly one statement.",
             Rejection::Several => {
@@ -309,12 +322,47 @@ fn is_tx_control(stmt: &str, dialect: Dialect, words: &[Word]) -> bool {
     }
 }
 
+/// Checks a script the agent wants to run on a MongoDB connection: exactly
+/// one statement. What it may do is not known from its text: the session
+/// lets each operation through, asks about it or refuses it.
+pub fn check_script(src: &str) -> Result<(), Rejection> {
+    match crate::mongo::split_statements(src).len() {
+        0 => Err(Rejection::Empty),
+        1 => Ok(()),
+        _ => Err(Rejection::Several),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use AgentMode::*;
 
     const D: Dialect = Dialect::Generic;
+
+    #[test]
+    fn a_script_is_one_statement() {
+        for one in [
+            "db.c.find()",
+            "db.c.find();",
+            "// all of them\ndb.c\n  .find()\n  .limit(5)",
+            "{ db.c.insertOne({a: 1}); db.c.find() }",
+            "for (const d of db.c.find()) { print(d.a); print(';') }",
+            "show collections",
+        ] {
+            assert_eq!(check_script(one), Ok(()), "{one}");
+        }
+        for none in ["", " \n", ";", "// nothing", "/* nothing */"] {
+            assert_eq!(check_script(none), Err(Rejection::Empty), "{none:?}");
+        }
+        for several in ["db.a.find(); db.b.find()", "var x = 1\ndb.c.find({a: x})"] {
+            assert_eq!(check_script(several), Err(Rejection::Several), "{several}");
+        }
+        for r in [Rejection::Empty, Rejection::Several] {
+            let said = r.message(Language::MongoShell);
+            assert!(!said.contains("SQL"), "{said}");
+        }
+    }
 
     /// As the prompt's: they change only on purpose.
     #[test]
@@ -329,7 +377,7 @@ mod tests {
             Rejection::OutsideTransaction,
             Rejection::SessionSetting,
         ]
-        .map(Rejection::message);
+        .map(|r| r.message(Language::GENERIC));
         insta::assert_snapshot!(texts.join("\n"));
     }
 

@@ -10,6 +10,7 @@
 //! read-write); going back to Read-only with a transaction open asks about
 //! it first ([`AfterTx::AiReadOnly`]).
 
+use super::mongo::TxLoss;
 use super::{AgentSession, AiConv, Answer, Called, Confirm, PendingCall, PendingKind};
 use crate::ai::conversation::CallNote;
 use crate::ai::guard::AgentMode;
@@ -21,6 +22,7 @@ use crate::db::types::TxState;
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::Language;
 use crate::ui::ai_panel::AiBlocker;
 use crate::ui::modal::{AiConfirmKind, Modal};
 use crate::ui::statusbar::MessageLevel;
@@ -75,7 +77,12 @@ impl App {
     /// commit its transaction.
     pub(in crate::app) fn ai_commit_agreed(&self, id: SessionId) -> bool {
         let mut sessions = self.ai.convs.values().filter_map(|c| c.session.as_ref());
-        sessions.any(|s| s.handle.id == id && s.implicit_commit)
+        sessions.any(|s| {
+            // On MongoDB the yes may be to a commit that fails: it counts
+            // once the statement ended well.
+            let ended = s.mongo.as_ref().is_none_or(|m| m.running.is_none());
+            s.handle.id == id && s.implicit_commit && ended
+        })
     }
 
     /// The active tab's agent transaction: how many statements wrote in
@@ -86,7 +93,12 @@ impl App {
             .convs
             .get(&self.tabs.active().id)
             .and_then(|c| c.session.as_ref())
-            .filter(|s| s.tx_open())
+            // On MongoDB a running statement is not one yet: only what the
+            // worker reported is.
+            .filter(|s| match s.mongo {
+                Some(_) => s.held_tx(),
+                None => s.tx_open(),
+            })
             .map(|s| s.writes)
     }
 
@@ -111,12 +123,25 @@ impl App {
             .filter(|s| s.tx_open())
             .map(|s| s.handle.clone());
         match handle {
-            Some(h) => h.send(if commit {
-                SessionCommand::Commit
-            } else {
-                SessionCommand::Rollback
-            }),
+            Some(h) => {
+                self.ai_user_ends_tx(tab_id);
+                h.send(if commit {
+                    SessionCommand::Commit
+                } else {
+                    SessionCommand::Rollback
+                });
+            }
             None => self.set_status(tr(Msg::NoTransaction), MessageLevel::Warning),
+        }
+    }
+
+    /// Before the user's Commit or Rollback goes to tab `tab_id`'s agent
+    /// session: it runs once the statement that may be running ends, so an
+    /// operation of that statement that waits for a yes gets a no.
+    pub(in crate::app) fn ai_user_ends_tx(&mut self, tab_id: u64) {
+        self.ai_answer_op(tab_id, None, false);
+        if let Some(m) = self.ai_session_mut(tab_id).and_then(|s| s.mongo.as_mut()) {
+            m.user_ends = true;
         }
     }
 
@@ -143,8 +168,26 @@ impl App {
             }
             return Control::Continue;
         }
+        let mut nothing_open = false;
+        if let (TxOp::Commit | TxOp::Rollback, Some(s)) = (op, self.ai_session_mut(tab_id)) {
+            let held = s.held_tx();
+            if let Some(m) = &mut s.mongo {
+                m.user_ends = false;
+                nothing_open = !held;
+            }
+        }
         match (op, result) {
-            (_, Err(e)) => self.set_status(e.localized(), MessageLevel::Error),
+            (TxOp::Commit | TxOp::Rollback, Ok(())) if nothing_open => {
+                // It waited for a statement that opened none, or lost it.
+                let (msg, level) = self.nothing_to_end();
+                self.set_status(msg, level);
+            }
+            (_, Err(e)) => {
+                self.set_status(e.localized(), MessageLevel::Error);
+                if op == TxOp::Commit {
+                    self.ai_mongo_commit_failed(tab_id, e);
+                }
+            }
             (TxOp::Commit, Ok(())) => {
                 self.ai_tx_ended(tab_id);
                 self.set_status(tr(Msg::TxCommitted), MessageLevel::Info);
@@ -159,16 +202,32 @@ impl App {
     }
 
     /// Tab `tab_id`'s agent transaction ended without the user's commit
-    /// or rollback (its session was lost, or the server rolled it back):
-    /// the status says so, the header no longer shows it, and the model
-    /// hears of it with the next tool result or question.
-    pub(super) fn ai_tx_lost(&mut self, tab_id: u64) {
+    /// or rollback (its session was lost, or the server rolled it back; on
+    /// MongoDB also as `loss` says): the status says so, the header no
+    /// longer shows it, and the model hears of it with the next tool result
+    /// or question.
+    pub(super) fn ai_tx_lost(&mut self, tab_id: u64, loss: TxLoss) {
         self.ai_tx_ended(tab_id);
-        if let Some(c) = self.ai.convs.get_mut(&tab_id) {
-            c.tx_note = true;
+        self.ai_note_tx(tab_id, &loss.for_model());
+        match loss {
+            TxLoss::Server => self.set_status(tr(Msg::TxLost), MessageLevel::Error),
+            TxLoss::Because(msg) => self.set_status(tr(msg), MessageLevel::Error),
+            // The transactions asked about heard it with the event that said
+            // it.
+            TxLoss::Said(_) => return self.asked_agent_tx_lost(tab_id, false),
         }
-        self.set_status(tr(Msg::TxLost), MessageLevel::Error);
-        self.asked_agent_tx_lost(tab_id);
+        self.asked_agent_tx_lost(tab_id, true);
+    }
+
+    /// Keeps `said`, about tab `tab_id`'s agent transaction, for the model.
+    pub(super) fn ai_note_tx(&mut self, tab_id: u64, said: &str) {
+        if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            c.tx_note = Some(match c.tx_note.take() {
+                None => said.to_string(),
+                Some(n) if n.contains(said) => n,
+                Some(n) => format!("{n}\n{said}"),
+            });
+        }
     }
 
     /// Tab `tab_id`'s agent transaction ended: nothing is pending in it
@@ -206,10 +265,8 @@ impl App {
             self.set_status(msg, MessageLevel::Warning);
             return;
         };
-        if self.ai_blocker() == Some(AiBlocker::Unsupported) {
-            self.set_status(tr(Msg::AiMongoLater), MessageLevel::Warning);
-            return;
-        }
+        let mongo = self.language_of(tab_id) == Language::MongoShell;
+        let standalone = mongo && tab.manual_tx == Some(false);
         let c = self
             .ai
             .convs
@@ -222,6 +279,10 @@ impl App {
             return;
         }
         match mode {
+            // Its own session would find out, and refuse to open.
+            AgentMode::ReadOnly if standalone => {
+                self.set_status(tr(Msg::AiMongoStandalone), MessageLevel::Warning);
+            }
             AgentMode::ReadOnly => self.ai_set_mode(tab_id, AgentMode::Free),
             AgentMode::Free if self.ai_tx_open(tab_id) => {
                 let _ = self.after_tx(tab_id, AfterTx::AiReadOnly);
@@ -287,14 +348,19 @@ impl App {
     /// tab's call that waits for one, once its AI tab is focused and no
     /// dialog is open (a key meant for the editor never answers it; until
     /// then the AI tab says the call waits), and closes one whose call no
-    /// longer waits (its conversation is gone).
+    /// longer waits (its conversation is gone). The same for an operation of
+    /// a MongoDB script that waits for a yes.
     pub(in crate::app) fn ai_show_confirm(&mut self) {
-        if let Some(Modal::AiConfirm { conv, .. }) = &self.modal {
-            let waits = self
-                .ai
-                .convs
-                .values()
-                .any(|c| c.id == *conv && c.confirm.is_some());
+        self.ai_op_closed_with_panel();
+        if let Some(Modal::AiConfirm { conv, op, .. }) = &self.modal {
+            let mut convs = self.ai.convs.iter();
+            let waits = convs.any(|(tab, c)| {
+                c.id == *conv
+                    && match op {
+                        Some(op) => self.ai_op_question(*tab) == Some(op.question),
+                        None => c.confirm.is_some(),
+                    }
+            });
             if !waits {
                 self.modal = None;
             }
@@ -306,10 +372,13 @@ impl App {
         let Some(c) = self.ai.convs.get(&tab.id) else {
             return;
         };
-        let Some(w) = &c.confirm else {
-            return;
-        };
         let cfg = self.store.get(&c.connection_id);
+        let production = cfg.is_some_and(|cfg| cfg.production);
+        let (kind, sql, op) = match (&c.confirm, self.ai_op_dialog(tab.id, production)) {
+            (Some(w), _) => (w.kind, w.sql.clone(), None),
+            (None, Some((kind, detail, op))) => (kind, detail, Some(op)),
+            (None, None) => return,
+        };
         let name = cfg.map_or(c.connection_id.as_str(), |cfg| cfg.name.as_str());
         // The database the session reported, else the one it opens: the
         // tab's, else the connection's default.
@@ -328,18 +397,27 @@ impl App {
         };
         self.modal = Some(Modal::AiConfirm {
             conv: c.id,
-            kind: w.kind,
+            kind,
             connection,
-            sql: w.sql.clone(),
+            sql,
+            op,
         });
     }
 
     /// The user answered the [`Modal::AiConfirm`]: the statement runs
-    /// (`approve`) or the agent is told the user declined it.
+    /// (`approve`) or the agent is told the user declined it. A MongoDB
+    /// script goes on, or stops.
     pub(in crate::app) fn ai_confirm_answered(&mut self, approve: bool) {
-        let Some(Modal::AiConfirm { conv, .. }) = self.modal.take() else {
+        let Some(Modal::AiConfirm { conv, op, .. }) = self.modal.take() else {
             return;
         };
+        if let Some(op) = op {
+            let mut convs = self.ai.convs.iter();
+            if let Some((&tab, _)) = convs.find(|(_, c)| c.id == conv) {
+                self.ai_answer_op(tab, Some(op.question), approve);
+            }
+            return;
+        }
         let found = self
             .ai
             .convs

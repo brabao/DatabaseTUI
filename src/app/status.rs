@@ -76,6 +76,12 @@ impl App {
                 Style::default().fg(th.warning),
             )];
         }
+        if let Some(title) = self.ai_question_elsewhere() {
+            return vec![Span::styled(
+                trf(Msg::AiQuestionWaiting, &[("title", &title)]),
+                Style::default().fg(th.warning),
+            )];
+        }
         if tab.connecting {
             let text = self.bindings.connecting_hint(tab.connecting_via.as_deref());
             return vec![Span::styled(

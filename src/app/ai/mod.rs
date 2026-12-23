@@ -21,15 +21,17 @@
 //!
 //! The tool calls are answered in `calls`; the agent's session, `run_sql`
 //! and its time limits live in `session`; the Free mode's transaction and
-//! confirmations in `free`.
+//! confirmations in `free`; what is different on MongoDB, in `mongo`.
 
 mod calls;
 mod free;
 mod key;
+mod mongo;
 mod session;
 
 use key::KeyLookup;
 pub use key::AI_KEY_ID;
+use mongo::{AskedOp, MongoTx};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,7 +46,7 @@ use super::layout::{BottomTab, Focus};
 use super::tx::AfterTx;
 use super::App;
 use crate::ai::agent::{spawn_turn, AgentEvent, ConversationId, ToolReply, TurnSpec};
-use crate::ai::conversation::{CallNote, CallStatus, Conversation, TX_ROLLED_BACK};
+use crate::ai::conversation::{CallNote, CallStatus, Conversation};
 use crate::ai::prompt::{system_prompt, PromptContext};
 use crate::ai::provider::{DefaultProviders, Provider, ProviderFactory};
 use crate::ai::tools::ToolInput;
@@ -88,6 +90,8 @@ pub(super) struct AiState {
     /// settings it was made from; reused while they (and the factory and
     /// the key, whose setters clear it) stay the same.
     provider: Option<CachedProvider>,
+    /// Whether the panel showed the AI tab after the last event.
+    shown: bool,
 }
 
 /// A provider kept between questions (see [`AiState::provider`]).
@@ -167,9 +171,10 @@ pub(super) struct AiConv {
     /// The `run_sql` call waiting for the user's consent
     /// ([`Modal::AiConfirm`](crate::ui::modal::Modal::AiConfirm)).
     confirm: Option<Confirm>,
-    /// The agent's transaction was lost and the model has not heard of it
-    /// yet: the next tool result (or else the next question) says so.
-    tx_note: bool,
+    /// What became of the agent's transaction (it was lost) that the model
+    /// has not heard of yet: the next tool result (or else the next
+    /// question) says so.
+    tx_note: Option<String>,
     /// The system prompt, built once with the conversation's first
     /// question and sent unchanged with every later one (the provider's
     /// prompt cache needs identical bytes). A new conversation builds
@@ -193,7 +198,7 @@ impl AiConv {
             label: String::new(),
             session: None,
             confirm: None,
-            tx_note: false,
+            tx_note: None,
             system: None,
             prompt_db: None,
         }
@@ -234,6 +239,8 @@ pub(super) struct AgentSession {
     /// A `Rollback` the app sent itself, for a transaction the server
     /// aborted ([`TxState::Failed`]): its `TxDone` says nothing more.
     discarding: bool,
+    /// What only a session on a MongoDB connection keeps.
+    mongo: Option<MongoTx>,
 }
 
 /// A tool call waiting for the agent's session.
@@ -253,7 +260,7 @@ pub(super) struct PendingCall {
 /// What a [`PendingCall`] waits for.
 pub(super) enum PendingKind {
     /// The rows of a `run_sql` statement.
-    Sql(SqlRun),
+    Sql(Box<SqlRun>),
     /// A metadata answer for a structure tool.
     Metadata(Box<MetaLoad>),
 }
@@ -277,6 +284,15 @@ pub(super) struct SqlRun {
     page: usize,
     /// Whether it was cancelled for running past `query_timeout`.
     timed_out: bool,
+    /// The operation it waits for the user's yes to run (MongoDB).
+    question: Option<AskedOp>,
+    /// What it printed, and the replies of its writes (MongoDB).
+    log: String,
+    /// What the session says of the writes of a statement about to fail
+    /// (MongoDB): never cut, as what the script printed may be.
+    kept: Option<String>,
+    /// How long it waited for the answers given so far (MongoDB).
+    waited: Duration,
 }
 
 /// A structure tool waiting for one metadata answer.
@@ -372,6 +388,7 @@ impl AiState {
             send_after_key: false,
             settings,
             provider: None,
+            shown: false,
         }
     }
 }
@@ -464,9 +481,6 @@ impl App {
             let key = self.bindings.key_hint(Action::ChooseConnection);
             return Some(AiBlocker::NoConnection { key });
         }
-        if self.language_of(tab.id) == Language::MongoShell {
-            return Some(AiBlocker::Unsupported);
-        }
         if self.ai.settings.active().is_none() {
             return Some(AiBlocker::ConfigInvalid {
                 name: self.ai.settings.provider.clone(),
@@ -512,6 +526,7 @@ impl App {
             None => (None, Vec::new(), None),
         };
         PromptContext {
+            language: self.language_of(tab_id),
             engine: reported
                 .map(|v| v.product)
                 .or_else(|| conn.map(|c| c.kind.product()))
@@ -577,8 +592,14 @@ impl App {
             .or_insert_with(|| AiConv::new(id, conn_id));
         entry.id = id;
         entry.label = provider.label();
-        if std::mem::take(&mut entry.tx_note) {
-            entry.conv.note = Some(add_note(entry.conv.note.take(), TX_ROLLED_BACK));
+        if let Some(said) = entry.tx_note.take() {
+            entry.conv.note = Some(add_note(entry.conv.note.take(), &said));
+        }
+        let was = std::mem::replace(&mut entry.conv.language, cx.language);
+        if was.sql_dialect().is_some() != cx.language.sql_dialect().is_some() {
+            // Of another kind now, a connection has other tools: the prompt
+            // follows.
+            entry.system = None;
         }
         let system = match &entry.system {
             Some(s) => s.clone(),
@@ -601,6 +622,7 @@ impl App {
             system,
             history: entry.conv.turns.clone(),
             max_steps,
+            language: cx.language,
         };
         entry.task = Some(spawn_turn(&self.rt, id, spec, self.events.clone()));
         self.ai.input.text.clear();
@@ -765,7 +787,11 @@ impl App {
                 None
             }
             Some((false, _)) => {
-                self.set_status(tr(Msg::AiCallNotSql), MessageLevel::Warning);
+                let not = match self.language_of(self.tabs.active().id) {
+                    Language::Sql(_) => Msg::AiCallNotSql,
+                    Language::MongoShell => Msg::AiCallNotScript,
+                };
+                self.set_status(tr(not), MessageLevel::Warning);
                 None
             }
             Some((true, sql)) => Some(sql),
@@ -788,7 +814,11 @@ impl App {
             if self.clipboard.copy(sql) == CopyResult::TooLargeForTerminal {
                 self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
             } else {
-                self.set_status(tr(Msg::AiCopiedSql), MessageLevel::Info);
+                let copied = match self.language_of(self.tabs.active().id) {
+                    Language::Sql(_) => Msg::AiCopiedSql,
+                    Language::MongoShell => Msg::AiCopiedScript,
+                };
+                self.set_status(tr(copied), MessageLevel::Info);
             }
         }
     }
@@ -925,7 +955,8 @@ impl App {
             conv: conv.map(|c| &c.conv),
             model,
             show_mode: !self.buttons_on(),
-            waiting_confirm: conv.is_some_and(|c| c.confirm.is_some()),
+            waiting_confirm: conv.is_some_and(|c| c.confirm.is_some())
+                || self.ai_op_question(tab.id).is_some(),
             blocker: self.ai_blocker(),
             input: &self.ai.input.text,
             focused,
@@ -959,6 +990,7 @@ struct Called {
 #[cfg(test)]
 mod prompt_note_tests {
     use super::*;
+    use crate::ai::conversation::TX_ROLLED_BACK;
 
     #[test]
     fn a_database_note_needs_a_known_database_that_changed() {

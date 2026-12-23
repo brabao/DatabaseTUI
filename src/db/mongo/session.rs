@@ -148,7 +148,8 @@ const SAMPLE_BATCH: usize = 16;
 
 /// Why the agent's Free mode does not open on a standalone server: without a transaction, what it
 /// writes would not wait for a person.
-const AGENT_STANDALONE: &str = "writes by the AI agent on a standalone MongoDB server, which has \
+pub(crate) const AGENT_STANDALONE: &str =
+    "writes by the AI agent on a standalone MongoDB server, which has \
                                 no transactions; use its read-only mode";
 
 /// A session on a MongoDB server (see the module documentation).

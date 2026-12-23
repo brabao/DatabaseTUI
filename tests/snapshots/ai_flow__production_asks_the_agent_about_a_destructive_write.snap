@@ -1,0 +1,28 @@
+---
+source: tests/ai_flow.rs
+expression: screen
+---
+╭ Arquivos ────────────╮ ● 📄  console-1 MANUAL                                  
+│  📄  a.sql            │╭ ● 🍃  mongo MANUAL ───────────────────────────────────╮
+│                      ││1                                                     │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╭ O agente quer executar · mongo/test ─────────────────────────────────────────╮
+│ test.c.deleteMany({})                                                        │
+│ destrutiva                                                                   │
+│ Conexão de produção                                                          │
+│                                                                              │
+│ O agente está esperando. Rodar esta operação?                                │
+╰ y roda · n/Esc recusa ───────────────────────────────────────────────────────╯
+│                      ││fake                                     modo: ● Livre│
+│                      ││você: escreva                                         │
+│                      ││▸ db.c.deleteMany({}) · …                             │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││─ aguardando sua confirmação: foque esta aba IA para… │
+│                      ││>                                                     │
+╰──────────────────────╯╰──────────────────────────────────────────────────────╯
+ F12 / ? Ajuda   Ctrl+Q Sair   F5 / Ctrl+Enter Executar   F6 Escolher conexão  …

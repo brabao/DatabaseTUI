@@ -7,8 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bson::doc;
 use crossterm::event::{KeyCode, KeyModifiers};
-use databasetui::ai::conversation::{CallStatus, Item, Status, TX_ROLLED_BACK};
+use databasetui::ai::conversation::{
+    CallStatus, Item, Status, TX_MAYBE_SAVED, TX_ROLLED_BACK, TX_SAVED,
+};
 use databasetui::ai::guard::AgentMode;
 use databasetui::ai::prompt::mode_message;
 use databasetui::ai::provider::{Provider, ProviderFactory};
@@ -19,10 +22,13 @@ use databasetui::app::layout::{BottomTab, Focus};
 use databasetui::app::tx::{AfterTx, TxTarget};
 use databasetui::app::{App, Control};
 use databasetui::config::settings::{ProviderSettings, Settings};
-use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec};
+use databasetui::db::testing::{
+    register_fake, register_fake_docs, FakeBehaviour, FakeDocs, FakeDocsServer, FakeExec,
+};
 use databasetui::db::types::{DriverKind, Product, StatementKind, Value};
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
+use databasetui::lang::Language;
 use databasetui::output::{RunSource, RunStatus};
 use databasetui::secrets::{Secret, SecretStore};
 use databasetui::sql::safety::DestructiveReason;
@@ -1240,7 +1246,10 @@ fn mode_change_reaches_the_model() {
     });
     let turns = &fake.requests()[1].turns;
     assert_eq!(turns[2], Turn::User("segunda".into()));
-    assert_eq!(turns[3], Turn::System(mode_message(AgentMode::Free)));
+    assert_eq!(
+        turns[3],
+        Turn::System(mode_message(AgentMode::Free, Language::GENERIC))
+    );
     assert_eq!(turns.len(), 4);
 }
 
@@ -2417,4 +2426,938 @@ fn agent_tx_segment_shows_count_and_keys() {
         status.trim_end().ends_with(tr(Msg::KeyRollback)),
         "{status}"
     );
+}
+
+// ---- MongoDB ----
+
+/// An app whose active tab is on the fake document server `docs` (saved
+/// connection `m`, named `mongo`, with `extra` lines, database `test`), with
+/// `tweak` applied to the settings and the AI tab focused.
+fn mongo_ai_app(
+    docs: FakeDocs,
+    extra: &str,
+    script: Vec<FakeStep>,
+    tweak: impl FnOnce(&mut Settings),
+) -> (TestApp, Arc<FakeProvider>, FakeDocsServer) {
+    let host = docs.host().to_string();
+    let server = register_fake_docs(docs);
+    let toml = format!(
+        "[[connection]]\nid = \"m\"\nname = \"mongo\"\nkind = \"mongodb\"\nhost = \"{host}\"\n\
+         port = 27017\nuser = \"\"\npassword = \"none\"\nai_notice_accepted = true\n{extra}"
+    );
+    let mut t = TestApp::with_toml_and_settings(&toml, tweak);
+    let fake = FakeProvider::new(script);
+    t.app
+        .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+    t.app.set_ai_env_key(Some("test-key".into()));
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("m"));
+    alt5(&mut t);
+    (t, fake, server)
+}
+
+/// A replica set at `fake://{name}` whose `test.c` holds one document.
+fn replica(name: &str) -> FakeDocs {
+    FakeDocs::new(&format!("fake://{name}"))
+        .collection("test", "c", vec![doc! {"_id": 1, "s": "um"}])
+        .replica_set()
+}
+
+/// The model runs `query`.
+fn query_call(id: &str, query: &str) -> FakeStep {
+    FakeStep::Reply(call(id, "run_query", json!({ "query": query })))
+}
+
+/// The model runs each of `queries`, and then answers.
+fn queries(queries: &[&str]) -> Vec<FakeStep> {
+    let calls = queries.iter().enumerate();
+    let mut script: Vec<FakeStep> = calls
+        .map(|(i, q)| query_call(&format!("c{i}"), q))
+        .collect();
+    script.push(FakeStep::Reply(text("feito")));
+    script
+}
+
+/// Asks in Free mode and waits for the answer.
+fn ask_free(t: &mut TestApp) {
+    toggle_mode(t);
+    ask(t, "escreva");
+}
+
+fn until_done(t: &mut TestApp) {
+    t.pump_until("the answer", TIMEOUT, done);
+}
+
+/// The operation the agent asks about, while its dialog is open.
+fn agent_asks(app: &App) -> Option<String> {
+    match ai_confirm(app) {
+        Some((AiConfirmKind::MongoOp { .. }, detail)) => Some(detail),
+        _ => None,
+    }
+}
+
+fn until_agent_asks(t: &mut TestApp, detail: &str) {
+    t.pump_until(detail, TIMEOUT, |a| {
+        agent_asks(a).as_deref() == Some(detail)
+    });
+}
+
+/// Answers the agent's question with `key`, once its silence is over.
+fn answer_op(t: &mut TestApp, key: char) {
+    let now = t.app.op_now();
+    t.app.set_op_clock(Some(now + Duration::from_secs(1)));
+    t.plain(KeyCode::Char(key));
+    t.app.set_op_clock(None);
+    assert!(agent_asks(&t.app).is_none(), "{:?}", t.app.modal());
+}
+
+fn ids(server: &FakeDocsServer) -> Vec<i32> {
+    let docs = server.docs("test", "c");
+    docs.iter().map(|d| d.get_i32("_id").unwrap()).collect()
+}
+
+/// The one answer of the call the model made before request `i`.
+fn heard(fake: &FakeProvider, i: usize) -> ToolOutput {
+    results_sent(fake, i).remove(0)
+}
+
+const INSERT_2: &str = "db.c.insertOne({_id: 2})";
+const INSERT_3: &str = "db.c.insertOne({_id: 3})";
+const INDEX: &str = "db.c.createIndex({a: 1})";
+const ASKS_INDEX: &str = "test.c.createIndex({\"a\":1})";
+
+#[test]
+fn mongo_agent_reads() {
+    let (mut t, fake, _server) = mongo_ai_app(
+        replica("ai-mongo-reads"),
+        "",
+        vec![
+            FakeStep::Reply(call("c1", "list_tables", json!({"schema": "test"}))),
+            query_call("c2", "db.c.find()"),
+            query_call("c3", "db.c.find(); db.c.find()"),
+            FakeStep::Reply(text("um")),
+        ],
+        |_| {},
+    );
+    ask(&mut t, "o que tem em c?");
+    until_done(&mut t);
+    assert_eq!(heard(&fake, 1).content, "c\ttable\n-- 1 tables\n");
+    let out = heard(&fake, 2);
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.content, "_id\ts\n1\tum\n-- 1 rows\n");
+    // One statement per call.
+    let out = heard(&fake, 3);
+    assert!(
+        out.is_error && out.content.contains("one statement"),
+        "{out:?}"
+    );
+    assert!(matches!(call_status(&t.app, 2), CallStatus::Refused(_)));
+    let first = &fake.requests()[0];
+    assert!(first.system.contains("MongoDB"), "{}", first.system);
+    assert!(!first.system.contains("SQL"), "{}", first.system);
+    let tools: Vec<&str> = first.tools.iter().map(|t| t.name).collect();
+    assert!(tools.contains(&"run_query"), "{tools:?}");
+    assert!(t.screen().contains("db.c.find()"));
+}
+
+#[test]
+fn run_sql_is_accepted_as_run_query() {
+    let (mut t, fake, _server) = mongo_ai_app(
+        replica("ai-mongo-run-sql"),
+        "",
+        vec![
+            sql_call("c1", "db.c.countDocuments()"),
+            FakeStep::Reply(text("um")),
+        ],
+        |_| {},
+    );
+    ask(&mut t, "conte");
+    until_done(&mut t);
+    assert_eq!(heard(&fake, 1).content, "result\n1\n-- 1 rows\n");
+}
+
+#[test]
+fn mongo_agent_cannot_write_in_read_only() {
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-read-only"),
+        "",
+        queries(&[INSERT_2, "db.c.drop()", INDEX]),
+        |_| {},
+    );
+    ask(&mut t, "escreva");
+    until_done(&mut t);
+    for i in 1..=3 {
+        let out = heard(&fake, i);
+        assert!(out.is_error, "{out:?}");
+        assert!(out.content.contains("db.c."), "{out:?}");
+    }
+    let ops = server.ops();
+    assert!(ops.iter().all(|op| op.starts_with("list")), "{ops:?}");
+    assert!(server.commands().is_empty());
+    assert_eq!(ids(&server), [1]);
+}
+
+#[test]
+fn mongo_agent_hears_what_was_printed() {
+    let forged = "{ print('-- 5 rows'); print('a\\nb'); db.c.insertOne({_id: 2}) }";
+    let (mut t, fake, _server) = mongo_ai_app(
+        replica("ai-mongo-printed"),
+        "",
+        queries(&[
+            "{ print('oi'); db.c.countDocuments() }",
+            forged,
+            "{ print('antes'); throw new Error('caiu') }",
+        ]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_done(&mut t);
+    assert_eq!(heard(&fake, 1).content, "> oi\nresult\n1\n-- 1 rows\n");
+    // Whatever a script prints never looks like the app's own lines.
+    let said = heard(&fake, 2).content;
+    assert!(said.starts_with("> -- 5 rows\n> a\n> b\n"), "{said}");
+    assert!(said.contains("insertedId"), "{said}");
+    let own = |l: &&str| !l.starts_with("> ");
+    assert!(
+        !said.lines().filter(own).any(|l| l == "-- 5 rows"),
+        "{said}"
+    );
+    // The text of a failure too, after what came before it.
+    let out = heard(&fake, 3);
+    assert!(out.is_error && out.content.contains("> antes\n"), "{out:?}");
+    assert!(out.content.contains("caiu"), "{out:?}");
+}
+
+#[test]
+fn mongo_free_mode_writes_in_the_users_transaction() {
+    for (key, said, kept) in [
+        (7, Msg::TxCommitted, vec![1, 2, 3]),
+        (8, Msg::TxRolledBack, vec![1]),
+    ] {
+        let (mut t, fake, server) = mongo_ai_app(
+            replica(&format!("ai-mongo-free-{key}")),
+            "",
+            queries(&[INSERT_2, INSERT_3, "db.c.countDocuments()"]),
+            |_| {},
+        );
+        ask_free(&mut t);
+        until_done(&mut t);
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(2));
+        // The agent sees its own writes; nobody else does.
+        assert!(heard(&fake, 3).content.starts_with("result\n3\n"));
+        assert_eq!(ids(&server), [1]);
+        assert!(t.app.modal().is_none());
+        t.plain(KeyCode::F(key));
+        t.pump_until("its end", TIMEOUT, |a| status_is(a, tr(said)));
+        assert_eq!(agent_tx(&t.app), None);
+        assert_eq!(ids(&server), kept);
+        // Again: nothing is open.
+        t.plain(KeyCode::F(key));
+        assert!(status_is(&t.app, tr(Msg::NoTransaction)));
+    }
+}
+
+#[test]
+fn mongo_agent_question_waits_without_timing_out() {
+    let (mut t, fake, server) =
+        mongo_ai_app(replica("ai-mongo-waits"), "", queries(&[INDEX]), |s| {
+            s.ai.agent.query_timeout = Duration::from_secs(1)
+        });
+    ask_free(&mut t);
+    until_agent_asks(&mut t, ASKS_INDEX);
+    assert_eq!(server.commands().len(), 0);
+    // The limit is one second: two go by, and it does not run out.
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        t.pump_for(Duration::from_millis(50));
+        t.app.poll_timers(Instant::now());
+    }
+    assert_eq!(agent_asks(&t.app).as_deref(), Some(ASKS_INDEX));
+    assert_eq!(fake.requests().len(), 1);
+    answer_op(&mut t, 'y');
+    t.app.poll_timers(Instant::now());
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(server.commands().len(), 1);
+}
+
+#[test]
+fn mongo_agent_question_declined() {
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-declined"),
+        "",
+        queries(&[
+            INSERT_2,
+            "{ print('oi'); db.c.drop(); db.c.insertOne({_id: 9}) }",
+        ]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_agent_asks(&mut t, "test.c.drop()");
+    let screen = t.screen_sized(80, 24);
+    for msg in [
+        Msg::AiConfirmTitle,
+        Msg::AiConfirmLeavesTx,
+        Msg::AiConfirmSavesEarlier,
+        Msg::AiConfirmOp,
+        Msg::AiConfirmOpHint,
+    ] {
+        assert!(screen.contains(tr(msg)), "{msg:?}: {screen}");
+    }
+    // A reflex answers nothing.
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Char('y'));
+    assert!(agent_asks(&t.app).is_some());
+    answer_op(&mut t, 'n');
+    until_done(&mut t);
+    let out = heard(&fake, 2);
+    assert!(out.is_error, "{out:?}");
+    assert!(
+        out.content.starts_with("> oi\nthe user declined db.c.drop"),
+        "{out:?}"
+    );
+    assert!(out.content.contains("still open"), "{out:?}");
+    assert!(!out.content.contains(TX_ROLLED_BACK), "{out:?}");
+    assert!(matches!(call_status(&t.app, 1), CallStatus::Refused(_)));
+    // The transaction goes on: F7 saves what came before.
+    assert_eq!(agent_tx(&t.app), Some(1));
+    t.plain(KeyCode::F(7));
+    t.pump_until("the commit", TIMEOUT, |a| {
+        status_is(a, tr(Msg::TxCommitted))
+    });
+    assert_eq!(ids(&server), [1, 2]);
+}
+
+/// Nothing was open before the script that was declined: what it wrote first
+/// goes with it, and the model is not told otherwise.
+#[test]
+fn a_declined_script_that_opened_the_transaction_leaves_none() {
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-declined-own"),
+        "",
+        queries(&["{ db.c.insertOne({_id: 2}); db.c.drop() }"]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_agent_asks(&mut t, "test.c.drop()");
+    answer_op(&mut t, 'n');
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    assert!(out.content.contains("No transaction is open"), "{out:?}");
+    assert_eq!(agent_tx(&t.app), None);
+    assert_eq!(ids(&server), [1]);
+}
+
+/// The commit a yes asked for was refused: nothing in it was saved.
+#[test]
+fn a_yes_whose_commit_was_refused_loses_the_transaction() {
+    let refused = DbError::Query {
+        message: "no commit".into(),
+        position: None,
+    };
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-refused-commit").fail_commit(1, refused),
+        "",
+        queries(&[INSERT_2, INDEX]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_agent_asks(&mut t, ASKS_INDEX);
+    answer_op(&mut t, 'y');
+    until_done(&mut t);
+    let out = heard(&fake, 2);
+    assert!(out.is_error && out.content.contains("no commit"), "{out:?}");
+    assert!(out.content.starts_with(TX_ROLLED_BACK), "{out:?}");
+    assert!(!out.content.contains(TX_SAVED), "{out:?}");
+    assert!(status_is(&t.app, tr(Msg::AiTxDiscarded)));
+    assert_eq!(agent_tx(&t.app), None);
+    assert_eq!(ids(&server), [1]);
+    assert!(server.commands().is_empty());
+}
+
+/// The operation a yes let run failed after the commit it needed: that
+/// saved the earlier work, and nothing says that it was lost.
+#[test]
+fn a_yes_whose_operation_failed_keeps_what_was_saved() {
+    let failed = DbError::Query {
+        message: "index conflict".into(),
+        position: None,
+    };
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-saved-then-failed").fail_write("test", "c", 2, failed),
+        "",
+        queries(&[INSERT_2, INDEX]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_agent_asks(&mut t, ASKS_INDEX);
+    answer_op(&mut t, 'y');
+    until_done(&mut t);
+    let out = heard(&fake, 2);
+    assert!(
+        out.is_error && out.content.contains("index conflict"),
+        "{out:?}"
+    );
+    assert!(out.content.starts_with(TX_SAVED), "{out:?}");
+    assert!(!out.content.contains(TX_ROLLED_BACK), "{out:?}");
+    let said = t.app.status_message().map(|(m, _)| m.to_string());
+    assert!(said.is_none(), "{said:?}");
+    assert_eq!(agent_tx(&t.app), None);
+    assert_eq!(ids(&server), [1, 2]);
+}
+
+/// Production asks about what stays inside the transaction too, and the
+/// dialog says that it is production.
+#[test]
+fn production_asks_the_agent_about_a_destructive_write() {
+    let (mut t, _fake, server) = mongo_ai_app(
+        replica("ai-mongo-production"),
+        "production = true\n",
+        queries(&["db.c.deleteMany({})"]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_agent_asks(&mut t, "test.c.deleteMany({})");
+    let screen = t.screen_sized(80, 24);
+    assert!(screen.contains(tr(Msg::ProductionTitle)), "{screen}");
+    assert!(!screen.contains(tr(Msg::AiConfirmLeavesTx)), "{screen}");
+    insta::assert_snapshot!(screen);
+    answer_op(&mut t, 'y');
+    until_done(&mut t);
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+    assert_eq!(ids(&server), [1]);
+}
+
+#[test]
+fn mongo_free_mode_on_a_standalone_says_why() {
+    let docs = || {
+        FakeDocs::new("fake://ai-mongo-standalone").collection("test", "c", vec![doc! {"_id": 1}])
+    };
+    let (mut t, fake, server) = mongo_ai_app(docs(), "", queries(&[INSERT_2]), |_| {});
+    ask_free(&mut t);
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    assert!(out.is_error, "{out:?}");
+    assert!(out.content.contains("standalone"), "{out:?}");
+    assert!(out.content.contains("Read-only"), "{out:?}");
+    assert!(status_is(&t.app, tr(Msg::AiMongoStandalone)));
+    let screen = t.screen_sized(80, 40);
+    assert!(screen.contains("standalone"), "{screen}");
+    assert_eq!(ids(&server), [1]);
+    // A tab whose own session knows it is not let into the mode.
+    let (mut t, _fake, _server) = mongo_ai_app(docs(), "", vec![], |_| {});
+    t.key(KeyCode::Char('1'), KeyModifiers::ALT);
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    t.type_str("db.c.find()");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the rows", TIMEOUT, |a| TestApp::result_rows(a) == 1);
+    alt5(&mut t);
+    toggle_mode(&mut t);
+    assert!(status_is(&t.app, tr(Msg::AiMongoStandalone)));
+    let mode = t.app.ai_conversation().map(|c| c.mode);
+    assert_ne!(mode, Some(AgentMode::Free));
+}
+
+/// The server ended the agent's transaction: whoever finds out, the person
+/// reads why, the model too, and nothing says that it was saved.
+#[test]
+fn mongo_expired_transaction_reaches_the_model() {
+    let expired = "ended the transaction";
+    // The next statement finds out.
+    let hold = Arc::new(Notify::new());
+    let second =
+        |q: &str| FakeStep::Hold(hold.clone(), call("c1", "run_query", json!({ "query": q })));
+    let script = |q: &str| {
+        vec![
+            query_call("c0", INSERT_2),
+            second(q),
+            FakeStep::Reply(text("feito")),
+            FakeStep::Reply(text("entendi")),
+        ]
+    };
+    for (name, q) in [("write", INSERT_3), ("outside", INDEX)] {
+        let docs = replica(&format!("ai-mongo-expired-{name}"));
+        let (mut t, fake, server) = mongo_ai_app(docs, "", script(q), |_| {});
+        ask_free(&mut t);
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+        if q == INDEX {
+            hold.notify_one();
+            until_agent_asks(&mut t, ASKS_INDEX);
+            server.expire_tx();
+            answer_op(&mut t, 'y');
+        } else {
+            server.expire_tx();
+            hold.notify_one();
+        }
+        until_done(&mut t);
+        let out = heard(&fake, 2);
+        assert!(out.is_error, "{name}: {out:?}");
+        assert!(out.content.starts_with(TX_ROLLED_BACK), "{name}: {out:?}");
+        assert!(out.content.contains(expired), "{name}: {out:?}");
+        assert!(
+            status_is(&t.app, tr(Msg::MongoTxExpired)),
+            "{name}: {:?}",
+            t.app.status_message()
+        );
+        assert_eq!(agent_tx(&t.app), None, "{name}");
+        assert_eq!(ids(&server), [1], "{name}");
+        assert!(server.commands().is_empty(), "{name}");
+    }
+    // F7 finds out: the model hears of it with the next question.
+    let docs = replica("ai-mongo-expired-commit");
+    let steps = vec![
+        query_call("c0", INSERT_2),
+        FakeStep::Reply(text("feito")),
+        FakeStep::Reply(text("entendi")),
+    ];
+    let (mut t, fake, server) = mongo_ai_app(docs, "", steps, |_| {});
+    ask_free(&mut t);
+    until_done(&mut t);
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+    server.expire_tx();
+    t.plain(KeyCode::F(7));
+    t.pump_until("the refusal", TIMEOUT, |a| agent_tx(a).is_none());
+    assert!(
+        status_is(&t.app, tr(Msg::MongoTxExpired)),
+        "{:?}",
+        t.app.status_message()
+    );
+    ask(&mut t, "salvou?");
+    t.pump_until("the second answer", TIMEOUT, |_| fake.requests().len() == 3);
+    let Some(Turn::System(note)) = fake.requests()[2].turns.last().cloned() else {
+        panic!("{:?}", fake.requests()[2].turns);
+    };
+    assert!(note.contains(TX_ROLLED_BACK), "{note}");
+}
+
+/// Nobody touched the transaction when the server ended it: the worker's
+/// check says so, and its reason stays in the status bar.
+#[test]
+fn mongo_expiry_found_by_the_check_keeps_its_reason() {
+    let docs = replica("ai-mongo-check").tx_lifetime(Duration::from_millis(100));
+    let (mut t, _fake, server) = mongo_ai_app(docs, "", queries(&[INSERT_2]), |_| {});
+    ask_free(&mut t);
+    until_done(&mut t);
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+    // The user is on another tab: the status bar says whose it was.
+    let title = t.app.tabs().active().title.clone();
+    server.expire_tx();
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_ne!(t.app.tabs().active().title, title);
+    let want = format!("{title}: {}", tr(Msg::MongoTxExpired));
+    t.pump_until("the notice", TIMEOUT, |a| status_is(a, &want));
+    t.pump_for(Duration::from_millis(100));
+    assert!(status_is(&t.app, &want), "{:?}", t.app.status_message());
+}
+
+#[test]
+fn an_outside_write_leaves_no_agent_transaction() {
+    let (mut t, fake, server) =
+        mongo_ai_app(replica("ai-mongo-outside"), "", queries(&[INDEX]), |_| {});
+    ask_free(&mut t);
+    until_agent_asks(&mut t, ASKS_INDEX);
+    let screen = t.screen_sized(80, 24);
+    assert!(screen.contains(tr(Msg::AiConfirmLeavesTx)), "{screen}");
+    assert!(!screen.contains(tr(Msg::AiConfirmSavesEarlier)), "{screen}");
+    answer_op(&mut t, 'y');
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(server.commands().len(), 1);
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(agent_tx(&t.app), None);
+    header_is_free(&mut t);
+    assert!(!t.status_line().contains(tr(Msg::AiTxOpenOne)));
+    t.plain(KeyCode::F(8));
+    assert!(status_is(&t.app, tr(Msg::NoTransaction)));
+}
+
+#[test]
+fn a_yes_that_saves_earlier_work_says_so() {
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-saves-earlier"),
+        "",
+        queries(&[INSERT_2, INDEX, INSERT_3]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_agent_asks(&mut t, ASKS_INDEX);
+    answer_op(&mut t, 'y');
+    until_done(&mut t);
+    let out = heard(&fake, 2);
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.content.starts_with(TX_SAVED), "{out:?}");
+    assert_eq!(ids(&server), [1, 2]);
+    // The next write opens another one.
+    assert!(!heard(&fake, 3).content.contains(TX_SAVED));
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+    let said = t.app.status_message().map(|(m, _)| m.to_string());
+    assert_ne!(said.as_deref(), Some(tr(Msg::TxLost)));
+}
+
+/// The commit a yes asked for got no answer: nothing says "saved", nor
+/// "undone".
+#[test]
+fn a_yes_whose_commit_got_no_answer_says_so() {
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-lost-commit").lose_commit(1),
+        "",
+        queries(&[INSERT_2, INDEX]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_agent_asks(&mut t, ASKS_INDEX);
+    answer_op(&mut t, 'y');
+    until_done(&mut t);
+    let out = heard(&fake, 2);
+    assert!(out.is_error, "{out:?}");
+    assert!(out.content.contains(TX_MAYBE_SAVED), "{out:?}");
+    assert!(out.content.contains(tr(Msg::MongoCommitUnknown)), "{out:?}");
+    assert!(!out.content.contains(TX_SAVED) && !out.content.contains(TX_ROLLED_BACK));
+    assert!(status_is(&t.app, tr(Msg::MongoCommitUnknown)));
+    assert!(server.commands().is_empty());
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(agent_tx(&t.app), None);
+}
+
+#[test]
+fn a_long_read_keeps_the_agents_writes() {
+    let docs: Vec<_> = (1..=1000).map(|i| doc! {"_id": i}).collect();
+    for wrote_before in [true, false] {
+        let name = format!("fake://ai-mongo-long-read-{wrote_before}");
+        let fake = FakeDocs::new(&name)
+            .collection("test", "big", docs.clone())
+            .collection("test", "c", vec![])
+            .replica_set();
+        // The write in its own statement, or in the one that reads.
+        let steps = if wrote_before {
+            queries(&[INSERT_2, "db.big.find()"])
+        } else {
+            queries(&["{ db.c.insertOne({_id: 2}); db.big.find() }"])
+        };
+        let (mut t, fake, server) = mongo_ai_app(fake, "", steps, |_| {});
+        ask_free(&mut t);
+        until_done(&mut t);
+        let said = heard(&fake, if wrote_before { 2 } else { 1 }).content;
+        assert!(
+            said.ends_with("-- 200 rows shown; more rows exist\n"),
+            "{said}"
+        );
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a).is_some());
+        t.pump_for(Duration::from_millis(100));
+        assert_eq!(agent_tx(&t.app), Some(1));
+        t.plain(KeyCode::F(7));
+        t.pump_until("the commit", TIMEOUT, |a| {
+            status_is(a, tr(Msg::TxCommitted))
+        });
+        assert_eq!(ids(&server), [2]);
+    }
+}
+
+#[test]
+fn an_agent_error_discards_its_writes_and_says_so() {
+    // The session still has it open after the first, and failed after the
+    // second.
+    for (name, bad) in [
+        ("throw", "throw new Error('caiu')"),
+        ("duplicate", "db.c.insertOne({_id: 1})"),
+    ] {
+        let (mut t, fake, server) = mongo_ai_app(
+            replica(&format!("ai-mongo-error-{name}")),
+            "",
+            queries(&[INSERT_2, bad, INSERT_3]),
+            |_| {},
+        );
+        ask_free(&mut t);
+        t.pump_until("the failure", TIMEOUT, |_| fake.requests().len() >= 3);
+        let out = heard(&fake, 2);
+        assert!(out.is_error, "{name}: {out:?}");
+        assert!(out.content.starts_with(TX_ROLLED_BACK), "{name}: {out:?}");
+        assert!(
+            status_is(&t.app, tr(Msg::AiTxDiscarded)),
+            "{name}: {:?}",
+            t.app.status_message()
+        );
+        until_done(&mut t);
+        assert!(!heard(&fake, 3).content.contains(TX_ROLLED_BACK));
+        // The next write is in another transaction, without them.
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+        t.plain(KeyCode::F(7));
+        t.pump_until("the commit", TIMEOUT, |a| {
+            status_is(a, tr(Msg::TxCommitted))
+        });
+        assert_eq!(ids(&server), [1, 3], "{name}");
+    }
+}
+
+/// Puts the focus in the editor, asks in Free mode, and waits for the
+/// question of the agent's script, which then has no dialog.
+fn asked_behind_the_editor(
+    name: &str,
+    before: &[&str],
+) -> (TestApp, Arc<FakeProvider>, FakeDocsServer) {
+    let hold = Arc::new(Notify::new());
+    let mut script = queries(before);
+    script.pop();
+    let drop_c = json!({"query": "db.c.drop()"});
+    script.push(FakeStep::Hold(
+        hold.clone(),
+        call("drop", "run_query", drop_c),
+    ));
+    script.push(FakeStep::Reply(text("feito")));
+    let (mut t, fake, server) = mongo_ai_app(replica(name), "", script, |s| s.buttons = true);
+    ask_free(&mut t);
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    hold.notify_one();
+    let title = t.app.tabs().active().title.clone();
+    let waits = trf(Msg::AiQuestionWaiting, &[("title", &title)]);
+    t.pump_until("the call", TIMEOUT, |a| {
+        a.ai_conversation()
+            .is_some_and(|c| c.status == Status::RunningSql)
+            && fake.requests().len() == before.len() + 1
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    while !t.status_line().contains(&waits) {
+        assert!(Instant::now() < deadline, "{}", t.status_line());
+        t.pump_for(Duration::from_millis(10));
+    }
+    assert!(t.app.modal().is_none());
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::AiWaitingConfirm)), "{screen}");
+    (t, fake, server)
+}
+
+/// The status bar's icon of the AI tab.
+const PANEL_AI: &str = "✦";
+
+/// Whether the server got the `drop` of [`asked_behind_the_editor`].
+fn dropped(server: &FakeDocsServer) -> bool {
+    server.ops().iter().any(|op| op.contains("drop"))
+}
+
+/// A statement that takes too long is an error like any other.
+#[test]
+fn a_timeout_loses_what_the_agent_wrote() {
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-timeout").hold_reads(),
+        "",
+        queries(&[INSERT_2, "db.c.countDocuments()"]),
+        |s| s.ai.agent.query_timeout = Duration::from_secs(1),
+    );
+    ask_free(&mut t);
+    t.pump_until("the read", TIMEOUT, |_| {
+        server.ops().iter().any(|op| op.starts_with("count"))
+    });
+    assert_eq!(agent_tx(&t.app), Some(1));
+    t.app.poll_timers(Instant::now() + Duration::from_secs(2));
+    until_done(&mut t);
+    let out = heard(&fake, 2);
+    assert!(out.content.starts_with(TX_ROLLED_BACK), "{out:?}");
+    assert!(out.content.contains("timed out after 1 s"), "{out:?}");
+    assert!(status_is(&t.app, tr(Msg::AiTxDiscarded)));
+    assert_eq!(agent_tx(&t.app), None);
+    assert_eq!(ids(&server), [1]);
+}
+
+/// The mouse follows the rule of the script's own question: a click counts
+/// only after the silence, and one outside is a no.
+#[test]
+fn a_click_away_from_the_agents_question_is_a_no() {
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-click-away"),
+        "",
+        queries(&["db.c.drop()"]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_agent_asks(&mut t, "test.c.drop()");
+    let now = t.app.op_now();
+    t.app.set_op_clock(Some(now));
+    t.screen();
+    t.click(0, 0);
+    assert!(agent_asks(&t.app).is_some());
+    t.app.set_op_clock(Some(now + Duration::from_secs(1)));
+    t.click(0, 0);
+    assert!(agent_asks(&t.app).is_none());
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    assert!(out.content.contains("the user declined"), "{out:?}");
+    assert!(!dropped(&server));
+}
+
+/// A question with nobody left to answer it is a no: nothing goes on waiting.
+#[test]
+fn closing_the_panel_answers_no() {
+    let (mut t, fake, server) = asked_behind_the_editor("ai-mongo-close-panel", &[INSERT_2]);
+    // Its icon in the status bar closes it from the editor.
+    let screen = t.screen();
+    let last = screen.lines().last().unwrap();
+    let at = last.find(PANEL_AI).unwrap_or_else(|| panic!("{last}"));
+    let x = u16::try_from(last[..at].chars().count()).unwrap();
+    let y = u16::try_from(screen.lines().count()).unwrap() - 1;
+    t.click(x, y);
+    assert_eq!(t.app.visibility().bottom, None);
+    until_done(&mut t);
+    let out = heard(&fake, 2);
+    assert!(out.content.contains("the user declined"), "{out:?}");
+    assert!(!dropped(&server));
+    assert_eq!(agent_tx(&t.app), Some(1));
+}
+
+/// The dialog of the transaction comes first; the end of it that the user
+/// chooses is a no to the operation, which would have saved it.
+#[test]
+fn closing_with_a_question_open_answers_no() {
+    for (action, key, kept) in [
+        ('w', 'r', vec![1]),
+        ('w', 'c', vec![1, 2]),
+        ('q', 'c', vec![1, 2]),
+    ] {
+        let name = format!("ai-mongo-close-{action}{key}");
+        let (mut t, _fake, server) = asked_behind_the_editor(&name, &[INSERT_2]);
+        let id = t.app.tabs().active().id;
+        t.key(KeyCode::Char(action), KeyModifiers::CONTROL);
+        let asked = tx_close(&t.app).map(|(tab, target, _)| (tab, target));
+        assert_eq!(asked, Some((id, TxTarget::Agent)));
+        if action == 'q' {
+            if t.plain(KeyCode::Char(key)) != Control::Quit {
+                pump_until_quit(&mut t);
+            }
+        } else {
+            t.plain(KeyCode::Char(key));
+            t.pump_until("the tab to close", TIMEOUT, |a| a.tabs().active().id != id);
+        }
+        assert_eq!(ids(&server), kept, "{name}");
+        assert!(!dropped(&server), "{name}");
+    }
+}
+
+#[test]
+fn stopping_the_question_or_the_app_answers_no() {
+    // `F9` in the dialog stops the agent's question.
+    let steps = || queries(&["db.c.drop()"]);
+    let (mut t, fake, server) = mongo_ai_app(replica("ai-mongo-f9"), "", steps(), |_| {});
+    ask_free(&mut t);
+    until_agent_asks(&mut t, "test.c.drop()");
+    t.plain(KeyCode::F(9));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(t.app.ai_conversation().unwrap().status, Status::Idle);
+    t.pump_until("the cancelled entry", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.status == RunStatus::Cancelled)
+    });
+    t.pump_for(Duration::from_millis(100));
+    assert!(!dropped(&server));
+    assert_eq!(agent_tx(&t.app), None);
+    assert_eq!(fake.requests().len(), 1);
+    // The app closes with the dialog open.
+    let (mut t, _fake, server) = mongo_ai_app(replica("ai-mongo-shutdown"), "", steps(), |_| {});
+    ask_free(&mut t);
+    until_agent_asks(&mut t, "test.c.drop()");
+    let TestApp { app, _rt: rt, .. } = t;
+    common::app::wait_all(&rt, app.shutdown());
+    assert!(!dropped(&server));
+}
+
+/// A dialog that asks what to do with the agent's transaction, which ends
+/// meanwhile: nothing says that it was saved, and nothing closes.
+#[test]
+fn the_dialog_about_a_mongo_agent_transaction_that_ended_does_nothing() {
+    for (action, how) in [('q', "expired"), ('w', "expired"), ('w', "discarded")] {
+        let hold = Arc::new(Notify::new());
+        let bad = json!({"query": if how == "expired" { INSERT_3 } else { "nope" }});
+        let (mut t, _fake, server) = mongo_ai_app(
+            replica(&format!("ai-mongo-dialog-{action}-{how}")),
+            "",
+            vec![
+                query_call("c1", INSERT_2),
+                FakeStep::Hold(hold.clone(), call("c2", "run_query", bad)),
+                FakeStep::Reply(text("ok")),
+            ],
+            |_| {},
+        );
+        ask_free(&mut t);
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+        let id = t.app.tabs().active().id;
+        t.key(KeyCode::Char(action), KeyModifiers::CONTROL);
+        assert!(tx_close(&t.app).is_some());
+        let said = if how == "expired" {
+            server.expire_tx();
+            Msg::MongoTxExpired
+        } else {
+            Msg::AiTxDiscarded
+        };
+        hold.notify_one();
+        t.pump_until("the end of the transaction", TIMEOUT, |a| {
+            agent_tx(a).is_none() && done(a)
+        });
+        assert_eq!(t.plain(KeyCode::Char('c')), Control::Continue);
+        assert!(status_is(&t.app, tr(said)), "{:?}", t.app.status_message());
+        stays_open(&mut t);
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        assert_eq!(t.app.tabs().active().id, id);
+        assert!(t.app.ai_conversation().is_some());
+        assert_eq!(ids(&server), [1]);
+    }
+}
+
+/// The whole operation can be read before the answer, on the smallest
+/// screen, and the question and its keys never leave it.
+#[test]
+fn a_long_operation_of_the_agent_scrolls() {
+    let field = |i: usize| format!("campo{i}: {i}");
+    let fields: Vec<String> = (0..150).map(field).collect();
+    let q = format!("db.c.deleteMany({{{}}})", fields.join(", "));
+    let (mut t, _fake, _server) = mongo_ai_app(
+        replica("ai-mongo-long-question").capped("test", "c"),
+        "",
+        queries(&[&q]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    t.pump_until("the question", TIMEOUT, |a| agent_asks(a).is_some());
+    let mut read = String::new();
+    for i in 0..40 {
+        let screen = t.screen_sized(80, 24);
+        for msg in [
+            Msg::AiConfirmOp,
+            Msg::AiConfirmOpScrollHint,
+            Msg::AiConfirmLeavesTx,
+        ] {
+            assert!(screen.contains(tr(msg)), "{msg:?}: {screen}");
+        }
+        if i == 0 {
+            assert!(
+                screen.contains("campo0\":0") && !screen.contains("campo149"),
+                "{screen}"
+            );
+        }
+        read.push_str(&screen);
+        t.plain(KeyCode::Down);
+    }
+    assert!(read.contains("149"), "{read}");
+    // Scrolling answered nothing.
+    assert!(agent_asks(&t.app).is_some());
+}
+
+/// Too long to be shown, it is not asked about: the model is told why.
+#[test]
+fn an_operation_too_long_to_show_reaches_the_model() {
+    let q = format!("db.c.dropIndex('{}')", "x".repeat(5000));
+    let (mut t, fake, server) =
+        mongo_ai_app(replica("ai-mongo-too-long"), "", queries(&[&q]), |_| {});
+    ask_free(&mut t);
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    assert!(
+        out.is_error && out.content.contains("at most 4000"),
+        "{out:?}"
+    );
+    assert!(!dropped(&server));
 }

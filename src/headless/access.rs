@@ -140,7 +140,7 @@ pub(crate) fn no_statement() -> CliError {
 
 /// A guard rejection as a CLI error.
 fn rejected(r: Rejection) -> CliError {
-    CliError::new(ErrorCode::Rejected, r.message())
+    CliError::new(ErrorCode::Rejected, r.message(Language::GENERIC))
 }
 
 /// Short English name of a destructive statement.

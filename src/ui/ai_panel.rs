@@ -15,6 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::ai::conversation::{CallItem, CallStatus, Conversation, Item, Status};
 use crate::ai::guard::AgentMode;
 use crate::i18n::{text, textf, Locale, Msg};
+use crate::lang::Language;
 use crate::result::fit;
 use crate::ui::theme::Theme;
 
@@ -31,8 +32,6 @@ pub enum AiBlocker {
         /// The provider named.
         name: String,
     },
-    /// The connection is a MongoDB one, which the agent does not speak yet.
-    Unsupported,
     /// No API key.
     NoKey,
     /// The system keyring is still being asked for the key.
@@ -45,7 +44,6 @@ impl AiBlocker {
         match self {
             AiBlocker::NoConnection { key } => textf(l, Msg::AiNoConnection, &[("key", key)]),
             AiBlocker::ConfigInvalid { name } => textf(l, Msg::AiConfigInvalid, &[("name", name)]),
-            AiBlocker::Unsupported => text(l, Msg::AiMongoLater).to_string(),
             AiBlocker::NoKey => text(l, Msg::AiNoKey).to_string(),
             AiBlocker::CheckingKey => text(l, Msg::AiKeyChecking).to_string(),
         }
@@ -371,7 +369,17 @@ impl AiPanel<'_> {
             },
             Some(Status::Sending) => (self.t(Msg::AiStatusSending).to_string(), th.accent),
             Some(Status::Thinking) => (self.t(Msg::AiStatusThinking).to_string(), th.accent),
-            Some(Status::RunningSql) => (self.t(Msg::AiStatusRunningSql).to_string(), th.accent),
+            Some(Status::RunningSql) => {
+                let script = self
+                    .conv
+                    .is_some_and(|c| c.language == Language::MongoShell);
+                let running = if script {
+                    Msg::AiStatusRunningScript
+                } else {
+                    Msg::AiStatusRunningSql
+                };
+                (self.t(running).to_string(), th.accent)
+            }
             Some(Status::Failed(e)) => (
                 textf(self.locale, Msg::AiStatusError, &[("msg", &one_line(e))]),
                 th.error,
@@ -646,7 +654,7 @@ mod tests {
             name: "run_sql".into(),
             input: json!({"sql": "DELETE FROM itens WHERE pedido_id = 1043"}),
         });
-        let refused = CallNote::Rejected(Rejection::NotReadOnly);
+        let refused = CallNote::Rejected(Rejection::NotReadOnly, Language::GENERIC);
         let out = output("d", &refused.for_model());
         c.finish_call(d, CallStatus::Refused(refused), &out);
         let e = c.on_call(&ToolCall {

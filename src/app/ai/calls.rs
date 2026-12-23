@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use super::{Answer, Called, Got, MetaLoad, PendingCall, PendingKind};
 use crate::ai::agent::ToolReply;
-use crate::ai::conversation::{CallNote, TX_ROLLED_BACK};
+use crate::ai::conversation::CallNote;
 use crate::ai::tools::{self, EditorContext, ToolInput};
 use crate::ai::types::{ToolCall, ToolOutput};
 use crate::app::App;
@@ -139,7 +139,7 @@ impl App {
         reply: ToolReply,
     ) {
         let since = Instant::now();
-        let input = match tools::parse(&call) {
+        let input = match tools::parse(&call, self.language_of(tab_id)) {
             Ok(input) => input,
             Err(e) => {
                 let a = Answer::failed(CallNote::BadCall(e));
@@ -178,8 +178,8 @@ impl App {
         let mut content = a.content;
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
             // A transaction lost since the last answer comes first.
-            if std::mem::take(&mut c.tx_note) {
-                content = format!("{TX_ROLLED_BACK}\n{content}");
+            if let Some(said) = c.tx_note.take() {
+                content = format!("{said}\n{content}");
             }
         }
         let output = ToolOutput {

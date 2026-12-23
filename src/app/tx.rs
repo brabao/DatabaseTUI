@@ -494,11 +494,13 @@ impl App {
     }
 
     /// The agent's transaction of tab `tab` ended by itself, as the status
-    /// bar says: maybe with its session, closed outside its own events.
-    pub(super) fn asked_agent_tx_lost(&mut self, tab: u64) {
+    /// bar says (`said`), or said when the transactions asked about could
+    /// hear it: maybe with its session, closed outside its own events.
+    pub(super) fn asked_agent_tx_lost(&mut self, tab: u64, said: bool) {
+        let said = self.status.as_ref().filter(|_| said);
         let asked = self.tx_asked.iter_mut();
         for a in asked.filter(|a| a.is(tab, TxTarget::Agent)) {
-            a.hears(TxNews::Gone, self.status.as_ref(), false);
+            a.hears(TxNews::Gone, said, false);
         }
     }
 
@@ -588,6 +590,9 @@ impl App {
             self.tx_given_up();
             return Control::Continue;
         };
+        if target == TxTarget::Agent {
+            self.ai_user_ends_tx(tab);
+        }
         s.send(if commit {
             SessionCommand::Commit
         } else {
@@ -648,19 +653,21 @@ impl App {
             SessionEvent::TxDone {
                 op: TxOp::Commit | TxOp::Rollback,
                 result: Ok(()),
-            } if tab.tx == TxState::Idle => {
-                // The key pressed twice: the first one's outcome stays,
-                // whether it worked or says why there is nothing open.
-                let ended = [tr(Msg::TxCommitted), tr(Msg::TxRolledBack)];
-                let first = self.status.clone();
-                first
-                    .filter(|(said, level)| {
-                        *level > MessageLevel::Info || ended.contains(&said.as_str())
-                    })
-                    .or_else(|| Some((tr(Msg::NoTransaction).into(), MessageLevel::Warning)))
-            }
+            } if tab.tx == TxState::Idle => Some(self.nothing_to_end()),
             _ => None,
         }
+    }
+
+    /// What the status bar says when a Commit or Rollback found nothing open.
+    /// The key pressed twice: the first one's outcome stays, whether it
+    /// worked or says why there is nothing open.
+    pub(super) fn nothing_to_end(&self) -> (String, MessageLevel) {
+        let ended = [tr(Msg::TxCommitted), tr(Msg::TxRolledBack)];
+        let first = self
+            .status
+            .clone()
+            .filter(|(said, level)| *level > MessageLevel::Info || ended.contains(&said.as_str()));
+        first.unwrap_or_else(|| (tr(Msg::NoTransaction).into(), MessageLevel::Warning))
     }
 
     /// Says that tab `id`, a MongoDB one, opened a transaction, with the

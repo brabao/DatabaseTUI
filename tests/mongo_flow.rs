@@ -107,10 +107,14 @@ fn sql_features_answer_cleanly_on_a_mongo_tab() {
     );
     assert_eq!(status(&t).as_deref(), Some(tr(Msg::MongoFormatSqlOnly)));
     assert_eq!(t.app.tabs().active().buffer.text(), script);
-    // The AI tab says why it cannot be used.
+    // The AI tab takes questions: nothing says that it cannot be used, but
+    // for the key that this test has not.
     let mut t = app();
+    t.app.set_ai_env_key(Some("test-key".into()));
     t.key(KeyCode::Char('5'), KeyModifiers::ALT);
-    assert!(t.screen().contains(tr(Msg::AiMongoLater)), "{}", t.screen());
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::AiModeReadOnly)), "{screen}");
+    assert!(!screen.contains(tr(Msg::AiNoKey)), "{screen}");
 }
 
 #[test]
@@ -1418,22 +1422,15 @@ fn each_statement_of_a_mongo_run_gets_its_mark_on_its_line() {
     );
 }
 
-/// The agent's Free mode, whose session sets the lock limits, never starts
-/// on a MongoDB tab: neither the mode nor a question opens a conversation
-/// or an agent session.
+/// Changing the mode of a MongoDB tab's agent opens no session: that waits
+/// for the first call that needs one, as on SQL.
 #[test]
 fn no_agent_session_on_a_mongo_tab() {
+    use databasetui::ai::guard::AgentMode;
     let mut t = app();
     palette(&mut t, tr(Msg::KeyAiToggleMode));
-    assert_eq!(status(&t).as_deref(), Some(tr(Msg::AiMongoLater)));
-    assert!(t.app.ai_conversation().is_none());
-    // A question, in a fresh app (the status line holds the last message).
-    let mut t = app();
-    t.key(KeyCode::Char('5'), KeyModifiers::ALT);
-    t.type_str("count the documents");
-    t.plain(KeyCode::Enter);
-    assert_eq!(status(&t).as_deref(), Some(tr(Msg::AiMongoLater)));
-    assert!(t.app.ai_conversation().is_none());
+    let mode = t.app.ai_conversation().map(|c| c.mode);
+    assert_eq!(mode, Some(AgentMode::Free));
     assert!(t.app.ai_question_id().is_none());
     assert!(t.app.ai_session_id().is_none());
     assert!(t.app.ai_transaction().is_none());

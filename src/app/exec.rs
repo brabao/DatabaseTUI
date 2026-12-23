@@ -611,10 +611,14 @@ impl App {
     /// keys never reach the editor, and takes no yes. Its silence starts when
     /// the user can see it: again after that, and after an SSH question that
     /// had put it aside.
+    ///
+    /// The question of the AI agent's script
+    /// ([`Modal::AiConfirm`](crate::ui::modal::Modal::AiConfirm)) follows the
+    /// same rules, once its AI tab is focused ([`App::ai_show_confirm`]).
     pub(super) fn sync_op_question(&mut self) {
         use super::Modal::ConfirmOp;
-        self.stashed_modal
-            .take_if(|m| matches!(m, ConfirmOp { .. }));
+        self.stashed_modal.take_if(|m| m.asks_about_op());
+        self.ai_show_confirm();
         let now = self.op_now();
         let seen = !compute(self.area, &self.vis, &self.sizes).too_small;
         let tab = self.tabs.active();
@@ -640,6 +644,7 @@ impl App {
                 OpNotes {
                     no_tx: self.lacks_manual_mode(tab),
                     capped: q.capped,
+                    ..OpNotes::default()
                 },
             ));
         }
@@ -649,8 +654,12 @@ impl App {
     }
 
     /// The [`Modal::ConfirmOp`](crate::ui::modal::Modal::ConfirmOp) open was
-    /// answered: tells the script, unless that question is gone.
+    /// answered: tells the script, unless that question is gone. So was the
+    /// AI agent's.
     pub(super) fn answer_op_question(&mut self, allow: bool) {
+        if matches!(self.modal, Some(super::Modal::AiConfirm { .. })) {
+            return self.ai_confirm_answered(allow);
+        }
         let Some(super::Modal::ConfirmOp { tab, question, .. }) = self.modal.take() else {
             return;
         };
@@ -960,14 +969,23 @@ impl App {
         // Its tab, when what the event says does not tell which it is about.
         let unnamed = match &ev {
             SessionEvent::TxNotice(Msg::MongoTxExpired | Msg::MongoTxCheckFailed) => {
-                self.tabs.by_session(id).map(|t| t.id)
+                let tab = self.tabs.by_session(id).map(|t| t.id);
+                tab.or_else(|| self.ai_mongo_tab(id))
             }
+            // An agent's on MongoDB may lose its transaction with any of
+            // these.
+            SessionEvent::TxNotice(_)
+            | SessionEvent::TxState { .. }
+            | SessionEvent::Failed { .. }
+            | SessionEvent::Disconnected { .. }
+            | SessionEvent::WorkerDied { .. }
+            | SessionEvent::ConnectFailed(_) => self.ai_mongo_tab(id),
             _ => None,
         };
         let control = self.on_session_event(id, ev);
         let said = self.status.clone().filter(|_| self.status_count != count);
         self.tell_asked_txs(id, news, said.as_ref(), agreed);
-        if let Some(tab) = unnamed {
+        if let Some(tab) = unnamed.filter(|_| said.is_some()) {
             self.name_tab_in_status(tab);
         }
         control

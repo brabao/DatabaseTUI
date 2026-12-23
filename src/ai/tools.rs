@@ -10,6 +10,7 @@ use crate::config::settings::AgentSettings;
 use crate::db::types::{
     Column, ExecSummary, ForeignKey, SchemaInfo, TableDetail, TableInfo, TableType, Value,
 };
+use crate::lang::Language;
 
 /// Name of the tool that lists schemas.
 pub const LIST_SCHEMAS: &str = "list_schemas";
@@ -21,6 +22,8 @@ pub const DESCRIBE_TABLE: &str = "describe_table";
 pub const GET_EDITOR_CONTEXT: &str = "get_editor_context";
 /// Name of the tool that runs one SQL statement.
 pub const RUN_SQL: &str = "run_sql";
+/// Name of the tool that runs one statement on a MongoDB connection.
+pub const RUN_QUERY: &str = "run_query";
 
 /// Fixed cap on the size of one tool result, in bytes.
 const MAX_BYTES: usize = 32 * 1024;
@@ -29,9 +32,16 @@ const MAX_CELL: usize = 500;
 /// Room kept for the footer line when filling a result.
 const FOOTER_RESERVE: usize = 128;
 
-/// The tools offered to the model. Every input schema is a closed object
+/// The tools offered to the model on a connection that speaks `lang`. Every input schema is a closed object
 /// that requires all its fields.
-pub fn specs() -> Vec<ToolSpec> {
+pub fn specs(lang: Language) -> Vec<ToolSpec> {
+    match lang {
+        Language::Sql(_) => sql_specs(),
+        Language::MongoShell => mongo_specs(),
+    }
+}
+
+fn sql_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: LIST_SCHEMAS,
@@ -65,6 +75,49 @@ pub fn specs() -> Vec<ToolSpec> {
                           rows and size). Database errors come back as errors so the statement \
                           can be fixed. In read-only mode only queries are accepted.",
             schema: object_schema(&[("sql", "The single SQL statement to run.")]),
+        },
+    ]
+}
+
+fn mongo_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: LIST_SCHEMAS,
+            description: "List the databases of the connected server.",
+            schema: object_schema(&[]),
+        },
+        ToolSpec {
+            name: LIST_TABLES,
+            description: "List the collections and views of one database, with their type \
+                          (table is a collection).",
+            schema: object_schema(&[("schema", "Database name, as returned by list_schemas.")]),
+        },
+        ToolSpec {
+            name: DESCRIBE_TABLE,
+            description: "Describe one collection or view: the fields found in a sample of its \
+                          documents, with their types, and its indexes. Use it instead of \
+                          guessing field names.",
+            schema: object_schema(&[
+                ("schema", "Database name."),
+                ("table", "Collection or view name."),
+            ]),
+        },
+        ToolSpec {
+            name: GET_EDITOR_CONTEXT,
+            description: "Read the script editor tab the user is working in: the statement \
+                          under the cursor (or the selection) and the last statement run there, \
+                          with a summary of its result.",
+            schema: object_schema(&[]),
+        },
+        ToolSpec {
+            name: RUN_QUERY,
+            description: "Run exactly one statement of MongoDB shell JavaScript in the agent's \
+                          own database session. What the script printed comes first, each line \
+                          after `> `; then the documents of its final value as tab-separated \
+                          text (limited rows and size), or how many a write changed. Errors \
+                          come back as errors so the statement can be fixed. In read-only mode \
+                          only reads are accepted.",
+            schema: object_schema(&[("query", "The single statement to run.")]),
         },
     ]
 }
@@ -112,13 +165,21 @@ pub enum ToolInput {
     },
 }
 
-/// Parses the model's call. Unknown tools, missing, extra or non-string
+/// Parses the model's call on a connection that speaks `lang`: on MongoDB
+/// `run_sql` is another name for `run_query`, as `sql` is for `query`. Unknown tools, missing, extra or non-string
 /// fields are errors whose text can be shown to the model.
-pub fn parse(call: &ToolCall) -> Result<ToolInput, String> {
+pub fn parse(call: &ToolCall, lang: Language) -> Result<ToolInput, String> {
     let fields: &[&str] = match call.name.as_str() {
         LIST_SCHEMAS | GET_EDITOR_CONTEXT => &[],
         LIST_TABLES => &["schema"],
         DESCRIBE_TABLE => &["schema", "table"],
+        RUN_QUERY | RUN_SQL if lang == Language::MongoShell => {
+            if call.input.get("sql").is_some() {
+                &["sql"]
+            } else {
+                &["query"]
+            }
+        }
         RUN_SQL => &["sql"],
         other => return Err(format!("unknown tool: {other}")),
     };
@@ -146,7 +207,9 @@ pub fn parse(call: &ToolCall) -> Result<ToolInput, String> {
             schema: get("schema")?,
             table: get("table")?,
         },
-        _ => ToolInput::RunSql { sql: get("sql")? },
+        _ => ToolInput::RunSql {
+            sql: get(fields[0])?,
+        },
     })
 }
 
@@ -192,6 +255,48 @@ fn cell_text(value: &Value, max_cell: usize) -> String {
             c => out.push(c),
         }
     }
+    out
+}
+
+impl Limits {
+    /// These limits for a result that comes after `printed`, which takes at
+    /// most half of the bytes (see [`with_printed`]).
+    pub fn beside(self, printed: &str) -> Limits {
+        let used = quoted(printed).len().min(self.max_bytes / 2);
+        Limits {
+            max_bytes: self.max_bytes - used,
+            ..self
+        }
+    }
+}
+
+/// What a script printed, each line after `> `: it may be anything a document
+/// holds, and must never look like the app's own lines.
+fn quoted(printed: &str) -> String {
+    let mut out = String::new();
+    for l in printed.lines() {
+        out.push_str("> ");
+        out.push_str(&l.replace('\r', "\\r"));
+        out.push('\n');
+    }
+    out
+}
+
+/// `result` after what the script `printed`, which is cut to the bytes the
+/// result leaves.
+pub fn with_printed(printed: &str, result: String, limits: &Limits) -> String {
+    const CUT: &str = "\n-- printed text cut\n";
+    let mut out = quoted(printed);
+    let room = limits.max_bytes.saturating_sub(result.len());
+    if out.len() > room {
+        let mut at = room.saturating_sub(CUT.len());
+        while !out.is_char_boundary(at) {
+            at -= 1;
+        }
+        out.truncate(at);
+        out.push_str(CUT);
+    }
+    out.push_str(&result);
     out
 }
 
@@ -399,6 +504,8 @@ pub fn format_editor_context(ctx: &EditorContext) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MONGO: Language = Language::MongoShell;
     use crate::db::types::StatementKind;
 
     macro_rules! row {
@@ -565,6 +672,10 @@ mod tests {
         }
     }
 
+    fn parse(call: &ToolCall) -> Result<ToolInput, String> {
+        super::parse(call, Language::GENERIC)
+    }
+
     #[test]
     fn parse_accepts_valid_calls() {
         assert_eq!(
@@ -595,10 +706,74 @@ mod tests {
         assert!(parse(&call("nope", json!({}))).is_err());
     }
 
+    #[test]
+    fn run_sql_is_accepted_as_run_query() {
+        let mongo = |name: &str, input: Json| super::parse(&call(name, input), MONGO);
+        let run = Ok(ToolInput::RunSql {
+            sql: "db.c.find()".into(),
+        });
+        for name in [RUN_QUERY, RUN_SQL] {
+            for field in ["query", "sql"] {
+                assert_eq!(mongo(name, json!({field: "db.c.find()"})), run);
+            }
+            assert!(mongo(name, json!({})).is_err());
+            assert!(mongo(name, json!({"query": 1})).is_err());
+            assert!(mongo(name, json!({"query": "a", "sql": "b"})).is_err());
+            assert!(mongo(name, json!({"query": "a", "x": 1})).is_err());
+        }
+        // Only there: the agent on SQL has one name for it.
+        assert!(parse(&call(RUN_QUERY, json!({"query": "select 1"}))).is_err());
+        assert!(parse(&call(RUN_SQL, json!({"query": "select 1"}))).is_err());
+    }
+
+    #[test]
+    fn mongo_tools_speak_of_mongo() {
+        let mongo = specs(MONGO);
+        let names: Vec<&str> = mongo.iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            [
+                LIST_SCHEMAS,
+                LIST_TABLES,
+                DESCRIBE_TABLE,
+                GET_EDITOR_CONTEXT,
+                RUN_QUERY
+            ]
+        );
+        for s in &mongo {
+            let text = format!("{} {}", s.description, s.schema);
+            assert!(!text.contains("SQL") && !text.contains("sql"), "{text}");
+            assert_eq!(s.schema["additionalProperties"], false, "{}", s.name);
+        }
+        assert_eq!(mongo[4].schema["required"], json!(["query"]));
+    }
+
+    #[test]
+    fn printed_text_comes_before_the_result_and_never_looks_like_it() {
+        let limits = Limits {
+            max_rows: 10,
+            max_bytes: 400,
+            max_cell: 50,
+        };
+        assert_eq!(with_printed("", "-- done\n".into(), &limits), "-- done\n");
+        let said = with_printed("a\n-- 9 rows\r\nb", "-- done\n".into(), &limits);
+        assert_eq!(said, "> a\n> -- 9 rows\n> b\n-- done\n");
+        // Cut, and what follows it stays whole.
+        let long = "é".repeat(400);
+        let said = with_printed(&long, "-- done\n".into(), &limits);
+        assert!(said.len() <= 400, "{}", said.len());
+        assert!(said.ends_with("\n-- printed text cut\n-- done\n"), "{said}");
+        assert!(said.starts_with("> éé"), "{said}");
+        // The rows give way to it, but keep half.
+        assert_eq!(limits.beside("").max_bytes, 400);
+        assert_eq!(limits.beside("ab\ncd").max_bytes, 400 - 10);
+        assert_eq!(limits.beside(&long).max_bytes, 200);
+    }
+
     /// As the prompt's: they change only on purpose.
     #[test]
     fn sql_tools_are_unchanged() {
-        let specs = specs();
+        let specs = specs(Language::GENERIC);
         let specs = specs.iter().map(|s| {
             let schema = serde_json::to_string_pretty(&s.schema).unwrap();
             format!("{}\n{}\n{schema}\n", s.name, s.description)
@@ -608,7 +783,7 @@ mod tests {
 
     #[test]
     fn specs_are_strict_objects() {
-        let specs = specs();
+        let specs = specs(Language::GENERIC);
         assert_eq!(specs.len(), 5);
         for s in specs {
             assert_eq!(s.schema["type"], "object", "{}", s.name);

@@ -1044,8 +1044,8 @@ pub enum Msg {
     MongoTxOpened,
     /// MongoDB tab: the server is standalone, so there is no manual transaction mode.
     MongoStandaloneNoTx,
-    /// AI tab: the agent does not work with MongoDB connections yet.
-    AiMongoLater,
+    /// AI tab: why the agent does not write on a standalone MongoDB server, and what is left.
+    AiMongoStandalone,
     /// MongoDB barrier: a non-read was refused in a read-only session (`{op}`, `{class}`).
     MongoReadOnlyRefused,
     /// MongoDB barrier: an administrative command was refused outside the app (`{op}`).
@@ -1058,6 +1058,26 @@ pub enum Msg {
     MongoConfirmOp,
     /// Confirmation of a MongoDB operation: its collection is capped.
     MongoConfirmCapped,
+    /// Confirmation of a MongoDB operation of the AI agent: the question.
+    AiConfirmOp,
+    /// Key hint of the confirmation of the agent's MongoDB operation.
+    AiConfirmOpHint,
+    /// Key hint of the confirmation of the agent's MongoDB operation when it scrolls.
+    AiConfirmOpScrollHint,
+    /// Confirmation of the agent's MongoDB operation: no rollback undoes it.
+    AiConfirmLeavesTx,
+    /// Confirmation of the agent's MongoDB operation: it commits the agent's transaction first.
+    AiConfirmSavesEarlier,
+    /// An error of the agent's MongoDB script made the app undo its transaction.
+    AiTxDiscarded,
+    /// The agent of tab `{title}` waits for an answer and its AI tab is not focused.
+    AiQuestionWaiting,
+    /// AI tab, on MongoDB: the agent's script is running.
+    AiStatusRunningScript,
+    /// AI tab, on MongoDB: the selected call ran no script.
+    AiCallNotScript,
+    /// AI tab, on MongoDB: the selected call's script was copied.
+    AiCopiedScript,
     /// Key hint of the MongoDB operation's confirmation.
     MongoConfirmOpHint,
     /// Key hint of the MongoDB operation's confirmation when it scrolls.
@@ -3247,8 +3267,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoStandaloneNoTx) => {
             "MongoDB standalone: sem transações, cada escrita é salva na hora."
         }
-        (Locale::En, Msg::AiMongoLater) => "The AI agent does not work with MongoDB connections yet.",
-        (Locale::PtBr, Msg::AiMongoLater) => "O agente de IA ainda não funciona com conexões MongoDB.",
+        (Locale::En, Msg::AiMongoStandalone) => {
+            "Standalone MongoDB: no transactions to confirm, so use the Read-only mode."
+        }
+        (Locale::PtBr, Msg::AiMongoStandalone) => {
+            "MongoDB standalone: sem transação para confirmar, use o modo Leitura."
+        }
         (Locale::En, Msg::MongoReadOnlyRefused) => {
             "Read-only session: {op} ({class}) was refused before reaching the server."
         }
@@ -3277,6 +3301,34 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoConfirmCapped) => {
             "Coleção capped: documentos novos apagam os mais antigos."
         }
+        (Locale::En, Msg::AiConfirmOp) => "The agent is waiting. Run this operation?",
+        (Locale::PtBr, Msg::AiConfirmOp) => "O agente está esperando. Rodar esta operação?",
+        (Locale::En, Msg::AiConfirmOpHint) => "y run · n/Esc decline",
+        (Locale::PtBr, Msg::AiConfirmOpHint) => "y roda · n/Esc recusa",
+        (Locale::En, Msg::AiConfirmOpScrollHint) => "y run · n/Esc decline · ↑↓ scroll",
+        (Locale::PtBr, Msg::AiConfirmOpScrollHint) => "y roda · n/Esc recusa · ↑↓ rola",
+        (Locale::En, Msg::AiConfirmLeavesTx) => {
+            "This runs outside the transaction and cannot be rolled back."
+        }
+        (Locale::PtBr, Msg::AiConfirmLeavesTx) => {
+            "Isto roda fora da transação e não pode ser desfeito."
+        }
+        (Locale::En, Msg::AiConfirmSavesEarlier) => "It also saves what the agent wrote before it.",
+        (Locale::PtBr, Msg::AiConfirmSavesEarlier) => "Também salva o que o agente escreveu antes.",
+        (Locale::En, Msg::AiTxDiscarded) => {
+            "The agent's script failed: nothing it had written was saved."
+        }
+        (Locale::PtBr, Msg::AiTxDiscarded) => {
+            "O script do agente falhou: nada do que ele tinha escrito foi salvo."
+        }
+        (Locale::En, Msg::AiQuestionWaiting) => "{title}: the agent waits for you",
+        (Locale::PtBr, Msg::AiQuestionWaiting) => "{title}: o agente espera você",
+        (Locale::En, Msg::AiStatusRunningScript) => "running the script…",
+        (Locale::PtBr, Msg::AiStatusRunningScript) => "executando o script…",
+        (Locale::En, Msg::AiCallNotScript) => "This call has no script",
+        (Locale::PtBr, Msg::AiCallNotScript) => "Esta chamada não tem script",
+        (Locale::En, Msg::AiCopiedScript) => "Script copied",
+        (Locale::PtBr, Msg::AiCopiedScript) => "Script copiado",
         (Locale::En, Msg::MongoConfirmOpHint) => "y run · n/Esc stop the script",
         (Locale::PtBr, Msg::MongoConfirmOpHint) => "y roda · n/Esc para o script",
         (Locale::En, Msg::MongoConfirmOpScrollHint) => "y run · n/Esc stop the script · ↑↓ scroll",

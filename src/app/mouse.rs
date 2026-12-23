@@ -719,9 +719,8 @@ impl App {
                 self.mouse.from_modal = true;
                 let op_now = self.op_now();
                 let silent = self.modal.as_ref().is_some_and(|m| m.is_silent(op_now));
-                let confirm_op =
-                    matches!(self.modal, Some(crate::ui::modal::Modal::ConfirmOp { .. }));
-                if confirm_op && target.is_none() {
+                let asks = self.modal.as_ref().is_some_and(|m| m.asks_about_op());
+                if asks && target.is_none() {
                     // Clicking away from the question is a no. While it is
                     // silent the click was meant for what it covers.
                     if !silent {
@@ -761,16 +760,16 @@ impl App {
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if target.is_some() => {
                 let scrolls = self.modal.as_ref().is_some_and(|m| {
-                    matches!(
-                        m,
-                        crate::ui::modal::Modal::Palette(_)
-                            | crate::ui::modal::Modal::ConnectionPicker { .. }
-                            | crate::ui::modal::Modal::DatabasePicker { .. }
-                            | crate::ui::modal::Modal::RunPart(_)
-                            | crate::ui::modal::Modal::Help { .. }
-                            | crate::ui::modal::Modal::TextView(_)
-                            | crate::ui::modal::Modal::ConfirmOp { .. }
-                    )
+                    m.asks_about_op()
+                        || matches!(
+                            m,
+                            crate::ui::modal::Modal::Palette(_)
+                                | crate::ui::modal::Modal::ConnectionPicker { .. }
+                                | crate::ui::modal::Modal::DatabasePicker { .. }
+                                | crate::ui::modal::Modal::RunPart(_)
+                                | crate::ui::modal::Modal::Help { .. }
+                                | crate::ui::modal::Modal::TextView(_)
+                        )
                 });
                 if !scrolls {
                     return Control::Continue;

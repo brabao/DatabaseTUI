@@ -1106,13 +1106,18 @@ impl App {
         // shown gives that connection up (the question then closes, unless
         // another connection still waits for it). Any other question
         // ignores it (`Esc` declines). While the active tab's script waits
-        // for a yes, `F9` cancels it, as when it runs.
-        if self.ssh_question_of_active_tab() || matches!(self.modal, Some(Modal::ConfirmOp { .. }))
-        {
+        // for a yes, `F9` cancels it, as when it runs; while its agent's
+        // does, the agent's question.
+        let asks = self.modal.as_ref().is_some_and(Modal::asks_about_op);
+        if self.ssh_question_of_active_tab() || asks {
             let cx = self.key_context();
             if self.bindings.action_for(&k, cx) == Some(Action::Cancel) {
                 self.nav_keys.reset();
-                self.with_base_modal(App::cancel);
+                if matches!(self.modal, Some(Modal::AiConfirm { .. })) {
+                    self.ai_cancel_active();
+                } else {
+                    self.with_base_modal(App::cancel);
+                }
                 return Control::Continue;
             }
         }

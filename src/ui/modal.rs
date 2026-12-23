@@ -43,8 +43,7 @@ mod params;
 mod run_part;
 mod ssh;
 
-use confirm_op::{confirm_op_rect, confirm_op_title, confirm_op_view};
-pub use confirm_op::{OpNotes, CONFIRM_OP_GRACE, CONFIRM_OP_Y_GRACE};
+pub use confirm_op::{AgentOp, OpNotes, OpWait, CONFIRM_OP_GRACE, CONFIRM_OP_Y_GRACE};
 use connection_form::{
     form_cursor, form_field_rows, form_height, form_key, form_view, list_rows, FORM_WIDTH,
 };
@@ -68,6 +67,15 @@ pub enum AiConfirmKind {
     ImplicitCommit,
     /// It is destructive, on a production connection.
     Destructive(DestructiveReason),
+    /// An operation of its MongoDB script waits to be told whether it may
+    /// run.
+    MongoOp {
+        /// What the operation does.
+        class: OpClass,
+        /// It runs outside the agent's transaction, where no rollback undoes
+        /// it.
+        leaves_tx: bool,
+    },
 }
 
 /// What a confirmation does when accepted.
@@ -205,7 +213,9 @@ pub enum Modal {
     },
     /// The AI agent of question `conv` wants to run `sql`, which needs the
     /// user's consent (design §5.3): `Enter` runs it, `Esc` declines (the
-    /// agent is told). The agent waits meanwhile.
+    /// agent is told). The agent waits meanwhile. About an operation of its
+    /// MongoDB script ([`AiConfirmKind::MongoOp`]) it takes the keys of
+    /// [`Modal::ConfirmOp`] instead, by the same rules.
     AiConfirm {
         /// The question whose tool call waits.
         conv: ConversationId,
@@ -213,8 +223,11 @@ pub enum Modal {
         kind: AiConfirmKind,
         /// The connection it would run on (`name` or `name/database`).
         connection: String,
-        /// The statement.
+        /// The statement; on MongoDB, the operation as it will be sent, all
+        /// of it.
         sql: String,
+        /// The question of the script, with [`AiConfirmKind::MongoOp`].
+        op: Option<AgentOp>,
     },
     /// Asks for the AI provider's API key. `Enter` saves it (in the
     /// keyring), `Ctrl+D` deletes the saved one, `Esc` closes.
@@ -266,13 +279,8 @@ pub enum Modal {
         class: OpClass,
         /// What else the dialog says of it.
         notes: OpNotes,
-        /// When its silence ends, if no other key comes; `None` while the
-        /// dialog is not on screen.
-        answers_from: Option<Instant>,
-        /// When the app last received a `y`, here or anywhere else.
-        last_y: Option<Instant>,
-        /// First row of `detail` shown.
-        scroll: usize,
+        /// When it takes an answer.
+        wait: OpWait,
     },
     /// The EXPLAIN ANALYZE of tab `tab` holds statements that write
     /// (design §6.4): they really run and are undone afterwards. `Enter`
@@ -1113,7 +1121,8 @@ pub enum ModalOutcome {
     AiKeyDelete,
     /// Accept the [`Modal::AiNotice`] (the app takes it from the dialog).
     AiNoticeAccept,
-    /// Whether the operation of the [`Modal::ConfirmOp`] may run (the app
+    /// Whether the operation of the [`Modal::ConfirmOp`] (or of the agent's
+    /// [`Modal::AiConfirm`]) may run (the app
     /// answers its question and closes it).
     OpAnswer(bool),
     /// Trust the host key of the [`Modal::SshHostKey`] (the app answers
@@ -1567,6 +1576,10 @@ impl ModalView<'_> {
                 B::ch(Msg::BtnRunAnyway, 'y', "y").danger(),
                 B::ch(Msg::BtnRefuse, 'n', "n"),
             ],
+            Modal::AiConfirm { op: Some(_), .. } => vec![
+                B::ch(Msg::BtnAllow, 'y', "y").danger(),
+                B::ch(Msg::BtnDeny, 'n', "n"),
+            ],
             Modal::AiConfirm { .. } => vec![B::enter(Msg::BtnAllow), B::esc(Msg::BtnDeny)],
             Modal::Prompt { .. } => vec![B::enter(Msg::BtnOk), cancel()],
             Modal::ConnectionForm(f) if f.docker_picker.is_some() => {
@@ -1766,6 +1779,9 @@ impl ModalView<'_> {
 
     /// Rectangle the modal occupies within `area`.
     pub fn rect(&self, area: Rect) -> Rect {
+        if let Some(op) = self.modal.asked_op() {
+            return op.rect(area);
+        }
         let (w, h) = match self.modal {
             Modal::Confirm { message, .. } => {
                 // Border and padding take 4 columns; one blank row below.
@@ -1797,7 +1813,8 @@ impl ModalView<'_> {
                 let rows = wrapped_rows(&destructive_lines(items, self.theme), inner);
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
-            Modal::ConfirmOp { detail, notes, .. } => return confirm_op_rect(area, detail, *notes),
+            // Above.
+            Modal::ConfirmOp { .. } => (CONFIRM_WIDTH, 3),
             Modal::ConfirmAnalyze {
                 items,
                 production,
@@ -2136,6 +2153,7 @@ impl Widget for ModalView<'_> {
         if rect.width < 4 || rect.height < 3 {
             return;
         }
+        let op = self.modal.asked_op();
         let title = match self.modal {
             Modal::Confirm { title, .. } | Modal::Prompt { title, .. } => title.clone(),
             Modal::ConnectionForm(f) if f.docker_picker.is_some() => {
@@ -2161,11 +2179,13 @@ impl Widget for ModalView<'_> {
                 crate::i18n::trf(Msg::PasswordTitle, &[("name", conn_name)])
             }
             Modal::TxClose { .. } => tr(Msg::TxCloseTitle).into(),
-            Modal::AiConfirm { .. } => tr(Msg::AiConfirmTitle).into(),
+            Modal::AiConfirm { .. } => {
+                op.map_or_else(|| tr(Msg::AiConfirmTitle).into(), |op| op.title(area))
+            }
             Modal::AiKey { .. } => tr(Msg::AiKeyTitle).into(),
             Modal::AiNotice { .. } => tr(Msg::AiNoticeTitle).into(),
             Modal::ConfirmDestructive { .. } => tr(Msg::ProductionTitle).into(),
-            Modal::ConfirmOp { connection, .. } => confirm_op_title(area, connection),
+            Modal::ConfirmOp { .. } => op.map_or_else(String::new, |op| op.title(area)),
             Modal::ConfirmAnalyze { .. } => tr(Msg::AnalyzeTitle).into(),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyTitle).into(),
             Modal::SshPrompt { title, .. } => title.clone(),
@@ -2195,13 +2215,10 @@ impl Widget for ModalView<'_> {
             Modal::ConfirmDestructive { .. }
             | Modal::ConfirmAnalyze { .. }
             | Modal::AiNotice { .. }
-            | Modal::AiConfirm { .. } => tr(Msg::ConfirmHint),
-            Modal::ConfirmOp { detail, notes, .. }
-                if confirm_op::max_scroll(area, detail, *notes) > 0 =>
-            {
-                tr(Msg::MongoConfirmOpScrollHint)
+            | Modal::ConfirmOp { .. }
+            | Modal::AiConfirm { .. } => {
+                op.map_or_else(|| tr(Msg::ConfirmHint), |op| op.hint(area))
             }
-            Modal::ConfirmOp { .. } => tr(Msg::MongoConfirmOpHint),
             Modal::AiKey { .. } => tr(Msg::AiKeyHint),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyHint),
             Modal::SshPrompt { fields, .. } if fields.len() > 1 => tr(Msg::SshPromptFieldsHint),
@@ -2248,6 +2265,13 @@ impl Widget for ModalView<'_> {
         }
         let text = Style::default().fg(t.text);
         let lines: Vec<Line> = match self.modal {
+            Modal::ConfirmOp { .. } | Modal::AiConfirm { op: Some(_), .. } => {
+                let view = op.map(|op| op.view(area, t));
+                view.map_or_else(Vec::new, |view| {
+                    self.scroll_marks(rect, buf, view.up, view.down);
+                    view.lines
+                })
+            }
             Modal::Confirm { message, .. } => vec![Line::styled(message.clone(), text)],
             Modal::TxClose {
                 tab_title, target, ..
@@ -2273,17 +2297,6 @@ impl Widget for ModalView<'_> {
             ),
             Modal::AiNotice { provider_label, .. } => ai_notice_lines(provider_label, t),
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
-            Modal::ConfirmOp {
-                detail,
-                class,
-                notes,
-                scroll,
-                ..
-            } => {
-                let view = confirm_op_view(area, detail, *class, *notes, *scroll, t);
-                self.scroll_marks(rect, buf, view.up, view.down);
-                view.lines
-            }
             Modal::ConfirmAnalyze {
                 items,
                 production,
@@ -2460,7 +2473,7 @@ impl Widget for ModalView<'_> {
             }
             _ => 0,
         };
-        if let Modal::TextView(_) | Modal::ConfirmOp { .. } = self.modal {
+        if op.is_some() || matches!(self.modal, Modal::TextView(_)) {
             // Already the visible window, cut to the width.
             Paragraph::new(lines).render(inner, buf);
             return;
@@ -2499,9 +2512,10 @@ fn ai_confirm_lines(
         AiConfirmKind::Destructive(reason) => {
             crate::i18n::trf(Msg::AiConfirmDestructive, &[("reason", &tr(reason.msg()))])
         }
+        AiConfirmKind::MongoOp { class, .. } => class.localized().to_string(),
     };
     let color = match kind {
-        AiConfirmKind::ImplicitCommit => t.warning,
+        AiConfirmKind::ImplicitCommit | AiConfirmKind::MongoOp { .. } => t.warning,
         AiConfirmKind::Destructive(_) => t.production,
     };
     let mut out = vec![
@@ -4684,7 +4698,11 @@ mod tests {
             (OpNotes { no_tx, ..none }, vec![Msg::MongoStandaloneNoTx]),
             (OpNotes { capped, ..none }, vec![Msg::MongoConfirmCapped]),
             (
-                OpNotes { no_tx, capped },
+                OpNotes {
+                    no_tx,
+                    capped,
+                    ..OpNotes::default()
+                },
                 vec![Msg::MongoStandaloneNoTx, Msg::MongoConfirmCapped],
             ),
         ] {

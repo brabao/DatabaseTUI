@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 
+use super::mongo::{MongoTx, TxLoss};
 use super::{AgentSession, Answer, Called, PendingCall, PendingKind, RunEnd, SqlRun};
 use crate::ai::agent::ToolReply;
 use crate::ai::conversation::CallNote;
@@ -13,12 +14,12 @@ use crate::ai::tools::{self, Limits};
 use crate::app::App;
 use crate::app::Control;
 use crate::config::connections::ConnectionConfig;
-use crate::db::types::{ExecSummary, StatementKind, TxState, Value};
+use crate::db::types::{DriverKind, ExecSummary, StatementKind, TxMode, TxState, Value};
 use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionHandle, SessionId, SessionSpec, PAGE_SIZE,
 };
 use crate::db::{ConnectContext, DbError};
-use crate::i18n::tr;
+use crate::i18n::{tr, Msg};
 use crate::lang::{classify, language_for, Language};
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::ui::modal::AiConfirmKind;
@@ -38,6 +39,19 @@ fn agent_spec(
     timeout: Duration,
 ) -> SessionSpec {
     SessionSpec::agent(config, database, read_only, ctx, timeout)
+}
+
+impl PendingCall {
+    /// How long it took until now, without the time it waited for the user.
+    fn elapsed(&self) -> Duration {
+        let now = Instant::now();
+        let waited = match &self.kind {
+            PendingKind::Sql(run) => run.waited_until(now),
+            PendingKind::Metadata(_) => Duration::ZERO,
+        };
+        now.saturating_duration_since(self.since)
+            .saturating_sub(waited)
+    }
 }
 
 impl App {
@@ -83,6 +97,7 @@ impl App {
             writes: 0,
             implicit_commit: false,
             discarding: false,
+            mongo: (cfg.kind == DriverKind::Mongodb).then(MongoTx::default),
         });
         Some(handle)
     }
@@ -91,18 +106,19 @@ impl App {
     /// running is recorded as cancelled.
     pub(super) fn ai_close_session(&mut self, conn_id: &str, mut s: AgentSession) {
         s.handle.send(SessionCommand::Close);
+        let pending = s.pending.take();
+        let duration = pending.as_ref().map(PendingCall::elapsed);
         if let Some(PendingCall {
             kind: PendingKind::Sql(run),
-            since,
             ..
-        }) = s.pending.take()
+        }) = pending
         {
             let end = RunEnd {
                 status: RunStatus::Cancelled,
                 kind: StatementKind::Other,
                 rows: None,
                 partial: false,
-                duration: since.elapsed(),
+                duration: duration.unwrap_or_default(),
                 error: None,
             };
             let entry = self.ai_entry(conn_id, &s, &run, end);
@@ -145,7 +161,7 @@ impl App {
             kind: StatementKind::Other,
             rows: None,
             partial: false,
-            duration: p.since.elapsed(),
+            duration: p.elapsed(),
             error: None,
         };
         let entry = self.ai_entry(&c.connection_id, s, run, end);
@@ -213,18 +229,25 @@ impl App {
         let (Some(cfg), Some(mode)) = (self.ai_connection(tab_id), mode) else {
             return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
         };
-        // The guard reads SQL only: the agent runs nothing in another
-        // language (spec §7.8/§7.10).
         let dialect = match language_for(Some(&cfg)) {
             Language::Sql(d) => d,
-            Language::MongoShell => {
-                let err = DbError::Unsupported("the AI agent on MongoDB");
-                let note = CallNote::Db(err.localized());
-                return call.answer(self, tab_id, Answer::failed(note));
+            // What a script does is not known from its text: the session's
+            // barrier lets each operation through, asks or refuses.
+            lang @ Language::MongoShell => {
+                return match guard::check_script(&sql) {
+                    Ok(()) => self.ai_exec_sql(tab_id, call, sql, false),
+                    Err(r) => {
+                        let note = CallNote::Rejected(r, lang);
+                        call.answer(self, tab_id, Answer::refused(note));
+                    }
+                };
             }
         };
         let kind = match guard::check(&sql, dialect, mode, cfg.production) {
-            Err(r) => return call.answer(self, tab_id, Answer::refused(CallNote::Rejected(r))),
+            Err(r) => {
+                let note = CallNote::Rejected(r, Language::Sql(dialect));
+                return call.answer(self, tab_id, Answer::refused(note));
+            }
             Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql, false),
             Ok(Verdict::ConfirmImplicitCommit) => AiConfirmKind::ImplicitCommit,
             Ok(Verdict::ConfirmDestructive(reason)) => AiConfirmKind::Destructive(reason),
@@ -249,11 +272,14 @@ impl App {
         let Some(handle) = self.ai_session(tab_id, &cfg) else {
             return call.answer(self, tab_id, Answer::failed(CallNote::NoSession));
         };
-        if let Some(s) = self.ai_session_mut(tab_id) {
-            s.implicit_commit = implicit_commit;
-        }
         self.next_run += 1;
         let run_id = self.next_run;
+        if let Some(s) = self.ai_session_mut(tab_id) {
+            s.implicit_commit = implicit_commit;
+            if let Some(m) = &mut s.mongo {
+                m.running = Some(run_id);
+            }
+        }
         handle.send(SessionCommand::Execute {
             run_id,
             statements: vec![sql.clone()],
@@ -267,8 +293,12 @@ impl App {
             rows: Vec::new(),
             page: 0,
             timed_out: false,
+            question: None,
+            log: String::new(),
+            kept: None,
+            waited: Duration::ZERO,
         };
-        self.ai_set_pending(tab_id, call.pending(PendingKind::Sql(run)));
+        self.ai_set_pending(tab_id, call.pending(PendingKind::Sql(Box::new(run))));
     }
 
     /// The connection of the conversation whose agent session is `id`.
@@ -295,6 +325,7 @@ impl App {
         else {
             return Control::Continue;
         };
+        self.ai_mongo_event(tab_id, &ev);
         match ev {
             SessionEvent::Connected { database, .. } => {
                 if let Some(s) = self.ai_session_mut(tab_id) {
@@ -307,7 +338,8 @@ impl App {
                 }
             }
             SessionEvent::ConnectFailed(e) => {
-                self.ai_session_lost(tab_id, CallNote::Db(e.localized()))
+                let note = self.ai_connect_failed(&e);
+                self.ai_session_lost(tab_id, note)
             }
             SessionEvent::Disconnected { error, tx_lost } => {
                 self.ai_session_lost_with(tab_id, CallNote::Db(error.localized()), tx_lost);
@@ -321,8 +353,28 @@ impl App {
                     run.columns = columns;
                 }
             }
-            // The agent has no use for printed text in this stage.
-            SessionEvent::Log { .. } | SessionEvent::Wrote { .. } => {}
+            SessionEvent::Log { run_id, text } => {
+                let max = self.ai_limits().max_bytes;
+                if let Some(run) = self.ai_run_mut(tab_id, run_id) {
+                    match &mut run.kept {
+                        Some(kept) => {
+                            kept.push_str(&text);
+                            kept.push('\n');
+                        }
+                        // More than the model gets is not kept.
+                        None if run.log.len() > max => {}
+                        None => {
+                            run.log.push_str(&text);
+                            run.log.push('\n');
+                        }
+                    }
+                }
+            }
+            SessionEvent::Wrote { run_id, .. } => {
+                if let Some(run) = self.ai_run_mut(tab_id, run_id) {
+                    run.kept.get_or_insert_default();
+                }
+            }
             SessionEvent::MoreColumns { run_id, columns } => {
                 if let Some(run) = self.ai_run_mut(tab_id, run_id) {
                     // Rows kept so far have no value for the new columns.
@@ -347,12 +399,14 @@ impl App {
                 // Counted even when the agent no longer waits for it (a
                 // cancelled call whose write went through).
                 if let Some(s) = self.ai_session_mut(tab_id) {
-                    if !s.read_only
+                    if s.mongo.is_none()
+                        && !s.read_only
                         && (summary.rows_affected.is_some() || summary.kind == StatementKind::Ddl)
                     {
                         s.writes += 1;
                     }
                 }
+                self.ai_mongo_done(tab_id, run_id, &summary);
                 self.ai_done(tab_id, run_id, &summary, elapsed);
             }
             SessionEvent::Failed {
@@ -375,6 +429,13 @@ impl App {
                     let note = self.ai_timeout(Some(error.localized()));
                     self.ai_session_lost(tab_id, note);
                 }
+            }
+            SessionEvent::TxState { state, .. }
+                if self
+                    .ai_session_mut(tab_id)
+                    .is_some_and(|s| s.mongo.is_some()) =>
+            {
+                self.ai_mongo_tx_state(tab_id, state);
             }
             SessionEvent::TxState { state, .. } => {
                 let mut lost = false;
@@ -400,23 +461,12 @@ impl App {
                     }
                 }
                 if lost {
-                    self.ai_tx_lost(tab_id);
+                    self.ai_tx_lost(tab_id, TxLoss::Server);
                 }
             }
             SessionEvent::TxDone { op, result } => return self.ai_tx_done(tab_id, op, &result),
             SessionEvent::TxNotice(msg) => self.set_status(tr(msg), MessageLevel::Warning),
-            // Nobody attends the agent's session, so it never asks: a no.
-            SessionEvent::ConfirmOp {
-                run_id, question, ..
-            } => {
-                if let Some(s) = self.ai_session_mut(tab_id) {
-                    s.handle.send(SessionCommand::ConfirmOpAnswer {
-                        run_id,
-                        question,
-                        allow: false,
-                    });
-                }
-            }
+            ev @ SessionEvent::ConfirmOp { .. } => self.ai_op_asked(tab_id, ev),
             SessionEvent::Connecting { .. }
             | SessionEvent::Started { .. }
             | SessionEvent::Plan { .. }
@@ -431,7 +481,7 @@ impl App {
 
     /// The statement `run_id` the agent's session of tab `tab_id` runs,
     /// if the agent still waits for it.
-    fn ai_run_mut(&mut self, tab_id: u64, run_id: u64) -> Option<&mut SqlRun> {
+    pub(super) fn ai_run_mut(&mut self, tab_id: u64, run_id: u64) -> Option<&mut SqlRun> {
         match &mut self.ai_session_mut(tab_id)?.pending.as_mut()?.kind {
             PendingKind::Sql(run) if run.run_id == run_id => Some(run),
             _ => None,
@@ -467,7 +517,14 @@ impl App {
         let conn_id = c.connection_id.clone();
         s.handle.send(SessionCommand::Close);
         if s.held_tx() || (worker_tx_lost && !s.read_only) {
-            self.ai_tx_lost(tab_id);
+            // The user let it be committed, and nobody says whether it was.
+            let maybe_saved = s.mongo.is_some() && s.implicit_commit;
+            let loss = if maybe_saved {
+                TxLoss::Because(Msg::MongoCommitUnknown)
+            } else {
+                TxLoss::Server
+            };
+            self.ai_tx_lost(tab_id, loss);
         }
         let Some(p) = s.pending.take() else {
             return;
@@ -478,7 +535,7 @@ impl App {
                 kind: StatementKind::Other,
                 rows: None,
                 partial: false,
-                duration: p.since.elapsed(),
+                duration: p.elapsed(),
                 error: Some(note.text(crate::i18n::locale())),
             };
             let entry = self.ai_entry(&conn_id, &s, run, end);
@@ -534,20 +591,26 @@ impl App {
         // with `RETURNING` (Free mode) is left to finish, since cancelling
         // would undo it (its savepoint, or the transaction): the worker
         // reads the rest before the next command.
-        if s.read_only || classify(&run.sql, lang) == StatementKind::Select {
+        // On MongoDB a cancel could undo what the script wrote before it
+        // read, and the transaction with it. The next command releases the
+        // rest; one that changes nothing goes now, since until then the
+        // session reports neither what the script did to its transaction nor
+        // that the server ended it.
+        if s.mongo.is_some() && !s.read_only {
+            s.handle.send(SessionCommand::SetTxMode(TxMode::Manual));
+        } else if s.read_only || classify(&run.sql, lang) == StatementKind::Select {
             s.handle.send(SessionCommand::Cancel);
         }
         let Some(p) = s.pending.take() else {
             return;
         };
+        let elapsed = p.elapsed();
         let PendingKind::Sql(mut run) = p.kind else {
             return;
         };
         run.rows.truncate(max_rows);
-        let limits = Limits::from_settings(&self.ai.settings.agent);
-        let text = tools::format_rows(&run.columns, &run.rows, true, &limits);
+        let text = self.ai_rows_text(&run, true);
         let n = u64::try_from(run.rows.len()).ok();
-        let elapsed = p.since.elapsed();
         let end = RunEnd {
             status: RunStatus::Ok,
             // A write with `RETURNING` (Free mode) gets here too: the
@@ -568,6 +631,19 @@ impl App {
         );
     }
 
+    /// The limits of what the model gets of a result.
+    fn ai_limits(&self) -> Limits {
+        Limits::from_settings(&self.ai.settings.agent)
+    }
+
+    /// The rows of `run` for the model, after what it printed.
+    fn ai_rows_text(&self, run: &SqlRun, more: bool) -> String {
+        let limits = self.ai_limits();
+        let room = limits.beside(&run.log);
+        let text = tools::format_rows(&run.columns, &run.rows, more, &room);
+        tools::with_printed(&run.log, text, &limits)
+    }
+
     /// Statement `run_id` ended well.
     fn ai_done(&mut self, tab_id: u64, run_id: u64, summary: &ExecSummary, elapsed: Duration) {
         if self.ai_run_mut(tab_id, run_id).is_none() {
@@ -580,11 +656,12 @@ impl App {
             return;
         };
         let (text, rows) = if run.has_result {
-            let limits = Limits::from_settings(&self.ai.settings.agent);
-            let text = tools::format_rows(&run.columns, &run.rows, false, &limits);
+            let text = self.ai_rows_text(run, false);
             (text, u64::try_from(run.rows.len()).ok())
         } else {
-            (tools::format_write(summary), summary.rows_affected)
+            let text = tools::format_write(summary);
+            let text = tools::with_printed(&run.log, text, &self.ai_limits());
+            (text, summary.rows_affected)
         };
         let end = RunEnd {
             status: RunStatus::Ok,
@@ -600,15 +677,26 @@ impl App {
 
     /// Statement `run_id` failed (or was cancelled after its timeout).
     fn ai_failed(&mut self, tab_id: u64, run_id: u64, error: DbError, elapsed: Duration) {
+        if !matches!(error, DbError::ConnectionLost(_)) {
+            self.ai_mongo_failed(tab_id, run_id, &error);
+        }
         let Some(run) = self.ai_run_mut(tab_id, run_id) else {
             return;
         };
         let timed_out = run.timed_out && error.is_cancelled();
-        let note = if timed_out {
-            self.ai_timeout(None)
-        } else {
-            CallNote::Db(error.localized())
+        let note = match &error {
+            // What it had written, and stays.
+            DbError::CancelledAfterWrites { .. } if timed_out => {
+                self.ai_timeout(Some(error.localized()))
+            }
+            _ if timed_out => self.ai_timeout(None),
+            DbError::OpDeclined { op } => CallNote::OpDeclined {
+                op: op.clone(),
+                tx_open: self.ai_session_mut(tab_id).is_some_and(|s| s.held_tx()),
+            },
+            _ => CallNote::Db(error.localized()),
         };
+        let declined = matches!(error, DbError::OpDeclined { .. });
         if matches!(error, DbError::ConnectionLost(_)) {
             // The worker stops: the next call opens another session.
             return self.ai_session_lost(tab_id, note);
@@ -627,7 +715,18 @@ impl App {
             };
             self.ai_record_run(tab_id, run, end);
         }
-        self.ai_reply_pending(tab_id, p, Answer::failed(note));
+        let mut a = if declined {
+            Answer::refused(note)
+        } else {
+            Answer::failed(note)
+        };
+        if let PendingKind::Sql(run) = &p.kind {
+            let limits = self.ai_limits();
+            for printed in [run.kept.as_deref().unwrap_or_default(), &run.log] {
+                a.content = tools::with_printed(printed, a.content, &limits);
+            }
+        }
+        self.ai_reply_pending(tab_id, p, a);
     }
 
     /// Records statement `run` of tab `tab_id`'s agent session.
@@ -651,9 +750,14 @@ impl App {
             .convs
             .values()
             .filter_map(|c| c.session.as_ref()?.pending.as_ref())
-            .map(|p| match &p.kind {
-                PendingKind::Sql(run) if run.timed_out => p.since + timeout + CANCEL_GRACE,
-                _ => p.since + timeout,
+            .filter_map(|p| match &p.kind {
+                // It waits for the user, who takes the time it takes.
+                PendingKind::Sql(run) if run.question.is_some() => None,
+                PendingKind::Sql(run) if run.timed_out => {
+                    Some(p.since + run.waited + timeout + CANCEL_GRACE)
+                }
+                PendingKind::Sql(run) => Some(p.since + run.waited + timeout),
+                PendingKind::Metadata(_) => Some(p.since + timeout),
             })
             .min()
     }
@@ -672,16 +776,23 @@ impl App {
             let Some(p) = s.pending.as_mut() else {
                 continue;
             };
-            if now.saturating_duration_since(p.since) < timeout {
+            let waited = match &p.kind {
+                PendingKind::Sql(run) => run.waited_until(now),
+                PendingKind::Metadata(_) => Duration::ZERO,
+            };
+            let ran = now.saturating_duration_since(p.since);
+            let ran = ran.saturating_sub(waited);
+            if ran < timeout {
                 continue;
             }
             match &mut p.kind {
+                PendingKind::Sql(run) if run.question.is_some() => {}
                 PendingKind::Sql(run) if !run.timed_out => {
                     run.timed_out = true;
                     s.handle.send(SessionCommand::Cancel);
                 }
                 PendingKind::Sql(_) => {
-                    if now.saturating_duration_since(p.since) >= timeout + CANCEL_GRACE {
+                    if ran >= timeout + CANCEL_GRACE {
                         give_up.push((*tab_id, true));
                     }
                 }
