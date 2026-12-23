@@ -2998,6 +2998,58 @@ fn a_yes_that_saves_earlier_work_says_so() {
     assert_ne!(said.as_deref(), Some(tr(Msg::TxLost)));
 }
 
+/// The next statement may be on its way when the state the last one left is
+/// reported: that state is the last one's.
+#[test]
+fn the_state_after_a_statement_is_not_the_next_ones() {
+    use databasetui::ai::agent::AgentEvent;
+    use databasetui::app::event::AppEvent;
+    use databasetui::db::types::TxState;
+    use databasetui::db::worker::SessionEvent;
+    let (mut t, fake, server) = mongo_ai_app(
+        replica("ai-mongo-order"),
+        "",
+        queries(&[INSERT_2, INDEX, "nope"]),
+        |_| {},
+    );
+    ask_free(&mut t);
+    until_agent_asks(&mut t, ASKS_INDEX);
+    answer_op(&mut t, 'y');
+    // The state after the commit waits until the next call was sent.
+    let mut held = None;
+    let mut called = false;
+    while !called {
+        let ev = t.rx.recv_timeout(TIMEOUT).expect("the next call");
+        let idle = |ev: &SessionEvent| matches!(ev, SessionEvent::TxState { state, .. } if *state == TxState::Idle);
+        match &ev {
+            AppEvent::Session(_, e) if idle(e) => {
+                held = Some(ev);
+                continue;
+            }
+            AppEvent::Agent(_, AgentEvent::ToolCall { .. }) => called = true,
+            _ => {}
+        }
+        t.send(ev);
+    }
+    let state = match held {
+        Some(ev) => ev,
+        None => t.rx.recv_timeout(TIMEOUT).expect("the state"),
+    };
+    assert!(
+        matches!(&state, AppEvent::Session(_, SessionEvent::TxState { .. })),
+        "{state:?}"
+    );
+    t.send(state);
+    until_done(&mut t);
+    let out = heard(&fake, 3);
+    assert!(out.is_error, "{out:?}");
+    assert!(!out.content.contains(TX_ROLLED_BACK), "{out:?}");
+    let said = t.app.status_message().map(|(m, _)| m.to_string());
+    assert_eq!(said, None);
+    assert_eq!(agent_tx(&t.app), None);
+    assert_eq!(ids(&server), [1, 2]);
+}
+
 /// The commit a yes asked for got no answer: nothing says "saved", nor
 /// "undone".
 #[test]

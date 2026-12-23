@@ -35,7 +35,9 @@ use crate::ui::statusbar::MessageLevel;
 /// What only the agent's session on a MongoDB connection keeps.
 #[derive(Debug, Default)]
 pub(super) struct MongoTx {
-    /// The statement sent last, until the worker says how it ended.
+    /// The statement the worker started, until it says how it ended. Not one
+    /// only sent: what the one before did to the transaction may be reported
+    /// after that.
     pub(super) running: Option<u64>,
     /// The state reported while it runs, other than open: what it means, the
     /// end of the statement says.
@@ -142,6 +144,9 @@ impl App {
                 if m.running.is_none() {
                     s.implicit_commit = false;
                 }
+                if let SessionEvent::Started { run_id, .. } = ev {
+                    m.running = Some(*run_id);
+                }
             }
         }
     }
@@ -224,7 +229,9 @@ impl App {
             return;
         };
         let held = s.held_tx();
-        let Some(m) = s.mongo.as_mut().filter(|m| m.running == Some(run_id)) else {
+        // One that was cancelled before it started is an error too.
+        let its = |m: &&mut MongoTx| waits || m.running == Some(run_id);
+        let Some(m) = s.mongo.as_mut().filter(its) else {
             return;
         };
         m.running = None;

@@ -275,9 +275,10 @@ impl App {
         self.next_run += 1;
         let run_id = self.next_run;
         if let Some(s) = self.ai_session_mut(tab_id) {
-            s.implicit_commit = implicit_commit;
-            if let Some(m) = &mut s.mongo {
-                m.running = Some(run_id);
+            // On MongoDB the state the last statement left may still be on
+            // its way: what it needs goes when this one starts.
+            if s.mongo.is_none() {
+                s.implicit_commit = implicit_commit;
             }
         }
         handle.send(SessionCommand::Execute {
