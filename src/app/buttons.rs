@@ -625,16 +625,28 @@ impl App {
                     1,
                 )];
             }
-            Some(AiBlocker::NoKey) => {
-                return vec![b(
-                    Action::AiSetKey,
-                    Icon::ApiKey,
-                    Msg::BtnSetKey,
-                    Msg::TipApiKey,
-                    1,
-                    true,
-                    1,
-                )];
+            Some(AiBlocker::NoKey { .. }) => {
+                return vec![
+                    b(
+                        Action::AiSetKey,
+                        Icon::ApiKey,
+                        Msg::BtnSetKey,
+                        Msg::TipApiKey,
+                        1,
+                        true,
+                        1,
+                    ),
+                    // Another provider's key may be there.
+                    b(
+                        Action::AiChooseModel,
+                        Icon::Model,
+                        Msg::BtnModel,
+                        Msg::TipModel,
+                        1,
+                        true,
+                        2,
+                    ),
+                ];
             }
             _ => {}
         }
@@ -750,6 +762,15 @@ impl App {
                 4,
             ));
         }
+        buttons.push(b(
+            Action::AiChooseModel,
+            Icon::Model,
+            Msg::BtnModel,
+            Msg::TipModel,
+            5,
+            true,
+            3,
+        ));
         buttons.push(b(
             Action::AiSetKey,
             Icon::ApiKey,

@@ -48,6 +48,7 @@ fn cfg(path: PathBuf) -> ConnectionConfig {
         production: false,
         transactions: TxDefault::Default,
         ai_notice_accepted: false,
+        ai_notice_accepted_for: Vec::new(),
         params: ConnectionParams::Sqlite { path },
     }
 }
@@ -148,6 +149,7 @@ fn tunnel_stages_come_before_connected() {
         production: false,
         transactions: TxDefault::Default,
         ai_notice_accepted: false,
+        ai_notice_accepted_for: Vec::new(),
         params: ConnectionParams::Network {
             host: "fake://worker-tunnel-stages".into(),
             port: 5432,
@@ -2263,6 +2265,7 @@ fn fake_cfg(kind: DriverKind, host: &str) -> ConnectionConfig {
         production: false,
         transactions: TxDefault::Default,
         ai_notice_accepted: false,
+        ai_notice_accepted_for: Vec::new(),
         params: ConnectionParams::Network {
             host: host.into(),
             port: 5432,

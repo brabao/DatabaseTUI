@@ -233,6 +233,7 @@ mod tests {
             production: true,
             transactions: TxDefault::Default,
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params: ConnectionParams::Network {
                 host: "db".into(),
                 port: 5432,
@@ -268,6 +269,7 @@ mod tests {
             production,
             transactions: TxDefault::Default,
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params: ConnectionParams::Sqlite {
                 path: format!("/tmp/{id}.db").into(),
             },

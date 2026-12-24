@@ -297,12 +297,57 @@ impl Effort {
     }
 }
 
-/// The API a provider entry talks to (`kind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// The service a provider entry talks to (`kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
     /// The Anthropic Messages API.
     Anthropic,
+    /// OpenRouter: the models of many companies behind one key.
+    OpenRouter,
+}
+
+impl ProviderKind {
+    /// Its value in `config.toml` and `connections.toml`, and the name of
+    /// the entry that exists without any configuration.
+    pub fn id(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::OpenRouter => "openrouter",
+        }
+    }
+
+    /// Its name on the screen.
+    pub fn name(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => "Anthropic",
+            ProviderKind::OpenRouter => "OpenRouter",
+        }
+    }
+
+    /// The environment variable its API key is read from.
+    pub fn key_var(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+            ProviderKind::OpenRouter => "OPENROUTER_API_KEY",
+        }
+    }
+
+    /// The keyring id of its API key.
+    pub fn key_id(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => "ai-provider:anthropic",
+            ProviderKind::OpenRouter => "ai-provider:openrouter",
+        }
+    }
+
+    /// The model of an entry that names none.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => DEFAULT_AI_MODEL,
+            ProviderKind::OpenRouter => DEFAULT_OPENROUTER_MODEL,
+        }
+    }
 }
 
 /// One `[ai.providers.<name>]` entry.
@@ -316,18 +361,28 @@ pub struct ProviderSettings {
     pub effort: Effort,
 }
 
-impl Default for ProviderSettings {
-    fn default() -> Self {
+impl ProviderSettings {
+    /// The defaults of an entry of `kind`.
+    pub fn of(kind: ProviderKind) -> ProviderSettings {
         ProviderSettings {
-            kind: ProviderKind::Anthropic,
-            model: DEFAULT_AI_MODEL.to_string(),
+            kind,
+            model: kind.default_model().to_string(),
             effort: Effort::High,
         }
     }
 }
 
-/// Default model of a provider.
+impl Default for ProviderSettings {
+    fn default() -> Self {
+        ProviderSettings::of(ProviderKind::Anthropic)
+    }
+}
+
+/// Default model of the Anthropic API.
 pub const DEFAULT_AI_MODEL: &str = "claude-opus-5-5";
+
+/// Default model of OpenRouter: the same one, under its name there.
+pub const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-opus-5.5";
 
 /// Name of the provider entry that exists without any configuration.
 pub const DEFAULT_AI_PROVIDER: &str = "anthropic";
@@ -368,8 +423,8 @@ impl Default for AgentSettings {
 pub struct AiSettings {
     /// Name of the entry of `providers` in use.
     pub provider: String,
-    /// The configured providers; always holds `anthropic` unless the file
-    /// overrides it.
+    /// The configured providers; always holds `anthropic` and
+    /// `openrouter`, which the file may change.
     pub providers: BTreeMap<String, ProviderSettings>,
     /// Agent limits.
     pub agent: AgentSettings,
@@ -379,10 +434,10 @@ impl Default for AiSettings {
     fn default() -> Self {
         AiSettings {
             provider: DEFAULT_AI_PROVIDER.to_string(),
-            providers: BTreeMap::from([(
-                DEFAULT_AI_PROVIDER.to_string(),
-                ProviderSettings::default(),
-            )]),
+            providers: [ProviderKind::Anthropic, ProviderKind::OpenRouter]
+                .into_iter()
+                .map(|k| (k.id().to_string(), ProviderSettings::of(k)))
+                .collect(),
             agent: AgentSettings::default(),
         }
     }
@@ -494,7 +549,17 @@ fn parse_provider(
     if let Some(v) = table.get("kind") {
         let key = format!("ai.providers.{name}.kind");
         match v.as_str() {
-            Some("anthropic") => out.kind = ProviderKind::Anthropic,
+            Some(k @ ("anthropic" | "openrouter")) => {
+                let kind = if k == "openrouter" {
+                    ProviderKind::OpenRouter
+                } else {
+                    ProviderKind::Anthropic
+                };
+                // Another service has other models.
+                if kind != out.kind {
+                    out = ProviderSettings::of(kind);
+                }
+            }
             Some("openai-compatible") => {
                 warnings.push(trf(
                     Msg::AiProviderUnsupported,
@@ -1097,13 +1162,44 @@ mod tests {
              query_timeout = 3600\n",
         );
         assert_eq!(warn, None);
-        assert_eq!(s.ai.providers.len(), 2);
+        assert_eq!(s.ai.providers.len(), 3);
         let (name, p) = s.ai.active().unwrap();
         assert_eq!(
             (name, p.model.as_str(), p.effort),
             ("work", "m", Effort::Max)
         );
         assert_eq!(s.ai.agent.query_timeout, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn openrouter_exists_without_configuration() {
+        let (s, warn) = ai_load("[ai]\nprovider = \"openrouter\"\n");
+        assert_eq!(warn, None);
+        let (name, p) = s.ai.active().unwrap();
+        assert_eq!(name, "openrouter");
+        assert_eq!(*p, ProviderSettings::of(ProviderKind::OpenRouter));
+        assert_eq!(p.model, "anthropic/claude-opus-5.5");
+
+        // Its own table keeps the kind; another entry names it.
+        let (s, warn) = ai_load(
+            "[ai]\nprovider = \"cheap\"\n[ai.providers.openrouter]\nmodel = \"x-ai/grok-4.7\"\n\
+             [ai.providers.cheap]\nkind = \"openrouter\"\neffort = \"low\"\n",
+        );
+        assert_eq!(warn, None);
+        let p = &s.ai.providers["openrouter"];
+        assert_eq!(
+            (p.kind, p.model.as_str()),
+            (ProviderKind::OpenRouter, "x-ai/grok-4.7")
+        );
+        let (_, p) = s.ai.active().unwrap();
+        assert_eq!(
+            (p.kind, p.model.as_str(), p.effort),
+            (
+                ProviderKind::OpenRouter,
+                "anthropic/claude-opus-5.5",
+                Effort::Low
+            )
+        );
     }
 
     #[test]

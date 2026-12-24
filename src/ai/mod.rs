@@ -10,6 +10,7 @@ pub mod agent;
 pub mod anthropic;
 pub mod conversation;
 pub mod guard;
+pub mod openrouter;
 pub mod prompt;
 pub mod provider;
 #[cfg(any(test, feature = "testing"))]

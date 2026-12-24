@@ -19,17 +19,17 @@ expression: screen
 ╰────────────────────────╯│                                                                                            │
 ╭ Bancos ────────────────╮│                                                                                            │
 │▸ 🪶  fixture            ││                                                                                            │
-│                        ╭ Chave de API da IA ────────────────────────────────────────────────╮                        │
-│                        │ Digite a chave de API do provedor. Ela é guardada no chaveiro do   │                        │
-│                        │ sistema.                                                           │                        │
+│                        ╭ Chave de API: Anthropic ───────────────────────────────────────────╮                        │
+│                        │ Digite a sua chave de API (Anthropic). Ela é guardada no chaveiro  │                        │
+│                        │ do sistema.                                                        │                        │
 │                        │                                                                    │                        │
 │                        │ Chave de API: ••••••••••••••••••                                   │                        │
 │                        ╰ Enter salvar · Ctrl+D apagar a chave salva · Esc cancelar ─────────╯                        │
 │                        │╰────────────────────────────────────────────────────────────────────────────────────────────╯
 │                        │╭─────────────────────────────────────────────────────────────────────── Result │ Saída │ IA ╮
 │                        ││claude-opus-5-5                                                              modo: ● Leitura│
-│                        ││Sem chave de API para a IA: tecle Enter para digitar uma ou defina ANTHROPIC_API_KEY        │
-│                        ││                                                                                            │
+│                        ││Sem chave de API da Anthropic: tecle Enter para digitar uma, defina ANTHROPIC_API_KEY ou    │
+│                        ││escolha outro modelo na paleta (Ctrl+P)                                                     │
 │                        ││                                                                                            │
 │                        ││                                                                                            │
 │                        ││                                                                                            │

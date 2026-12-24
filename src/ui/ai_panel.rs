@@ -5,6 +5,8 @@
 //! Every text is looked up in [`AiPanel::locale`], so the widget draws the
 //! same in tests whatever the process locale is.
 
+use std::borrow::Cow;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -14,6 +16,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::ai::conversation::{CallItem, CallStatus, Conversation, Item, Status};
 use crate::ai::guard::AgentMode;
+use crate::config::settings::ProviderKind;
 use crate::i18n::{text, textf, Locale, Msg};
 use crate::result::fit;
 use crate::ui::theme::Theme;
@@ -31,8 +34,13 @@ pub enum AiBlocker {
         /// The provider named.
         name: String,
     },
-    /// No API key.
-    NoKey,
+    /// No API key for the provider in use; `key` opens the palette.
+    NoKey {
+        /// The provider.
+        provider: ProviderKind,
+        /// The palette's key.
+        key: String,
+    },
     /// The system keyring is still being asked for the key.
     CheckingKey,
 }
@@ -43,7 +51,15 @@ impl AiBlocker {
         match self {
             AiBlocker::NoConnection { key } => textf(l, Msg::AiNoConnection, &[("key", key)]),
             AiBlocker::ConfigInvalid { name } => textf(l, Msg::AiConfigInvalid, &[("name", name)]),
-            AiBlocker::NoKey => text(l, Msg::AiNoKey).to_string(),
+            AiBlocker::NoKey { provider, key } => textf(
+                l,
+                Msg::AiNoKey,
+                &[
+                    ("provider", &provider.name()),
+                    ("var", &provider.key_var()),
+                    ("key", key),
+                ],
+            ),
             AiBlocker::CheckingKey => text(l, Msg::AiKeyChecking).to_string(),
         }
     }
@@ -55,7 +71,7 @@ pub struct AiPanel<'a> {
     pub conv: Option<&'a Conversation>,
     /// The provider's label, `provider · model` (or the configured model
     /// before any question).
-    pub model: &'a str,
+    pub model: Cow<'a, str>,
     /// Whether the header shows the agent's mode: when no mode button
     /// does (`buttons = false`).
     pub show_mode: bool,
@@ -322,7 +338,7 @@ impl AiPanel<'_> {
         } else {
             0
         };
-        let mut left = one_line(self.model);
+        let mut left = one_line(&self.model);
         let left_w = w.saturating_sub(right_w + usize::from(self.show_mode));
         if left.width() > left_w {
             left = fit(&left, to_u16(left_w)).trim_end().to_string();
@@ -583,7 +599,7 @@ mod tests {
     ) -> AiPanel<'a> {
         AiPanel {
             conv,
-            model: "claude-opus-5-5",
+            model: "claude-opus-5-5".into(),
             show_mode: true,
             waiting_confirm: false,
             blocker,
@@ -748,7 +764,7 @@ mod tests {
         let mut c = Conversation::new();
         c.toggle_mode();
         let mut p = panel(Some(&c), None, &theme, Locale::En);
-        p.model = "Anthropic · claude-opus-5-5";
+        p.model = "Anthropic · claude-opus-5-5".into();
         p.show_mode = false;
         assert_eq!(header_row(p, 100), "Anthropic · claude-opus-5-5");
     }
@@ -763,7 +779,7 @@ mod tests {
             (Locale::PtBr, "modo: ● Livre"),
         ] {
             let mut p = panel(Some(&c), None, &theme, locale);
-            p.model = "Anthropic · claude-opus-5-5";
+            p.model = "Anthropic · claude-opus-5-5".into();
             let h = header_row(p, 100);
             assert!(h.starts_with("Anthropic · claude-opus-5-5 "), "{h}");
             assert!(h.ends_with(want), "{h}");

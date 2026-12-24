@@ -130,6 +130,8 @@ pub struct Reply {
 pub enum ProviderError {
     /// The API key was rejected.
     Auth,
+    /// The account has no credit left for the request.
+    NoCredit,
     /// Too many requests.
     RateLimited,
     /// The provider is overloaded.
@@ -147,6 +149,7 @@ impl ProviderError {
     pub fn localized(&self) -> String {
         match self {
             ProviderError::Auth => tr(Msg::AiErrorAuth).to_string(),
+            ProviderError::NoCredit => tr(Msg::AiErrorNoCredit).to_string(),
             ProviderError::RateLimited => tr(Msg::AiErrorRateLimited).to_string(),
             ProviderError::Overloaded => tr(Msg::AiErrorOverloaded).to_string(),
             ProviderError::BadRequest(m) => trf(Msg::AiErrorBadRequest, &[("msg", m)]),
@@ -197,6 +200,7 @@ mod tests {
             .localized()
             .contains("cut"));
         assert!(!ProviderError::Auth.localized().is_empty());
+        assert!(!ProviderError::NoCredit.localized().is_empty());
         assert!(!ProviderError::RateLimited.localized().is_empty());
         assert!(!ProviderError::Overloaded.localized().is_empty());
     }

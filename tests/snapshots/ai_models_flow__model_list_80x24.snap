@@ -1,0 +1,28 @@
+---
+source: tests/ai_models_flow.rs
+expression: "t.screen_sized(80, 24)"
+---
+╭ Arquivos ────────────╮ 📄  console-1                                           
+│  📄  a.sql            │╭ 🪶  fixture ──────────────────────────────────────────╮
+│                      ││1                                                     │
+│ ╭ Modelo da IA ────────────────────────────────────────────────────────────╮ │
+│ │ >                                                                        │ │
+│ │                                                 contexto     entra / sai │ │
+│ │ ●  Anthropic · claude-opus-5-5                             chave própria │ │
+│ │    anthropic/claude-opus-5.5                                           — │ │
+╰─│  ★ openai/gpt-6.2-sol                                 1M          5 / 30 │ │
+╭ │  ★ x-ai/grok-4.7                                      1M          2 / 10 │ │
+│▸│    acme/free                                         32k          grátis │ │
+│ │    acme/small                                       262k     0.075 / 0.3 │ │
+│ │                                                                          │ │
+│ │                                                                          │─╯
+│ │                                                                          │ ╮
+│ │                                                                          │a│
+│ │                                                                          │ │
+│ │                                                                          │ │
+│ │ ● em uso · ★ recomendado · US$ por milhão de tokens                      │ │
+│ ╰ Digite para buscar · Enter escolher · Esc cancelar ──────────────────────╯ │
+│                      ││──────────────────────────────────────────────────────│
+│                      ││>                                                     │
+╰──────────────────────╯╰──────────────────────────────────────────────────────╯
+ F12 / ? Ajuda   Ctrl+Q Sair   F5 / Ctrl+Enter Executar   F6 Escolher conexão  …

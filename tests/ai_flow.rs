@@ -1187,6 +1187,40 @@ fn new_conversation_asks_about_the_open_transaction() {
     assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 4);
 }
 
+/// Choosing another model starts the conversation over: the open
+/// transaction is asked about first, and `Esc` keeps the conversation.
+#[test]
+fn another_model_asks_about_the_open_transaction() {
+    let (mut t, _fake) = free_write(INSERT, vec![]);
+    let id = t.app.tabs().active().id;
+    let choose = |t: &mut TestApp| {
+        t.app.set_ai_env_key_for(
+            databasetui::config::settings::ProviderKind::OpenRouter,
+            Some("k".into()),
+        );
+        t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        t.type_str(tr(Msg::KeyAiChooseModel));
+        t.plain(KeyCode::Enter);
+        // OpenRouter's default model is there without its catalog.
+        t.type_str("anthropic/claude-opus-5.5");
+        t.plain(KeyCode::Enter);
+        assert_eq!(
+            tx_close(&t.app),
+            Some((id, TxTarget::Agent, AfterTx::AiNewConversation))
+        );
+    };
+    choose(&mut t);
+    t.plain(KeyCode::Esc);
+    assert!(t.app.ai_conversation().is_some());
+    assert_eq!(agent_tx(&t.app), Some(1));
+    choose(&mut t);
+    t.plain(KeyCode::Char('r'));
+    t.pump_until("the new conversation", TIMEOUT, |a| {
+        a.ai_conversation().is_none()
+    });
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
+}
+
 #[test]
 fn quit_asks_about_the_agent_transaction() {
     let (mut t, _fake) = free_write(INSERT, vec![]);
@@ -1628,6 +1662,13 @@ fn set_key_from_palette(t: &mut TestApp) {
     t.plain(KeyCode::Enter);
 }
 
+/// How the panel starts to say that Anthropic has no key (the rest may be
+/// on the next line).
+fn no_key() -> String {
+    let all = trf(Msg::AiNoKey, &[("provider", &"Anthropic")]);
+    all.split(':').next().unwrap().to_string()
+}
+
 fn modal_is_notice(a: &App) -> bool {
     matches!(a.modal(), Some(Modal::AiNotice { .. }))
 }
@@ -1890,9 +1931,9 @@ fn panel_never_claims_no_key_when_the_keyring_has_one() {
         (t, fake)
     };
     // Right after opening the tab, and while the lookup runs or ends.
-    assert!(!t.screen().contains(tr(Msg::AiNoKey)));
+    assert!(!t.screen().contains(&no_key()));
     t.pump_for(Duration::from_millis(200));
-    assert!(!t.screen().contains(tr(Msg::AiNoKey)));
+    assert!(!t.screen().contains(&no_key()));
     ask(&mut t, "oi");
     assert!(t.app.modal().is_none());
     t.pump_until("the answer", TIMEOUT, done);
@@ -1902,10 +1943,10 @@ fn panel_never_claims_no_key_when_the_keyring_has_one() {
 #[test]
 fn panel_says_no_key_once_the_keyring_found_nothing() {
     let (mut t, _fake) = key_app(vec![], true);
-    let no_key = tr(Msg::AiNoKey);
+    let no_key = no_key();
     for _ in 0..100 {
         t.pump_for(Duration::from_millis(20));
-        if t.screen().contains(no_key) {
+        if t.screen().contains(&no_key) {
             return;
         }
     }

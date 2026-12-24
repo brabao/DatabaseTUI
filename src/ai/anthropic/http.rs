@@ -3,7 +3,7 @@
 //! reply body has been read.
 //!
 //! The key goes only where the request goes: redirects are never followed
-//! (one would carry `x-api-key` and the body to another host), and with
+//! (one would carry the key and the body to another host), and with
 //! the production endpoint the client speaks HTTPS only. A reply that
 //! stops coming for `READ_TIMEOUT` (120 s) fails.
 
@@ -20,11 +20,16 @@ use tokio::sync::OnceCell;
 use super::{request_body, SseReader};
 use crate::ai::provider::{ChatRequest, Provider};
 use crate::ai::types::{Delta, ProviderError, Reply};
-use crate::config::settings::ProviderSettings;
+use crate::config::settings::{ProviderKind, ProviderSettings};
 use crate::secrets::Secret;
 
-/// The production endpoint.
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+/// The production endpoint of `kind`.
+fn default_base_url(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Anthropic => "https://api.anthropic.com",
+        ProviderKind::OpenRouter => "https://openrouter.ai/api",
+    }
+}
 /// `anthropic-version` header.
 const API_VERSION: &str = "2026-10-21";
 /// `anthropic-beta` header.
@@ -43,7 +48,8 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// each one after.
 const RETRY_UNIT: Duration = Duration::from_secs(1);
 
-/// The Anthropic Messages API over HTTPS (rustls with the ring provider).
+/// The Anthropic Messages API, at Anthropic or OpenRouter, over HTTPS
+/// (rustls with the ring provider).
 pub struct AnthropicProvider {
     cfg: ProviderSettings,
     key: Secret,
@@ -63,9 +69,9 @@ impl AnthropicProvider {
     /// around it are dropped: a pasted key often ends in a line break).
     pub fn new(cfg: ProviderSettings, key: Secret) -> Self {
         AnthropicProvider {
+            base_url: default_base_url(cfg.kind).to_string(),
             cfg,
             key: Secret::new(key.expose().trim().to_owned()),
-            base_url: DEFAULT_BASE_URL.to_string(),
             client: OnceCell::new(),
             retry_unit: RETRY_UNIT,
         }
@@ -87,7 +93,7 @@ impl AnthropicProvider {
 
     /// Whether the client only speaks HTTPS: with the production endpoint.
     fn https_only(&self) -> bool {
-        self.base_url == DEFAULT_BASE_URL
+        self.base_url == default_base_url(self.cfg.kind)
     }
 
     /// Points the provider at another server (tests use a local one).
@@ -104,14 +110,23 @@ impl AnthropicProvider {
     ) -> Result<Response, (ProviderError, Option<Duration>)> {
         // The one place the key leaves its wrapper. A key that cannot be a
         // header value (a line break inside) is no key the API takes.
-        let mut key =
-            HeaderValue::from_str(self.key.expose()).map_err(|_| (ProviderError::Auth, None))?;
-        key.set_sensitive(true);
-        let resp = client
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", key)
+        let secret = |text: &str| {
+            let mut v = HeaderValue::from_str(text).map_err(|_| (ProviderError::Auth, None))?;
+            v.set_sensitive(true);
+            Ok::<_, (ProviderError, Option<Duration>)>(v)
+        };
+        let req = client.post(format!("{}/v1/messages", self.base_url));
+        let req = match self.cfg.kind {
+            ProviderKind::Anthropic => req
+                .header("x-api-key", secret(self.key.expose())?)
+                .header("anthropic-beta", API_BETA),
+            ProviderKind::OpenRouter => {
+                let bearer = Secret::new(format!("Bearer {}", self.key.expose()));
+                req.header("authorization", secret(bearer.expose())?)
+            }
+        };
+        let resp = req
             .header("anthropic-version", API_VERSION)
-            .header("anthropic-beta", API_BETA)
             .header("content-type", "application/json")
             .body(body.to_owned())
             .send()
@@ -123,7 +138,7 @@ impl AnthropicProvider {
         }
         let retry_after = parse_retry_after(&resp);
         let text = resp.text().await.unwrap_or_default();
-        Err((classify(status, &text), retry_after))
+        Err((classify(self.cfg.kind, status, &text), retry_after))
     }
 }
 
@@ -140,7 +155,7 @@ impl fmt::Debug for AnthropicProvider {
 #[async_trait]
 impl Provider for AnthropicProvider {
     fn label(&self) -> String {
-        format!("Anthropic · {}", self.cfg.model)
+        format!("{} · {}", self.cfg.kind.name(), self.cfg.model)
     }
 
     async fn send(
@@ -186,7 +201,7 @@ impl Provider for AnthropicProvider {
 
 /// Builds the HTTP client: rustls, ring, the system's root certificates;
 /// no redirects, [`READ_TIMEOUT`], and HTTPS only when `https_only`.
-fn build_client(https_only: bool) -> Result<Client, String> {
+pub(in crate::ai) fn build_client(https_only: bool) -> Result<Client, String> {
     let tls = crate::net::tls_config()?;
     Client::builder()
         .use_preconfigured_tls(tls)
@@ -201,7 +216,7 @@ fn build_client(https_only: bool) -> Result<Client, String> {
 /// A transport error: [`ProviderError::Network`] (retried before the reply
 /// is read), except a request that could not even be built (a bad URL, a
 /// plain `http://` one where only HTTPS goes), which no retry mends.
-fn transport_error(e: &reqwest::Error) -> ProviderError {
+pub(in crate::ai) fn transport_error(e: &reqwest::Error) -> ProviderError {
     if e.is_builder() {
         ProviderError::Protocol(describe(e))
     } else {
@@ -237,21 +252,41 @@ fn parse_retry_after(resp: &Response) -> Option<Duration> {
     Some(Duration::from_secs_f64(secs).min(MAX_RETRY_AFTER))
 }
 
-/// Maps an error status and body to a [`ProviderError`].
-fn classify(status: StatusCode, body: &str) -> ProviderError {
+/// The most of a model host's own error text shown, in characters.
+const DETAIL_CHARS: usize = 200;
+
+/// The message of an error body. OpenRouter's own may only say that the
+/// company running the model failed; what that company said then follows.
+fn error_message(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = v["error"]["message"].as_str()?.to_string();
+    let raw = [&v["metadata"]["raw"], &v["error"]["metadata"]["raw"]]
+        .into_iter()
+        .find_map(|r| r.as_str());
+    let Some(raw) = raw else {
+        return Some(message);
+    };
+    let raw = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut detail: String = raw.chars().take(DETAIL_CHARS).collect();
+    if detail.len() < raw.len() {
+        detail.push('…');
+    }
+    Some(format!("{message} ({detail})"))
+}
+
+/// Maps an error status and body of `kind`'s API to a [`ProviderError`].
+fn classify(kind: ProviderKind, status: StatusCode, body: &str) -> ProviderError {
     match status.as_u16() {
-        401 | 403 => ProviderError::Auth,
+        401 => ProviderError::Auth,
+        // On OpenRouter, a rule of the account or a moderation refusal,
+        // which the message tells.
+        403 if kind != ProviderKind::OpenRouter => ProviderError::Auth,
+        402 => ProviderError::NoCredit,
         // Never followed (see the module docs).
         300..=399 => ProviderError::Protocol(format!("unexpected redirect ({status})")),
         429 => ProviderError::RateLimited,
         500..=599 => ProviderError::Overloaded,
-        _ => {
-            let message = serde_json::from_str::<serde_json::Value>(body)
-                .ok()
-                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-                .unwrap_or_else(|| status.to_string());
-            ProviderError::BadRequest(message)
-        }
+        _ => ProviderError::BadRequest(error_message(body).unwrap_or_else(|| status.to_string())),
     }
 }
 
@@ -561,6 +596,76 @@ mod tests {
         assert!(matches!(err, ProviderError::Network(_)), "{err:?}");
         assert!(started.elapsed() >= READ_TIMEOUT);
         assert!(started.elapsed() < Duration::from_secs(3600));
+    }
+
+    /// OpenRouter: same path and body format, the key as a bearer token
+    /// and none of the Anthropic-only parts.
+    #[tokio::test]
+    async fn openrouter_gets_a_bearer_key() {
+        let (url, heads) = serve(vec![ok()]).await;
+        let p = AnthropicProvider::new(
+            ProviderSettings::of(ProviderKind::OpenRouter),
+            Secret::new(" sk-or-test\n".into()),
+        );
+        assert!(p.https_only());
+        assert_eq!(p.base_url, "https://openrouter.ai/api");
+        assert_eq!(p.label(), "OpenRouter · anthropic/claude-opus-5.5");
+        assert!(!format!("{p:?}").contains("sk-or-test"));
+        send(&p.with_base_url(&url)).await.unwrap();
+        let head = heads.lock().unwrap()[0].clone();
+        assert!(head.starts_with("POST /v1/messages "), "{head}");
+        assert!(
+            head.contains("authorization: Bearer sk-or-test\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains("x-api-key"), "{head}");
+        assert!(!head.contains("anthropic-beta"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn no_credit_is_told_and_not_retried() {
+        let body = r#"{"type":"error","error":{"type":"billing_error","message":"This request's maximum cost exceeds your available credits."}}"#;
+        let (url, heads) = serve(vec![
+            Canned("402 Payment Required", vec![], body.to_string()),
+            ok(),
+        ])
+        .await;
+        let p = AnthropicProvider::new(
+            ProviderSettings::of(ProviderKind::OpenRouter),
+            Secret::new("k".into()),
+        )
+        .with_base_url(&url);
+        assert_eq!(send(&p).await.unwrap_err(), ProviderError::NoCredit);
+        assert_eq!(heads.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn forbidden_is_a_bad_key_only_at_anthropic() {
+        let body = r#"{"error":{"message":"Blocked by a guardrail"}}"#;
+        let of = |k| classify(k, StatusCode::FORBIDDEN, body);
+        assert_eq!(of(ProviderKind::Anthropic), ProviderError::Auth);
+        assert_eq!(
+            of(ProviderKind::OpenRouter),
+            ProviderError::BadRequest("Blocked by a guardrail".into())
+        );
+    }
+
+    #[test]
+    fn the_model_hosts_own_error_is_shown() {
+        let body = |raw: &str| {
+            serde_json::json!({
+                "error": {"message": "Provider returned error"},
+                "metadata": {"raw": raw},
+            })
+            .to_string()
+        };
+        assert_eq!(
+            error_message(&body("context\n  too long")).as_deref(),
+            Some("Provider returned error (context too long)")
+        );
+        let long = error_message(&body(&"é".repeat(500))).unwrap();
+        assert!(long.ends_with("…)") && long.chars().count() < 240, "{long}");
+        assert_eq!(error_message("<html>"), None);
     }
 
     #[test]

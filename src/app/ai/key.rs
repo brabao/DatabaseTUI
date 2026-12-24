@@ -1,7 +1,8 @@
-//! The AI provider's API key and the first-use notice.
+//! The AI providers' API keys and the first-use notice.
 //!
-//! The key comes from `ANTHROPIC_API_KEY` when that is set (it rules),
-//! else from the system keyring under [`AI_KEY_ID`]. The keyring is only
+//! Each provider has its own key. It comes from the environment
+//! ([`ProviderKind::key_var`]) when that is set (it rules), else from the
+//! system keyring ([`ProviderKind::key_id`]). The keyring is only
 //! asked when a question needs the key, in a task (never on the UI
 //! thread); the lookup leaves the key in the memory layer of
 //! [`Secrets`](crate::secrets::Secrets), where [`App::ai_key`] reads it
@@ -9,11 +10,12 @@
 //! memory at once and to the keyring from a task; when the keyring is not
 //! available the key stays in memory only and the status line says so.
 //!
-//! The notice ([`Modal::AiNotice`]) is asked once per connection, before
-//! its first question; accepting it is saved in `connections.toml`.
+//! The notice ([`Modal::AiNotice`]) is asked once per connection and
+//! provider, before its first question; accepting it is saved in `connections.toml`.
 
 use super::App;
 use crate::app::event::AppEvent;
+use crate::config::settings::ProviderKind;
 use crate::i18n::{tr, trf, Msg};
 use crate::secrets::{Secret, SecretError};
 use crate::ui::modal::{Modal, PasswordInput};
@@ -22,7 +24,7 @@ use crate::ui::statusbar::MessageLevel;
 /// The keyring id of the Anthropic API key.
 pub const AI_KEY_ID: &str = "ai-provider:anthropic";
 
-/// Where the keyring lookup of the key stands.
+/// Where the keyring lookup of a key stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyLookup {
     /// Not asked yet.
@@ -35,43 +37,57 @@ pub(super) enum KeyLookup {
 }
 
 impl App {
-    /// The key to use: the environment's, else the one from the keyring
-    /// or the dialog (a copy; it never blocks).
-    pub(super) fn ai_key(&self) -> Option<Secret> {
-        match &self.ai.env_key {
+    /// The key of `kind` to use: the environment's, else the one from the
+    /// keyring or the dialog (a copy; it never blocks).
+    pub(super) fn ai_key(&self, kind: ProviderKind) -> Option<Secret> {
+        match self.ai.env_keys.get(&kind) {
             Some(k) => Some(Secret::new(k.expose().to_string())),
-            None => self.secrets.recall(AI_KEY_ID),
+            None => self.secrets.recall(kind.key_id()),
         }
     }
 
-    /// Whether there is a key to use.
-    pub(super) fn ai_has_key(&self) -> bool {
-        self.ai.env_key.is_some() || self.secrets.recall(AI_KEY_ID).is_some()
+    /// Whether there is a key of `kind` to use.
+    pub(super) fn ai_has_key(&self, kind: ProviderKind) -> bool {
+        self.ai.env_keys.contains_key(&kind) || self.secrets.recall(kind.key_id()).is_some()
+    }
+
+    /// Where the keyring lookup of `kind`'s key stands.
+    pub(super) fn ai_lookup(&self, kind: ProviderKind) -> KeyLookup {
+        self.ai
+            .key_lookups
+            .get(&kind)
+            .copied()
+            .unwrap_or(KeyLookup::Idle)
     }
 
     /// A question found no key: asks the keyring (once; in a task) and
     /// then either goes on with it or opens the dialog.
     pub(super) fn ai_need_key(&mut self) {
         let tab = self.tabs.active().id;
-        match self.ai.key_lookup {
-            KeyLookup::Idle => self.ai_start_lookup(Some(tab)),
+        let kind = self.ai_kind();
+        match self.ai_lookup(kind) {
+            KeyLookup::Idle => self.ai_start_lookup(kind, Some(tab)),
             // The answer is on its way; the question is asked again then.
             KeyLookup::Running(_) => {
-                self.ai.key_lookup = KeyLookup::Running(Some(tab));
+                self.ai
+                    .key_lookups
+                    .insert(kind, KeyLookup::Running(Some(tab)));
                 self.set_status(tr(Msg::AiKeyChecking), MessageLevel::Info);
             }
             KeyLookup::Done => self.ai_open_key_dialog(true),
         }
     }
 
-    /// Starts the keyring lookup in a task.
-    fn ai_start_lookup(&mut self, waiting: Option<u64>) {
-        self.ai.key_lookup = KeyLookup::Running(waiting);
+    /// Starts the keyring lookup of `kind`'s key in a task.
+    fn ai_start_lookup(&mut self, kind: ProviderKind, waiting: Option<u64>) {
+        self.ai
+            .key_lookups
+            .insert(kind, KeyLookup::Running(waiting));
         let secrets = self.secrets.clone();
         let events = self.events.clone();
         self.rt.spawn(async move {
-            let found = secrets.lookup(AI_KEY_ID).await;
-            let _ = events.send(AppEvent::AiKeyLoaded(found.map(|k| k.is_some())));
+            let found = secrets.lookup(kind.key_id()).await;
+            let _ = events.send(AppEvent::AiKeyLoaded(kind, found.map(|k| k.is_some())));
         });
     }
 
@@ -79,33 +95,43 @@ impl App {
     /// environment, asks the keyring (once) so the tab knows whether it
     /// has a key before the first question.
     pub(in crate::app) fn ai_prefetch_key(&mut self) {
-        if self.ai.key_lookup == KeyLookup::Idle
-            && self.ai.env_key.is_none()
-            && self.vis.bottom == Some(crate::app::layout::BottomTab::Ai)
-        {
-            self.ai_start_lookup(None);
+        if !self.ai_shown() {
+            return;
+        }
+        let kind = self.ai_kind();
+        if self.ai_lookup(kind) == KeyLookup::Idle && !self.ai.env_keys.contains_key(&kind) {
+            self.ai_start_lookup(kind, None);
         }
     }
 
-    /// The keyring lookup of the key ended (`found`: the key is in memory
-    /// now). The question that waited for it goes on, or the dialog asks
-    /// for the key; nothing happens when the user moved elsewhere
-    /// meanwhile (the question stays in the input line).
-    pub(in crate::app) fn on_ai_key_loaded(&mut self, found: Result<bool, SecretError>) {
-        let KeyLookup::Running(waiting) = self.ai.key_lookup else {
+    /// The keyring lookup of `kind`'s key ended (`found`: the key is in
+    /// memory now). The question that waited for it goes on, or the dialog
+    /// asks for the key (also for a provider just picked in the model
+    /// list); nothing happens when the user moved elsewhere meanwhile (the
+    /// question stays in the input line).
+    pub(in crate::app) fn on_ai_key_loaded(
+        &mut self,
+        kind: ProviderKind,
+        found: Result<bool, SecretError>,
+    ) {
+        let KeyLookup::Running(waiting) = self.ai_lookup(kind) else {
             return;
         };
-        self.ai.key_lookup = KeyLookup::Done;
+        self.ai.key_lookups.insert(kind, KeyLookup::Done);
         if found.is_err() {
             self.keyring_notice();
         }
-        let Some(tab) = waiting else {
-            return;
-        };
-        if self.tabs.active().id != tab || self.modal.is_some() || !self.ai_focused() {
+        let picked = self.ai.ask_key.take_if(|k| *k == kind).is_some();
+        if self.modal.is_some() || !self.ai_focused() || self.ai_kind() != kind {
             return;
         }
-        if self.ai_has_key() {
+        if waiting != Some(self.tabs.active().id) {
+            if picked && !self.ai_has_key(kind) {
+                self.ai_open_key_dialog(false);
+            }
+            return;
+        }
+        if self.ai_has_key(kind) {
             self.ai_send();
         } else {
             self.ai_open_key_dialog(true);
@@ -114,14 +140,16 @@ impl App {
 
     /// Opens the key dialog; `send_after`: the question waiting in the
     /// input line is sent once a key is saved.
-    fn ai_open_key_dialog(&mut self, send_after: bool) {
+    pub(super) fn ai_open_key_dialog(&mut self, send_after: bool) {
         if self.modal.is_some() {
             return;
         }
         self.ai.send_after_key = send_after;
+        let provider = self.ai_kind();
         self.modal = Some(Modal::AiKey {
+            provider,
             input: PasswordInput::default(),
-            from_env: self.ai.env_key.is_some(),
+            from_env: self.ai.env_keys.contains_key(&provider),
             error: None,
         });
     }
@@ -135,9 +163,16 @@ impl App {
     /// The dialog's `Enter`: keeps the key (memory now, keyring from a
     /// task) and sends the question that waited for it.
     pub(in crate::app) fn ai_key_save(&mut self) {
-        let Some(Modal::AiKey { input, error, .. }) = &mut self.modal else {
+        let Some(Modal::AiKey {
+            provider,
+            input,
+            error,
+            ..
+        }) = &mut self.modal
+        else {
             return;
         };
+        let kind = *provider;
         let key = input.take();
         let key = Secret::new(key.expose().trim().to_string());
         if key.is_empty() {
@@ -146,9 +181,9 @@ impl App {
         }
         self.modal = None;
         self.ai.provider = None;
-        self.ai.key_lookup = KeyLookup::Done;
+        self.ai.key_lookups.insert(kind, KeyLookup::Done);
         let keyring_off = self.secrets.keyring_unavailable();
-        let write = self.secrets.store(AI_KEY_ID, key);
+        let write = self.secrets.store(kind.key_id(), key);
         if keyring_off {
             self.set_status(tr(Msg::AiKeyMemoryOnly), MessageLevel::Warning);
         } else {
@@ -173,27 +208,31 @@ impl App {
 
     /// The dialog's `Ctrl+D`: forgets the saved key (memory and keyring).
     pub(in crate::app) fn ai_key_delete(&mut self) {
-        self.modal = None;
+        let Some(Modal::AiKey { provider: kind, .. }) = self.modal.take() else {
+            return;
+        };
         self.ai.provider = None;
-        self.ai.key_lookup = KeyLookup::Done;
-        self.rt.spawn(self.secrets.forget_password(AI_KEY_ID));
+        self.ai.key_lookups.insert(kind, KeyLookup::Done);
+        self.rt.spawn(self.secrets.forget_password(kind.key_id()));
         self.set_status(tr(Msg::AiKeyDeleted), MessageLevel::Info);
     }
 
-    /// Whether the active tab's connection still has to accept the notice.
+    /// Whether the active tab's connection still has to accept the notice
+    /// for the provider its question goes to.
     pub(super) fn ai_notice_pending(&self) -> bool {
         self.tabs
             .active()
             .connection_id
             .as_deref()
             .and_then(|id| self.store.get(id))
-            .is_some_and(|c| !c.ai_notice_accepted)
+            .is_some_and(|c| !c.ai_notice_accepted_by(self.ai_kind()))
     }
 
     /// Asks for the notice before the question waiting in the input line
     /// (it stays there whatever the answer).
-    pub(super) fn ai_ask_notice(&mut self, provider_label: String) {
+    pub(super) fn ai_ask_notice(&mut self, provider: ProviderKind, provider_label: String) {
         self.modal = Some(Modal::AiNotice {
+            provider,
             conv_tab: self.tabs.active().id,
             provider_label,
         });
@@ -203,7 +242,10 @@ impl App {
     /// saved, even when it came from a workspace file binding), then the
     /// waiting question is sent.
     pub(in crate::app) fn ai_notice_accepted(&mut self) {
-        let Some(Modal::AiNotice { conv_tab, .. }) = self.modal.take() else {
+        let Some(Modal::AiNotice {
+            conv_tab, provider, ..
+        }) = self.modal.take()
+        else {
             return;
         };
         let conn = self
@@ -213,7 +255,7 @@ impl App {
             .and_then(|id| self.store.get(id))
             .cloned();
         if let Some(mut c) = conn {
-            c.ai_notice_accepted = true;
+            c.accept_ai_notice(provider);
             self.store.upsert(c);
             self.persist_connections();
         }

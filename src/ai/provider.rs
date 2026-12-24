@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::anthropic::AnthropicProvider;
+use super::openrouter::{self, ModelInfo};
 use super::types::{Delta, ProviderError, Reply, ToolSpec, Turn};
 use crate::config::settings::{ProviderKind, ProviderSettings};
 use crate::secrets::Secret;
@@ -38,19 +39,32 @@ pub trait Provider: Send + Sync {
 }
 
 /// Builds providers from settings and an API key.
+#[async_trait]
 pub trait ProviderFactory: Send + Sync {
     /// Makes the provider named `name`, configured by `cfg`, using `key`.
     fn make(&self, name: &str, cfg: &ProviderSettings, key: Secret) -> Arc<dyn Provider>;
+
+    /// The models OpenRouter offers that can run the agent. The default is
+    /// for scripted factories: none.
+    async fn openrouter_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The factory used by the app: builds the real HTTP providers.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultProviders;
 
+#[async_trait]
 impl ProviderFactory for DefaultProviders {
+    async fn openrouter_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        openrouter::fetch().await
+    }
+
     fn make(&self, _name: &str, cfg: &ProviderSettings, key: Secret) -> Arc<dyn Provider> {
         match cfg.kind {
-            ProviderKind::Anthropic => {
+            // OpenRouter speaks the Messages API too.
+            ProviderKind::Anthropic | ProviderKind::OpenRouter => {
                 let provider = AnthropicProvider::new(cfg.clone(), key);
                 // Only the recording binary of scripts/demos.sh reads the
                 // variable: release builds never redirect the API.
