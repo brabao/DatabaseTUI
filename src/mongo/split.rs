@@ -34,7 +34,7 @@ use super::tokenize;
 /// or blank line outside its strings, quoted names and comments, as in a tab of SQL, whatever
 /// its brackets and line ends are and whatever comes after.
 ///
-/// A `--` with a blank after it, outside every bracket and where a statement may start (after
+/// A `--` with a blank or another `-` after it, outside every bracket and where a statement may start (after
 /// a `;`, or as the first code of a line when the one before is complete), is a comment to the
 /// end of the line. It belongs to no statement and ends the one before it, whatever the next
 /// line starts with: `a()\n-- note\n.b()` is `a()` and `.b()`.
@@ -234,7 +234,8 @@ impl Rewritten {
 /// owns the next such `{…}` (`class A extends class {} {}`). Anonymous classes are left
 /// alone. Error positions go back to the original through [`Rewritten::original`].
 ///
-/// JavaScript does not know the `--` comments: each becomes a `//` one, of the same length.
+/// JavaScript does not know the `--` comments: each becomes blanks, as many as its bytes (not
+/// a `//` comment, which JavaScript ends at a U+2028 too: what is shown as a comment never runs).
 /// No statement of [`split_statements`] holds one between statements, but a text run whole may
 /// (the agent's), and so may a `select` alone (`select -- a`).
 pub fn rewrite_declarations(stmt: &str) -> Rewritten {
@@ -243,7 +244,7 @@ pub fn rewrite_declarations(stmt: &str) -> Rewritten {
     for t in tokens.iter().filter(|t| is_dash_comment(stmt, **t)) {
         in_javascript
             .to_mut()
-            .replace_range(t.start..t.start + 2, "//");
+            .replace_range(t.start..t.end, &" ".repeat(t.end - t.start));
     }
     let stmt = &*in_javascript;
     let mut sig = tokens
@@ -534,11 +535,17 @@ mod tests {
             ("SELECT 1; -- a\n-- b\nSELECT 2", &["SELECT 1", "SELECT 2"]),
             ("SELECT 1\n\n-- a\nb()", &["SELECT 1", "b()"]),
             ("-- a\n-- b", &[]),
+            // Three dashes or more need no blank.
+            ("-----\n---- a\n---b; 'c\nd()", &["d()"]),
+            ("a()\n--- b\n.c(); ---d()\ne()", &["a()", ".c()", "e()"]),
+            ("SELECT 1; ---- a\nSELECT 2", &["SELECT 1", "SELECT 2"]),
             ("--", &[]),
             // Two dashes that are still an operator.
             ("--i\n--(i)", &["--i\n--(i)"]),
             ("i--\nj", &["i--", "j"]),
             ("a() -- b", &["a() -- b"]),
+            ("a() --- b", &["a() --- b"]),
+            ("f(\n---i\n)", &["f(\n---i\n)"]),
             ("f(\n-- i\n)", &["f(\n-- i\n)"]),
             ("`${\n-- i}`", &["`${\n-- i}`"]),
             ("a =\n-- i", &["a =\n-- i"]),
@@ -550,14 +557,17 @@ mod tests {
 
     #[test]
     fn a_dash_comment_never_reaches_the_engine() {
-        // A text run whole (the agent's) may hold some: they are comments of
-        // JavaScript there, and every byte stays where it was.
+        // A text run whole (the agent's) may hold some: they are blanks there,
+        // and every byte stays where it was.
         for (src, want) in [
-            ("-- a\nf()\n-- b", "// a\nf()\n// b"),
-            ("-- a\nconst x = 1", "// a\nvar   x = 1"),
-            ("--\nclass A {}", "//\nvar A = class A {}"),
+            ("-- a\nf()\n-- b", "    \nf()\n    "),
+            ("-- a\nconst x = 1", "    \nvar   x = 1"),
+            ("--\nclass A {}", "  \nvar A = class A {}"),
+            ("---é\nlet x", "     \nvar x"),
+            // JavaScript would end a `//` there, and run `f()`.
+            ("-- a\u{2028}f()\ng()", "          \ng()"),
             ("--i\nf(\n-- i)", "--i\nf(\n-- i)"),
-            ("select -- a", "select // a"),
+            ("select -- a", "select     "),
         ] {
             assert_eq!(rewrite_declarations(src).src, want, "{src:?}");
         }

@@ -662,6 +662,7 @@ mod properties {
         "null /",
         "\r",
         "// c\r",
+        "// c",
         "\u{a0}",
         "\u{2028}",
         "\u{3000}",
@@ -671,6 +672,8 @@ mod properties {
         "-- i",
         "(\n-- i\n",
         "+\n--\n",
+        "---",
+        "a ---b",
     ];
 
     /// What the texts with SQL are made of, besides JavaScript.
@@ -703,6 +706,8 @@ mod properties {
         "--\n",
         "-- ",
         "\n--i",
+        "\n---",
+        "; ---- 'g",
         "\n.f()",
         "+\n",
         "(\n",
@@ -733,11 +738,12 @@ mod properties {
     }
 
     /// Where the first `--` comment of `src` starts, by its old `tokens`: a
-    /// `--` with a blank or nothing after it, where a statement may start
+    /// `--` with a blank, a `-` or nothing after it, where a statement may start
     /// (outside every bracket, with no code before it, or none after a line
     /// break that leaves the line above complete). It was an operator.
     ///
-    /// It is the one thing without a `SELECT` that is read in another way.
+    /// It and [`with_line_breaks`] are what is read in another way without a
+    /// `SELECT`.
     fn first_dash_comment(src: &str, tokens: &[Token]) -> Option<usize> {
         let (mut depth, mut substitutions) = (0usize, Vec::new());
         // The last code of the statement, and whether a line break came after.
@@ -746,7 +752,10 @@ mod properties {
         for t in tokens {
             let text = &src[t.start..t.end];
             let outside = depth == 0 && substitutions.is_empty();
-            let blank = |after: &str| after.chars().next().is_none_or(char::is_whitespace);
+            let blank = |after: &str| {
+                let next = after.chars().next();
+                next.is_none_or(|c| c == '-' || c.is_whitespace())
+            };
             match t.kind {
                 TokenKind::Comment => {}
                 TokenKind::Whitespace => broken |= text.contains('\n'),
@@ -775,14 +784,34 @@ mod properties {
         None
     }
 
+    /// `src`, with each U+2028 and U+2029 that a `//` comment used to hold
+    /// written as a line break that ended it already, of the same length: the
+    /// comment ends there now, as it does for the engine.
+    fn with_line_breaks(src: &str) -> String {
+        let mut out = src.to_string();
+        loop {
+            let held = tokenize(&out).into_iter().find_map(|t| {
+                let text = &out[t.start..t.end];
+                let comment = t.kind == TokenKind::Comment && text.starts_with("//");
+                let at = text.find(['\u{2028}', '\u{2029}']).filter(|_| comment)?;
+                Some(t.start + at)
+            });
+            match held {
+                Some(at) => out.replace_range(at..at + '\u{2028}'.len_utf8(), "\r  "),
+                None => return out,
+            }
+        }
+    }
+
     #[test]
     fn a_script_without_sql_is_read_as_before() {
         let check = |src: &str| {
-            let (tokens, statements) = (tokenize(src), split_statements(src));
+            let old = with_line_breaks(src);
+            let (tokens, statements) = (tokenize(&old), split_statements(&old));
             let sql = statements
                 .iter()
-                .any(|s| opens_select(src, first_code(&tokens, s)))
-                || first_dash_comment(src, &tokens).is_some();
+                .any(|s| opens_select(&old, first_code(&tokens, s)))
+                || first_dash_comment(&old, &tokens).is_some();
             if !sql {
                 assert_eq!(crate::mongo::tokenize(src), tokens, "{src:?}");
                 assert_eq!(crate::mongo::split_statements(src), statements, "{src:?}");

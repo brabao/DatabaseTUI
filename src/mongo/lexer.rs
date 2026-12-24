@@ -7,8 +7,9 @@
 //!
 //! A `SELECT` among the statements of the script is read by the SQL lexer, up
 //! to its `;` or a blank line (see [`crate::mongo::sql`]). A `--` with a blank
-//! after it, where a statement may start, is a comment to the end of the line,
-//! as people who write SQL expect; anywhere else it is JavaScript's operator.
+//! or another `-` after it, where a statement may start, is a comment to the
+//! end of the line, as people who write SQL expect; anywhere else it is
+//! JavaScript's operator.
 
 use std::ops::Range;
 
@@ -222,9 +223,16 @@ fn operator_len(src: &str, i: usize) -> Option<usize> {
     Some(op.len())
 }
 
-/// The end of the comment that starts at `i` and goes to the end of its line.
-fn line_comment_end(src: &str, i: usize) -> usize {
-    src[i..].find(['\n', '\r']).map_or(src.len(), |p| i + p)
+/// The length of the `//` comment that starts `text`: up to a line break of
+/// JavaScript, which U+2028 and U+2029 are too. The code after one runs.
+pub(super) fn slash_comment_len(text: &str) -> usize {
+    text.find(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .unwrap_or(text.len())
+}
+
+/// The length of the `--` comment that starts `text`: up to the end of the line.
+pub(super) fn dash_comment_len(text: &str) -> usize {
+    text.find(['\n', '\r']).unwrap_or(text.len())
 }
 
 /// Whether `t`, a token of `src`, is a `--` comment, between statements or in a
@@ -412,7 +420,7 @@ fn read(src: &str, state: LexState) -> Read {
     while i < b.len() {
         let starts = st.select.is_none() && st.mode == Mode::Normal && st.place == Place::Start;
         if starts && starts_dash_comment(&src[i..]) {
-            let end = line_comment_end(src, i);
+            let end = i + dash_comment_len(&src[i..]);
             toks.push(Token {
                 kind: TokenKind::Comment,
                 start: i,
@@ -508,7 +516,7 @@ fn read(src: &str, state: LexState) -> Read {
                     }
                 } else if rest.starts_with(b"//") {
                     kind = TokenKind::Comment;
-                    i = line_comment_end(src, i);
+                    i += slash_comment_len(&src[i..]);
                 } else if rest.starts_with(b"/*") {
                     kind = TokenKind::Comment;
                     match src[i + 2..].find("*/") {
@@ -816,6 +824,39 @@ mod tests {
             assert!(k.contains(&(Operator, "--")), "{operator:?}: {k:?}");
             assert_eq!(relex_by_lines(operator), tokenize(operator), "{operator:?}");
         }
+    }
+
+    #[test]
+    fn three_dashes_where_a_statement_starts_are_a_comment() {
+        for comment in ["---", "-----", "--- b", "---b", "----i 'c"] {
+            for before in ["", "a()\n", "a(); "] {
+                let src = format!("{before}{comment}\n/x/");
+                let k = kinds(&src);
+                let n = k.len();
+                assert_eq!(k[n - 2..], [(Comment, comment), (String, "/x/")], "{src:?}");
+                assert_eq!(relex_by_lines(&src), tokenize(&src), "{src:?}");
+            }
+            for before in ["a ", "a +\n", "f(\n"] {
+                let src = format!("{before}{comment}");
+                assert!(!kinds(&src).contains(&(Comment, comment)), "{src:?}");
+            }
+        }
+    }
+
+    /// What is shown as a comment never runs: the engine ends a `//` there too.
+    #[test]
+    fn a_line_comment_ends_at_every_line_break_of_javascript() {
+        for end in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+            let src = format!("// a{end}f()");
+            assert_eq!(
+                kinds(&src)[..2],
+                [(Comment, "// a"), (Identifier, "f")],
+                "{src:?}"
+            );
+            assert_eq!(relex_by_lines(&src), tokenize(&src), "{src:?}");
+        }
+        // A `--` one never reaches the engine: it goes to the end of the line.
+        assert_eq!(kinds("-- a\u{2028}b\nc")[0], (Comment, "-- a\u{2028}b"));
     }
 
     #[test]

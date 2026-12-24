@@ -93,7 +93,7 @@ mudam a divisão nem o realce.
   vale para `` update `a` ``), `select` seguido de `.f()` na outra linha, e `select` sozinho numa linha
   com outro statement na seguinte (`select\ndb.b.find()` é um statement só). Todos exigem uma variável com
   esse nome.
-- **Um `--` seguido de espaço, ou no fim da linha, onde um statement pode começar** (no começo do texto,
+- **Um `--` seguido de espaço ou de outro `-`, ou no fim da linha, onde um statement pode começar** (no começo do texto,
   depois de um `;`, ou como o primeiro código de uma linha, fora de parênteses e com a linha anterior
   completa) **é um comentário até o fim da linha.** Ele termina o statement anterior e não faz parte de
   nenhum. Custo aceito: `x = 5\n-- x` não decrementa mais `x`. `--i`, `i--` e um `--` dentro de parênteses

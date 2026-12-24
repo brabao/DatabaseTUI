@@ -9,7 +9,7 @@
 use crate::lang::token::TokenKind;
 use crate::sql::{self, Dialect};
 
-use super::lexer::{is_ident_part, is_ident_start};
+use super::lexer::{dash_comment_len, is_ident_part, is_ident_start, slash_comment_len};
 
 /// What a statement of a MongoDB tab is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +51,13 @@ fn code_tokens(text: &str) -> impl Iterator<Item = (TokenKind, &str)> {
 }
 
 /// Whether `text`, where a statement may start, starts with a `--` comment: a
-/// `--` with a blank or the end of the text after it (`--i` is an operator).
+/// `--` with a blank, another `-` or the end of the text after it (`--i` is an
+/// operator, and no JavaScript starts with three dashes).
 pub(super) fn starts_dash_comment(text: &str) -> bool {
-    text.strip_prefix("--")
-        .is_some_and(|after| after.chars().next().is_none_or(char::is_whitespace))
+    text.strip_prefix("--").is_some_and(|after| {
+        let next = after.chars().next();
+        next.is_none_or(|c| c == '-' || c.is_whitespace())
+    })
 }
 
 /// Whether the word at byte `at` of `src`, where a statement starts, opens a
@@ -151,8 +154,10 @@ fn skip_comments(text: &str) -> &str {
     let mut rest = text;
     loop {
         rest = rest.trim_start();
-        let end = if rest.starts_with("//") || starts_dash_comment(rest) {
-            rest.find(['\n', '\r'])
+        let end = if rest.starts_with("//") {
+            Some(slash_comment_len(rest))
+        } else if starts_dash_comment(rest) {
+            Some(dash_comment_len(rest))
         } else if let Some(body) = rest.strip_prefix("/*") {
             body.find("*/").map(|p| p + 4)
         } else {
@@ -350,7 +355,7 @@ mod tests {
         }
         for select in ["SELECT 1", "with x as (select 1) select * from x"] {
             assert_eq!(kind(select), Kind::Select, "{select:?}");
-            let commented = format!("-- c\n/* a = 1 */ // b\n--\n{select}");
+            let commented = format!("-- c\n/* a = 1 */ // b\n--\n----- d\n// e\u{2028}{select}");
             assert_eq!(kind(&commented), Kind::Select, "{commented:?}");
         }
         for script in [
