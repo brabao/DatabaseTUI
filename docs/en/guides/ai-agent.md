@@ -9,6 +9,31 @@ The AI tab is an agent that talks with you about the database of the editor tab 
 
 It runs on the Anthropic API, or on any model of [OpenRouter](https://openrouter.ai) that can call tools (GPT, Grok, Gemini, DeepSeek and many others): see [Choose the model](#choose-the-model). Your questions, the structure of the database and the rows of the queries the agent runs leave your machine (see [What goes to the provider](#what-goes-to-the-provider)).
 
+## Quick start
+
+You need a saved [connection](connections.md) and an API key from **one** of the two providers:
+
+| | OpenRouter | Anthropic (default) |
+|---|---|---|
+| Models | hundreds, of many companies (GPT, Grok, Gemini, Claude, DeepSeek…), with one key | the Claude models, directly |
+| Pick it if | you want to choose or compare models | you already have an Anthropic API key |
+| Get a key at | [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) | [platform.claude.com](https://platform.claude.com) |
+| Who gets your data | OpenRouter and the company that runs the model | Anthropic |
+
+Both charge per use, on an account with credit there. A ChatGPT, Claude or Grok subscription is not an API key and does not work here (see the [FAQ](../faq.md#can-i-use-my-chatgpt-or-claude-subscription-in-the-ai-tab)).
+
+**With OpenRouter:**
+
+1. Create a key at OpenRouter and add some credit to the account.
+2. In databasetui, choose the tab's connection with `F6` and open the AI tab with `Alt+5`.
+3. Press `Ctrl+P`, run "AI: choose the model", pick one marked `★` and press `Enter`.
+4. The key dialog opens: paste the key and press `Enter`. It is asked only once.
+5. Type a question and press `Enter`. The first one on each connection shows a notice about what is sent; `Enter` accepts it.
+
+**With Anthropic:** do steps 2, 4 and 5 (send the question first and the key dialog opens by itself). There is nothing to choose: it is the default.
+
+The agent starts in [Read-only mode](#the-two-modes): it cannot change your data until you switch the mode yourself.
+
 ## Set the API key
 
 Each provider has its own key, and only the one you use needs it:
@@ -26,17 +51,53 @@ The key never appears in `config.toml`, in the history, in an error message or o
 
 ## Choose the model
 
-Press `Ctrl+P` and run "AI: choose the model" (or click `❖` on the tab's top border). The list has the model of your `config.toml`, on the Anthropic API unless you changed it, and the OpenRouter models that can call tools, each with the tokens it can read (its context) and its price in US dollars per million tokens of input and output. Type to search, `Enter` chooses, `Esc` changes nothing.
+Press `Ctrl+P` and run "AI: choose the model", or click `❖` on the tab's top border:
 
-- `★` marks the **recommended** models. Each one explored a small database in our tests and found why a sum came out wrong. Many other models call the tools and then answer wrongly with confidence, the small and cheap ones above all: check their SQL.
-- `●` marks the model in use.
-- A provider with no key asks for it right after you choose.
-- The choice is kept in `session.toml` for the next runs and rules over `[ai] provider`. Choose the model of your `config.toml` again to go back to it.
-- A conversation stays with the model it started with. Choosing another one starts a **new conversation** in the current editor tab (with the agent's transaction open, it asks to commit or roll back first); the other tabs go on with theirs until you start a new conversation in them.
+```text
+╭ AI model ──────────────────────────────────────────────╮
+│ > gpt                                                  │
+│                                context        in / out │
+│  ★ openai/gpt-6-luna                1M     0.05 / 0.25 │
+│  ★ openai/gpt-6.2-sol               1M          2 / 10 │
+│ ● in use · ★ recommended · US$ per million tokens      │
+╰ Type to search · Enter choose · Esc cancel ────────────╯
+```
 
-The list comes from OpenRouter when you open it, without your key, and is kept until you quit. With no network, the list says so and still offers the models of your `config.toml`.
+The models and prices above are an example; the list always shows the current ones.
 
-OpenRouter bills your account there. An answer has up to 16,000 tokens on it (64,000 on the Anthropic API), because OpenRouter sets aside the cost of the longest answer before it starts. When the credit left does not cover that, the tab says that there is not enough credit: add some at OpenRouter or choose a cheaper model.
+| In the list | What it is |
+|---|---|
+| `Anthropic · …` | The model of your `config.toml`, on the Anthropic API, with your Anthropic key |
+| `company/model` | An OpenRouter model, with your OpenRouter key. Only the ones that can call tools are listed, since the agent works through them |
+| `●` | The model the current conversation uses |
+| `★` | Recommended: in our tests it explored a small database and found why a sum came out wrong |
+| `context` | How many tokens the model can read at once (`262k`, `1M`) |
+| `in / out` | US dollars per million tokens sent / received; `free`, or `—` when it varies or is not known |
+
+Type to search (part of the name is enough), `↑`/`↓` and `PgUp`/`PgDn` move, `Enter` chooses and `Esc` changes nothing.
+
+> **Models without `★` need care.** Many of them, the small and cheap ones above all, use the tools correctly and then answer wrongly with confidence. Read the SQL the agent shows before you trust the number.
+
+What happens when you choose:
+
+- **It is remembered.** The choice is kept in `session.toml` for the next runs and rules over `[ai] provider` in `config.toml`. To go back, choose the model of your `config.toml` in the same list.
+- **The conversation starts over** in the current editor tab, because a model cannot continue another one's reasoning. If the agent has a transaction open, you are asked to commit or roll back first, and `Esc` keeps the conversation with its model. The other editor tabs go on with theirs until you start a new conversation in them.
+- **The key is asked for** if that provider has none yet.
+
+The list comes from OpenRouter when you open it, without your key, and is kept until you quit. With no network it says so and still offers the models of your `config.toml`.
+
+To set OpenRouter in a file instead (for example, to share your settings between machines), use `config.toml`; the model id is the one the list shows:
+
+```toml
+[ai]
+provider = "openrouter"
+
+[ai.providers.openrouter]
+model = "x-ai/grok-4.7"
+effort = "medium"
+```
+
+A choice made on the screen still wins over this file.
 
 ## The AI tab
 
@@ -137,4 +198,23 @@ The `[ai.agent]` settings in `config.toml` bound what the agent does (see the [c
 
 A result sent to the model also has fixed limits: at most 32 KB of text, and each cell cut at 500 characters. Binary values go as `<N bytes>`. Database errors go back to the agent as errors it can read and fix.
 
-The provider and model are in `[ai]` and `[ai.providers.<name>]`, unless you [chose another](#choose-the-model) on the screen: by default `claude-opus-5-5` with the `high` effort. The tokens of each question (in, out and read from the cache) show after the answer; there is no conversion to money, because prices change. A long investigation with many calls costs more: use "new conversation" (`Ctrl+N`) when you change subject, and a lower `effort` or `max_steps` to spend less.
+The provider and model are in `[ai]` and `[ai.providers.<name>]`, unless you [chose another](#choose-the-model) on the screen: by default `claude-opus-5-5` with the `high` effort. `effort` is used with any model you choose on the same provider. The tokens of each question (in, out and read from the cache) show after the answer; there is no conversion to money, because prices change: multiply them by the prices of the [model list](#choose-the-model), or see the exact cost in your account at the provider.
+
+One answer has at most 64,000 tokens on the Anthropic API and 16,000 on OpenRouter. OpenRouter sets aside the cost of the longest answer possible before it starts, so an expensive model can be refused for lack of credit while a cheap one still works.
+
+A long investigation with many calls costs more: use "new conversation" (`Ctrl+N`) when you change subject, and a lower `effort` or `max_steps` to spend less.
+
+## When something goes wrong
+
+| What you see | What it means | What to do |
+|---|---|---|
+| "No … API key" | That provider has no key saved and its variable is not set | `Enter` in the AI tab to type it, or choose a model of the provider whose key you have |
+| "Invalid API key" | The provider rejected the key (wrong, deleted or expired) | "AI: set the API key" in the palette. If the dialog says that the environment variable rules, fix the variable |
+| "Not enough credit at the provider" | The account cannot cover the longest answer possible, even if it still has some credit | Add credit at the provider ([OpenRouter](https://openrouter.ai/settings/credits)) or choose a cheaper model |
+| "The provider rejected the request: …" | The provider's own reason follows: a model that no longer exists, or a rule of your account | On OpenRouter, choose another model, or check the [privacy settings](https://openrouter.ai/settings/privacy), which can leave a model with nobody to run it |
+| "Rate limited" or "overloaded" | The provider is busy; databasetui already tried again twice | Wait a little and ask again |
+| "OpenRouter: …" in the model list | The list did not come (usually no network) | Open the list again: it retries. The models of your `config.toml` still work |
+| "… names no [ai.providers] entry" | The name in `config.toml` is wrong | Fix the file, or choose a model in the list |
+| The answer does not match the data | The model made a mistake | Select the call with `↑` and press `o` to run its SQL yourself; prefer a `★` model |
+
+The question you typed is never lost by a missing key or a declined notice: it stays in the input line.

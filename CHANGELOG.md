@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The first-use notice of the AI tab is asked per provider: accepting it for Anthropic does
   not accept it for OpenRouter, which passes the data on to the company that runs the model.
 - When the provider account has no credit for an answer, the AI tab says so.
+- The AI agent guide has a quick start for each provider, a tour of the model list and a
+  table of what to do when something goes wrong; the FAQ covers models, cost and privacy.
+
+### Fixed
+
+- In the AI tab with no API key, `Enter` opens the key dialog with nothing typed too, as the
+  panel says.
 
 ## [0.16.0] - 2026-12-17
 

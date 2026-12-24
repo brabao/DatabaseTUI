@@ -68,7 +68,7 @@ claude mcp add databasetui -- databasetui mcp
 - **EXPLAIN:** o plano de um statement como árvore, com `EXPLAIN ANALYZE` que sempre desfaz. [EXPLAIN](pt-BR/guides/explain.md)
 - **Formatar SQL:** reorganiza o arquivo ou as linhas selecionadas, mudando só espaços e a caixa das palavras-chave. [Formatar SQL](pt-BR/guides/format-sql.md)
 - **Saída e sessão:** histórico de execução, e abas, conexões e cursores que voltam ao reabrir o app. [Saída e histórico](pt-BR/guides/output-history.md)
-- **Agente de IA:** pergunte sobre os seus dados em linguagem natural; o agente explora o banco e roda SQL só leitura, ou numa transação que só você confirma. [Agente de IA](pt-BR/guides/ai-agent.md)
+- **Agente de IA:** pergunte sobre os seus dados em linguagem natural; o agente explora o banco e roda SQL só leitura, ou numa transação que só você confirma. Roda no Claude, ou no GPT, no Grok, no Gemini e em centenas de outros modelos pelo OpenRouter. [Agente de IA](pt-BR/guides/ai-agent.md)
 - **Linha de comando e agentes de IA:** `databasetui query -c <conexão> "select …"` e `connections`, `tables`, `describe`, só leitura por padrão, JSON para agentes. [Linha de comando](pt-BR/guides/cli.md)
 - **Servidor MCP:** `databasetui mcp` serve as suas conexões salvas ao Claude, Codex, ChatGPT, Grok e outros clientes MCP; escrita só se você permitir. [Servidor MCP](pt-BR/guides/mcp.md)
 - **Modo vim e mouse:** um teclado vim opcional para o editor, com navegação vim nos painéis; cliques, arrastos e a roda nos painéis e no editor. [Modo vim](pt-BR/guides/vim-mode.md), [Mouse](pt-BR/guides/mouse.md)
@@ -109,7 +109,7 @@ README em inglês, então leia as páginas lá.
 - [Visão geral](pt-BR/overview.md) — o que é o DatabaseTUI, o que ele faz e em quais plataformas roda.
 - [Instalação](pt-BR/getting-started/installation.md) — o instalador de uma linha, verificar um release, compilar do código-fonte, Termux, desinstalar.
 - [Primeiros passos](pt-BR/getting-started/first-steps.md) — rodar, abrir um banco SQLite de demonstração, enviar a primeira consulta, subir um banco de rede com Docker.
-- [Perguntas frequentes](pt-BR/faq.md) — senhas, cores no tmux e no SSH, `Ctrl+Alt+L` no KDE, só teclado ou só mouse, desinstalação, idioma, onde ficam os arquivos.
+- [Perguntas frequentes](pt-BR/faq.md) — senhas, cores no tmux e no SSH, `Ctrl+Alt+L` no KDE, só teclado ou só mouse, desinstalação, idioma, onde ficam os arquivos, modelos, custo e privacidade da aba IA.
 
 **Guias**
 
