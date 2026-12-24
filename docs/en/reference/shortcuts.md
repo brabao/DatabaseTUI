@@ -158,7 +158,8 @@ Typing goes to the question line at the bottom of the tab, so `Space`, `y` and `
 there; so does pasted text, with its line breaks turned into spaces. With the line empty, `↑` selects the last call the agent made and `↑`/`↓` move
 between calls; the keys marked "call selected" then act on it. `Esc`, or typing a
 character, goes back to the question line. `PgUp`/`PgDn` scroll the conversation. `F9`
-stops the agent's answer; "AI: set the API key" is in the command palette.
+stops the agent's answer; "AI: choose the model" and "AI: set the API key" are in the command
+palette.
 
 ## Navigation (Files, Databases, Result and Output)
 

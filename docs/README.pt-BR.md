@@ -123,7 +123,7 @@ README em inglês, então leia as páginas lá.
 - [EXPLAIN](pt-BR/guides/explain.md) — planos de consulta como árvore, e `EXPLAIN ANALYZE` que desfaz.
 - [Formatar SQL](pt-BR/guides/format-sql.md) — reorganizar o SQL sem mudar o que ele significa.
 - [Saída e histórico](pt-BR/guides/output-history.md) — cada execução registrada, com contagem de linhas, filtros e busca.
-- [Agente de IA](pt-BR/guides/ai-agent.md) — a aba IA: a chave de API, os modos Leitura e Livre, o que vai para o provedor e os limites.
+- [Agente de IA](pt-BR/guides/ai-agent.md) — a aba IA: a chave de API, a escolha do modelo (Anthropic ou OpenRouter), os modos Leitura e Livre, o que vai para o provedor e os limites.
 - [Linha de comando e agentes de IA](pt-BR/guides/cli.md) — os comandos da CLI, as regras de acesso, senhas pelo ambiente, formatos de saída e códigos de saída.
 - [Servidor MCP](pt-BR/guides/mcp.md) — registrar o `databasetui mcp` num cliente MCP, as permissões, as ferramentas e as senhas.
 - [Modo vim](pt-BR/guides/vim-mode.md) — o teclado vim e o que ele suporta.

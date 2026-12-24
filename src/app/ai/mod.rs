@@ -30,7 +30,6 @@ mod models;
 mod session;
 
 use key::KeyLookup;
-pub use key::AI_KEY_ID;
 use models::{AiEntry, ModelCatalog};
 
 use std::collections::HashMap;

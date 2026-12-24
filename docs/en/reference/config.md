@@ -120,21 +120,21 @@ from 0 to 255 (a palette index). The defaults below are the truecolor values of 
 ## `[ai]`
 
 The AI tab's provider and the limits of the agent (see the [AI agent guide](../guides/ai-agent.md)). The API key is never in the
-file: it comes from `ANTHROPIC_API_KEY` or the system keyring. A bad value shows a warning and
+file: it comes from `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY`, or from the system keyring. A bad value shows a warning and
 keeps its default.
 
 | Key | Type | Default | Values | Meaning |
 |---|---|---|---|---|
-| `provider` | string | `"anthropic"` | the name of an `[ai.providers.<name>]` entry | The provider in use; a name that matches no entry shows a warning and the AI tab reports the configuration as invalid |
+| `provider` | string | `"anthropic"` | the name of an `[ai.providers.<name>]` entry | The provider in use, until you [choose a model](../guides/ai-agent.md#choose-the-model) on the screen; a name that matches no entry shows a warning and the AI tab reports the configuration as invalid |
 
 ## `[ai.providers.<name>]`
 
-One table per provider; `anthropic` exists without being written. Any name works.
+One table per provider; `anthropic` and `openrouter` exist without being written. Any name works.
 
 | Key | Type | Default | Values | Meaning |
 |---|---|---|---|---|
-| `kind` | string | `"anthropic"` | `"anthropic"` (`"openai-compatible"` is recognized but not supported yet) | Which API the entry talks to |
-| `model` | string | `"claude-opus-5-5"` | a model id | The model |
+| `kind` | string | `"anthropic"` (`"openrouter"` in the `openrouter` entry) | `"anthropic"`, `"openrouter"` (`"openai-compatible"` is recognized but not supported yet) | Which service the entry talks to |
+| `model` | string | `"claude-opus-5-5"` (`"anthropic/claude-opus-5.5"` on OpenRouter) | a model id | The model |
 | `effort` | string | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | How much reasoning effort the model spends |
 
 ## `[ai.agent]`

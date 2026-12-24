@@ -121,21 +121,21 @@ seus); a paleta de 256 cores usa índices próprios.
 ## `[ai]`
 
 O provedor da aba IA e os limites do agente (veja o [guia do agente de IA](../guides/ai-agent.md)). A chave de API nunca fica no
-arquivo: vem de `ANTHROPIC_API_KEY` ou do chaveiro do sistema. Um valor inválido gera um aviso e
+arquivo: vem de `ANTHROPIC_API_KEY` ou `OPENROUTER_API_KEY`, ou do chaveiro do sistema. Um valor inválido gera um aviso e
 fica com o padrão.
 
 | Chave | Tipo | Padrão | Valores | Significado |
 |---|---|---|---|---|
-| `provider` | texto | `"anthropic"` | o nome de uma entrada `[ai.providers.<nome>]` | O provedor em uso; um nome sem entrada correspondente gera um aviso e a aba IA mostra a configuração como inválida |
+| `provider` | texto | `"anthropic"` | o nome de uma entrada `[ai.providers.<nome>]` | O provedor em uso, até você [escolher um modelo](../guides/ai-agent.md#escolher-o-modelo) na tela; um nome sem entrada correspondente gera um aviso e a aba IA mostra a configuração como inválida |
 
 ## `[ai.providers.<nome>]`
 
-Uma tabela por provedor; `anthropic` existe sem precisar ser escrito. Qualquer nome serve.
+Uma tabela por provedor; `anthropic` e `openrouter` existem sem precisar ser escritos. Qualquer nome serve.
 
 | Chave | Tipo | Padrão | Valores | Significado |
 |---|---|---|---|---|
-| `kind` | texto | `"anthropic"` | `"anthropic"` (`"openai-compatible"` é reconhecido, mas ainda não é suportado) | Com qual API a entrada conversa |
-| `model` | texto | `"claude-opus-5-5"` | um id de modelo | O modelo |
+| `kind` | texto | `"anthropic"` (`"openrouter"` na entrada `openrouter`) | `"anthropic"`, `"openrouter"` (`"openai-compatible"` é reconhecido, mas ainda não é suportado) | Com qual serviço a entrada conversa |
+| `model` | texto | `"claude-opus-5-5"` (`"anthropic/claude-opus-5.5"` no OpenRouter) | um id de modelo | O modelo |
 | `effort` | texto | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | Quanto esforço de raciocínio o modelo gasta |
 
 ## `[ai.agent]`

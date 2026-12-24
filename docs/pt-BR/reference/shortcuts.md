@@ -160,7 +160,7 @@ A digitação vai para a linha de pergunta, embaixo da aba; por isso `Space`, `y
 digitam ali, assim como o texto colado, com as quebras de linha trocadas por espaços. Com a linha vazia, `↑` seleciona a última chamada que o agente fez e `↑`/`↓`
 passam de uma chamada a outra; as teclas marcadas "chamada selecionada" agem sobre ela.
 `Esc`, ou digitar um caractere, volta para a linha de pergunta. `PgUp`/`PgDn` rolam a
-conversa. `F9` interrompe a resposta do agente; "IA: configurar a chave de API" fica na
+conversa. `F9` interrompe a resposta do agente; "IA: escolher o modelo" e "IA: configurar a chave de API" ficam na
 paleta de comandos.
 
 ## Navegação (Arquivos, Bancos, Resultado e Saída)

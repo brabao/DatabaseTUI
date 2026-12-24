@@ -19,6 +19,7 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// tools and found why a sum was wrong (a `JOIN` that repeats rows). Many
 /// others call the tools and then answer wrongly with confidence.
 pub const RECOMMENDED: &[&str] = &[
+    "anthropic/claude-opus-5.5",
     "anthropic/claude-sonnet-5.6",
     "openai/gpt-6.2-sol",
     "openai/gpt-6-luna",
