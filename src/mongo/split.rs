@@ -6,7 +6,7 @@ use std::ops::Range;
 use crate::db::types::StatementKind;
 use crate::lang::token::{Token, TokenKind};
 
-use super::lexer::track_substitutions;
+use super::lexer::{is_unfinished, read_all, track_substitutions};
 use super::shell::{self, ShellCommand};
 use super::tokenize;
 
@@ -29,9 +29,16 @@ use super::tokenize;
 /// first token of code (or at a comment before it on the same line); segments holding only
 /// comments are dropped.
 ///
+/// A `SELECT` of SQL (see [`super::sql`]) follows other rules: it goes to the next `;`
+/// or blank line outside its strings, quoted names and comments, as in a tab of SQL, whatever
+/// its brackets and line ends are and whatever comes after.
+///
 /// Known limitation: `if (x)\n  f()` without braces is two statements.
 pub fn split_statements(src: &str) -> Vec<Range<usize>> {
-    let tokens = tokenize(src);
+    let read = read_all(src);
+    let tokens = read.tokens;
+    // The `SELECT`s not left behind yet.
+    let mut selects = read.selects.into_iter().peekable();
     let mut out = Vec::new();
     let mut span: Option<(usize, usize)> = None;
     let mut has_code = false;
@@ -55,12 +62,23 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
                 .find(|n| !matches!(n.kind, TokenKind::Whitespace | TokenKind::Comment))
         };
         match t.kind {
+            _ if selects.peek().is_some_and(|s| s.contains(&i)) => {
+                let first = selects.peek().is_some_and(|s| s.start == i);
+                debug_assert!(!(first && has_code), "a SELECT starts a statement");
+                if t.kind != TokenKind::Whitespace {
+                    let start = span.map_or_else(|| lead.unwrap_or(t.start), |(s, _)| s);
+                    span = Some((start, t.end));
+                    has_code = true;
+                }
+            }
+            // The `;` or the blank line after it.
+            _ if selects.next_if(|s| s.end == i).is_some() => flush = true,
             TokenKind::Whitespace => {
                 if text.contains('\n') {
                     lead = None;
                 }
                 if depth == 0 && substitutions.is_empty() && has_code && text.contains('\n') {
-                    flush = !last.is_some_and(|l| continues(src, l))
+                    flush = !last.is_some_and(|l| is_unfinished(l.kind, &src[l.start..l.end]))
                         && !next().is_some_and(|n| continued_by(src, *n, open_do));
                 }
             }
@@ -109,16 +127,6 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// Whether a line ending in `t` is unfinished.
-fn continues(src: &str, t: Token) -> bool {
-    let text = &src[t.start..t.end];
-    match t.kind {
-        TokenKind::Operator => !matches!(text, "++" | "--"),
-        TokenKind::Punct => matches!(text, "." | "," | ":"),
-        _ => false,
-    }
-}
-
 /// Whether a line starting with `t` continues the previous one, with
 /// `open_do` the `do` keywords of the statement still without their `while`.
 fn continued_by(src: &str, t: Token, open_do: usize) -> bool {
@@ -153,8 +161,8 @@ pub fn statement_at(src: &str, offset: usize) -> Option<Range<usize>> {
     ranges.into_iter().nth(idx.saturating_sub(1))
 }
 
-/// A paging hint, not a safety check: `use` is `Other` and everything else
-/// is `Select`.
+/// A paging hint, not a safety check: `use` is `Other` and everything else,
+/// a `SELECT` of SQL included, is `Select`.
 pub fn classify(stmt: &str) -> StatementKind {
     match shell::parse(stmt) {
         Some(ShellCommand::Use(_)) => StatementKind::Other,
@@ -416,6 +424,87 @@ mod tests {
     }
 
     #[test]
+    fn a_select_goes_to_a_semicolon_or_a_blank_line() {
+        assert_eq!(
+            texts("db.a.find()\nSELECT *\nFROM b\nWHERE c = ';'; db.d.find()"),
+            [
+                "db.a.find()",
+                "SELECT *\nFROM b\nWHERE c = ';'",
+                "db.d.find()"
+            ]
+        );
+        assert_eq!(
+            texts("SELECT *\nFROM a\n\ndb.b.find()"),
+            ["SELECT *\nFROM a", "db.b.find()"]
+        );
+        assert_eq!(
+            texts("SELECT *\nFROM a\r\n \t\r\n  .b()\nc()"),
+            ["SELECT *\nFROM a", ".b()", "c()"]
+        );
+        // Not at a line break alone, a bracket or a blank line in a token.
+        for one in [
+            "SELECT *\nFROM a\ndb.b.find()",
+            "SELECT 'a\n\nb' FROM c",
+            "SELECT \"a\n\nb\" FROM c",
+            "SELECT a /* b\n\nc; */ FROM d",
+            "SELECT (a\nFROM b",
+            "/* c */ SELECT 1 -- d",
+        ] {
+            assert_eq!(texts(one), [one], "{one:?}");
+        }
+        assert_eq!(texts("SELECT (a; b)"), ["SELECT (a", "b)"]);
+        assert_eq!(texts("// c\nSELECT 1; else"), ["SELECT 1", "else"]);
+    }
+
+    #[test]
+    fn a_select_opens_only_where_a_statement_starts() {
+        for one in [
+            "f(\nselect 1\n)",
+            "a +\nselect b",
+            "a.\nselect b",
+            "`${\nselect 1; 2}`",
+            "const s = [\n  select\n]",
+        ] {
+            assert_eq!(texts(one), [one], "{one:?}");
+        }
+        assert_eq!(
+            texts("const s = select\nFROM"),
+            ["const s = select", "FROM"]
+        );
+        assert_eq!(
+            texts("i++\nselect a\nfrom b; do f()\nselect 1; while (x) {}"),
+            [
+                "i++",
+                "select a\nfrom b",
+                "do f()",
+                "select 1",
+                "while (x) {}"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_select_has_the_quotes_and_comments_of_sql() {
+        assert_eq!(
+            texts("SELECT 'it''s; \"' -- ; '\nFROM a; x()"),
+            ["SELECT 'it''s; \"' -- ; '\nFROM a", "x()"]
+        );
+        assert_eq!(
+            texts("SELECT `a;b` FROM c; `t${1}`"),
+            ["SELECT `a;b` FROM c", "`t${1}`"]
+        );
+        assert_eq!(texts("SELECT '\\'; x()"), ["SELECT '\\'", "x()"]);
+    }
+
+    #[test]
+    fn the_statement_at_the_cursor_may_be_a_select() {
+        let src = "a()\nSELECT b\nFROM c;\nd()";
+        let at = |marker: &str| statement_at(src, src.find(marker).unwrap()).map(|r| &src[r]);
+        assert_eq!(at("FROM"), Some("SELECT b\nFROM c"));
+        assert_eq!(at("d()"), Some("d()"));
+    }
+
+    #[test]
     fn statement_at_prefers_the_previous_one() {
         let src = "a()\n\nb()";
         let at = |o| statement_at(src, o).map(|r| &src[r]);
@@ -429,6 +518,7 @@ mod tests {
     fn classify_is_a_paging_hint() {
         assert_eq!(classify("db.c.deleteMany({})"), StatementKind::Select);
         assert_eq!(classify("use loja"), StatementKind::Other);
+        assert_eq!(classify("SELECT * FROM a"), StatementKind::Select);
     }
 
     #[test]

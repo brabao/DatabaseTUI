@@ -4,8 +4,16 @@
 //! user is in the middle of typing: unterminated strings end at the end of
 //! the line, unterminated comments and templates run to the end of the input.
 //! The tokens cover the input without gaps.
+//!
+//! A `SELECT` among the statements of the script is read by the SQL lexer, up
+//! to its `;` or a blank line (see [`crate::mongo::sql`]).
+
+use std::ops::Range;
 
 use crate::lang::token::{Token, TokenKind};
+use crate::sql::{tokenize_statement, Dialect, OpenStatement};
+
+use super::sql::opens_select;
 
 /// Where the lexer stands at the end of a piece of source: between tokens,
 /// or inside a token that the next piece continues.
@@ -14,8 +22,13 @@ use crate::lang::token::{Token, TokenKind};
 /// back to lex the text that follows, so a text can be lexed in pieces cut at
 /// the start of a line (as the editor does). The state holds what crosses a
 /// line: an open block comment, a string whose line ends in `\`, a template
-/// literal (with the brace depth of each `${` open inside it), and whether the
-/// next `/` divides or opens a regular expression.
+/// literal (with the brace depth of each `${` open inside it), whether the
+/// next `/` divides or opens a regular expression, and whether a statement may
+/// start here; inside a `SELECT`, where its SQL stands.
+///
+/// Equal states read the same text the same way, and the state holds nothing
+/// that does not matter to what comes next, so the editor stops lexing again
+/// as soon as a line starts in the state it had.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
     mode: Mode,
@@ -27,13 +40,67 @@ pub struct LexState {
     /// Whether the last significant token is a `.` or `?.`, so the word that
     /// follows is a property name, whatever it spells.
     prev_dot: bool,
+    /// How many `(`, `[`, `{` and `${` are open, as the splitter counts them.
+    depth: usize,
+    /// Where the next token stands in its statement.
+    place: Place,
+    /// Inside a `SELECT`: where its SQL stands. Everything else is then as at
+    /// the start of a text, which is how the script goes on after it.
+    select: Option<OpenStatement>,
+}
+
+/// Where a token stands in its statement, as far as the start of a `SELECT`
+/// depends on it. It follows the rules of
+/// [`split_statements`](super::split_statements).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Place {
+    /// Where a statement starts: at the start of the text, after a `;` or a
+    /// line break that ends the one before.
+    #[default]
+    Start,
+    /// After code, in a line that is complete so far, or inside a bracket.
+    Inside,
+    /// After code that the next line continues (an operator, a `,`...).
+    Unfinished,
 }
 
 impl LexState {
-    /// Returns whether the lexer is in top-level code: no comment, string,
-    /// template or `${` open.
+    /// Returns whether the lexer is between tokens of top-level code: no
+    /// comment, string, quoted name, template or `${` open.
     pub fn is_normal(&self) -> bool {
-        self.mode == Mode::Normal && self.braces.is_empty()
+        self.mode == Mode::Normal
+            && self.braces.is_empty()
+            && self.select.as_ref().is_none_or(OpenStatement::is_normal)
+    }
+
+    /// Moves [`LexState::depth`] and [`LexState::place`] past a token.
+    fn pass(&mut self, kind: TokenKind, text: &str) {
+        match (kind, text) {
+            (TokenKind::Punct, "(" | "[" | "{" | "${") => self.depth += 1,
+            (TokenKind::Punct, ")" | "]" | "}") => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+        let top_level = self.depth == 0 && self.braces.is_empty();
+        self.place = match kind {
+            TokenKind::Comment => return,
+            TokenKind::Whitespace => match self.place {
+                Place::Inside if top_level && text.contains('\n') => Place::Start,
+                _ => return,
+            },
+            TokenKind::Semicolon if top_level => Place::Start,
+            _ if top_level && is_unfinished(kind, text) => Place::Unfinished,
+            _ => Place::Inside,
+        };
+    }
+}
+
+/// Whether a line of code whose last token is of kind `kind` and reads `text`
+/// goes on in the next one.
+pub(super) fn is_unfinished(kind: TokenKind, text: &str) -> bool {
+    match kind {
+        TokenKind::Operator => !matches!(text, "++" | "--"),
+        TokenKind::Punct => matches!(text, "." | "," | ":"),
+        _ => false,
     }
 }
 
@@ -125,7 +192,8 @@ fn char_at(src: &str, i: usize) -> char {
     src[i..].chars().next().unwrap_or('\0')
 }
 
-fn is_ident_start(c: char) -> bool {
+/// Whether `c` can start a JavaScript identifier.
+pub(crate) fn is_ident_start(c: char) -> bool {
     c == '$' || c == '_' || c.is_alphabetic()
 }
 
@@ -296,12 +364,63 @@ pub fn tokenize(src: &str) -> Vec<Token> {
 /// Splits `src` into tokens, starting in `state` (the state returned for the
 /// text before it), and returns the state at its end. It never fails and the
 /// tokens cover the whole input.
+///
+/// A text is cut at the start of a line: whether a word opens a `SELECT` (see
+/// [`crate::mongo::sql`]) is read from its whole line in `src`.
 pub fn tokenize_from(src: &str, state: LexState) -> (Vec<Token>, LexState) {
+    let read = read(src, state);
+    (read.tokens, read.end)
+}
+
+/// A piece of source, read by [`read`].
+pub(super) struct Read {
+    /// Its tokens, which cover it.
+    pub(super) tokens: Vec<Token>,
+    /// The tokens of each `SELECT` in it, as indexes of `tokens`: from its
+    /// first word up to the `;` or the blank line that ends it, excluded.
+    pub(super) selects: Vec<Range<usize>>,
+    /// The state at its end.
+    end: LexState,
+}
+
+/// Reads the whole text `src`: [`tokenize`], with the `SELECT`s found.
+pub(super) fn read_all(src: &str) -> Read {
+    read(src, LexState::default())
+}
+
+/// Reads `src` starting in `state`: [`tokenize_from`], with the `SELECT`s
+/// found.
+fn read(src: &str, state: LexState) -> Read {
     let b = src.as_bytes();
     let mut st = state;
     let mut toks: Vec<Token> = Vec::new();
+    let mut selects = Vec::new();
     let mut i = 0;
     while i < b.len() {
+        let starts = st.select.is_none() && st.mode == Mode::Normal && st.place == Place::Start;
+        if starts && opens_select(src, i) {
+            st = LexState {
+                select: Some(OpenStatement::default()),
+                ..LexState::default()
+            };
+        }
+        if let Some(open) = st.select.take() {
+            let first = toks.len();
+            (i, st.select) = tokenize_statement(src, i, Dialect::Mongodb, open, &mut toks);
+            let mut end = toks.len();
+            if st.select.is_none() {
+                // The separator is not part of it. A blank line goes on with
+                // whatever is a blank to JavaScript.
+                end -= 1;
+                if toks[end].kind == TokenKind::Whitespace {
+                    let rest = &src[i..];
+                    i += rest.len() - rest.trim_start().len();
+                    toks[end].end = i;
+                }
+            }
+            selects.push(first..end);
+            continue;
+        }
         let start = i;
         let kind;
         match st.mode {
@@ -347,6 +466,7 @@ pub fn tokenize_from(src: &str, state: LexState) -> (Vec<Token>, LexState) {
                     i = end + 2;
                     st.mode = Mode::Normal;
                     track_substitutions(&mut st.braces, "${");
+                    st.pass(TokenKind::Punct, "${");
                     st.divides = false;
                     st.prev_dot = false;
                     continue;
@@ -440,13 +560,18 @@ pub fn tokenize_from(src: &str, state: LexState) -> (Vec<Token>, LexState) {
         if !matches!(kind, TokenKind::Whitespace | TokenKind::Comment) {
             st.prev_dot = kind != TokenKind::String && matches!(&src[start..i], "." | "?.");
         }
+        st.pass(kind, &src[start..i]);
         toks.push(Token {
             kind,
             start,
             end: i,
         });
     }
-    (toks, st)
+    Read {
+        tokens: toks,
+        selects,
+        end: st,
+    }
 }
 
 #[cfg(test)]
@@ -622,8 +747,61 @@ mod tests {
     }
 
     #[test]
+    fn a_select_has_the_tokens_of_sql() {
+        assert_eq!(
+            kinds("a / 2; SELECT 'it''s', \"b\" -- c\nFROM `d`\n\n/x/ // e"),
+            [
+                (Identifier, "a"),
+                (Operator, "/"),
+                (Number, "2"),
+                (Semicolon, ";"),
+                (Keyword, "SELECT"),
+                (String, "'it''s'"),
+                (Punct, ","),
+                (QuotedIdentifier, "\"b\""),
+                (Comment, "-- c"),
+                (Keyword, "FROM"),
+                (QuotedIdentifier, "`d`"),
+                (String, "/x/"),
+                (Comment, "// e"),
+            ]
+        );
+        assert_eq!(kinds("select = 1")[0], (Identifier, "select"));
+        assert_eq!(kinds("f(\nselect 1)")[2], (Identifier, "select"));
+    }
+
+    #[test]
+    fn the_state_is_equal_when_nothing_differs() {
+        let after = |src: &str| tokenize_from(src, LexState::default()).1;
+        // What a finished statement leaves, whatever it was.
+        for src in ["a((1))\n", "a);]\n", "{ b }\n", "`${ {} }`\n", "a\n\n\n"] {
+            let end = after(src);
+            assert_eq!(end.depth, 0, "{src:?}");
+            assert_eq!(end.place, Place::Start, "{src:?}");
+        }
+        assert_eq!(after("SELECT 'a'; "), LexState::default());
+        assert_eq!(after("SELECT 1\n\n"), LexState::default());
+        // Every line inside a `SELECT`, whatever is above.
+        let inside = after("SELECT 1\n");
+        for src in [
+            "x()\nSELECT (((\n",
+            "SELECT 'a\nb' -- c\n",
+            "WITH x AS (\n \"y\"\n",
+        ] {
+            assert_eq!(after(src), inside, "{src:?}");
+        }
+        assert!(inside.is_normal());
+        for open in ["SELECT 'a\n", "SELECT \"a\n", "SELECT /* a\n"] {
+            assert!(!after(open).is_normal(), "{open:?}");
+        }
+        // Inside a bracket the line above does not matter.
+        assert_eq!(after("f(a +\n"), after("f(+\n"));
+    }
+
+    #[test]
     fn every_prefix_is_covered_without_panics() {
         for src in [
+            "é; SELECT 'ação', \"é\" -- 🚀\n\u{a0}FROM `ü` /* é */ ;\n\nselect é\n\n\u{a0}db.é",
             "db.c.find({nome: \"São Paulo 🚀\"}) // ação",
             "`${ \"}\" } é ${a}`",
             "x = /ç+/u.test('é')",

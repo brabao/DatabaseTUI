@@ -4,6 +4,7 @@
 
 use crate::lang::token::TokenKind;
 
+use super::sql::line_end;
 use super::{split_statements, tokenize};
 
 /// How many bytes past the end of a token the lexer may read to end it (a
@@ -23,6 +24,11 @@ const LOOKAHEAD: usize = 8;
 /// as the lexer does, whatever `)` or `]` comes first) and the splitter starts
 /// afresh, as it does at the start of a text. Each start is kept with that
 /// length, the prefix it needs.
+///
+/// Whether a statement that starts with `select` or `with` is SQL, and so
+/// where it ends, depends on the whole line of that word
+/// (see [`super::sql`]): its start and every later
+/// one need the text up to the end of that line.
 #[derive(Debug, Default, Clone)]
 pub struct StatementStarts {
     /// The text the starts were found in.
@@ -49,12 +55,14 @@ impl StatementStarts {
         self.starts.retain(|&(_, needs)| needs <= same);
         let settled = |&(start, needs): &(usize, usize)| start <= cut && needs <= cut;
         let base_at = self.starts.iter().rposition(settled);
-        let base = base_at.map_or(0, |i| self.starts[i].0);
+        // What the base depends on, the starts after it depend on too.
+        let (base, base_needs) = base_at.map_or((0, 0), |i| self.starts[i]);
         self.starts.truncate(base_at.unwrap_or(0));
+        // The line of `cut` whole, as `opens_select` asks for.
         self.starts.extend(
-            starts_of(&text[base..cut])
+            starts_of(&text[base..line_end(text, cut)])
                 .into_iter()
-                .map(|(start, needs)| (base + start, base + needs))
+                .map(|(start, needs)| (base + start, base_needs.max(base + needs)))
                 .filter(|&(_, needs)| needs <= cut),
         );
         self.text.clear();
@@ -69,10 +77,12 @@ impl StatementStarts {
 
 /// The statement starts of `src`, each with the prefix it needs (see
 /// [`StatementStarts`]): the end of its first token of code plus
-/// [`LOOKAHEAD`].
+/// [`LOOKAHEAD`], and the end of the line of the last `select` or `with` that
+/// started a statement.
 fn starts_of(src: &str) -> Vec<(usize, usize)> {
     let tokens = tokenize(src);
     let mut at = 0;
+    let mut decided = 0;
     split_statements(src)
         .into_iter()
         .filter_map(|r| {
@@ -80,7 +90,15 @@ fn starts_of(src: &str) -> Vec<(usize, usize)> {
             let first = tokens[at..]
                 .iter()
                 .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))?;
-            Some((r.start, first.end + LOOKAHEAD))
+            let word = &src[first.start..first.end];
+            let maybe_sql = ["select", "with"]
+                .iter()
+                .any(|w| word.eq_ignore_ascii_case(w));
+            // A line may hold many of them.
+            if maybe_sql && first.start >= decided {
+                decided = line_end(src, first.start);
+            }
+            Some((r.start, decided.max(first.end + LOOKAHEAD)))
         })
         .collect()
 }
@@ -101,7 +119,7 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::mongo::complete::{analyze, Context};
 
@@ -250,6 +268,36 @@ mod tests {
         }
     }
 
+    /// `SELECT`s among JavaScript, and names spelled like them.
+    const WITH_SQL: &str = "db.a.find()\n\
+        select /* c; */ = 1; db.b.find()\n\
+        SELECT a, 'x;''y' -- c;\n  FROM b\nWHERE c = \";\"; db.d.find()\n\
+        with x AS (SELECT 1; select é FROM ` ;`\n\n\
+        select.x; with (o) {}\nselect\n(1)\n \ndb.e.fi";
+
+    #[test]
+    fn a_select_cut_anywhere_is_decided_by_its_line() {
+        let mut starts = StatementStarts::default();
+        let all = cuts(WITH_SQL);
+        for &c in &all {
+            check(&mut starts, WITH_SQL, c, "kept");
+            let mut fresh = StatementStarts::default();
+            check(&mut fresh, WITH_SQL, c, "fresh");
+        }
+        for &c in all.iter().rev() {
+            check(&mut starts, WITH_SQL, c, "backwards");
+        }
+        // What is after the cursor makes the word a name, or not.
+        let mut starts = StatementStarts::default();
+        let text = "a()\nselect  1; b()\nc()";
+        let cut = text.find(" 1").unwrap();
+        assert_eq!(starts.window_start(text, cut), 0, "not settled yet");
+        assert_eq!(starts.window_start(text, text.len() - 3), 4);
+        let name = text.replace(" 1", "=1");
+        check(&mut starts, &name, name.len(), "the word is a name now");
+        check(&mut starts, text, text.len(), "and SQL again");
+    }
+
     #[test]
     fn a_window_starts_at_the_cursors_statement() {
         let script = "db.a.find()\n".repeat(50);
@@ -266,7 +314,7 @@ mod tests {
 
     /// A xorshift generator: the random test needs no dependency and draws the same
     /// sequence on every run.
-    struct Rng(u64);
+    pub(in crate::mongo) struct Rng(pub(in crate::mongo) u64);
 
     impl Rng {
         fn next(&mut self) -> u64 {
@@ -277,18 +325,14 @@ mod tests {
         }
 
         /// A number in `0..n`.
-        fn below(&mut self, n: usize) -> usize {
+        pub(in crate::mongo) fn below(&mut self, n: usize) -> usize {
             usize::try_from(self.next() % n as u64).expect("below n")
         }
 
-        /// A fragment: half the time one of [`NESTING`], so that brackets, templates and
-        /// their `${` meet often.
+        /// A fragment: often one of [`NESTING`], so that brackets, templates and their
+        /// `${` meet, or of [`SQL`].
         fn fragment(&mut self) -> &'static str {
-            let items = if self.below(2) == 0 {
-                NESTING
-            } else {
-                FRAGMENTS
-            };
+            let items = [NESTING, FRAGMENTS, SQL][self.below(3)];
             items[self.below(items.len())]
         }
 
@@ -306,7 +350,7 @@ mod tests {
     /// across a line (regular expression or division, `?.5`, `1.`, `0x1`, comments,
     /// strings, templates and their `${ }`), what the splitter reads (do/while, else,
     /// brackets, operators, line breaks, `;`) and multibyte chars.
-    const FRAGMENTS: &[&str] = &[
+    pub(in crate::mongo) const FRAGMENTS: &[&str] = &[
         "db.c.find({a: 1})",
         "db.",
         ".sort({b: -1})",
@@ -363,13 +407,36 @@ mod tests {
     ];
 
     /// The fragments that open and close brackets, templates and `${`.
-    const NESTING: &[&str] = &[
+    pub(in crate::mongo) const NESTING: &[&str] = &[
         "(", ")", "[", "]", "{", "}", "${", "`", "`t ${x", "})]", "}`/", "x", "\n",
+    ];
+
+    /// `SELECT`s, whole and unfinished, what makes their first word a name of JavaScript,
+    /// and what ends them.
+    const SQL: &[&str] = &[
+        "SELECT a FROM b",
+        "\nselect ",
+        "select",
+        "\nselect\n",
+        "WITH ",
+        "x AS (",
+        "= 1",
+        ".f()",
+        "(x)",
+        "/* c */",
+        " in ",
+        "'a;''",
+        "\"b;",
+        "-- c;",
+        "\n\n",
+        "; ",
+        "\n",
+        "db.c.find()",
     ];
 
     #[test]
     fn random_edits_keep_the_context_of_a_whole_analysis() {
-        const ROUNDS: usize = 500;
+        const ROUNDS: usize = 1500;
         const EDITS: usize = 6;
         const CURSORS: usize = 4;
         let mut rng = Rng(0xd1b5_4a32_d192_ed03);

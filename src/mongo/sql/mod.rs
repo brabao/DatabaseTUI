@@ -1,0 +1,340 @@
+//! SQL in the scripts of a MongoDB tab: which statements are SQL.
+//!
+//! A `SELECT` among the statements of a script is read with the rules of SQL
+//! ([`Dialect::Mongodb`]) from its first word to a `;`, a blank line or the
+//! end of the text. The [lexer](super::lexer) decides that a statement is one
+//! with `opens_select` and the splitter follows it, so highlighting and
+//! boundaries never disagree.
+
+use crate::lang::token::TokenKind;
+use crate::sql::{self, Dialect};
+
+use super::lexer::{is_ident_part, is_ident_start};
+
+/// What a statement of a MongoDB tab is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// JavaScript, or a command of the shell.
+    Script,
+    /// A `SELECT` (or `WITH`) in SQL.
+    Select,
+    /// Another statement of SQL, with its first word in uppercase
+    /// (`"INSERT"`). It is split and highlighted as JavaScript, which it is
+    /// not: it is recognised only to say so when it runs.
+    OtherSql(&'static str),
+}
+
+/// What `statement` (one statement, as
+/// [`split_statements`](super::split_statements) gives it) is. The
+/// JavaScript comments before its first word do not matter.
+///
+/// A word alone (`select`) is a script: it is the only text that ends too
+/// soon to tell.
+pub fn kind(statement: &str) -> Kind {
+    let code = skip_comments(statement);
+    if opens_select(code, 0) {
+        return Kind::Select;
+    }
+    other_sql(code).map_or(Kind::Script, Kind::OtherSql)
+}
+
+/// Whether the word at byte `at` of `src`, where a statement starts, opens a
+/// `SELECT`: it is `SELECT` or `WITH`, in any case, and what comes after it
+/// on the same line does not make it a name of JavaScript (`select = 1`,
+/// `select.x`, `select(x)`, `with (o) {}`).
+///
+/// The answer is about the line of `at` in `src`: a line that ends right
+/// after the word and a blank opens one. So `src` holds that line whole, and
+/// is never a text cut at a cursor (`select |= 1` would read as a `SELECT`).
+/// To read only part of a text, cut it at [`line_end`], which gives every
+/// line before the cut the answer it has in the whole text. (The completion
+/// reads the text up to the cursor with a name in the cursor's place: there
+/// that name follows the word, as once it is typed.)
+pub(crate) fn opens_select(src: &str, at: usize) -> bool {
+    let word = |word: &str| {
+        let text = src.get(at..at + word.len())?;
+        let after = &src[at + word.len()..];
+        (text.eq_ignore_ascii_case(word) && !after.starts_with(is_ident_part)).then_some(after)
+    };
+    let (after, with) = match (word("select"), word("with")) {
+        (Some(after), _) => (after, false),
+        (_, Some(after)) => (after, true),
+        _ => return false,
+    };
+    // Only what separates words in SQL too: a no-break space is part of a
+    // name there.
+    let separated = after.starts_with(|c: char| c.is_ascii_whitespace() || c == '\u{b}')
+        || after.starts_with("/*");
+    if !separated {
+        return false;
+    }
+    let rest = skip_blanks_in_line(after);
+    if with {
+        // JavaScript's `with` takes a `(`: a name after it is SQL.
+        return rest.starts_with(|c| is_ident_start(c) || matches!(c, '"' | '`'));
+    }
+    let mut chars = rest.chars();
+    let (first, second) = (chars.next(), chars.next());
+    match first {
+        None => true,
+        // `.5` is a number.
+        Some('.') => second.is_some_and(|c| c.is_ascii_digit()),
+        // A column, or a sign: not `select ** 2`, `select *= 2`.
+        Some('*') => !matches!(second, Some('*' | '=')),
+        Some('-') => second != Some('='),
+        Some(c) if is_ident_start(c) => !is_operator_word(rest),
+        // The rest of what can follow a name in JavaScript.
+        Some(c) => !"=,;:?)]}[{/%+<>&|^!\\".contains(c),
+    }
+}
+
+/// The end of the line of byte `at` of `text`, its line break included: how
+/// far the text that decides [`opens_select`] for a word on that line goes.
+pub(crate) fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |p| at + p + 1)
+}
+
+/// Whether `rest` starts with a word that is an operator of JavaScript.
+fn is_operator_word(rest: &str) -> bool {
+    let end = rest.find(|c| !is_ident_part(c)).unwrap_or(rest.len());
+    matches!(&rest[..end], "in" | "instanceof")
+}
+
+/// `text` from its first char on this line that is not blank nor in a
+/// comment of SQL (empty when the line has none).
+fn skip_blanks_in_line(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c != '\n' && c.is_whitespace());
+        if rest.starts_with('\n') || rest.starts_with("--") {
+            return "";
+        }
+        let Some(body) = rest.strip_prefix("/*") else {
+            return rest;
+        };
+        // Read only up to where the comment or the line ends: a line may
+        // hold many statements.
+        let b = body.as_bytes();
+        let stop = (0..b.len()).find(|&i| b[i] == b'\n' || b[i..].starts_with(b"*/"));
+        match stop {
+            Some(i) if b[i] == b'*' => rest = &body[i + 2..],
+            _ => return "",
+        }
+    }
+}
+
+/// `text` from its first char that is not blank nor in a comment of
+/// JavaScript.
+fn skip_comments(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        let end = if rest.starts_with("//") {
+            rest.find(['\n', '\r'])
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            body.find("*/").map(|p| p + 4)
+        } else {
+            return rest;
+        };
+        rest = end.map_or("", |end| &rest[end..]);
+    }
+}
+
+/// The first word of `code` when it starts with a statement of SQL other
+/// than a `SELECT`. None of them is JavaScript that runs (but for a template
+/// tagged by a deleted name, ``delete from `x` ``).
+fn other_sql(code: &str) -> Option<&'static str> {
+    const STATEMENTS: &[(&str, &str)] = &[
+        ("INSERT", "INTO"),
+        ("DELETE", "FROM"),
+        ("UPDATE", ""),
+        ("CREATE", "TABLE"),
+        ("DROP", "TABLE"),
+        ("ALTER", "TABLE"),
+        ("TRUNCATE", "TABLE"),
+        ("EXPLAIN", "SELECT"),
+    ];
+    let end = code.find(|c| !is_ident_part(c)).unwrap_or(code.len());
+    let &(word, second) = STATEMENTS
+        .iter()
+        .find(|(word, _)| code[..end].eq_ignore_ascii_case(word))?;
+    let tokens = sql::tokenize(&code[end..], Dialect::Mongodb);
+    let mut rest = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map(|t| (t.kind, &code[end..][t.start..t.end]));
+    let mut next = || rest.next().unwrap_or((TokenKind::Unknown, ""));
+    let is_name = |kind| {
+        matches!(
+            kind,
+            TokenKind::Identifier | TokenKind::QuotedIdentifier | TokenKind::Keyword
+        )
+    };
+    let found = match word {
+        "UPDATE" => {
+            // `UPDATE <name> SET`, where the name may have dots.
+            let mut named = is_name(next().0);
+            let mut after = next();
+            while named && after.1 == "." {
+                named = is_name(next().0);
+                after = next();
+            }
+            named && after.1.eq_ignore_ascii_case("SET")
+        }
+        // `delete from.x` and `delete from in o` are JavaScript.
+        "DELETE" => {
+            next().1.eq_ignore_ascii_case(second) && {
+                let (kind, name) = next();
+                is_name(kind) && !is_operator_word(name)
+            }
+        }
+        _ => next().1.eq_ignore_ascii_case(second),
+    };
+    found.then_some(word)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_select_opens_unless_the_line_makes_it_a_name() {
+        for sql in [
+            "select 1",
+            "SELECT\n",
+            "SELECT\r\n",
+            "SELECT * FROM a",
+            "Select (a) from b",
+            "SELECT/**/a",
+            "SELECT 'x'",
+            "SELECT -1",
+            "SELECT .5",
+            "SELECT `a b` FROM c",
+            "SELECT \"a\" FROM c",
+            "SELECT -- the columns\n a",
+            "SELECT /* the\n columns */ a",
+            "SELECT /* a */ /* b */ c",
+            "SELECT index FROM a",
+            "SELECT em_aberto, ação FROM a",
+            "SELECT ",
+            "WITH x AS (",
+            "with \"a\" as",
+            "with `a` as",
+            "WITH/**/x AS (",
+            "WITH RECURSIVE x AS (",
+        ] {
+            assert!(opens_select(sql, 0), "{sql:?}");
+        }
+        for js in [
+            "select",
+            "select;",
+            "select ;",
+            "select = 1",
+            "select == 1",
+            "select != 1",
+            "select.x",
+            "select .x",
+            "select\u{a0}* 2",
+            "select \u{a0}= 1",
+            "select(x)",
+            "select[0]",
+            "select [0]",
+            "select => 1",
+            "select, b",
+            "select ? a : b",
+            "select : for (;;) {}",
+            "select + 1",
+            "select++",
+            "select--",
+            "select -= 1",
+            "select *= 2",
+            "select ** 2",
+            "select / 2",
+            "select // the variable",
+            "select && x",
+            "select in o",
+            "select instanceof O",
+            "select /* c */ = 1",
+            "selected x",
+            "select_ x",
+            "select$ x",
+            "sélect x",
+            "sel",
+            "with (o) {}",
+            "with(o)",
+            "WITH\n(",
+            "with /* c */ (o) {}",
+            "with",
+            "with ",
+            "without x",
+            "",
+        ] {
+            assert!(!opens_select(js, 0), "{js:?}");
+        }
+        // The word at `at`, which ends its line or not.
+        assert!(opens_select("é; select 1", 4));
+        assert!(opens_select("select\n= 1", 0), "only its line is read");
+    }
+
+    /// Cut at the end of a line, a text gives every line the answer it has
+    /// in the whole; cut elsewhere it may not.
+    #[test]
+    fn the_line_of_the_word_decides() {
+        let text = "a()\nselect = 1\nselect 2";
+        let cut = text.find("= 1").unwrap();
+        assert!(opens_select(&text[..cut], 4), "a cursor's slice: wrong");
+        let end = line_end(text, cut);
+        assert_eq!(&text[..end], "a()\nselect = 1\n");
+        assert!(!opens_select(&text[..end], 4));
+        assert_eq!(line_end(text, text.len()), text.len());
+    }
+
+    #[test]
+    fn kinds_of_statements() {
+        for (statement, word) in [
+            ("INSERT INTO a", "INSERT"),
+            ("DELETE FROM a", "DELETE"),
+            ("delete from \"a b\" where x = 1", "DELETE"),
+            ("UPDATE a SET b = 1", "UPDATE"),
+            ("UPDATE \"a\" SET", "UPDATE"),
+            ("update app.logs.x set y = 2", "UPDATE"),
+            ("CREATE TABLE x", "CREATE"),
+            ("DROP TABLE x", "DROP"),
+            ("ALTER TABLE x", "ALTER"),
+            ("TRUNCATE TABLE x", "TRUNCATE"),
+            ("EXPLAIN SELECT 1", "EXPLAIN"),
+            ("insert /* c */ into a values (1)", "INSERT"),
+        ] {
+            assert_eq!(kind(statement), Kind::OtherSql(word), "{statement:?}");
+            let commented = format!("// SELECT 1\n/* x */ {statement}");
+            assert_eq!(kind(&commented), Kind::OtherSql(word), "{commented:?}");
+        }
+        for select in ["SELECT 1", "with x as (select 1) select * from x"] {
+            assert_eq!(kind(select), Kind::Select, "{select:?}");
+            let commented = format!("/* a = 1 */ // b\n{select}");
+            assert_eq!(kind(&commented), Kind::Select, "{commented:?}");
+        }
+        for script in [
+            "delete a.b",
+            "delete from.x",
+            "delete from",
+            "delete from[0]",
+            "delete from in o",
+            "update(a)",
+            "update a.",
+            "insert = 1",
+            "insert",
+            "create.table",
+            "explain",
+            "db.select.find()",
+            "select = 1",
+            "select",
+            "// SELECT 1",
+            "/* SELECT 1",
+            "use loja",
+            "",
+        ] {
+            assert_eq!(kind(script), Kind::Script, "{script:?}");
+        }
+    }
+}

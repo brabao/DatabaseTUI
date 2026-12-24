@@ -164,6 +164,16 @@ pub(super) const SQLITE_KEYWORDS: &[&str] = &[
     "INDEXED BY",
 ];
 
+/// Completion keywords of the `SELECT` statements of a MongoDB script: only
+/// what they can say.
+#[rustfmt::skip]
+pub(super) const MONGODB_KEYWORDS: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "GROUP BY", "ORDER BY", "HAVING", "LIMIT", "OFFSET", "DISTINCT",
+    "AS", "ON", "JOIN", "INNER JOIN", "LEFT JOIN", "LEFT OUTER JOIN", "AND", "OR", "NOT", "IN",
+    "BETWEEN", "LIKE", "ILIKE", "IS NULL", "IS NOT NULL", "NULL", "TRUE", "FALSE", "CASE", "WHEN",
+    "THEN", "ELSE", "END", "ASC", "DESC", "CAST", "INTERVAL",
+];
+
 /// Built-in functions common to the SQL engines.
 pub(super) const GENERIC_FUNCTIONS: &[(&str, &str)] = &[
     ("count", "(* | expr)"),
@@ -403,4 +413,16 @@ pub(super) const SQLITE_FUNCTIONS: &[(&str, &str)] = &[
     ("last_value", "(expr)"),
     ("glob", "(pattern, text)"),
     ("like", "(pattern, text)"),
+];
+
+/// Functions of the `SELECT` statements of a MongoDB script.
+pub(super) const MONGODB_FUNCTIONS: &[(&str, &str)] = &[
+    ("count", "(* | expr)"),
+    ("sum", "(expr)"),
+    ("avg", "(expr)"),
+    ("min", "(expr)"),
+    ("max", "(expr)"),
+    ("coalesce", "(value, …)"),
+    ("lower", "(text)"),
+    ("upper", "(text)"),
 ];

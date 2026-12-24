@@ -4,13 +4,14 @@
 
 use std::borrow::Cow;
 
-use crate::sql::Dialect;
+use crate::sql::{keywords as clauses, Dialect};
 
 mod words;
 
 use self::words::{
-    GENERIC_FUNCTIONS, GENERIC_KEYWORDS, MYSQL_FUNCTIONS, MYSQL_KEYWORDS, MYSQL_RESERVED,
-    PG_FUNCTIONS, PG_KEYWORDS, PG_RESERVED, SQLITE_FUNCTIONS, SQLITE_KEYWORDS, SQLITE_RESERVED,
+    GENERIC_FUNCTIONS, GENERIC_KEYWORDS, MONGODB_FUNCTIONS, MONGODB_KEYWORDS, MYSQL_FUNCTIONS,
+    MYSQL_KEYWORDS, MYSQL_RESERVED, PG_FUNCTIONS, PG_KEYWORDS, PG_RESERVED, SQLITE_FUNCTIONS,
+    SQLITE_KEYWORDS, SQLITE_RESERVED,
 };
 
 /// Longer than any reserved word.
@@ -18,7 +19,8 @@ const MAX_RESERVED_LEN: usize = 32;
 
 /// Whether `word` is reserved in dialect `d`, without case: PostgreSQL's
 /// reserved key words, MySQL's (and MariaDB's) reserved words, SQLite's
-/// keywords; for [`Dialect::Generic`], those of PostgreSQL or MySQL. A
+/// keywords; for [`Dialect::Generic`], those of PostgreSQL or MySQL; for
+/// [`Dialect::Mongodb`], the words that make the clauses of a statement. A
 /// reserved word needs quotes to be read as a name.
 pub fn is_reserved(word: &str, d: Dialect) -> bool {
     // Not reserved: skip the allocation.
@@ -32,6 +34,7 @@ pub fn is_reserved(word: &str, d: Dialect) -> bool {
         Dialect::Mysql => found(MYSQL_RESERVED),
         Dialect::Sqlite => found(SQLITE_RESERVED),
         Dialect::Generic => found(PG_RESERVED) || found(MYSQL_RESERVED),
+        Dialect::Mongodb => clauses::is_reserved(&upper),
     }
 }
 
@@ -44,6 +47,7 @@ pub fn keywords(d: Dialect) -> &'static [&'static str] {
         Dialect::Postgres => PG_KEYWORDS,
         Dialect::Mysql => MYSQL_KEYWORDS,
         Dialect::Sqlite => SQLITE_KEYWORDS,
+        Dialect::Mongodb => MONGODB_KEYWORDS,
     }
 }
 
@@ -56,6 +60,7 @@ pub fn functions(d: Dialect) -> &'static [(&'static str, &'static str)] {
         Dialect::Postgres => PG_FUNCTIONS,
         Dialect::Mysql => MYSQL_FUNCTIONS,
         Dialect::Sqlite => SQLITE_FUNCTIONS,
+        Dialect::Mongodb => MONGODB_FUNCTIONS,
     }
 }
 
@@ -63,9 +68,10 @@ pub fn functions(d: Dialect) -> &'static [(&'static str, &'static str)] {
 /// when it is empty, starts with a digit, is reserved in `d` (see
 /// [`is_reserved`]) or has a character outside `[a-z0-9_]`. Uppercase letters need quotes in
 /// [`Dialect::Postgres`] and [`Dialect::Generic`] (which fold unquoted
-/// names), not in [`Dialect::Mysql`] nor [`Dialect::Sqlite`].
+/// names), not in [`Dialect::Mysql`], [`Dialect::Sqlite`] nor
+/// [`Dialect::Mongodb`].
 pub fn needs_quotes(name: &str, d: Dialect) -> bool {
-    let upper_ok = matches!(d, Dialect::Mysql | Dialect::Sqlite);
+    let upper_ok = matches!(d, Dialect::Mysql | Dialect::Sqlite | Dialect::Mongodb);
     let plain = |b: u8| {
         b.is_ascii_lowercase()
             || b.is_ascii_digit()
@@ -81,7 +87,7 @@ pub fn needs_quotes(name: &str, d: Dialect) -> bool {
 
 /// `name` as written in dialect `d`: unchanged when it needs no quotes (see
 /// [`needs_quotes`]), else between `"` ([`Dialect::Postgres`],
-/// [`Dialect::Sqlite`], [`Dialect::Generic`]) or `` ` `` ([`Dialect::Mysql`]),
+/// [`Dialect::Sqlite`], [`Dialect::Mongodb`], [`Dialect::Generic`]) or `` ` `` ([`Dialect::Mysql`]),
 /// with that quote doubled inside.
 pub fn quote_ident(name: &str, d: Dialect) -> Cow<'_, str> {
     if !needs_quotes(name, d) {
@@ -89,7 +95,7 @@ pub fn quote_ident(name: &str, d: Dialect) -> Cow<'_, str> {
     }
     let quote = match d {
         Dialect::Mysql => '`',
-        Dialect::Postgres | Dialect::Sqlite | Dialect::Generic => '"',
+        Dialect::Postgres | Dialect::Sqlite | Dialect::Mongodb | Dialect::Generic => '"',
     };
     Cow::Owned(quote_with(name, quote))
 }
@@ -137,6 +143,9 @@ mod tests {
         assert_eq!(quote_ident("Pedido", Dialect::Sqlite), "Pedido");
         assert_eq!(quote_ident("order", Dialect::Sqlite), "\"order\"");
         assert_eq!(quote_ident("Pedido", Dialect::Generic), "\"Pedido\"");
+
+        assert_eq!(quote_ident("Pedido", Dialect::Mongodb), "Pedido");
+        assert_eq!(quote_ident("order", Dialect::Mongodb), "\"order\"");
     }
 
     #[test]
@@ -146,6 +155,7 @@ mod tests {
             Dialect::Postgres,
             Dialect::Mysql,
             Dialect::Sqlite,
+            Dialect::Mongodb,
         ] {
             assert!(needs_quotes("", d));
             assert!(needs_quotes("select", d));
@@ -158,13 +168,15 @@ mod tests {
         assert!(needs_quotes("Pedido", Dialect::Generic));
         assert!(!needs_quotes("Pedido", Dialect::Mysql));
         assert!(!needs_quotes("Pedido", Dialect::Sqlite));
+        assert!(!needs_quotes("Pedido", Dialect::Mongodb));
     }
 
-    const ALL: [Dialect; 4] = [
+    const ALL: [Dialect; 5] = [
         Dialect::Generic,
         Dialect::Postgres,
         Dialect::Mysql,
         Dialect::Sqlite,
+        Dialect::Mongodb,
     ];
 
     #[test]
@@ -285,13 +297,6 @@ mod tests {
                 "JOIN",
                 "LEFT JOIN",
                 "ON",
-                "INSERT INTO",
-                "VALUES",
-                "UPDATE",
-                "SET",
-                "DELETE FROM",
-                "WITH",
-                "UNION",
                 "LIMIT",
                 "CASE",
                 "WHEN",
@@ -305,13 +310,28 @@ mod tests {
             ] {
                 assert!(kw.contains(&clause), "{clause} ({d:?})");
             }
+            // A MongoDB script only reads in SQL, one query at a time.
+            for clause in [
+                "INSERT INTO",
+                "VALUES",
+                "UPDATE",
+                "SET",
+                "DELETE FROM",
+                "WITH",
+                "UNION",
+            ] {
+                let offered = d != Dialect::Mongodb;
+                assert_eq!(kw.contains(&clause), offered, "{clause} ({d:?})");
+            }
             let mut sorted = kw.to_vec();
             sorted.sort_unstable();
             sorted.dedup();
             assert_eq!(sorted.len(), kw.len(), "duplicate keyword ({d:?})");
 
             let f = functions(d);
-            assert!(f.len() >= 40, "{} functions ({d:?})", f.len());
+            if d != Dialect::Mongodb {
+                assert!(f.len() >= 40, "{} functions ({d:?})", f.len());
+            }
             for name in [
                 "count", "sum", "avg", "min", "max", "coalesce", "lower", "upper",
             ] {

@@ -585,6 +585,23 @@ mod tests {
     /// the MongoDB shell's edits insert besides [`PIECES`].
     const JS_PIECES: &[&str] = &["${", "}", "`a${", "}`", "//", "/x/", "{", "\\`", "\n`\n"];
 
+    /// `SELECT`s of a MongoDB script, what makes their first word a name of
+    /// JavaScript, and what ends them; with [`PIECES`] and [`JS_PIECES`] in
+    /// the shell's edits.
+    const SQL_PIECES: &[&str] = &[
+        "\nSELECT * FROM a\n",
+        ";select ",
+        "\nselect",
+        "with x as (",
+        " = 1",
+        "(",
+        ")",
+        "+\n",
+        "''",
+        "\u{a0}",
+        "db.c.find()\n",
+    ];
+
     #[test]
     fn random_edits_match_full_tokenize() {
         let langs = ALL
@@ -595,7 +612,7 @@ mod tests {
             let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (seed as u64 + 1));
             let pieces: Vec<&str> = match lang {
                 Language::Sql(_) => PIECES.to_vec(),
-                Language::MongoShell => [PIECES, JS_PIECES].concat(),
+                Language::MongoShell => [PIECES, JS_PIECES, SQL_PIECES].concat(),
             };
             let mut buf = Buffer::from_text(START);
             let mut cache = TokenCache::new();
@@ -792,7 +809,7 @@ mod tests {
 
     #[test]
     fn mongo_statement_at_uses_the_shell_rules() {
-        let buf = Buffer::from_text("db.a\n  .find()\ndb.b.find()");
+        let buf = Buffer::from_text("db.a\n  .find()\ndb.b.find()\nSELECT c\nFROM d");
         let mut cache = TokenCache::new();
         cache.sync(&buf, Language::MongoShell);
         let text = buf.text();
@@ -800,7 +817,115 @@ mod tests {
             cache.statement_at(&buf, 5).map(|r| &text[r]),
             Some("db.a\n  .find()")
         );
+        assert_eq!(
+            cache.statement_at(&buf, text.len()).map(|r| &text[r]),
+            Some("SELECT c\nFROM d")
+        );
         assert_eq!(cache.segments_around(&buf, 3..4), 0..text.len());
+    }
+
+    #[test]
+    fn typing_a_select_relexes_to_the_same_tokens() {
+        const TEXT: &str = "db.a.find({b: 1})\n\
+            let c = (d + 1) / 2\n\
+            SELECT e, `f;`, \"g\" -- h\n\
+            FROM i\n\
+            WHERE j = 'k' /* l */ AND m > 1;\n\
+            db.n.find()\n  .limit(2) // o\n\
+            select p\nfrom q\n\n\
+            `r ${s} t`; u / v / w\n\
+            /x/.test(y)\n";
+        let lang = Language::MongoShell;
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let byte_of = |marker: &str| TEXT.find(marker).expect("marker");
+        // Before the first `SELECT`, inside each part of one, after it.
+        let places = [
+            "db.a", "d + 1", "SELECT e", "e, `", "f;`", "h\n", "FROM i", "k'",
+        ]
+        .into_iter()
+        .chain([
+            "l */", "m > 1", "db.n", "o\n", "p\nfrom", "\n`r", "s}", "x/.test",
+        ])
+        .map(byte_of);
+        for at in places {
+            // A piece typed, then what closes it, then both taken back.
+            for (open, close) in [
+                ("'", "'"),
+                ("\"", "\""),
+                ("`", "`"),
+                ("/*", "*/"),
+                ("(", ")"),
+                (";", ""),
+                ("\n", "\n"),
+                ("select ", "= "),
+            ] {
+                let mut buf = Buffer::from_text(TEXT);
+                let mut cache = TokenCache::new();
+                cache.sync(&buf, lang);
+                let before = cache.tokens_in_lines(&buf, 0..buf.line_count());
+                let at = buf.char_index(buf.pos_at_byte(at));
+                let what = |step: &str| format!("{step} {open:?} at {at}");
+                buf.replace_chars(at, at, open, at);
+                cache.sync(&buf, lang);
+                check(&cache, &buf, lang, &mut rng, &what("typed"));
+                let end = at + open.chars().count();
+                buf.replace_chars(end, end, close, end);
+                cache.sync(&buf, lang);
+                check(&cache, &buf, lang, &mut rng, &what("closed"));
+                buf.replace_chars(at, end + close.chars().count(), "", at);
+                cache.sync(&buf, lang);
+                check(&cache, &buf, lang, &mut rng, &what("deleted"));
+                let after = cache.tokens_in_lines(&buf, 0..buf.line_count());
+                assert_eq!(after, before, "{}", what("deleted"));
+            }
+        }
+        // The `SELECT` deleted a char at a time, and typed again.
+        let mut buf = Buffer::from_text(TEXT);
+        let mut cache = TokenCache::new();
+        cache.sync(&buf, lang);
+        let at = buf.char_index(buf.pos_at_byte(byte_of("SELECT e")));
+        for left in (0..6).rev() {
+            buf.replace_chars(at + left, at + left + 1, "", at + left);
+            cache.sync(&buf, lang);
+            check(&cache, &buf, lang, &mut rng, &format!("{left} chars left"));
+        }
+        for (i, c) in "SELECT".chars().enumerate() {
+            buf.replace_chars(at + i, at + i, &c.to_string(), at + i + 1);
+            cache.sync(&buf, lang);
+            check(&cache, &buf, lang, &mut rng, &format!("{} typed", i + 1));
+        }
+        assert_eq!(buf.text(), TEXT);
+    }
+
+    #[test]
+    fn a_key_in_a_mongo_script_relexes_only_its_line() {
+        let lang = Language::MongoShell;
+        let text = "db.a.find({b: 1})\nSELECT c\nFROM d;\n".repeat(100);
+        let mut buf = Buffer::from_text(&text);
+        let mut cache = TokenCache::new();
+        cache.sync(&buf, lang);
+        let n = buf.line_count();
+        for (line, col, key, lexed) in [
+            (30, 3, "x", 1),
+            (31, 8, "x", 1),
+            (32, 6, "x", 1),
+            // A bracket left open: no statement starts after it.
+            (30, 0, "(", n - 30),
+            // Inside it, a key is a key again.
+            (30, 5, "x", 1),
+            (30, 1, ")", n - 30),
+            // In SQL a bracket changes nothing below.
+            (31, 8, "(", 1),
+        ] {
+            buf.set_cursor(Pos { line, col });
+            buf.insert_str(key);
+            cache.sync(&buf, lang);
+            assert_eq!(cache.lexed, lexed, "{key:?} at {line}:{col}");
+        }
+        assert_eq!(
+            cache.tokens_in_lines(&buf, 0..n),
+            crate::lang::tokenize(&buf.text(), lang)
+        );
     }
 
     #[test]

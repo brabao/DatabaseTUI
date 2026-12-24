@@ -1,5 +1,6 @@
 //! Byte-oriented SQL lexer that never fails.
 
+use super::statement::Separators;
 use super::Dialect;
 use crate::lang::token::{Token, TokenKind};
 
@@ -281,7 +282,9 @@ impl LexState {
 fn quote_backslash(quote: u8, dialect: Dialect) -> Option<bool> {
     match quote {
         b'\'' | b'"' => Some(dialect == Dialect::Mysql),
-        b'`' if matches!(dialect, Dialect::Mysql | Dialect::Sqlite) => Some(false),
+        b'`' if matches!(dialect, Dialect::Mysql | Dialect::Sqlite | Dialect::Mongodb) => {
+            Some(false)
+        }
         _ => None,
     }
 }
@@ -505,24 +508,86 @@ pub fn tokenize(src: &str, dialect: Dialect) -> Vec<Token> {
 /// line-start cut is right after the `\n`: the newline belongs to the
 /// earlier piece.
 pub fn tokenize_from(src: &str, dialect: Dialect, state: LexState) -> (Vec<Token>, LexState) {
+    let mut out = Vec::new();
+    let (_, state) = lex(src, 0, dialect, state, &mut out, |_| false);
+    (out, state)
+}
+
+/// Where [`tokenize_statement`] stands inside a statement at the end of a
+/// piece of source. The default is the start of a statement.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct OpenStatement {
+    lexer: LexState,
+    separators: Separators,
+}
+
+impl OpenStatement {
+    /// Whether the lexer is between tokens: no string, quoted identifier or
+    /// comment open.
+    pub(crate) fn is_normal(&self) -> bool {
+        self.lexer == LexState::Normal
+    }
+}
+
+/// Splits one statement of `src` into tokens, from byte `from` up to and
+/// including the separator that ends it (a `;` or a blank line, as
+/// [`split_statements`](super::split_statements) reads them), and adds them
+/// to `out`, in offsets of `src`.
+///
+/// Returns where it stopped, with `None` when the statement ended there, or
+/// the state that goes on with it in the text after `src` (which may be cut
+/// where [`tokenize_from`] allows).
+pub(crate) fn tokenize_statement(
+    src: &str,
+    from: usize,
+    dialect: Dialect,
+    open: OpenStatement,
+    out: &mut Vec<Token>,
+) -> (usize, Option<OpenStatement>) {
+    let OpenStatement {
+        lexer,
+        mut separators,
+    } = open;
+    let mut ended = false;
+    let (end, lexer) = lex(src, from, dialect, lexer, out, |t| {
+        ended = separators.ends_at(src, t);
+        ended
+    });
+    (end, (!ended).then_some(OpenStatement { lexer, separators }))
+}
+
+/// Lexes `src` from byte `from` in `state` and adds the tokens to `out`, up
+/// to the first one `last` says yes to, or the end. Returns where it stopped
+/// and the state there.
+fn lex(
+    src: &str,
+    from: usize,
+    dialect: Dialect,
+    state: LexState,
+    out: &mut Vec<Token>,
+    mut last: impl FnMut(Token) -> bool,
+) -> (usize, LexState) {
     let b = src.as_bytes();
     let mysql = dialect == Dialect::Mysql;
-    let mut out = Vec::new();
     let mut state = state;
-    let mut i = 0;
+    let mut i = from;
     if let Some(kind) = state.token_kind() {
-        let (end, after) = scan_body(b, 0, std::mem::take(&mut state), dialect);
-        // An open token may end before its first byte: a line comment at a
-        // `\n`, or a closing quote that the next byte does not double.
-        if end > 0 {
-            out.push(Token {
-                kind,
-                start: 0,
-                end,
-            });
-        }
+        let (end, after) = scan_body(b, from, std::mem::take(&mut state), dialect);
         state = after;
         i = end;
+        // An open token may end before its first byte: a line comment at a
+        // `\n`, or a closing quote that the next byte does not double.
+        if end > from {
+            let token = Token {
+                kind,
+                start: from,
+                end,
+            };
+            out.push(token);
+            if last(token) {
+                return (i, state);
+            }
+        }
     }
     while i < b.len() {
         let c = b[i];
@@ -672,14 +737,18 @@ pub fn tokenize_from(src: &str, dialect: Dialect, state: LexState) -> (Vec<Token
             // identifier starts, so this never splits a UTF-8 character.
             (TokenKind::Unknown, i + 1)
         };
-        out.push(Token {
+        let token = Token {
             kind,
             start: i,
             end,
-        });
+        };
+        out.push(token);
         i = end;
+        if last(token) {
+            break;
+        }
     }
-    (out, state)
+    (i, state)
 }
 
 #[cfg(test)]
@@ -857,11 +926,12 @@ pub(crate) mod tests {
         }
     }
 
-    const ALL: [Dialect; 4] = [
+    const ALL: [Dialect; 5] = [
         Dialect::Generic,
         Dialect::Postgres,
         Dialect::Mysql,
         Dialect::Sqlite,
+        Dialect::Mongodb,
     ];
 
     /// Texts lexed by the resume property: the sources of the tests above,

@@ -26,10 +26,9 @@ pub(crate) fn split_tokens(src: &str, tokens: &[Token]) -> Vec<Range<usize>> {
     // Start and end of the significant span of the current segment.
     let mut span: Option<(usize, usize)> = None;
     let mut has_code = false;
+    let mut separators = Separators::default();
     for &t in tokens {
-        let blank_line = t.kind == TokenKind::Whitespace
-            && src[t.start..t.end].bytes().filter(|&b| b == b'\n').count() >= 2;
-        if t.kind == TokenKind::Semicolon || blank_line {
+        if separators.ends_at(src, t) {
             flush(&mut out, &mut span, &mut has_code);
         } else if t.kind != TokenKind::Whitespace {
             has_code |= t.kind != TokenKind::Comment;
@@ -38,6 +37,31 @@ pub(crate) fn split_tokens(src: &str, tokens: &[Token]) -> Vec<Range<usize>> {
     }
     flush(&mut out, &mut span, &mut has_code);
     out
+}
+
+/// Which tokens end a statement: a `;`, and whitespace with two line breaks
+/// (a blank line). It takes the tokens of a text in order; a whitespace run
+/// may come in pieces, as from a text lexed line by line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Separators {
+    /// Whether the last token is whitespace with one line break so far, so
+    /// that one more ends the statement.
+    line_break: bool,
+}
+
+impl Separators {
+    /// Whether `t`, the next token of `src`, ends a statement.
+    pub(crate) fn ends_at(&mut self, src: &str, t: Token) -> bool {
+        let breaks = match t.kind {
+            TokenKind::Whitespace => {
+                let run = src[t.start..t.end].bytes().filter(|&b| b == b'\n');
+                usize::from(self.line_break) + run.count()
+            }
+            _ => 0,
+        };
+        self.line_break = breaks == 1;
+        breaks >= 2 || t.kind == TokenKind::Semicolon
+    }
 }
 
 fn flush(out: &mut Vec<Range<usize>>, span: &mut Option<(usize, usize)>, has_code: &mut bool) {
@@ -180,11 +204,12 @@ fn classify_with(sql: &str, rest: Vec<super::Token>) -> StatementKind {
 mod tests {
     use super::*;
 
-    const ALL: [Dialect; 4] = [
+    const ALL: [Dialect; 5] = [
         Dialect::Generic,
         Dialect::Postgres,
         Dialect::Mysql,
         Dialect::Sqlite,
+        Dialect::Mongodb,
     ];
 
     fn at<'a>(src: &'a str, marker: &str, d: Dialect) -> Option<&'a str> {
