@@ -9,6 +9,31 @@ A aba IA é um agente que conversa com você sobre o banco da aba do editor em q
 
 Ele roda na API da Anthropic ou em qualquer modelo do [OpenRouter](https://openrouter.ai) que saiba usar ferramentas (GPT, Grok, Gemini, DeepSeek e muitos outros): veja [Escolher o modelo](#escolher-o-modelo). As suas perguntas, a estrutura do banco e as linhas das consultas que o agente roda saem da sua máquina (veja [O que vai para o provedor](#o-que-vai-para-o-provedor)).
 
+## Começo rápido
+
+Você precisa de uma [conexão](connections.md) salva e de uma chave de API de **um** dos dois provedores:
+
+| | OpenRouter | Anthropic (padrão) |
+|---|---|---|
+| Modelos | centenas, de muitas empresas (GPT, Grok, Gemini, Claude, DeepSeek…), com uma chave só | os modelos Claude, diretamente |
+| Escolha se | você quer escolher ou comparar modelos | você já tem uma chave de API da Anthropic |
+| Onde criar a chave | [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) | [platform.claude.com](https://platform.claude.com) |
+| Quem recebe os seus dados | o OpenRouter e a empresa que roda o modelo | a Anthropic |
+
+Os dois cobram pelo uso, numa conta com créditos lá. Uma assinatura do ChatGPT, do Claude ou do Grok não é uma chave de API e não funciona aqui (veja as [Perguntas frequentes](../faq.md#posso-usar-a-minha-assinatura-do-chatgpt-ou-do-claude-na-aba-ia)).
+
+**Com o OpenRouter:**
+
+1. Crie uma chave no OpenRouter e adicione créditos à conta.
+2. No databasetui, escolha a conexão da aba com `F6` e abra a aba IA com `Alt+5`.
+3. Tecle `Ctrl+P`, execute "IA: escolher o modelo", escolha um marcado com `★` e tecle `Enter`.
+4. O diálogo da chave abre: cole a chave e tecle `Enter`. Ela só é pedida uma vez.
+5. Digite uma pergunta e tecle `Enter`. A primeira em cada conexão mostra um aviso sobre o que é enviado; `Enter` aceita.
+
+**Com a Anthropic:** faça os passos 2, 4 e 5 (envie a pergunta primeiro e o diálogo da chave abre sozinho). Não há o que escolher: ela é o padrão.
+
+O agente começa no [modo Leitura](#os-dois-modos): ele não consegue alterar os seus dados até você mesmo trocar o modo.
+
 ## Configurar a chave de API
 
 Cada provedor tem a sua chave, e só o que você usa precisa dela:
@@ -26,17 +51,53 @@ A chave nunca aparece no `config.toml`, no histórico, numa mensagem de erro nem
 
 ## Escolher o modelo
 
-Tecle `Ctrl+P` e execute "IA: escolher o modelo" (ou clique em `❖` na borda de cima da aba). A lista traz o modelo do seu `config.toml`, na API da Anthropic se você não mudou isso, e os modelos do OpenRouter que sabem usar ferramentas, cada um com quantos tokens consegue ler (o contexto) e o preço em dólares por milhão de tokens de entrada e de saída. Digite para buscar, `Enter` escolhe e `Esc` não muda nada.
+Tecle `Ctrl+P` e execute "IA: escolher o modelo", ou clique em `❖` na borda de cima da aba:
 
-- `★` marca os modelos **recomendados**. Cada um explorou um banco pequeno nos nossos testes e descobriu por que uma soma saiu errada. Muitos outros usam as ferramentas e depois respondem errado com confiança, principalmente os pequenos e baratos: confira o SQL deles.
-- `●` marca o modelo em uso.
-- Um provedor sem chave a pede logo depois da escolha.
-- A escolha fica em `session.toml` para as próximas execuções e vale mais que `[ai] provider`. Escolha de novo o modelo do seu `config.toml` para voltar a ele.
-- Uma conversa fica com o modelo que a começou. Escolher outro começa uma **conversa nova** na aba atual do editor (com a transação do agente aberta, pergunta antes se é commit ou rollback); as outras abas seguem com o delas até você começar uma conversa nova nelas.
+```text
+╭ Modelo da IA ──────────────────────────────────────────╮
+│ > gpt                                                  │
+│                               contexto     entra / sai │
+│  ★ openai/gpt-6-luna                1M     0.05 / 0.25 │
+│  ★ openai/gpt-6.2-sol               1M          2 / 10 │
+│ ● em uso · ★ recomendado · US$ por milhão de tokens    │
+╰ Digite para buscar · Enter escolher · Esc cancelar ────╯
+```
 
-A lista vem do OpenRouter quando você a abre, sem a sua chave, e é guardada até você sair. Sem rede, a lista avisa e continua oferecendo os modelos do seu `config.toml`.
+Os modelos e preços acima são um exemplo; a lista mostra sempre os atuais.
 
-O OpenRouter cobra na sua conta de lá. Nele uma resposta tem até 16.000 tokens (64.000 na API da Anthropic), porque ele reserva o custo da resposta mais longa antes de começar. Quando o crédito que resta não cobre isso, a aba avisa que o crédito é insuficiente: adicione créditos no OpenRouter ou escolha um modelo mais barato.
+| Na lista | O que é |
+|---|---|
+| `Anthropic · …` | O modelo do seu `config.toml`, na API da Anthropic, com a sua chave da Anthropic |
+| `empresa/modelo` | Um modelo do OpenRouter, com a sua chave do OpenRouter. Só aparecem os que sabem usar ferramentas, porque é por elas que o agente trabalha |
+| `●` | O modelo que a conversa atual usa |
+| `★` | Recomendado: nos nossos testes ele explorou um banco pequeno e descobriu por que uma soma saiu errada |
+| `contexto` | Quantos tokens o modelo consegue ler de uma vez (`262k`, `1M`) |
+| `entra / sai` | Dólares por milhão de tokens enviados / recebidos; `grátis`, ou `—` quando varia ou não é conhecido |
+
+Digite para buscar (basta parte do nome), `↑`/`↓` e `PgUp`/`PgDn` movem, `Enter` escolhe e `Esc` não muda nada.
+
+> **Modelos sem `★` pedem cuidado.** Muitos deles, principalmente os pequenos e baratos, usam as ferramentas corretamente e depois respondem errado com confiança. Leia o SQL que o agente mostra antes de confiar no número.
+
+O que acontece quando você escolhe:
+
+- **A escolha é lembrada.** Ela fica em `session.toml` para as próximas execuções e vale mais que `[ai] provider` do `config.toml`. Para voltar, escolha o modelo do seu `config.toml` na mesma lista.
+- **A conversa recomeça** na aba atual do editor, porque um modelo não consegue continuar o raciocínio de outro. Se o agente tem uma transação aberta, o app pergunta antes se é commit ou rollback, e `Esc` mantém a conversa com o modelo dela. As outras abas do editor seguem com o delas até você começar uma conversa nova nelas.
+- **A chave é pedida** se aquele provedor ainda não tem uma.
+
+A lista vem do OpenRouter quando você a abre, sem a sua chave, e é guardada até você sair. Sem rede ela avisa e continua oferecendo os modelos do seu `config.toml`.
+
+Para definir o OpenRouter num arquivo (por exemplo, para levar a mesma configuração a várias máquinas), use o `config.toml`; o id do modelo é o que a lista mostra:
+
+```toml
+[ai]
+provider = "openrouter"
+
+[ai.providers.openrouter]
+model = "x-ai/grok-4.7"
+effort = "medium"
+```
+
+Uma escolha feita na tela continua valendo mais que esse arquivo.
 
 ## A aba IA
 
@@ -137,4 +198,23 @@ As opções de `[ai.agent]` no `config.toml` limitam o que o agente faz (veja a 
 
 Um resultado enviado ao modelo também tem limites fixos: no máximo 32 KB de texto, e cada célula cortada em 500 caracteres. Valores binários vão como `<N bytes>`. Os erros do banco voltam para o agente como erros que ele consegue ler e corrigir.
 
-O provedor e o modelo ficam em `[ai]` e `[ai.providers.<nome>]`, a não ser que você tenha [escolhido outro](#escolher-o-modelo) na tela: por padrão `claude-opus-5-5` com esforço `high`. Os tokens de cada pergunta (entrada, saída e lidos do cache) aparecem depois da resposta; não há conversão para dinheiro, porque os preços mudam. Uma investigação longa, com muitas chamadas, custa mais: use "nova conversa" (`Ctrl+N`) ao mudar de assunto, e um `effort` ou `max_steps` menor para gastar menos.
+O provedor e o modelo ficam em `[ai]` e `[ai.providers.<nome>]`, a não ser que você tenha [escolhido outro](#escolher-o-modelo) na tela: por padrão `claude-opus-5-5` com esforço `high`. O `effort` vale para qualquer modelo que você escolher no mesmo provedor. Os tokens de cada pergunta (entrada, saída e lidos do cache) aparecem depois da resposta; não há conversão para dinheiro, porque os preços mudam: multiplique-os pelos preços da [lista de modelos](#escolher-o-modelo) ou veja o custo exato na sua conta no provedor.
+
+Uma resposta tem no máximo 64.000 tokens na API da Anthropic e 16.000 no OpenRouter. O OpenRouter reserva o custo da resposta mais longa possível antes de começar, então um modelo caro pode ser recusado por falta de crédito enquanto um barato ainda funciona.
+
+Uma investigação longa, com muitas chamadas, custa mais: use "nova conversa" (`Ctrl+N`) ao mudar de assunto, e um `effort` ou `max_steps` menor para gastar menos.
+
+## Quando algo dá errado
+
+| O que aparece | O que significa | O que fazer |
+|---|---|---|
+| "Sem chave de API da …" | Aquele provedor não tem chave salva e a variável dele não está definida | `Enter` na aba IA para digitá-la, ou escolha um modelo do provedor cuja chave você tem |
+| "Chave de API inválida" | O provedor rejeitou a chave (errada, apagada ou vencida) | "IA: configurar a chave de API" na paleta. Se o diálogo disser que a variável de ambiente manda, corrija a variável |
+| "Crédito insuficiente no provedor" | A conta não cobre a resposta mais longa possível, mesmo que ainda tenha algum crédito | Adicione créditos no provedor ([OpenRouter](https://openrouter.ai/settings/credits)) ou escolha um modelo mais barato |
+| "O provedor rejeitou a requisição: …" | O motivo dado pelo provedor vem em seguida: um modelo que não existe mais ou uma regra da sua conta | No OpenRouter, escolha outro modelo ou confira as [opções de privacidade](https://openrouter.ai/settings/privacy), que podem deixar um modelo sem ninguém para rodá-lo |
+| "Limite de requisições" ou "sobrecarregado" | O provedor está ocupado; o databasetui já tentou de novo duas vezes | Espere um pouco e pergunte de novo |
+| "OpenRouter: …" na lista de modelos | A lista não veio (em geral, falta de rede) | Abra a lista de novo: ela tenta outra vez. Os modelos do seu `config.toml` continuam funcionando |
+| "… não é uma entrada de [ai.providers]" | O nome no `config.toml` está errado | Corrija o arquivo ou escolha um modelo na lista |
+| A resposta não bate com os dados | O modelo errou | Selecione a chamada com `↑` e tecle `o` para rodar o SQL você mesmo; prefira um modelo com `★` |
+
+A pergunta digitada nunca se perde por falta de chave ou por um aviso recusado: ela fica na linha de entrada.

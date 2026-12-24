@@ -220,6 +220,9 @@ kind = "anthropic"
 model = "claude-sonnet-5-5"
 effort = "medium"
 
+[ai.providers.openrouter]
+model = "x-ai/grok-4.7"
+
 [ai.agent]
 max_rows = 100
 max_steps = 20

@@ -1938,6 +1938,22 @@ fn panel_never_claims_no_key_when_the_keyring_has_one() {
     assert_eq!(fake.requests().len(), 1);
 }
 
+/// The panel says "press Enter to type one": with nothing typed too.
+#[test]
+fn enter_without_a_question_opens_the_key_dialog() {
+    let (mut t, fake) = key_app(vec![], true);
+    t.pump_for(Duration::from_millis(200));
+    assert!(t.screen().contains(&no_key()));
+    t.plain(KeyCode::Enter);
+    assert!(modal_is_key(&t.app), "{}", t.screen());
+    t.type_str("k");
+    t.plain(KeyCode::Enter);
+    // With a key there is nothing to send.
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    assert!(fake.requests().is_empty());
+}
+
 #[test]
 fn panel_says_no_key_once_the_keyring_found_nothing() {
     let (mut t, _fake) = key_app(vec![], true);

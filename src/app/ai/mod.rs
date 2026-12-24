@@ -558,6 +558,10 @@ impl App {
         self.focus_ai();
         let question = self.ai.input.text.trim().to_string();
         if question.is_empty() {
+            // The panel says that Enter types the missing key.
+            if matches!(self.ai_blocker(), Some(AiBlocker::NoKey { .. })) {
+                self.ai_open_key_dialog(false);
+            }
             return;
         }
         match self.ai_blocker() {

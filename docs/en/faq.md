@@ -1,6 +1,6 @@
 ---
 title: Frequently asked questions
-description: Short answers about passwords, colors in tmux and SSH, misaligned icons, Ctrl+Alt+L on KDE, keyboard and mouse use, uninstalling, language and where files live.
+description: Short answers about passwords, colors in tmux and SSH, misaligned icons, Ctrl+Alt+L on KDE, keyboard and mouse use, updates, uninstalling, language, where files live, and the AI tab's models, cost and privacy.
 ---
 
 Each answer is short and points to the page that covers the subject in full.
@@ -65,3 +65,29 @@ with `pt` selects Portuguese and anything else English. See [Language](customiza
 On Linux, settings and connections are in `~/.config/databasetui/`, your SQL files in
 `~/.local/share/databasetui/workspace/`; `databasetui --help` prints the folders in use. See
 [Files and data](reference/files-and-data.md).
+
+## Can the AI tab use GPT, Grok or Gemini?
+
+Yes, with a key from [OpenRouter](https://openrouter.ai): open the AI tab (`Alt+5`), run "AI:
+choose the model" in the command palette (`Ctrl+P`) and pick one. The keys of OpenAI, xAI and
+Google themselves are not supported yet, nor are local models (Ollama, LM Studio). See
+[Choose the model](guides/ai-agent.md#choose-the-model).
+
+## Can I use my ChatGPT or Claude subscription in the AI tab?
+
+No: the subscriptions of those apps do not include the API, which is charged per use with a key
+of its own. What you can do is the opposite: connect a coding agent that runs on your
+subscription, such as Claude Code or Codex, to your databases with `databasetui mcp`. See
+[MCP server](guides/mcp.md).
+
+## How much does the AI tab cost?
+
+databasetui charges nothing; the provider bills your account for the tokens used, which show
+after each answer. The model list has the price of each OpenRouter model. See
+[Limits and cost](guides/ai-agent.md#limits-and-cost).
+
+## Does the AI tab send my data somewhere?
+
+Only after you ask a question and accept the notice of that connection. Then your question, the
+structure the agent reads and the rows its queries return go to the provider. With no question
+nothing is sent. See [What goes to the provider](guides/ai-agent.md#what-goes-to-the-provider).
