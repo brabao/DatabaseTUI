@@ -676,6 +676,9 @@ fn lex(
         } else if let Some(end) = (matches!(c, b'$' | b'#') && next == Some(b'{'))
             .then(|| braced_parameter_end(b, i + 1))
             .flatten()
+            // A `\` in its quotes takes a line break with it, and what a
+            // line reads may not depend on the next one.
+            .filter(|&end| dialect != Dialect::Mongodb || !src[i..end].contains('\n'))
         {
             // `${expr}` and, outside MySQL (where `#` opened a comment
             // above), `#{name}`.

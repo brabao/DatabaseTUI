@@ -6,14 +6,16 @@
 //! The tokens cover the input without gaps.
 //!
 //! A `SELECT` among the statements of the script is read by the SQL lexer, up
-//! to its `;` or a blank line (see [`crate::mongo::sql`]).
+//! to its `;` or a blank line (see [`crate::mongo::sql`]). A `--` with a blank
+//! after it, where a statement may start, is a comment to the end of the line,
+//! as people who write SQL expect; anywhere else it is JavaScript's operator.
 
 use std::ops::Range;
 
 use crate::lang::token::{Token, TokenKind};
 use crate::sql::{tokenize_statement, Dialect, OpenStatement};
 
-use super::sql::opens_select;
+use super::sql::{opens_select, starts_dash_comment};
 
 /// Where the lexer stands at the end of a piece of source: between tokens,
 /// or inside a token that the next piece continues.
@@ -220,6 +222,17 @@ fn operator_len(src: &str, i: usize) -> Option<usize> {
     Some(op.len())
 }
 
+/// The end of the comment that starts at `i` and goes to the end of its line.
+fn line_comment_end(src: &str, i: usize) -> usize {
+    src[i..].find(['\n', '\r']).map_or(src.len(), |p| i + p)
+}
+
+/// Whether `t`, a token of `src`, is a `--` comment, between statements or in a
+/// `SELECT`, and not one that JavaScript knows.
+pub(super) fn is_dash_comment(src: &str, t: Token) -> bool {
+    t.kind == TokenKind::Comment && src[t.start..].starts_with("--")
+}
+
 /// Scans the body of a `'` or `"` string from `i`, after the opening quote.
 fn scan_quoted(src: &str, mut i: usize, quote: u8) -> (usize, End) {
     let b = src.as_bytes();
@@ -398,6 +411,18 @@ fn read(src: &str, state: LexState) -> Read {
     let mut i = 0;
     while i < b.len() {
         let starts = st.select.is_none() && st.mode == Mode::Normal && st.place == Place::Start;
+        if starts && starts_dash_comment(&src[i..]) {
+            let end = line_comment_end(src, i);
+            toks.push(Token {
+                kind: TokenKind::Comment,
+                start: i,
+                end,
+            });
+            i = end;
+            // It ended the statement before it, whatever comes next.
+            st = LexState::default();
+            continue;
+        }
         if starts && opens_select(src, i) {
             st = LexState {
                 select: Some(OpenStatement::default()),
@@ -483,9 +508,7 @@ fn read(src: &str, state: LexState) -> Read {
                     }
                 } else if rest.starts_with(b"//") {
                     kind = TokenKind::Comment;
-                    while i < b.len() && !matches!(b[i], b'\n' | b'\r') {
-                        i += 1;
-                    }
+                    i = line_comment_end(src, i);
                 } else if rest.starts_with(b"/*") {
                     kind = TokenKind::Comment;
                     match src[i + 2..].find("*/") {
@@ -605,7 +628,10 @@ mod tests {
                         if p.kind == t.kind
                             && p.end == t.start
                             && t.start == base
-                            && matches!(t.kind, Whitespace | String | Comment) =>
+                            && matches!(
+                                t.kind,
+                                Whitespace | String | QuotedIdentifier | Comment
+                            ) =>
                     {
                         p.end = t.end
                     }
@@ -771,6 +797,35 @@ mod tests {
     }
 
     #[test]
+    fn dashes_where_a_statement_starts_are_a_comment() {
+        assert_eq!(
+            kinds("a()\n-- b 'c\n/x/; -- d\n--"),
+            [
+                (Identifier, "a"),
+                (Punct, "("),
+                (Punct, ")"),
+                (Comment, "-- b 'c"),
+                (String, "/x/"),
+                (Semicolon, ";"),
+                (Comment, "-- d"),
+                (Comment, "--"),
+            ]
+        );
+        for operator in ["--i", "a -- b", "a +\n-- b", "f(\n-- b)", "a\n--b"] {
+            let k = kinds(operator);
+            assert!(k.contains(&(Operator, "--")), "{operator:?}: {k:?}");
+            assert_eq!(relex_by_lines(operator), tokenize(operator), "{operator:?}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_of_a_select_stays_in_its_line() {
+        let src = "SELECT ${\"a\\\n\"} FROM b";
+        assert_eq!(relex_by_lines(src), tokenize(src));
+        assert!(kinds("SELECT ${a} FROM b").contains(&(Parameter, "${a}")));
+    }
+
+    #[test]
     fn the_state_is_equal_when_nothing_differs() {
         let after = |src: &str| tokenize_from(src, LexState::default()).1;
         // What a finished statement leaves, whatever it was.
@@ -781,6 +836,7 @@ mod tests {
         }
         assert_eq!(after("SELECT 'a'; "), LexState::default());
         assert_eq!(after("SELECT 1\n\n"), LexState::default());
+        assert_eq!(after("a()\n-- b\n"), LexState::default());
         // Every line inside a `SELECT`, whatever is above.
         let inside = after("SELECT 1\n");
         for src in [

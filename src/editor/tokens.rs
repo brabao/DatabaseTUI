@@ -600,6 +600,8 @@ mod tests {
         "''",
         "\u{a0}",
         "db.c.find()\n",
+        "\n-- 'x\n",
+        "; --",
     ];
 
     #[test]
@@ -858,6 +860,8 @@ mod tests {
                 (";", ""),
                 ("\n", "\n"),
                 ("select ", "= "),
+                ("-- ", "x"),
+                ("\n--", " "),
             ] {
                 let mut buf = Buffer::from_text(TEXT);
                 let mut cache = TokenCache::new();

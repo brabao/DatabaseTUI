@@ -2,6 +2,9 @@
 //! SQL (test only), copied as they stood: a script without SQL is still read
 //! exactly this way, and what is around a `SELECT` too. The properties at the
 //! end check it.
+//!
+//! The copy is here only while SQL is being added: the last task of that stage
+//! (Task 10) replaces it by a snapshot of the tokens and statements.
 
 use std::ops::Range;
 
@@ -626,6 +629,19 @@ mod properties {
         "with (o) {}; with(o) { f() }\nwith\n(o) {}",
         "select in o; select instanceof O\nselect [0]; select + 1; select++",
         "db.select\nx.with; {select: 1}; selected x",
+        // A `/` after an operand that is a keyword.
+        "null / 2 / 3; x = null / y\ntrue /",
+        // A `\r` alone, which ends a comment and a string but no statement.
+        "a()\rb()\r\rc()",
+        "// c\rb(); /x/\r/ y // d\r\n'e\rf'",
+        // Blanks that are not ASCII.
+        "a\u{a0}+\u{3000}b\u{2028}c()\n\u{feff}d()\u{2003}\n\u{a0}.e()",
+        "select\u{a0}* 2; select \u{a0}= 1\nselect\u{2028}(x)",
+        // Two dashes that are an operator.
+        "i--\n--i; --i\n--(i)",
+        "f(\n-- i\n); [\n--\ni]; `${\n-- i}`",
+        "a =\n-- i\nb,\n--\ni",
+        "a() -- b\nc() /* d */ -- e",
     ];
 
     /// The words that may open a `SELECT`, with and without what makes them a
@@ -643,6 +659,18 @@ mod properties {
         "; select in o",
         ".select",
         " ",
+        "null /",
+        "\r",
+        "// c\r",
+        "\u{a0}",
+        "\u{2028}",
+        "\u{3000}",
+        "--",
+        "--i",
+        "i--\n",
+        "-- i",
+        "(\n-- i\n",
+        "+\n--\n",
     ];
 
     /// What the texts with SQL are made of, besides JavaScript.
@@ -670,6 +698,15 @@ mod properties {
         "db.c.find()",
         "else",
         "/x/",
+        "\n-- c; 'd\n",
+        "; -- `e\n",
+        "--\n",
+        "-- ",
+        "\n--i",
+        "\n.f()",
+        "+\n",
+        "(\n",
+        ")",
     ];
 
     /// A text of up to 12 pieces, each from one of `lists`.
@@ -695,13 +732,57 @@ mod properties {
             .start
     }
 
+    /// Where the first `--` comment of `src` starts, by its old `tokens`: a
+    /// `--` with a blank or nothing after it, where a statement may start
+    /// (outside every bracket, with no code before it, or none after a line
+    /// break that leaves the line above complete). It was an operator.
+    ///
+    /// It is the one thing without a `SELECT` that is read in another way.
+    fn first_dash_comment(src: &str, tokens: &[Token]) -> Option<usize> {
+        let (mut depth, mut substitutions) = (0usize, Vec::new());
+        // The last code of the statement, and whether a line break came after.
+        let mut last: Option<Token> = None;
+        let mut broken = false;
+        for t in tokens {
+            let text = &src[t.start..t.end];
+            let outside = depth == 0 && substitutions.is_empty();
+            let blank = |after: &str| after.chars().next().is_none_or(char::is_whitespace);
+            match t.kind {
+                TokenKind::Comment => {}
+                TokenKind::Whitespace => broken |= text.contains('\n'),
+                TokenKind::Semicolon if outside => last = None,
+                TokenKind::Operator
+                    if outside
+                        && text == "--"
+                        && blank(&src[t.end..])
+                        && last.is_none_or(|l| broken && !continues(src, l)) =>
+                {
+                    return Some(t.start);
+                }
+                _ => {
+                    if t.kind == TokenKind::Punct {
+                        track_substitutions(&mut substitutions, text);
+                        match text {
+                            "(" | "[" | "{" | "${" => depth += 1,
+                            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                    (last, broken) = (Some(*t), false);
+                }
+            }
+        }
+        None
+    }
+
     #[test]
     fn a_script_without_sql_is_read_as_before() {
         let check = |src: &str| {
             let (tokens, statements) = (tokenize(src), split_statements(src));
             let sql = statements
                 .iter()
-                .any(|s| opens_select(src, first_code(&tokens, s)));
+                .any(|s| opens_select(src, first_code(&tokens, s)))
+                || first_dash_comment(src, &tokens).is_some();
             if !sql {
                 assert_eq!(crate::mongo::tokenize(src), tokens, "{src:?}");
                 assert_eq!(crate::mongo::split_statements(src), statements, "{src:?}");
@@ -724,9 +805,9 @@ mod properties {
     }
 
     /// The tokens of `src` and its statements, each with whether it is a
-    /// `SELECT`, read a statement at a time: the script up to a `SELECT` as
-    /// before, the `SELECT` with the functions of a SQL tab, and what is after
-    /// it as a new script.
+    /// `SELECT`, read a piece at a time: the script up to a `SELECT` or a `--`
+    /// comment as before, as if it ended there; the `SELECT` with the
+    /// functions of a SQL tab; and what is after either as a new script.
     fn by_pieces(src: &str) -> (Vec<Token>, Vec<(Range<usize>, bool)>) {
         let mut out: (Vec<Token>, Vec<(Range<usize>, bool)>) = Default::default();
         let mut from = 0;
@@ -737,6 +818,7 @@ mod properties {
                 .iter()
                 .position(|s| opens_select(rest, first_code(&tokens, s)));
             let word = select.map_or(rest.len(), |n| first_code(&tokens, &statements[n]));
+            let comment = first_dash_comment(rest, &tokens).filter(|&at| at < word);
             let mut add = |t: Token, base: usize| {
                 let t = Token {
                     kind: t.kind,
@@ -755,8 +837,25 @@ mod properties {
                     _ => out.0.push(t),
                 }
             };
-            for &t in tokens.iter().filter(|t| t.end <= word) {
+            for &t in tokens.iter().filter(|t| t.end <= comment.unwrap_or(word)) {
                 add(t, 0);
+            }
+            if let Some(at) = comment {
+                let end = rest[at..].find(['\n', '\r']).map_or(rest.len(), |p| at + p);
+                let kind = TokenKind::Comment;
+                add(
+                    Token {
+                        kind,
+                        start: at,
+                        end,
+                    },
+                    0,
+                );
+                let before = split_statements(&rest[..at]);
+                let shift = |r: Range<usize>| from + r.start..from + r.end;
+                out.1.extend(before.into_iter().map(|r| (shift(r), false)));
+                from += end;
+                continue;
             }
             let before = &statements[..select.unwrap_or(statements.len())];
             let shift = |r: &Range<usize>| from + r.start..from + r.end;
@@ -809,26 +908,38 @@ mod properties {
     }
 
     #[test]
-    fn the_lexer_the_splitter_and_kind_agree_on_a_select() {
+    fn the_lexer_the_splitter_and_kind_agree_on_sql() {
         let mut rng = Rng(0x1405_7b7e_f767_814f);
-        let mut selects = 0;
-        for _ in 0..20_000 {
+        let (mut selects, mut comments) = (0, 0);
+        for _ in 0..40_000 {
             let src = text(&mut rng, &[FRAGMENTS, NESTING, SQL, SQL, SQL]);
             let (tokens, statements) = by_pieces(&src);
             assert_eq!(crate::mongo::tokenize(&src), tokens, "{src:?}");
             assert_eq!(by_lines(&src), tokens, "by lines: {src:?}");
             let ranges: Vec<_> = statements.iter().map(|(r, _)| r.clone()).collect();
             assert_eq!(crate::mongo::split_statements(&src), ranges, "{src:?}");
+            for t in tokens.iter().filter(|t| t.kind == TokenKind::Comment) {
+                // In no statement, but for the ones of a `SELECT`.
+                if src[t.start..].starts_with("--") {
+                    let in_script = |(r, select): &(Range<usize>, bool)| {
+                        !select && r.start < t.end && t.start < r.end
+                    };
+                    assert!(!statements.iter().any(in_script), "{src:?}");
+                    comments += 1;
+                }
+            }
             for (r, select) in statements {
                 selects += usize::from(select);
                 let statement = &src[r];
-                // Without the line break after it, a word alone is a name.
+                // The word alone, or with comments only, is a name.
                 let word = first_code(&tokenize(statement), &(0..statement.len()));
-                let alone = statement[word..].chars().all(char::is_alphabetic);
+                let sql = crate::sql::tokenize(&statement[word..], Dialect::Mongodb);
+                let alone = sql.iter().filter(|t| is_code(t)).count() == 1;
                 let is_select = sql::kind(statement) == Kind::Select;
                 assert_eq!(is_select, select && !alone, "{statement:?} of {src:?}");
             }
         }
         assert!(selects > 5_000, "{selects}");
+        assert!(comments > 5_000, "{comments}");
     }
 }

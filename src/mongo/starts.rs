@@ -29,6 +29,9 @@ const LOOKAHEAD: usize = 8;
 /// where it ends, depends on the whole line of that word
 /// (see [`super::sql`]): its start and every later
 /// one need the text up to the end of that line.
+///
+/// A `--` comment between statements ends the one before it, and the lexer and
+/// the splitter start afresh after it too.
 #[derive(Debug, Default, Clone)]
 pub struct StatementStarts {
     /// The text the starts were found in.
@@ -299,6 +302,22 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_dash_comment_cut_anywhere_ends_the_statement_before_it() {
+        const TEXT: &str = "-- a; 'b\ndb.a.find()\n-- c\n/x/.test(y); -- `d\n.e()\n\
+            f(\n-- i\n)\ng +\n-- i\n--i\n--\nselect 1 -- h\n\n-- select 2\nelse\n--";
+        let mut starts = StatementStarts::default();
+        let all = cuts(TEXT);
+        for &c in all.iter().chain(all.iter().rev()) {
+            check(&mut starts, TEXT, c, "kept");
+            check(&mut StatementStarts::default(), TEXT, c, "fresh");
+        }
+        // Typed after the dashes, the blank makes the comment.
+        for text in ["a()\n--b\n.c()", "a()\n-- b\n.c()", "a()\n--b\n.c()"] {
+            check(&mut starts, text, text.len(), "the blank typed or not");
+        }
+    }
+
+    #[test]
     fn a_window_starts_at_the_cursors_statement() {
         let script = "db.a.find()\n".repeat(50);
         let text = format!("{script}db.pedidos.fi");
@@ -432,6 +451,16 @@ pub(super) mod tests {
         "; ",
         "\n",
         "db.c.find()",
+        "\n-- c; 'd\n",
+        "; -- `e\n",
+        "--\n",
+        "-- ",
+        "\n--i",
+        "\n.f()",
+        "/x/",
+        "else",
+        "+\n",
+        "(\n",
     ];
 
     #[test]

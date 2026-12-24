@@ -1,12 +1,13 @@
 //! Statement boundaries of a mongosh-style script, and the rewrite that
 //! lets a declaration run twice.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::db::types::StatementKind;
 use crate::lang::token::{Token, TokenKind};
 
-use super::lexer::{is_unfinished, read_all, track_substitutions};
+use super::lexer::{is_dash_comment, is_unfinished, read_all, track_substitutions};
 use super::shell::{self, ShellCommand};
 use super::tokenize;
 
@@ -33,6 +34,11 @@ use super::tokenize;
 /// or blank line outside its strings, quoted names and comments, as in a tab of SQL, whatever
 /// its brackets and line ends are and whatever comes after.
 ///
+/// A `--` with a blank after it, outside every bracket and where a statement may start (after
+/// a `;`, or as the first code of a line when the one before is complete), is a comment to the
+/// end of the line. It belongs to no statement and ends the one before it, whatever the next
+/// line starts with: `a()\n-- note\n.b()` is `a()` and `.b()`.
+///
 /// Known limitation: `if (x)\n  f()` without braces is two statements.
 pub fn split_statements(src: &str) -> Vec<Range<usize>> {
     let read = read_all(src);
@@ -55,11 +61,13 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
     for (i, &t) in tokens.iter().enumerate() {
         let text = &src[t.start..t.end];
         let mut flush = false;
-        // The next token of code.
+        // The next token of code, or a `--` comment, which continues nothing.
         let next = || {
-            tokens[i + 1..]
-                .iter()
-                .find(|n| !matches!(n.kind, TokenKind::Whitespace | TokenKind::Comment))
+            tokens[i + 1..].iter().find(|n| match n.kind {
+                TokenKind::Whitespace => false,
+                TokenKind::Comment => is_dash_comment(src, **n),
+                _ => true,
+            })
         };
         match t.kind {
             _ if selects.peek().is_some_and(|s| s.contains(&i)) => {
@@ -73,6 +81,10 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
             }
             // The `;` or the blank line after it.
             _ if selects.next_if(|s| s.end == i).is_some() => flush = true,
+            TokenKind::Comment if is_dash_comment(src, t) => {
+                debug_assert!(!has_code, "the statement before it has ended");
+                lead = None;
+            }
             TokenKind::Whitespace => {
                 if text.contains('\n') {
                     lead = None;
@@ -221,8 +233,19 @@ impl Rewritten {
 /// `function` of an `extends` expression claims: each of those, outside every bracket,
 /// owns the next such `{…}` (`class A extends class {} {}`). Anonymous classes are left
 /// alone. Error positions go back to the original through [`Rewritten::original`].
+///
+/// JavaScript does not know the `--` comments: each becomes a `//` one, of the same length.
+/// No statement of [`split_statements`] holds one between statements, but a text run whole may
+/// (the agent's), and so may a `select` alone (`select -- a`).
 pub fn rewrite_declarations(stmt: &str) -> Rewritten {
     let tokens = tokenize(stmt);
+    let mut in_javascript = Cow::Borrowed(stmt);
+    for t in tokens.iter().filter(|t| is_dash_comment(stmt, **t)) {
+        in_javascript
+            .to_mut()
+            .replace_range(t.start..t.start + 2, "//");
+    }
+    let stmt = &*in_javascript;
     let mut sig = tokens
         .iter()
         .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
@@ -494,6 +517,52 @@ mod tests {
             ["SELECT `a;b` FROM c", "`t${1}`"]
         );
         assert_eq!(texts("SELECT '\\'; x()"), ["SELECT '\\'", "x()"]);
+    }
+
+    #[test]
+    fn a_dash_comment_between_statements_belongs_to_none() {
+        for (src, want) in [
+            ("a()\n-- note\n.b()", &["a()", ".b()"][..]),
+            ("-- note\na()", &["a()"]),
+            ("a(); -- note; b()\nc()", &["a()", "c()"]),
+            ("a();-- note\nelse b()", &["a()", "else b()"]),
+            ("if (x) {}\n--\nelse {}", &["if (x) {}", "else {}"]),
+            ("a() // b\n// c\n-- d\n.e()", &["a() // b", ".e()"]),
+            ("/* a */ -- b\nc()", &["c()"]),
+            ("a()\n-- `b ${ ( '\nc()", &["a()", "c()"]),
+            ("a()\n-- b\r\nSELECT 1", &["a()", "SELECT 1"]),
+            ("SELECT 1; -- a\n-- b\nSELECT 2", &["SELECT 1", "SELECT 2"]),
+            ("SELECT 1\n\n-- a\nb()", &["SELECT 1", "b()"]),
+            ("-- a\n-- b", &[]),
+            ("--", &[]),
+            // Two dashes that are still an operator.
+            ("--i\n--(i)", &["--i\n--(i)"]),
+            ("i--\nj", &["i--", "j"]),
+            ("a() -- b", &["a() -- b"]),
+            ("f(\n-- i\n)", &["f(\n-- i\n)"]),
+            ("`${\n-- i}`", &["`${\n-- i}`"]),
+            ("a =\n-- i", &["a =\n-- i"]),
+            ("a = // b\n\n-- i", &["a = // b\n\n-- i"]),
+        ] {
+            assert_eq!(texts(src), want, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn a_dash_comment_never_reaches_the_engine() {
+        // A text run whole (the agent's) may hold some: they are comments of
+        // JavaScript there, and every byte stays where it was.
+        for (src, want) in [
+            ("-- a\nf()\n-- b", "// a\nf()\n// b"),
+            ("-- a\nconst x = 1", "// a\nvar   x = 1"),
+            ("--\nclass A {}", "//\nvar A = class A {}"),
+            ("--i\nf(\n-- i)", "--i\nf(\n-- i)"),
+            ("select -- a", "select // a"),
+        ] {
+            assert_eq!(rewrite_declarations(src).src, want, "{src:?}");
+        }
+        assert_eq!(rewrite_declarations("-- a\nclass A {}").original(9), 5);
+        assert_eq!(classify("-- a\nuse loja"), StatementKind::Other);
     }
 
     #[test]

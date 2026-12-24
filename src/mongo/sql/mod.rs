@@ -25,17 +25,36 @@ pub enum Kind {
 }
 
 /// What `statement` (one statement, as
-/// [`split_statements`](super::split_statements) gives it) is. The
-/// JavaScript comments before its first word do not matter.
+/// [`split_statements`](super::split_statements) gives it) is. The comments
+/// before its first word do not matter.
 ///
-/// A word alone (`select`) is a script: it is the only text that ends too
-/// soon to tell.
+/// A `SELECT` needs something after the word: the word alone, or with
+/// comments only, is a script. A person who shows a variable called `select`
+/// gets its value, and a `SELECT` just started gets the engine's error.
 pub fn kind(statement: &str) -> Kind {
     let code = skip_comments(statement);
     if opens_select(code, 0) {
-        return Kind::Select;
+        return match code_tokens(code).nth(1) {
+            Some(_) => Kind::Select,
+            None => Kind::Script,
+        };
     }
     other_sql(code).map_or(Kind::Script, Kind::OtherSql)
+}
+
+/// The tokens of code of `text`, read as SQL, with what each reads.
+fn code_tokens(text: &str) -> impl Iterator<Item = (TokenKind, &str)> {
+    sql::tokenize(text, Dialect::Mongodb)
+        .into_iter()
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map(|t| (t.kind, &text[t.start..t.end]))
+}
+
+/// Whether `text`, where a statement may start, starts with a `--` comment: a
+/// `--` with a blank or the end of the text after it (`--i` is an operator).
+pub(super) fn starts_dash_comment(text: &str) -> bool {
+    text.strip_prefix("--")
+        .is_some_and(|after| after.chars().next().is_none_or(char::is_whitespace))
 }
 
 /// Whether the word at byte `at` of `src`, where a statement starts, opens a
@@ -61,11 +80,7 @@ pub(crate) fn opens_select(src: &str, at: usize) -> bool {
         (_, Some(after)) => (after, true),
         _ => return false,
     };
-    // Only what separates words in SQL too: a no-break space is part of a
-    // name there.
-    let separated = after.starts_with(|c: char| c.is_ascii_whitespace() || c == '\u{b}')
-        || after.starts_with("/*");
-    if !separated {
+    if !is_separated(after) {
         return false;
     }
     let rest = skip_blanks_in_line(after);
@@ -86,6 +101,13 @@ pub(crate) fn opens_select(src: &str, at: usize) -> bool {
         // The rest of what can follow a name in JavaScript.
         Some(c) => !"=,;:?)]}[{/%+<>&|^!\\".contains(c),
     }
+}
+
+/// Whether `after`, the text after a word, separates it from the next one in
+/// SQL too: with a blank (a no-break space is part of a name there) or a
+/// comment.
+fn is_separated(after: &str) -> bool {
+    after.starts_with(|c: char| c.is_ascii_whitespace() || c == '\u{b}') || after.starts_with("/*")
 }
 
 /// The end of the line of byte `at` of `text`, its line break included: how
@@ -123,13 +145,13 @@ fn skip_blanks_in_line(text: &str) -> &str {
     }
 }
 
-/// `text` from its first char that is not blank nor in a comment of
-/// JavaScript.
+/// `text`, which starts where a statement may, from its first char that is not
+/// blank nor in a comment: of JavaScript, or a `--` one.
 fn skip_comments(text: &str) -> &str {
     let mut rest = text;
     loop {
         rest = rest.trim_start();
-        let end = if rest.starts_with("//") {
+        let end = if rest.starts_with("//") || starts_dash_comment(rest) {
             rest.find(['\n', '\r'])
         } else if let Some(body) = rest.strip_prefix("/*") {
             body.find("*/").map(|p| p + 4)
@@ -141,8 +163,8 @@ fn skip_comments(text: &str) -> &str {
 }
 
 /// The first word of `code` when it starts with a statement of SQL other
-/// than a `SELECT`. None of them is JavaScript that runs (but for a template
-/// tagged by a deleted name, ``delete from `x` ``).
+/// than a `SELECT`. None of them is JavaScript that runs, but for a template
+/// with a tag and a blank between them (``update `x` ``).
 fn other_sql(code: &str) -> Option<&'static str> {
     const STATEMENTS: &[(&str, &str)] = &[
         ("INSERT", "INTO"),
@@ -158,11 +180,7 @@ fn other_sql(code: &str) -> Option<&'static str> {
     let &(word, second) = STATEMENTS
         .iter()
         .find(|(word, _)| code[..end].eq_ignore_ascii_case(word))?;
-    let tokens = sql::tokenize(&code[end..], Dialect::Mongodb);
-    let mut rest = tokens
-        .iter()
-        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
-        .map(|t| (t.kind, &code[end..][t.start..t.end]));
+    let mut rest = code_tokens(&code[end..]);
     let mut next = || rest.next().unwrap_or((TokenKind::Unknown, ""));
     let is_name = |kind| {
         matches!(
@@ -172,14 +190,18 @@ fn other_sql(code: &str) -> Option<&'static str> {
     };
     let found = match word {
         "UPDATE" => {
-            // `UPDATE <name> SET`, where the name may have dots.
-            let mut named = is_name(next().0);
+            // `UPDATE <name> SET`, where the name may have dots. The script
+            // splits it where the line ends, so the name may be the last
+            // word (but ``update`a` `` is a template with a tag).
+            let (kind, name) = next();
+            let mut named = is_name(kind) && !is_operator_word(name);
             let mut after = next();
             while named && after.1 == "." {
                 named = is_name(next().0);
                 after = next();
             }
-            named && after.1.eq_ignore_ascii_case("SET")
+            let ended = after.1.is_empty() && is_separated(&code[end..]);
+            named && (ended || after.1.eq_ignore_ascii_case("SET"))
         }
         // `delete from.x` and `delete from in o` are JavaScript.
         "DELETE" => {
@@ -309,9 +331,26 @@ mod tests {
             let commented = format!("// SELECT 1\n/* x */ {statement}");
             assert_eq!(kind(&commented), Kind::OtherSql(word), "{commented:?}");
         }
+        // Over several lines the script splits them: the first line tells.
+        for (text, word) in [
+            ("INSERT INTO a\n(b)\nVALUES (1)", "INSERT"),
+            ("DELETE FROM a\nWHERE b = 1", "DELETE"),
+            ("UPDATE a\nSET b = 1\nWHERE c = 2", "UPDATE"),
+            ("UPDATE app.\"b c\"\n-- d\nSET e = 1", "UPDATE"),
+            ("UPDATE a -- b\nSET c = 1", "UPDATE"),
+            ("UPDATE `a`\nSET c = 1", "UPDATE"),
+            ("CREATE TABLE a (\n  b INT\n)", "CREATE"),
+            ("DROP TABLE\n  a", "DROP"),
+            ("ALTER TABLE a\nADD b INT", "ALTER"),
+            ("TRUNCATE TABLE\na", "TRUNCATE"),
+            ("EXPLAIN SELECT *\nFROM a", "EXPLAIN"),
+        ] {
+            let first = crate::mongo::split_statements(text)[0].clone();
+            assert_eq!(kind(&text[first]), Kind::OtherSql(word), "{text:?}");
+        }
         for select in ["SELECT 1", "with x as (select 1) select * from x"] {
             assert_eq!(kind(select), Kind::Select, "{select:?}");
-            let commented = format!("/* a = 1 */ // b\n{select}");
+            let commented = format!("-- c\n/* a = 1 */ // b\n--\n{select}");
             assert_eq!(kind(&commented), Kind::Select, "{commented:?}");
         }
         for script in [
@@ -322,6 +361,16 @@ mod tests {
             "delete from in o",
             "update(a)",
             "update a.",
+            "update in o",
+            "update instanceof O",
+            "update in",
+            "update`a`",
+            "update",
+            "DELETE",
+            "--i\nselect 1",
+            "SELECT",
+            "SELECT -- a",
+            "select /* a */ -- b\n/* c */",
             "insert = 1",
             "insert",
             "create.table",

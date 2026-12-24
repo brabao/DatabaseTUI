@@ -23,8 +23,8 @@
 - Nenhuma crate nova; `Cargo.toml` e `Cargo.lock` não mudam. `rust-version` continua `1.94`.
 - **Nenhuma resposta errada em silêncio:** o que não é traduzido com o mesmo sentido é recusado, ou
   está em §6 do spec.
-- **Um script sem SQL é dividido, colorido, completado e executado exatamente como hoje.** Nenhum
-  teste ou snapshot de JavaScript muda.
+- **Um script sem SQL é dividido, colorido, completado e executado exatamente como hoje**, salvo os
+  custos aceitos em §4 do spec. Nenhum teste ou snapshot de JavaScript muda.
 - **Conexões SQL não mudam.** Nenhum snapshot delas muda.
 - O texto gerado passa pela barreira como um script digitado. O tradutor só escreve os estágios
   `$match`, `$replaceWith`, `$lookup`, `$unwind`, `$group`, `$facet`, `$set`, `$sort`, `$skip`, `$limit`

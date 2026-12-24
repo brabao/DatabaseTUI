@@ -89,12 +89,19 @@ mudam a divisão nem o realce.
 - **Um statement SQL vai até o `;`, uma linha em branco** ou o fim do texto, como em toda aba SQL. Uma
   quebra de linha sozinha não o termina, então JavaScript na linha seguinte precisa de um `;` antes.
 - JavaScript esquisito, mas válido, que passa a ser lido como SQL, um custo aceito: `select * x`,
-  `select -1`, `select (x)` com espaço, e `select` seguido de `.f()` na outra linha. Todos exigem uma
-  variável chamada `select`.
+  `select -1`, `select (x)` com espaço, `` select `a` `` (um template com a etiqueta `select`; o mesmo
+  vale para `` update `a` ``), `select` seguido de `.f()` na outra linha, e `select` sozinho numa linha
+  com outro statement na seguinte (`select\ndb.b.find()` é um statement só). Todos exigem uma variável com
+  esse nome.
+- **Um `--` seguido de espaço, ou no fim da linha, onde um statement pode começar** (no começo do texto,
+  depois de um `;`, ou como o primeiro código de uma linha, fora de parênteses e com a linha anterior
+  completa) **é um comentário até o fim da linha.** Ele termina o statement anterior e não faz parte de
+  nenhum. Custo aceito: `x = 5\n-- x` não decrementa mais `x`. `--i`, `i--` e um `--` dentro de parênteses
+  ou depois de uma linha incompleta continuam JavaScript.
 - Dentro dele valem as regras léxicas do SQL: `'texto'` (`''` é uma aspa), `"nome"` e `` `nome` ``
-  para nomes, `--` e `/* */`. Fora dele, as do JavaScript.
+  para nomes, `--` e `/* */`. Fora dele, as do JavaScript, e o `--` acima.
 - A divisão, o statement sob o cursor, o realce e a classificação (`Query`) enxergam os dois. Um
-  texto sem SQL é dividido e colorido exatamente como hoje.
+  texto sem SQL é dividido e colorido exatamente como hoje, salvo os custos aceitos acima.
 
 ## 5. A tradução
 

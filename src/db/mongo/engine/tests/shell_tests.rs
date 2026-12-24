@@ -1339,3 +1339,14 @@ async fn read_options_reach_the_request() {
     let wanted = unknown_option("countDocuments", "min", &COUNT_OPTIONS.join(", "));
     assert!(message.contains(&wanted), "{message}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_run_whole_may_hold_dash_comments() {
+    pedidos("fake://shell-dashes");
+    let e = engine_on("fake://shell-dashes", Policy::ReadOnly);
+    // The agent's script goes to the engine as it came, once it is one statement.
+    let js = "-- the 'total\nconst n = 40\n-- n";
+    assert!(crate::ai::guard::check_script(js).is_ok());
+    assert!(e.eval(js, 1).await.result.is_ok());
+    assert_eq!(scalar(&e, "-- n\nn + 2", 1).await, Bson::Int32(42));
+}

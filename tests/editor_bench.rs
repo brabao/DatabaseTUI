@@ -20,6 +20,9 @@ const LINES: usize = 10_000;
 const KEYS: usize = 1_000;
 const MEDIAN_BUDGET: Duration = Duration::from_millis(1);
 const P99_BUDGET: Duration = Duration::from_millis(5);
+/// For the key that makes a MongoDB script be lexed again whole: loose, so
+/// that only a change in how that cost grows fails.
+const WHOLE_BUDGET: Duration = Duration::from_millis(250);
 
 /// Statements of every shape the lexer knows, a few lines each, padded so
 /// that 10 000 lines make about 1 MB.
@@ -253,8 +256,10 @@ fn keystroke_in_ten_thousand_lines_of_a_mongo_script_under_budget() {
             cache.tokens_in_lines(&buf, 0..n),
             databasetui::mongo::tokenize(&whole)
         );
-        if median > MEDIAN_BUDGET || p99 > P99_BUDGET {
-            over.push(format!("{name}: median {median:?}, p99 {p99:?}"));
+        if median > MEDIAN_BUDGET || p99 > P99_BUDGET || worst > WHOLE_BUDGET {
+            over.push(format!(
+                "{name}: median {median:?}, p99 {p99:?}, a `(` at the top {worst:?}"
+            ));
         }
     }
     assert!(over.is_empty(), "over budget: {over:?}");
