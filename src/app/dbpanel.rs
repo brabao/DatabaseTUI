@@ -863,6 +863,10 @@ impl App {
         let previous = self.store.get(&c.id).cloned();
         // The AI notice the user accepted stays accepted through an edit.
         c.ai_notice_accepted = previous.as_ref().is_some_and(|p| p.ai_notice_accepted);
+        c.ai_notice_accepted_for = previous
+            .as_ref()
+            .map(|p| p.ai_notice_accepted_for.clone())
+            .unwrap_or_default();
         let name = c.name.clone();
         let id = c.id.clone();
         self.store.upsert(c.clone());

@@ -509,6 +509,30 @@ pub enum Msg {
     AiNoticeTitle,
     /// What the first-use notice says; arg `provider`.
     AiNoticeBody,
+    /// What the notice adds for OpenRouter.
+    AiNoticeRouter,
+    /// Title of the model list.
+    AiModelsTitle,
+    /// Keys of the model list.
+    AiModelsHint,
+    /// The model list is on its way.
+    AiModelsLoading,
+    /// The model list could not be read; arg `msg`.
+    AiModelsFailed,
+    /// Below the model list: what its marks and prices are.
+    AiModelsLegend,
+    /// Column: the tokens a model can read.
+    AiModelsContext,
+    /// Column: the price of input and output tokens.
+    AiModelsPrice,
+    /// The price of a free model.
+    AiModelsFree,
+    /// The price of a model paid with the provider's own key.
+    AiModelsDirect,
+    /// The model was chosen; arg `model`.
+    AiModelChosen,
+    /// The account has no credit for the request.
+    AiErrorNoCredit,
     /// `[ai] provider` names no provider entry; arg `name`.
     AiConfigInvalid,
     /// A question while the agent still answers; arg `key` (cancel).
@@ -632,6 +656,8 @@ pub enum Msg {
     KeyAiToggleMode,
     /// Palette: set the AI API key.
     KeyAiSetKey,
+    /// Palette: choose the AI model.
+    KeyAiChooseModel,
     /// Help/palette: expand or collapse the selected call.
     KeyAiExpandCall,
     /// Help/palette: copy the selected call's SQL.
@@ -1202,6 +1228,8 @@ pub enum Msg {
     BtnApiKey,
     /// Button: set the missing AI API key.
     BtnSetKey,
+    /// Button: choose the AI model.
+    BtnModel,
     /// Tooltip: Run the statement under the cursor, or the selection
     TipRun,
     /// Tooltip: Stop what is running
@@ -1300,6 +1328,8 @@ pub enum Msg {
     TipModeFree,
     /// Tooltip: Set the API key
     TipApiKey,
+    /// Tooltip: Choose the AI model
+    TipModel,
     /// Tooltip: Show or hide the selected call's details
     TipExpandCall,
     /// Tooltip: Show or hide Files
@@ -2218,24 +2248,24 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "Esta aba não tem conexão: tecle {key} para escolher uma e pergunte ao agente"
         }
         (Locale::En, Msg::AiNoKey) => {
-            "No API key for the AI: press Enter to type one, or set ANTHROPIC_API_KEY"
+            "No {provider} API key: press Enter to type one, set {var}, or choose another model in the palette ({key})"
         }
         (Locale::PtBr, Msg::AiNoKey) => {
-            "Sem chave de API para a IA: tecle Enter para digitar uma ou defina ANTHROPIC_API_KEY"
+            "Sem chave de API da {provider}: tecle Enter para digitar uma, defina {var} ou escolha outro modelo na paleta ({key})"
         }
-        (Locale::En, Msg::AiKeyTitle) => "AI API key",
-        (Locale::PtBr, Msg::AiKeyTitle) => "Chave de API da IA",
+        (Locale::En, Msg::AiKeyTitle) => "{provider} API key",
+        (Locale::PtBr, Msg::AiKeyTitle) => "Chave de API: {provider}",
         (Locale::En, Msg::AiKeyIntro) => {
-            "Type the provider's API key. It is saved in the system keyring."
+            "Type your {provider} API key. It is saved in the system keyring."
         }
         (Locale::PtBr, Msg::AiKeyIntro) => {
-            "Digite a chave de API do provedor. Ela é guardada no chaveiro do sistema."
+            "Digite a sua chave de API ({provider}). Ela é guardada no chaveiro do sistema."
         }
         (Locale::En, Msg::AiKeyEnvWins) => {
-            "ANTHROPIC_API_KEY is set and rules: a key saved here is not used while it is."
+            "{var} is set and rules: a key saved here is not used while it is."
         }
         (Locale::PtBr, Msg::AiKeyEnvWins) => {
-            "ANTHROPIC_API_KEY está definida e manda: uma chave salva aqui não é usada enquanto ela existir."
+            "{var} está definida e manda: uma chave salva aqui não é usada enquanto ela existir."
         }
         (Locale::En, Msg::AiKeyLabel) => "API key",
         (Locale::PtBr, Msg::AiKeyLabel) => "Chave de API",
@@ -2262,10 +2292,42 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::AiNoticeTitle) => "AI agent",
         (Locale::PtBr, Msg::AiNoticeTitle) => "Agente de IA",
         (Locale::En, Msg::AiNoticeBody) => {
-            "Your questions, the structure of this connection's database and the results of the queries the agent runs are sent to {provider}. Only the connection's own permissions limit what it can read. Accept to continue; this is asked once per connection."
+            "Your questions, the structure of this connection's database and the results of the queries the agent runs are sent to {provider}. Only the connection's own permissions limit what it can read. Accept to continue; this is asked once per connection and provider."
         }
         (Locale::PtBr, Msg::AiNoticeBody) => {
-            "Suas perguntas, a estrutura do banco desta conexão e os resultados das consultas que o agente executa são enviados a {provider}. Só as permissões da própria conexão limitam o que ele pode ler. Aceite para continuar; isto é perguntado uma vez por conexão."
+            "Suas perguntas, a estrutura do banco desta conexão e os resultados das consultas que o agente executa são enviados a {provider}. Só as permissões da própria conexão limitam o que ele pode ler. Aceite para continuar; isto é perguntado uma vez por conexão e provedor."
+        }
+        (Locale::En, Msg::AiNoticeRouter) => {
+            "OpenRouter passes them on to the company that runs the model you choose, now or later; its privacy settings are in your OpenRouter account."
+        }
+        (Locale::PtBr, Msg::AiNoticeRouter) => {
+            "O OpenRouter os repassa à empresa que roda o modelo escolhido, agora ou depois; as opções de privacidade ficam na sua conta do OpenRouter."
+        }
+        (Locale::En, Msg::AiModelsTitle) => "AI model",
+        (Locale::PtBr, Msg::AiModelsTitle) => "Modelo da IA",
+        (Locale::En, Msg::AiModelsHint) => "Type to search · Enter choose · Esc cancel",
+        (Locale::PtBr, Msg::AiModelsHint) => "Digite para buscar · Enter escolher · Esc cancelar",
+        (Locale::En, Msg::AiModelsLoading) => "Loading the OpenRouter models…",
+        (Locale::PtBr, Msg::AiModelsLoading) => "Carregando os modelos do OpenRouter…",
+        (Locale::En, Msg::AiModelsFailed) => "OpenRouter: {msg}",
+        (Locale::PtBr, Msg::AiModelsFailed) => "OpenRouter: {msg}",
+        (Locale::En, Msg::AiModelsLegend) => "● in use · ★ recommended · US$ per million tokens",
+        (Locale::PtBr, Msg::AiModelsLegend) => "● em uso · ★ recomendado · US$ por milhão de tokens",
+        (Locale::En, Msg::AiModelsContext) => "context",
+        (Locale::PtBr, Msg::AiModelsContext) => "contexto",
+        (Locale::En, Msg::AiModelsPrice) => "in / out",
+        (Locale::PtBr, Msg::AiModelsPrice) => "entra / sai",
+        (Locale::En, Msg::AiModelsFree) => "free",
+        (Locale::PtBr, Msg::AiModelsFree) => "grátis",
+        (Locale::En, Msg::AiModelsDirect) => "own key",
+        (Locale::PtBr, Msg::AiModelsDirect) => "chave própria",
+        (Locale::En, Msg::AiModelChosen) => "AI model: {model}",
+        (Locale::PtBr, Msg::AiModelChosen) => "Modelo da IA: {model}",
+        (Locale::En, Msg::AiErrorNoCredit) => {
+            "Not enough credit at the provider for this answer: add credit there, or choose a cheaper model"
+        }
+        (Locale::PtBr, Msg::AiErrorNoCredit) => {
+            "Crédito insuficiente no provedor para esta resposta: adicione créditos lá ou escolha um modelo mais barato"
         }
         (Locale::En, Msg::AiConfigInvalid) => {
             "[ai] provider = {name} names no [ai.providers] entry: fix config.toml"
@@ -2435,6 +2497,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyAiToggleMode) => "IA: alternar modo Leitura / Livre",
         (Locale::En, Msg::KeyAiSetKey) => "AI: set the API key",
         (Locale::PtBr, Msg::KeyAiSetKey) => "IA: configurar a chave de API",
+        (Locale::En, Msg::KeyAiChooseModel) => "AI: choose the model",
+        (Locale::PtBr, Msg::KeyAiChooseModel) => "IA: escolher o modelo",
         (Locale::En, Msg::KeyAiExpandCall) => "AI: expand / collapse the call",
         (Locale::PtBr, Msg::KeyAiExpandCall) => "IA: expandir / recolher a chamada",
         (Locale::En, Msg::KeyAiCopySql) => "AI: copy the call's SQL",
@@ -3172,6 +3236,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TipModeFree) => "Modo: Livre · o agente pode alterar dados, dentro de uma transação que você confirma",
         (Locale::En, Msg::TipApiKey) => "Set the API key",
         (Locale::PtBr, Msg::TipApiKey) => "Define a chave da API",
+        (Locale::En, Msg::BtnModel) => "Model",
+        (Locale::PtBr, Msg::BtnModel) => "Modelo",
+        (Locale::En, Msg::TipModel) => "Choose the AI model",
+        (Locale::PtBr, Msg::TipModel) => "Escolhe o modelo da IA",
         (Locale::En, Msg::TipExpandCall) => "Show or hide the selected call's details",
         (Locale::PtBr, Msg::TipExpandCall) => "Mostra ou esconde os detalhes da chamada selecionada",
         (Locale::En, Msg::TipShowFiles) => "Show or hide Files",

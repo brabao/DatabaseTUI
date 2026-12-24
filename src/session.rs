@@ -71,6 +71,15 @@ impl Default for PanelState {
     }
 }
 
+/// The AI provider and model chosen on the screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiChoice {
+    /// The `[ai.providers]` entry of `config.toml`.
+    pub provider: String,
+    /// The model id.
+    pub model: String,
+}
+
 /// The whole saved session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
@@ -82,6 +91,10 @@ pub struct SessionState {
     /// Visible panels.
     #[serde(default)]
     pub panels: PanelState,
+    /// The AI model picked in the list; `None` for the one of
+    /// `config.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiChoice>,
     /// Open tabs, in order.
     #[serde(default)]
     pub tabs: Vec<TabState>,
@@ -154,6 +167,10 @@ mod tests {
                     bottom_pct: 25,
                 }),
             },
+            ai: Some(AiChoice {
+                provider: "openrouter".into(),
+                model: "x-ai/grok-4.7".into(),
+            }),
             tabs: vec![
                 TabState {
                     key: "t1".into(),

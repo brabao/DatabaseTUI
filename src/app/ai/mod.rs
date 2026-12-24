@@ -26,10 +26,12 @@
 mod calls;
 mod free;
 mod key;
+mod models;
 mod session;
 
 use key::KeyLookup;
 pub use key::AI_KEY_ID;
+use models::{AiEntry, ModelCatalog};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,7 +52,7 @@ use crate::ai::provider::{DefaultProviders, Provider, ProviderFactory};
 use crate::ai::tools::ToolInput;
 use crate::ai::types::ProviderError;
 use crate::clipboard::CopyResult;
-use crate::config::settings::{AiSettings, ProviderSettings};
+use crate::config::settings::{AiSettings, ProviderKind};
 use crate::db::types::{
     Column, ForeignKey, SchemaInfo, StatementKind, TableDetail, TableInfo, TxState, Value,
 };
@@ -59,6 +61,7 @@ use crate::i18n::{tr, trf, Msg};
 use crate::metadata::{Catalog, MetaKey, MetadataCache};
 use crate::output::RunStatus;
 use crate::secrets::Secret;
+use crate::session::AiChoice;
 use crate::ui::ai_panel::{AiBlocker, AiPanel};
 use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::modal::AiConfirmKind;
@@ -75,14 +78,23 @@ pub(super) struct AiState {
     next_conv: ConversationId,
     /// The input line (shared by every tab).
     input: LineInput,
-    /// The API key from `ANTHROPIC_API_KEY`, if set (never shown).
-    env_key: Option<Secret>,
-    /// Where the keyring lookup of the key stands.
-    key_lookup: KeyLookup,
+    /// The API keys from the environment
+    /// ([`ProviderKind::key_var`]; never shown).
+    env_keys: HashMap<ProviderKind, Secret>,
+    /// Where the keyring lookup of each provider's key stands (absent: not
+    /// asked yet).
+    key_lookups: HashMap<ProviderKind, KeyLookup>,
+    /// This provider was just picked: ask for its key if the keyring turns
+    /// out to have none.
+    ask_key: Option<ProviderKind>,
     /// The key dialog was opened by a question: send it once a key is saved.
     send_after_key: bool,
     /// The `[ai]` settings.
     settings: AiSettings,
+    /// The provider and model picked in the list, over `settings`.
+    choice: Option<AiChoice>,
+    /// OpenRouter's models.
+    catalog: ModelCatalog,
     /// The provider made for the last question, with the entry name and
     /// settings it was made from; reused while they (and the factory and
     /// the key, whose setters clear it) stay the same.
@@ -91,10 +103,8 @@ pub(super) struct AiState {
 
 /// A provider kept between questions (see [`AiState::provider`]).
 struct CachedProvider {
-    /// The `[ai.providers]` entry it was made from.
-    name: String,
-    /// That entry's settings.
-    cfg: ProviderSettings,
+    /// The entry it was made from.
+    entry: AiEntry,
     /// The provider.
     provider: Arc<dyn Provider>,
 }
@@ -161,6 +171,9 @@ pub(super) struct AiConv {
     task: Option<JoinHandle<()>>,
     /// The provider's label for the header.
     label: String,
+    /// The provider and model it started with, and stays with; `None`
+    /// before its first question.
+    entry: Option<AiEntry>,
     /// The agent's database session, once a tool needed it.
     session: Option<AgentSession>,
     /// The `run_sql` call waiting for the user's consent
@@ -190,6 +203,7 @@ impl AiConv {
             conv: Conversation::new(),
             task: None,
             label: String::new(),
+            entry: None,
             session: None,
             confirm: None,
             tx_note: false,
@@ -349,15 +363,21 @@ struct RunEnd {
     error: Option<String>,
 }
 
+/// The API key `text` holds, if any.
+fn usable_key(text: String) -> Option<Secret> {
+    let key = Secret::new(text);
+    let trimmed = key.expose().trim();
+    (!trimmed.is_empty()).then(|| Secret::new(trimmed.to_owned()))
+}
+
 impl AiState {
     /// The state at startup: no conversation, the real providers, the key
     /// from the environment.
     pub(super) fn new(settings: AiSettings) -> AiState {
-        let env_key = std::env::var("ANTHROPIC_API_KEY")
-            .ok()
-            .map(|k| k.trim().to_owned())
-            .filter(|k| !k.is_empty())
-            .map(Secret::new);
+        let env_keys = [ProviderKind::Anthropic, ProviderKind::OpenRouter]
+            .into_iter()
+            .filter_map(|kind| Some((kind, usable_key(std::env::var(kind.key_var()).ok()?)?)))
+            .collect();
         AiState {
             convs: HashMap::new(),
             factory: Arc::new(DefaultProviders),
@@ -366,10 +386,13 @@ impl AiState {
                 text: String::new(),
                 editing: true,
             },
-            env_key,
-            key_lookup: KeyLookup::Idle,
+            env_keys,
+            key_lookups: HashMap::new(),
+            ask_key: None,
             send_after_key: false,
             settings,
+            choice: None,
+            catalog: ModelCatalog::default(),
             provider: None,
         }
     }
@@ -383,13 +406,19 @@ impl App {
         self.ai.provider = None;
     }
 
-    /// Sets the AI provider's API key (`None`: no key). At startup it
-    /// comes from `ANTHROPIC_API_KEY`.
+    /// Sets the Anthropic API key (`None`: no key). At startup it comes
+    /// from `ANTHROPIC_API_KEY`.
     pub fn set_ai_env_key(&mut self, key: Option<String>) {
-        self.ai.env_key = key
-            .map(|k| k.trim().to_owned())
-            .filter(|k| !k.is_empty())
-            .map(Secret::new);
+        self.set_ai_env_key_for(ProviderKind::Anthropic, key);
+    }
+
+    /// Sets the API key of `kind` (`None`: no key), as its environment
+    /// variable does at startup.
+    pub fn set_ai_env_key_for(&mut self, kind: ProviderKind, key: Option<String>) {
+        match key.and_then(usable_key) {
+            Some(key) => self.ai.env_keys.insert(kind, key),
+            None => self.ai.env_keys.remove(&kind),
+        };
         self.ai.provider = None;
     }
 
@@ -463,15 +492,19 @@ impl App {
             let key = self.bindings.key_hint(Action::ChooseConnection);
             return Some(AiBlocker::NoConnection { key });
         }
-        if self.ai.settings.active().is_none() {
+        let Some(entry) = self.ai_active_entry() else {
             return Some(AiBlocker::ConfigInvalid {
                 name: self.ai.settings.provider.clone(),
             });
-        }
-        if !self.ai_has_key() {
+        };
+        let provider = entry.cfg.kind;
+        if !self.ai_has_key(provider) {
             // Not "no key" until the keyring said so.
-            return Some(if self.ai.key_lookup == KeyLookup::Done {
-                AiBlocker::NoKey
+            return Some(if self.ai_lookup(provider) == KeyLookup::Done {
+                AiBlocker::NoKey {
+                    provider,
+                    key: self.bindings.key_hint(Action::CommandPalette),
+                }
             } else {
                 AiBlocker::CheckingKey
             });
@@ -530,7 +563,7 @@ impl App {
         }
         match self.ai_blocker() {
             // No key: the keyring is asked (in a task), then the dialog.
-            Some(AiBlocker::NoKey | AiBlocker::CheckingKey) => return self.ai_need_key(),
+            Some(AiBlocker::NoKey { .. } | AiBlocker::CheckingKey) => return self.ai_need_key(),
             Some(b) => {
                 self.set_status(b.message(crate::i18n::locale()), MessageLevel::Warning);
                 return;
@@ -553,13 +586,13 @@ impl App {
             self.set_status(trf(Msg::AiBusy, &[("key", &key)]), MessageLevel::Warning);
             return;
         }
-        let Some(provider) = self.ai_provider() else {
+        let Some((used, provider)) = self.ai_provider() else {
             return;
         };
         if self.ai_notice_pending() {
             // The question stays in the input line while the notice is
             // open (and if it is declined).
-            self.ai_ask_notice(provider.label());
+            self.ai_ask_notice(used.cfg.kind, provider.label());
             return;
         }
         let cx = self.ai_prompt_context(tab_id);
@@ -573,6 +606,7 @@ impl App {
             .or_insert_with(|| AiConv::new(id, conn_id));
         entry.id = id;
         entry.label = provider.label();
+        entry.entry = Some(used);
         if std::mem::take(&mut entry.tx_note) {
             entry.conv.note = Some(add_note(entry.conv.note.take(), TX_ROLLED_BACK));
         }
@@ -602,26 +636,26 @@ impl App {
         self.ai.input.text.clear();
     }
 
-    /// The provider for a question: the cached one while the active entry
+    /// The provider for a question of the active tab, with the entry it is
+    /// for: the cached one while the entry
     /// is the same, else a new one from the factory (`None` without an
     /// entry or a key, which `ai_blocker` reports). Making one is cheap
     /// (the HTTP client is built by its first request, off this thread).
-    fn ai_provider(&mut self) -> Option<Arc<dyn Provider>> {
-        let key = self.ai_key()?;
+    fn ai_provider(&mut self) -> Option<(AiEntry, Arc<dyn Provider>)> {
+        let entry = self.ai_active_entry()?;
+        let key = self.ai_key(entry.cfg.kind)?;
         let ai = &mut self.ai;
-        let (name, cfg) = ai.settings.active()?;
         if let Some(c) = &ai.provider {
-            if c.name == name && c.cfg == *cfg {
-                return Some(c.provider.clone());
+            if c.entry == entry {
+                return Some((entry, c.provider.clone()));
             }
         }
-        let provider = ai.factory.make(name, cfg, key);
+        let provider = ai.factory.make(&entry.name, &entry.cfg, key);
         ai.provider = Some(CachedProvider {
-            name: name.to_string(),
-            cfg: cfg.clone(),
+            entry: entry.clone(),
             provider: provider.clone(),
         });
-        Some(provider)
+        Some((entry, provider))
     }
 
     /// An event of the agent task of question `id`; ignored unless a
@@ -908,14 +942,8 @@ impl App {
         let tab = self.tabs.active();
         let conv = self.ai.convs.get(&tab.id);
         let model = match conv.filter(|c| !c.label.is_empty()) {
-            Some(c) => c.label.as_str(),
-            None => self
-                .ai
-                .settings
-                .active()
-                .map_or(self.ai.settings.provider.as_str(), |(_, p)| {
-                    p.model.as_str()
-                }),
+            Some(c) => c.label.as_str().into(),
+            None => self.ai_next_label().into(),
         };
         AiPanel {
             conv: conv.map(|c| &c.conv),

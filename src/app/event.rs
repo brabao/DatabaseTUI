@@ -91,12 +91,18 @@ pub enum AppEvent {
     ),
     /// Saving a password in the keyring failed (why); it is kept in memory.
     KeyringStoreFailed(crate::secrets::SecretError),
-    /// The keyring lookup of the AI key ended: whether a key was found (it
-    /// is then in the app's memory layer of secrets), or why it failed.
-    AiKeyLoaded(Result<bool, crate::secrets::SecretError>),
+    /// The keyring lookup of a provider's AI key ended: whether a key was
+    /// found (it is then in the app's memory layer of secrets), or why it
+    /// failed.
+    AiKeyLoaded(
+        crate::config::settings::ProviderKind,
+        Result<bool, crate::secrets::SecretError>,
+    ),
     /// The AI key could not be saved in the keyring (why); it is kept in
     /// memory.
     AiKeyNotSaved(crate::secrets::SecretError),
+    /// OpenRouter's model list arrived, or why it did not.
+    AiModelsLoaded(Result<Vec<crate::ai::openrouter::ModelInfo>, crate::ai::types::ProviderError>),
     /// A background update check installed a new release, or found one it
     /// did not install.
     Update(crate::update::Outcome),

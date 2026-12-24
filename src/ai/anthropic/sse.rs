@@ -170,12 +170,13 @@ impl SseReader {
             "message_stop" => self.done = true,
             "error" => {
                 let e = &ev["error"];
-                return Err(if e["type"] == "overloaded_error" {
-                    ProviderError::Overloaded
-                } else {
-                    ProviderError::Protocol(
+                return Err(match e["type"].as_str() {
+                    Some("overloaded_error") => ProviderError::Overloaded,
+                    Some("rate_limit_error") => ProviderError::RateLimited,
+                    Some("billing_error") => ProviderError::NoCredit,
+                    _ => ProviderError::Protocol(
                         e["message"].as_str().unwrap_or("unknown error").to_string(),
-                    )
+                    ),
                 });
             }
             _ => {}

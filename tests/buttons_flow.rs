@@ -1130,7 +1130,7 @@ fn ai_blocker_buttons() {
         t.app.modal(),
         Some(Modal::ConnectionPicker { .. })
     ));
-    // No key: only the dialog that sets it.
+    // No key: the dialog that sets it, or a model of another provider.
     let mut t = ai_buttons_app(vec![]);
     t.app.set_ai_env_key(None);
     t.type_str("oi");
@@ -1141,8 +1141,9 @@ fn ai_blocker_buttons() {
     t.plain(KeyCode::Esc);
     t.screen();
     let all = t.app.dock_buttons(BottomTab::Ai);
-    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all.len(), 2, "{all:?}");
     assert_eq!(all[0].label, tr(Msg::BtnSetKey));
+    assert_eq!(all[1].label, tr(Msg::BtnModel));
     press(&mut t, Action::AiSetKey, Focus::Bottom);
     assert!(matches!(t.app.modal(), Some(Modal::AiKey { .. })));
 }
