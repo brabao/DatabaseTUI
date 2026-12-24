@@ -800,6 +800,24 @@ Fica para depois (limites aceitos, sem etapa marcada):
   `Client::shutdown()`, nenhum em 400. O app já termina com `shutdown_timeout(500ms)`, e o CLI não
   mostrou nenhum em 750 execuções.
 
+## Etapa 5 — SQL→Mongo: em andamento
+
+Spec próprio: `../specs/2026-12-23-sql-para-mongo-design.md`. Plano `2026-12-23-mongodb-etapa-5.md`
+(10 tarefas), com a revisão independente e a varredura de conflitos já aplicadas aos dois textos.
+
+| Task | Estado | Commits |
+|---|---|---|
+| 1. SQL no meio do JavaScript | pendente | |
+| 2. ler o `SELECT` | pendente | |
+| 3. uma coleção | pendente | |
+| 4. agregados | pendente | |
+| 5. `JOIN` | pendente | |
+| 6. rodar, explicar, avisar | pendente | |
+| 7. mostrar o JavaScript gerado | pendente | |
+| 8. autocomplete | pendente | |
+| 9. servidor real | pendente | |
+| 10. documentação e verificação final | pendente | |
+
 ## Fork do driver
 
 Não é mais necessário (spec §4.3 e §7.3, decisão 2): o `mongodb` 3.10.x já usa `ring`, e as

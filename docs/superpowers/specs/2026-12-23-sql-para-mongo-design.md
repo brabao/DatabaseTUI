@@ -1,0 +1,321 @@
+# SQL→Mongo — Design
+
+Etapa 5 do suporte a MongoDB. O spec principal é `2026-12-12-mongodb-design.md`; este detalha a
+seção 8 dele.
+
+## 1. Intenção
+
+Quem conhece SQL e abre um MongoDB quer fazer a primeira pergunta sem aprender o pipeline de
+agregação antes. Numa aba de uma conexão MongoDB, um statement que começa com `SELECT` passa a rodar:
+o databasetui o traduz para o JavaScript do shell e roda o resultado. Um comando mostra o JavaScript
+gerado, que é também como a pessoa aprende o equivalente.
+
+```sql
+SELECT p.status, COUNT(*) AS pedidos, SUM(p.total) AS total
+FROM pedidos p
+JOIN clientes c ON c._id = p.cliente_id
+WHERE c.uf = 'SP' AND p.criado_em >= DATE '2026-01-01'
+GROUP BY p.status
+HAVING COUNT(*) > 10
+ORDER BY total DESC
+LIMIT 20
+```
+
+## 2. Objetivos, não-objetivos, anti-objetivos
+
+Objetivos:
+
+- `SELECT` com `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` e `OFFSET`, na TUI, no CLI,
+  no MCP e no agente, no mesmo arquivo em que há JavaScript.
+- Realce e autocomplete de SQL nesses statements, com as coleções e os campos do Mongo.
+- Plano de execução (`Ctrl+E`, `Alt+E`) de um `SELECT`.
+- "Mostrar o JavaScript gerado", numa aba nova.
+- Um `SELECT` que não pode ser traduzido diz qual parte e onde, com a posição no texto.
+
+Não-objetivos:
+
+- Escrever em SQL (`INSERT`, `UPDATE`, `DELETE`, DDL): um erro diz qual método do shell usar.
+- `WITH`, `UNION`, subqueries, funções de janela, `a::tipo`, uma condição que é só um campo (`WHERE
+  ativo`; o erro sugere `ativo = TRUE`), `RIGHT`/`FULL`/`CROSS JOIN`, `NATURAL`, `USING`,
+  `SELECT` sem `FROM`, índices de array (`itens[0]`), desmontar um array em linhas. Para isso existe
+  o JavaScript, e o comando que mostra a tradução dá o ponto de partida.
+- Formatar o SQL e usar parâmetros (`:x`) numa conexão MongoDB.
+- Ser um banco SQL. As diferenças que ficam estão em §6.
+
+Anti-objetivos (falha mesmo que funcione):
+
+- **Uma resposta errada em silêncio.** O que não dá para traduzir com o mesmo sentido é recusado, ou
+  está na lista de §6 e na documentação.
+- **Quebrar um script JavaScript que roda hoje**, ou mudar onde ele é dividido.
+- **Um atalho por fora da barreira.** O texto gerado passa pelo mesmo motor e pela mesma barreira
+  (§7.8 do spec principal) que um script digitado.
+
+## 3. Onde a tradução acontece
+
+`src/mongo/sql/`, puro, sem I/O:
+
+```rust
+/// O que um statement de uma aba MongoDB é.
+pub enum Kind { Script, Select, OtherSql(&'static str) }
+pub fn kind(statement: &str) -> Kind;
+
+pub struct Translation {
+    /// O statement do shell, legível: uma linha por estágio.
+    pub js: String,
+    /// Os nomes das colunas, quando o SELECT os diz (sem `*`).
+    pub columns: Option<Vec<String>>,
+    /// Avisos para a pessoa, que vão para o log do statement.
+    pub notes: Vec<Note>,
+}
+pub fn translate(statement: &str) -> Result<Translation, SqlError>; // com a posição em bytes
+```
+
+A sessão (`MongoSession`) traduz ao receber o statement e entrega o `js` ao motor. Assim TUI, CLI,
+MCP e agente ganham o SQL pelo mesmo caminho, e o histórico guarda o que a pessoa escreveu. O texto
+gerado é `db.<coleção>.aggregate([...])`, sempre: uma forma só para testar, explicar e mostrar, e com
+os estágios na ordem em que o servidor usa índices. Alternativas recusadas: montar o pipeline em BSON
+direto (duas rotas para a barreira, e nada para mostrar); gerar `find` quando dá (duas formas para o
+mesmo resultado).
+
+## 4. SQL e JavaScript no mesmo texto
+
+Um statement é SQL quando a sua primeira palavra, sem diferenciar maiúsculas, é `SELECT` ou `WITH`
+seguida de espaço (ou comentário) e de algo que não faça dela um nome de JavaScript: `select = 1`,
+`select.x`, `select(x)` e `with (obj)` continuam JavaScript. `INSERT INTO`, `DELETE FROM`,
+`UPDATE <nome> SET`, `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `TRUNCATE TABLE` e `EXPLAIN SELECT`
+são reconhecidos só na hora de rodar, para dar o erro certo: nenhum deles é JavaScript válido. Eles não
+mudam a divisão nem o realce.
+
+- **Um statement SQL vai até o `;`, uma linha em branco** ou o fim do texto, como em toda aba SQL. Uma
+  quebra de linha sozinha não o termina, então JavaScript na linha seguinte precisa de um `;` antes.
+- JavaScript esquisito, mas válido, que passa a ser lido como SQL, um custo aceito: `select * x`,
+  `select -1`, `select (x)` com espaço, e `select` seguido de `.f()` na outra linha. Todos exigem uma
+  variável chamada `select`.
+- Dentro dele valem as regras léxicas do SQL: `'texto'` (`''` é uma aspa), `"nome"` e `` `nome` ``
+  para nomes, `--` e `/* */`. Fora dele, as do JavaScript.
+- A divisão, o statement sob o cursor, o realce e a classificação (`Query`) enxergam os dois. Um
+  texto sem SQL é dividido e colorido exatamente como hoje.
+
+## 5. A tradução
+
+### 5.1 Nomes
+
+- `FROM pedidos p`: o nome da coleção é tudo o que está ali, com pontos (`FROM app.logs`), como no
+  `describe`. Para outro database, `use outro` antes. O apelido vale no lugar do nome; sem apelido, o
+  qualificador é a última parte do nome.
+- `cliente.endereco.cidade` é um caminho. Se a primeira parte é um apelido da consulta, ela é o
+  qualificador; senão, é um campo. Com `JOIN`, todo campo precisa de qualificador: não há esquema
+  para decidir, e o erro diz isso.
+- Nomes diferenciam maiúsculas. Aspas servem para palavras reservadas, espaços e acentos. Um
+  qualificador que só difere de um apelido nas maiúsculas é um erro que mostra o apelido: lido como um
+  campo, daria zero linhas sem explicação.
+- **Um nome nunca vira um operador.** Cada parte de um caminho, apelido ou qualificador, com aspas ou
+  não, é recusada, com a posição, quando é vazia, começa com `$` ou contém `.` ou NUL. Medido:
+  `WHERE "$expr" = 5` e `WHERE "$comment" = 'x'` trariam a coleção inteira.
+- Um apelido sem `AS` fica na mesma linha da coleção ou da coluna. Assim `FROM a` seguido de
+  `db.b.find()` na outra linha é um erro que sugere o `;`, e não a coleção `a` com o apelido `db`.
+- A coluna se chama como o apelido, senão como a última parte do caminho, senão como a expressão foi
+  escrita (`COUNT(*)`). Duas colunas com o mesmo nome são um erro que sugere `AS`; um nome que não
+  serve de campo (`"1.5"`, `$x`) também.
+- Uma coluna ao lado de um `*` é sempre gravada, com `null` quando não há valor, e toma o lugar de um
+  campo de mesmo nome que veio no `*`. Sem isso, a linha sem par de um `LEFT JOIN` mostraria o campo da
+  outra coleção (medido).
+- Num `ORDER BY`, um nome que é apelido e campo é o apelido; num `GROUP BY`, é o campo. Num `WHERE`, um
+  apelido não existe, como em SQL: o nome é lido como campo, com um aviso (§5.4).
+
+### 5.2 Ordem dos estágios
+
+| SQL | Estágio |
+|---|---|
+| a parte do `WHERE` só da primeira coleção | `$match` |
+| com `JOIN`, quando todo `ORDER BY` é por campos da primeira coleção, sem `GROUP BY` nem `DISTINCT` | `$sort` |
+| com `JOIN`: guarda o documento sob o apelido | `$replaceWith: {p: "$$ROOT"}` |
+| cada `JOIN` | `$lookup` (campos iguais, mais um `pipeline`) e `$unwind` |
+| o resto do `WHERE` | `$match` |
+| `GROUP BY`, agregados | `$group` |
+| `HAVING` | `$match` |
+| `DISTINCT` | `$group` pelas colunas e `$replaceWith: "$_id"` |
+| `ORDER BY` por campos | `$sort` |
+| `ORDER BY` por expressão | `$replaceWith: {d: "$$ROOT", k0: …}`, `$sort`, `$replaceWith: "$d"` |
+| `OFFSET`, `LIMIT` | `$skip`, `$limit` |
+| colunas | `$project`, por último, para um `$sort` por campo poder usar índice |
+
+Medido em 6.0 e 8.0: o `$match` antes do `$replaceWith` usa o índice (200 documentos lidos); depois
+dele, lê a coleção inteira (20.000). "Os 20 últimos pedidos com o nome do cliente", em 200 mil
+documentos com índice: 5 ms com o `$sort` antes do `$replaceWith`, 5,5 s com ele depois (8.0).
+
+**Cada chave do `$group`, a do `DISTINCT` também, é `{$ifNull: [expressão, null]}`.** Com duas chaves, o
+servidor separa `null` de ausente (medido: 6 grupos em vez de 3); com uma só, não.
+
+### 5.3 Condições e `NULL`
+
+`NULL` e campo ausente são a mesma coisa para o SQL. Uma condição só vale quando é verdadeira, então
+cada comparação é gerada em duas formas, "é verdadeira" e "é falsa", e o `NOT` é levado até elas:
+
+| SQL | é verdadeira | é falsa (sob `NOT`) |
+|---|---|---|
+| `a = 5` | `{a: 5}` | `{a: {$nin: [5, null]}}` |
+| `a <> 5` | `{a: {$nin: [5, null]}}` | `{a: 5}` |
+| `a < 5` | `{a: {$lt: 5}}` | `{a: {$gte: 5}}` |
+| `a IN (1, 2)` | `{a: {$in: [1, 2]}}` | `{a: {$nin: [1, 2, null]}}` |
+| `a BETWEEN 1 AND 5` | `{a: {$gte: 1, $lte: 5}}` | `{$or: [{a: {$lt: 1}}, {a: {$gt: 5}}]}` |
+| `a IS NULL` | `{a: null}` | `{a: {$ne: null}}` |
+| `a LIKE 'x%'` | `{a: /^x/s}` | `{a: {$not: /^x/s, $ne: null}}` |
+
+O fim de um `LIKE` é `(?![\s\S])`, e não `$`, que aceitaria uma quebra de linha a mais (medido). O
+padrão é um texto escrito na consulta; `ESCAPE` é recusado, e `\%` e `\_` são os caracteres.
+
+`a = NULL` nunca é verdadeiro em SQL, e quem escreve isso quer `IS NULL`: é um erro que diz isso. Um
+`NULL` dentro de `IN` é tirado da lista; dentro de `NOT IN`, é o mesmo erro.
+
+Uma comparação entre dois campos, ou com uma expressão, vira `$expr` com uma guarda, `{$gt: [valor,
+null]}`, no valor de cada lado, e não nos campos dentro dele (`COALESCE(a, 0) > 1`). Sem ela, um campo
+ausente é menor que qualquer número (medido: `{$lt: ["$a", 5]}` traz os documentos sem `a`); com
+`$ne` no lugar de `$gt`, o ausente passa (medido). Um `BETWEEN` com expressões vira duas comparações, e
+um `IN`, um `OR` de igualdades, cada uma com a sua guarda. As partes de um `AND` que são de um campo com
+um valor ficam fora do `$expr`, para usarem índice.
+
+Um `CASE WHEN` só tem a forma de expressão. Nela, `<`, `<=`, `>`, `>=` contra um valor conferem também o
+tipo, e `LIKE` confere que é um texto: sem isso, `CASE WHEN a > 5` valeria para um texto, que o `WHERE`
+recusa, e um `LIKE` num número faria a consulta inteira falhar (medido).
+
+Condição só em `WHERE`, `HAVING`, `ON` e `CASE WHEN`. Como coluna (`SELECT a > 5`) é recusada, com a
+sugestão de `CASE`, porque ali "não se sabe" precisaria virar `NULL`.
+
+### 5.4 Valores e expressões
+
+- Textos, `TRUE`, `FALSE`, `NULL`, `DATE '…'`, `TIMESTAMP '…'`, `ObjectId('…')`, `ISODate('…')`,
+  `UUID('…')`. Uma data ou um ObjectId malformado é um erro do tradutor, com a posição.
+- **Um número é lido e escrito de novo, nunca copiado:** dígitos, com ponto e expoente opcionais. O lexer
+  aceita mais que isso, e o JavaScript leria `010` como 8 e `5n` como outro tipo. Um inteiro acima de
+  2^53 vira `NumberLong("…")`; acima de 64 bits, é recusado. Um sinal repetido leva parênteses.
+- `+ - * / %`, `||`, `CASE`, `data ± INTERVAL '7 days'` (ou `INTERVAL 7 DAY`; de segundo a ano), e as
+  funções `COALESCE`, `IFNULL`, `NULLIF`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTRING`, `CONCAT`,
+  `ABS`, `ROUND`, `CEIL`, `FLOOR`, `YEAR`, `MONTH`, `DAY`, `HOUR`, `EXTRACT(… FROM …)`, `DATE(x)`,
+  `DATE_TRUNC`, `NOW`, `CURRENT_DATE`, `CURRENT_TIMESTAMP` e `CAST`. Uma função fora da lista é um erro
+  que mostra a lista.
+- Com o sentido do SQL, onde o do servidor é outro (medido): `CAST(x AS DATE)` e `DATE(x)` tiram a hora;
+  `DATE_TRUNC('week', x)` começa na segunda-feira; `TRIM` tira só espaços. Somar ou subtrair um número
+  de uma data conhecida (`NOW() - 7`) é recusado, porque o servidor contaria milissegundos; a mensagem
+  mostra o `INTERVAL`. `CAST` para `BOOLEAN` é recusado (todo texto seria verdadeiro), e para um tipo com
+  tamanho (`DECIMAL(10,2)`, `VARCHAR(20)`) também, em vez de ignorar o tamanho.
+- Uma função de um `NULL` dá `NULL`, também onde o servidor daria texto vazio (`$toLower`,
+  `$substrCP`) ou erro (`$strLenCP`), medido.
+- Todo texto do SQL chega ao JavaScript por um só lugar, que escapa. Numa expressão, um
+  texto que começa com `$` vai em `$literal`, senão o servidor o leria como um campo; numa coluna,
+  números e booleanos também, senão seriam "incluir" e "excluir" (medido). Num documento de consulta, não:
+  lá `$literal` é um erro. Um campo chamado `__proto__` é escrito `["__proto__"]`.
+- **Avisos**, que só aparecem quando a resposta não tem linhas, ou é a linha única de um agregado sem
+  `GROUP BY`: um texto de 24 dígitos hexadecimais comparado com `_id` ou com um campo terminado em `_id`
+  ("use ObjectId('…')"); um texto em forma de data comparado com um campo ("se o campo é uma data, use
+  DATE '…'"); um apelido de coluna usado no `WHERE`. São os enganos mais comuns, e a resposta vazia não
+  explica nada.
+
+### 5.5 Agregados
+
+`COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)`, `SUM`, `AVG`, `MIN`, `MAX`, nas colunas, no `HAVING` e no
+`ORDER BY`; o mesmo agregado escrito duas vezes é calculado uma. Coluna fora do `GROUP BY` e de um
+agregado é um erro, como em SQL.
+
+`COUNT(DISTINCT x)` não conta `null`, que o `$addToSet` guarda. `SUM(DISTINCT x)` e os outros com
+`DISTINCT` são recusados, e `SELECT DISTINCT *` também.
+
+**Sem `GROUP BY` há sempre uma linha.** `SELECT COUNT(*)` de uma coleção vazia dá 0, e `$group` sozinho
+não devolve nada (medido). Depois do `$group` vem `{$facet: {r: [{$limit: 1}]}}`, e um `$replaceWith` põe
+a linha padrão quando `r` é vazio; funciona numa coleção que não existe e dentro de uma transação
+(medido), onde o `$unionWith` não entra.
+
+### 5.6 `JOIN`
+
+`[INNER] JOIN` e `LEFT [OUTER] JOIN`, com uma igualdade no `ON` entre um campo da coleção nova e um de
+uma anterior. As outras condições do `ON`, ligadas por `AND`, vão no `pipeline` do `$lookup`: as que são
+só da coleção nova, como um filtro; as que citam uma anterior, com `let` e `$expr` (medido em 6.0 e
+8.0, junto com `localField`). O sentido é o mesmo no `INNER` e no `LEFT`.
+
+O `pipeline` sempre exclui o `null` do lado de lá: sem isso o servidor junta quem não tem o campo com
+quem também não tem (medido). O `$lookup` dessa forma usa o índice do campo (medido, 6.0 e 8.0). Sem
+índice, ele lê a coleção inteira a cada linha: a documentação diz isso.
+
+`SELECT *` com `JOIN` mostra uma coluna por coleção, com o documento dentro: juntar os campos
+esconderia um `_id` atrás do outro. `SELECT p.*, c.nome` abre um deles; dois `x.*` são recusados.
+
+### 5.7 `ORDER BY`, `LIMIT`
+
+Por coluna, apelido, posição (`ORDER BY 2`) ou expressão, `ASC` ou `DESC`. `NULLS FIRST` e `NULLS LAST`
+só são aceitos quando pedem o que o servidor faz: `null` antes no crescente, depois no decrescente. Uma
+chave repetida (`ORDER BY a DESC, a`) vale na primeira vez. Com `DISTINCT`, só por colunas da
+lista. `LIMIT n`, `LIMIT n OFFSET m`, `LIMIT m, n` e `OFFSET m`; `LIMIT 0` traz as colunas sem linhas
+(o `$limit` do servidor não aceita 0). Mais de uma chave de ordenação em que uma é um número inteiro
+como nome é recusada: um objeto JavaScript mudaria a ordem delas (medido).
+
+## 6. O que continua diferente do SQL
+
+Vai para a documentação, com exemplos:
+
+- **Arrays.** No `WHERE`, um campo com um valor vale quando algum elemento vale: `tags = 'x'` é "contém
+  `x`", e `a < 5` e `NOT (a < 5)` podem valer para o mesmo documento. Entre dois campos, numa função e
+  num `CASE`, o array é comparado inteiro. Num `ON`, um campo dentro de um array de documentos junta por
+  qualquer elemento, menos quando algum elemento não tem o campo.
+- Valores de tipos diferentes não são iguais: `'10'` não é `10`, e um texto não é uma data. Um valor de
+  outro tipo não passa em `a < 5` nem em `NOT (a < 5)`. Entre dois campos de tipos diferentes, `<` e `>`
+  seguem a ordem de tipos do MongoDB.
+- `19.9` não é igual a um `Decimal128` de 19.9: use `CAST(19.9 AS DECIMAL)`.
+- Uma função que recebe um valor do tipo errado faz a consulta falhar, e não só aquela linha.
+- `SUM` de nenhum número é 0, e ignora o que não é número.
+- `/` não arredonda; dividir por zero, também com `%`, é um erro do servidor. `ROUND(2.5)` é 2, o par mais
+  próximo. `CAST(3.7 AS INT)` é 3.
+- `LOWER` e `UPPER` só mudam letras sem acento.
+- Datas e horas sem fuso são UTC. Somar um número a um campo de data soma milissegundos: use `INTERVAL`.
+- `SELECT *, x AS s` troca o campo `s` do documento.
+- Um campo ou uma coleção que não existe não é um erro: dá `NULL` ou nenhuma linha.
+- `LIKE` diferencia maiúsculas (`ILIKE` não).
+
+## 7. Na interface
+
+- **Resultado:** a mesma grade. Quando o `SELECT` diz as colunas, elas aparecem na ordem dele, também
+  com zero linhas, e um campo ausente é `NULL`; hoje uma coluna só apareceria no primeiro documento que a
+  tem.
+- **Mostrar o JavaScript gerado:** comando na paleta, para o statement sob o cursor. Abre uma aba nova
+  na mesma conexão, com o texto traduzido, e não roda nada. Fora de um `SELECT`, diz por quê.
+- **Autocomplete:** o de SQL, com o que a tradução aceita: palavras, as funções de §5.4, coleções,
+  campos. Os campos vêm da mesma amostra da etapa 4, com as mesmas regras (uma vez por coleção e
+  conexão, só coleções da lista). Sem sugestões de `JOIN` por chave estrangeira.
+- **Explain:** o plano do pipeline gerado, pelo caminho de um `aggregate` digitado.
+- **Erro:** a mensagem diz a parte que não foi aceita e o cursor vai até ela.
+- **CLI, MCP e agente:** nada a ligar. A descrição da ferramenta do MCP e a ajuda do CLI dizem que
+  `SELECT` funciona. O prompt do agente não muda: ele escreve JavaScript melhor do que SQL traduzido.
+
+## 8. Testes
+
+- Tabelas de casos no tradutor (SQL → JS), com snapshot do texto gerado para as consultas da
+  documentação.
+- Propriedades: nenhum texto faz o tradutor entrar em pânico ou recursão sem fim; todo JS gerado é
+  aceito pelo motor e só contém estágios de leitura; um texto sem SQL é dividido e colorido como
+  antes.
+- **O mesmo `SELECT` no SQLite e no MongoDB 6.0 e 8.0**, com as mesmas linhas, `NULL` e campos
+  ausentes incluídos: as respostas são iguais, fora o que §6 lista. É a prova de §5.3.
+- Fluxo da TUI, CLI e MCP; barreira somente leitura com um `SELECT`.
+
+## 9. Decisões
+
+Todas tomadas pelo arquiteto, por delegação do mantenedor.
+
+1. **Traduzir para o texto do shell, na sessão** (§3). Custo: uma análise de JavaScript a mais.
+2. **Sempre `aggregate`** (§3). Custo: um `SELECT` simples fica um pouco mais longo que um `find`.
+3. **Um statement SQL termina no `;` ou numa linha em branco** (§4), como nas abas SQL. Custo: esquecer o
+   `;` antes de um statement JavaScript na linha seguinte dá um erro de SQL; a mensagem sugere o `;`.
+4. **Recusar em vez de aproximar** (§2). Custo: consultas que outra ferramenta aceitaria com um sentido
+   quase igual.
+5. **Campo ausente é `NULL`** e as condições seguem a lógica do SQL (§5.3). Custo: JavaScript gerado
+   mais longo do que alguém escreveria à mão (`$nin: [5, null]`).
+6. **`SELECT *` com `JOIN` mostra um documento por coleção** (§5.6). Custo: quem quer as colunas lado a
+   lado precisa citá-las.
+7. **Pontos no `FROM` são parte do nome da coleção** (§5.1). Custo: `outro_db.colecao` não lê o outro
+   database; dá zero linhas. A sessão não conhece a lista de databases sem perguntar ao servidor, então não há
+   aviso; a documentação explica.
+8. **O agente continua em JavaScript** (§7). Custo: nenhum para quem lê a resposta.
+9. **Nenhuma crate nova:** o parser é escrito à mão sobre o lexer de SQL que já existe. `sqlparser`
+   aceita muito mais do que traduziríamos, não dá sugestões nossas nos erros e acrescenta tamanho.
+   Custo: cerca de mil linhas de parser para manter.
+10. **Arredondamento, acentos e fuso ficam como no servidor** (§6), em vez de imitar um dos bancos SQL,
+    que diferem entre si. Custo: `ROUND(2.5)` surpreende quem vem do MySQL.

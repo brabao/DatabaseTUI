@@ -1045,6 +1045,8 @@ primeiro uso não muda.
 
 ## 8. Etapa 5: SQL→Mongo
 
+O desenho detalhado está em `2026-12-23-sql-para-mongo-design.md`, que vale onde os dois diferem.
+
 Igual ao DataGrip: só `SELECT` com `JOIN` (vira `$lookup`), `WHERE` (`$match`),
 `GROUP BY`/`HAVING` (`$group` e `$match`), `ORDER BY`, `LIMIT` e `OFFSET`. A tradução
 gera o script JS do pipeline, e um comando "Mostrar o JS gerado" abre o script numa
