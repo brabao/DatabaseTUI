@@ -63,7 +63,7 @@ Nerd Font glyphs instead.
 | Plan, top border | `¶` tree/text, `⊡` details, `⇕` expand, `⧉` copy plan |
 | Empty Result | `▶` Run |
 | Output, top border | `▽` filter (`▼` while on; the tooltip says which), `⌕` search, `↯` go to error, `↗` open in console, `⊡` view SQL, `⧉` copy SQL |
-| AI, top border | `➤` send, `■` stop, `✚` new conversation, `◐` mode, `✓` `↺` commit and rollback while the agent's transaction is open; on the selected call `⇕` expand, `⧉` copy SQL, `↗` open in console; `⚿` API key; when blocked, only the button that solves it (choose connection or set key) |
+| AI, top border | `➤` send, `■` stop, `✚` new conversation, `◐` mode, `✓` `↺` commit and rollback while the agent's transaction is open; on the selected call `⇕` expand, `⧉` copy SQL, `↗` open in console; `❖` model; `⚿` API key; when blocked, only the buttons that solve it (choose connection, or set key and choose another model) |
 | Dock, right of the top border | `Result │ Output │ AI` switch the tab; when the dock is narrower than 70 columns only the active name shows, and a click on it goes to the next tab (also with `buttons = false`) |
 | Status bar, right | `▤` Files, `⛁` Databases, `▦` Result, `▭` Output, `✦` AI show or hide a panel (a hidden one is shown and focused; shown ones are bright, hidden ones dim); `⤢` maximize; `≡` command palette; `?` help |
 | Dialogs | the hint on the bottom border becomes text buttons with the same keys, such as `[Save]`; `×` in the top-right corner is `Esc` |

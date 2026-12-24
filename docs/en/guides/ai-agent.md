@@ -7,18 +7,36 @@ The AI tab is an agent that talks with you about the database of the editor tab 
 
 ![Asking the AI agent why a query is slow and letting it add an index](../../media/ai.gif)
 
-The first version talks to the Anthropic API. Your questions, the structure of the database and the rows of the queries the agent runs leave your machine (see [What goes to the provider](#what-goes-to-the-provider)).
+It runs on the Anthropic API, or on any model of [OpenRouter](https://openrouter.ai) that can call tools (GPT, Grok, Gemini, DeepSeek and many others): see [Choose the model](#choose-the-model). Your questions, the structure of the database and the rows of the queries the agent runs leave your machine (see [What goes to the provider](#what-goes-to-the-provider)).
 
 ## Set the API key
 
-The key comes from one of two places:
+Each provider has its own key, and only the one you use needs it:
 
-- The `ANTHROPIC_API_KEY` environment variable. When it is set it wins, and a key saved in the dialog is not used while it exists.
-- The system keyring, under the id `ai-provider:anthropic`, like the passwords of connections. It is looked up the first time the AI tab is shown.
+| Provider | Environment variable | Id in the system keyring |
+|---|---|---|
+| Anthropic | `ANTHROPIC_API_KEY` | `ai-provider:anthropic` |
+| OpenRouter | `OPENROUTER_API_KEY` | `ai-provider:openrouter` |
 
-To type a key, press `Ctrl+P` and run "AI: set the API key" (or send a question with no key: the dialog opens by itself and sends the question once the key is saved). `Enter` saves it, `Ctrl+D` deletes the saved key and `Esc` cancels. When the keyring is not available the key is kept in memory only, for the session, and the status bar says so.
+The environment variable wins when it is set: a key saved in the dialog is not used while it exists. The system keyring, where the passwords of connections are too, is looked up the first time the AI tab is shown with that provider.
+
+To type the key of the provider in use, press `Ctrl+P` and run "AI: set the API key" (or send a question with no key: the dialog opens by itself and sends the question once the key is saved). `Enter` saves it, `Ctrl+D` deletes the saved key and `Esc` cancels. When the keyring is not available the key is kept in memory only, for the session, and the status bar says so.
 
 The key never appears in `config.toml`, in the history, in an error message or on the screen. A key the provider rejects shows an error with the key that opens the dialog again.
+
+## Choose the model
+
+Press `Ctrl+P` and run "AI: choose the model" (or click `❖` on the tab's top border). The list has the model of your `config.toml`, on the Anthropic API unless you changed it, and the OpenRouter models that can call tools, each with the tokens it can read (its context) and its price in US dollars per million tokens of input and output. Type to search, `Enter` chooses, `Esc` changes nothing.
+
+- `★` marks the **recommended** models. Each one explored a small database in our tests and found why a sum came out wrong. Many other models call the tools and then answer wrongly with confidence, the small and cheap ones above all: check their SQL.
+- `●` marks the model in use.
+- A provider with no key asks for it right after you choose.
+- The choice is kept in `session.toml` for the next runs and rules over `[ai] provider`. Choose the model of your `config.toml` again to go back to it.
+- A conversation stays with the model it started with. Choosing another one starts a **new conversation** in the current editor tab (with the agent's transaction open, it asks to commit or roll back first); the other tabs go on with theirs until you start a new conversation in them.
+
+The list comes from OpenRouter when you open it, without your key, and is kept until you quit. With no network, the list says so and still offers the models of your `config.toml`.
+
+OpenRouter bills your account there. An answer has up to 16,000 tokens on it (64,000 on the Anthropic API), because OpenRouter sets aside the cost of the longest answer before it starts. When the credit left does not cover that, the tab says that there is not enough credit: add some at OpenRouter or choose a cheaper model.
 
 ## The AI tab
 
@@ -43,7 +61,7 @@ The header shows the connection, the model and the mode; after each answer a lin
 | `F9` | Cancel the answer in progress and the agent's running query |
 | `F7` / `F8` | Commit / roll back the agent's transaction (Free mode, AI tab focused) |
 
-Typing goes to the question line, so `Space`, `y` and `o` only act when a call is selected (pasted text goes there too, with its line breaks turned into spaces): with the line empty, `↑` selects the last call and `↑`/`↓` move between calls; `Esc` or typing a character goes back to the line. `PgUp`/`PgDn` scroll. "Set the API key" is only in the palette. All keys can be remapped in `[keys]` and `[keys.ai]` (see [Remapping keys](../customization/remapping-keys.md)) and are listed in [Shortcuts](../reference/shortcuts.md#ai-panel-focused).
+Typing goes to the question line, so `Space`, `y` and `o` only act when a call is selected (pasted text goes there too, with its line breaks turned into spaces): with the line empty, `↑` selects the last call and `↑`/`↓` move between calls; `Esc` or typing a character goes back to the line. `PgUp`/`PgDn` scroll. "Choose the model" and "set the API key" are only in the palette. All keys can be remapped in `[keys]` and `[keys.ai]` (see [Remapping keys](../customization/remapping-keys.md)) and are listed in [Shortcuts](../reference/shortcuts.md#ai-panel-focused).
 
 The agent runs outside the interface thread: the editor stays usable while it works, and a question can be cancelled with `F9` at any time (the conversation stays as it was up to there). `Ctrl+L` is refused while a question runs; `Ctrl+N` cancels it and starts over.
 
@@ -94,14 +112,16 @@ This protects your data and your schema. It does **not** cover what a read-only 
 
 ## What goes to the provider
 
-With the Anthropic provider, each question sends:
+Each question sends to the provider:
 
 - The **system prompt**: the role, the working rules, the engine and version, the current database, the schema search path and, when no more than 200 tables and views are cached, their names. Past that, the agent uses `list_tables`. It also holds the mode; a later change is sent as a message instead.
 - Your **questions** and the agent's own earlier messages, including the summary of its reasoning.
 - The **results of its tools**: schemas and tables (from the metadata cache); for each table it describes, its columns, primary key, indexes (names and columns), foreign keys and the foreign keys of other tables that point at it; and the rows of each `run_sql`, cut as described [below](#limits-and-cost). These are real rows of your database.
 - The **editor context**, only when the agent asks for it (`get_editor_context`): the statement under the cursor or the selection, and the last one run in the tab, with a summary of its result.
 
-The API key is sent as the request's credential and nowhere else. There is no masking of columns and no per-connection restriction: what the connection's user can read, the agent can send. The first time you ask a question on a connection, a notice names the provider and the model and asks to accept (`Enter`). The acceptance is saved with the connection as `ai_notice_accepted = true` in `connections.toml` and is not asked again; declining (`Esc`) sends nothing and keeps the text you typed.
+The API key is sent as the request's credential and nowhere else. There is no masking of columns and no per-connection restriction: what the connection's user can read, the agent can send. The first time you ask a question on a connection, a notice names the provider and the model and asks to accept (`Enter`). The acceptance is saved with the connection in `connections.toml` (`ai_notice_accepted = true` for Anthropic, `ai_notice_accepted_for = ["openrouter"]` for OpenRouter) and is not asked again for that provider; declining (`Esc`) sends nothing and keeps the text you typed.
+
+With OpenRouter, all of this goes to OpenRouter **and** to the company that runs the model you choose, now or later. Which companies may keep or train on your data is set in the privacy settings of your OpenRouter account; databasetui sends nothing about it.
 
 The agent's statements go to the Output history marked `[AI]`, with their results, like yours.
 
@@ -117,4 +137,4 @@ The `[ai.agent]` settings in `config.toml` bound what the agent does (see the [c
 
 A result sent to the model also has fixed limits: at most 32 KB of text, and each cell cut at 500 characters. Binary values go as `<N bytes>`. Database errors go back to the agent as errors it can read and fix.
 
-The provider and model are in `[ai]` and `[ai.providers.<name>]`: by default `claude-opus-5-5` with the `high` effort. The tokens of each question (in, out and read from the cache) show after the answer; there is no conversion to money, because prices change. A long investigation with many calls costs more: use "new conversation" (`Ctrl+N`) when you change subject, and a lower `effort` or `max_steps` to spend less.
+The provider and model are in `[ai]` and `[ai.providers.<name>]`, unless you [chose another](#choose-the-model) on the screen: by default `claude-opus-5-5` with the `high` effort. The tokens of each question (in, out and read from the cache) show after the answer; there is no conversion to money, because prices change. A long investigation with many calls costs more: use "new conversation" (`Ctrl+N`) when you change subject, and a lower `effort` or `max_steps` to spend less.

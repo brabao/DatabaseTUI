@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The AI tab runs on [OpenRouter](https://openrouter.ai) too, with a key of its own
+  (`OPENROUTER_API_KEY` or the system keyring): any of its models that can call tools (GPT,
+  Grok, Gemini, DeepSeek…) can be the agent. The Anthropic API stays the default.
+- "AI: choose the model" in the command palette, and a `❖` button in the AI tab: a list with
+  search, each model's context and price, and the ones that did well in our tests first.
+  The choice is kept for the next runs; changing it starts a new conversation. Remappable
+  as `choose_ai_model` under `[keys]`.
+- The first-use notice of the AI tab is asked per provider: accepting it for Anthropic does
+  not accept it for OpenRouter, which passes the data on to the company that runs the model.
+- When the provider account has no credit for an answer, the AI tab says so.
+
 ## [0.16.0] - 2026-12-17
 
 ### Added

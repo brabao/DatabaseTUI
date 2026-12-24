@@ -97,7 +97,8 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
 - Uma transação do modo Livre parada há 10 minutos é desfeita pelo servidor no PostgreSQL e
   no MariaDB. O MySQL não tem esse ajuste: nele, as alterações pendentes seguram o lock
   nas linhas até você fazer commit ou rollback.
-- Só a API da Anthropic é suportada; não há mascaramento de colunas, e as linhas que o
+- A API da Anthropic e o OpenRouter são suportados (ainda não as APIs da OpenAI e da xAI
+  diretamente, nem modelos locais); não há mascaramento de colunas, e as linhas que o
   agente lê são enviadas ao provedor. As conversas não são salvas entre execuções, e o
   modo sempre começa em Leitura. Veja o [guia do agente de IA](../guides/ai-agent.md).
 

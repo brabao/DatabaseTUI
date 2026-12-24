@@ -154,7 +154,7 @@ fn ai_border_icons_with_and_without_tx() {
     t.pick_connection();
     t.key(KeyCode::Char('5'), KeyModifiers::ALT);
     let top = dock_top(&mut t);
-    assert!(top.starts_with("╭ ➤ ■  ✚ ◐  ⚿ ─"), "{top}");
+    assert!(top.starts_with("╭ ➤ ■  ✚ ◐  ❖ ⚿ ─"), "{top}");
     assert!(!top.contains('✓'), "{top}");
 }
 

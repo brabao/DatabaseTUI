@@ -32,6 +32,10 @@ use tokio::sync::Notify;
 
 use common::app::{TestApp, TIMEOUT};
 
+/// The keyring id of the Anthropic key; it must never change, or saved keys
+/// are lost.
+const ANTHROPIC_KEY_ID: &str = "ai-provider:anthropic";
+
 /// An app whose AI tab answers with `script`, with an API key, the fixture
 /// connection picked and the AI tab focused.
 fn ai_app(script: Vec<FakeStep>) -> (TestApp, Arc<FakeProvider>) {
@@ -1643,7 +1647,7 @@ fn key_app_with(
     let mut t = TestApp::with_extra(extra);
     if let Some(key) = stored {
         t.keyring
-            .set(databasetui::app::AI_KEY_ID, &Secret::new(key.into()))
+            .set(ANTHROPIC_KEY_ID, &Secret::new(key.into()))
             .unwrap();
     }
     let fake = FakeProvider::new(script);
@@ -1759,10 +1763,10 @@ fn key_is_saved_in_the_keyring() {
     assert_eq!(fake.requests().len(), 1);
     let keyring = t.keyring.clone();
     t.pump_until("the keyring write", TIMEOUT, |_| {
-        common::app::keyring_password(&keyring, databasetui::app::AI_KEY_ID).is_some()
+        common::app::keyring_password(&keyring, ANTHROPIC_KEY_ID).is_some()
     });
     assert_eq!(
-        common::app::keyring_password(&t.keyring, databasetui::app::AI_KEY_ID).as_deref(),
+        common::app::keyring_password(&t.keyring, ANTHROPIC_KEY_ID).as_deref(),
         Some("sk-secret")
     );
     // Ctrl+D in the dialog deletes it again.
@@ -1771,7 +1775,7 @@ fn key_is_saved_in_the_keyring() {
     t.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
     assert!(t.app.modal().is_none());
     t.pump_until("the keyring delete", TIMEOUT, |_| {
-        common::app::keyring_password(&keyring, databasetui::app::AI_KEY_ID).is_none()
+        common::app::keyring_password(&keyring, ANTHROPIC_KEY_ID).is_none()
     });
     ask(&mut t, "outra");
     t.pump_until("the key dialog again", TIMEOUT, modal_is_key);
@@ -1814,10 +1818,7 @@ fn env_key_wins() {
     t.app.set_provider_factory(factory.clone());
     // Stored before the tab is shown, whose lookup then finds it.
     t.keyring
-        .set(
-            databasetui::app::AI_KEY_ID,
-            &Secret::new("from-keyring".into()),
-        )
+        .set(ANTHROPIC_KEY_ID, &Secret::new("from-keyring".into()))
         .unwrap();
     t.pick_connection();
     alt5(&mut t);
@@ -1919,10 +1920,7 @@ fn panel_never_claims_no_key_when_the_keyring_has_one() {
         let fake = FakeProvider::new(vec![FakeStep::Reply(text("um"))]);
         let mut t = TestApp::new();
         t.keyring
-            .set(
-                databasetui::app::AI_KEY_ID,
-                &Secret::new("from-keyring".into()),
-            )
+            .set(ANTHROPIC_KEY_ID, &Secret::new("from-keyring".into()))
             .unwrap();
         t.app
             .set_provider_factory(Arc::new(FakeFactory(fake.clone())));

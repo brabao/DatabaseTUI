@@ -123,7 +123,7 @@ this README, so read the pages there.
 - [EXPLAIN](docs/en/guides/explain.md) — query plans as a tree, and `EXPLAIN ANALYZE` that rolls back.
 - [Format SQL](docs/en/guides/format-sql.md) — lay out SQL without changing what it means.
 - [Output and history](docs/en/guides/output-history.md) — every run recorded, with row counts, filters and search.
-- [AI agent](docs/en/guides/ai-agent.md) — the AI tab: the API key, Read-only and Free modes, what goes to the provider and the limits.
+- [AI agent](docs/en/guides/ai-agent.md) — the AI tab: the API key, choosing the model (Anthropic or OpenRouter), Read-only and Free modes, what goes to the provider and the limits.
 - [Command line and AI agents](docs/en/guides/cli.md) — the CLI commands, access rules, passwords from the environment, output formats and exit codes.
 - [MCP server](docs/en/guides/mcp.md) — register `databasetui mcp` in an MCP client, its permissions, tools and passwords.
 - [Vim mode](docs/en/guides/vim-mode.md) — the vim keymap and what it supports.

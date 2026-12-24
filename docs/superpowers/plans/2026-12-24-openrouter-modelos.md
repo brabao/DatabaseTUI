@@ -18,11 +18,11 @@ com que começou. `ui::modal::ai_models` é a lista.
 
 ## Tarefas
 
-- [ ] 1. `config::settings`: `ProviderKind::OpenRouter`, entrada `openrouter` embutida.
-- [ ] 2. `ai::anthropic`: pedido, cabeçalhos e erros por serviço; `ProviderError::NoCredit`.
-- [ ] 3. `ai::openrouter`: catálogo (leitura, filtro, recomendados, download).
-- [ ] 4. `app::ai::key`: chave, chaveiro e aviso por provedor; `ai_notice_accepted_for`.
-- [ ] 5. `app::ai::models` + `ui::modal::ai_models`: ação, lista, escolha, conversa por modelo.
-- [ ] 6. `session`: a escolha salva e restaurada.
-- [ ] 7. Documentação, site, CHANGELOG.
-- [ ] 8. Verificação: fmt, clippy (com e sem `demo`), testes, doc, Rust 1.94, app real.
+- [x] 1. `config::settings`: `ProviderKind::OpenRouter`, entrada `openrouter` embutida.
+- [x] 2. `ai::anthropic`: pedido, cabeçalhos e erros por serviço; `ProviderError::NoCredit`.
+- [x] 3. `ai::openrouter`: catálogo (leitura, filtro, recomendados, download).
+- [x] 4. `app::ai::key`: chave, chaveiro e aviso por provedor; `ai_notice_accepted_for`.
+- [x] 5. `app::ai::models` + `ui::modal::ai_models`: ação, lista, escolha, conversa por modelo.
+- [x] 6. `session`: a escolha salva e restaurada.
+- [x] 7. Documentação, site, CHANGELOG.
+- [x] 8. Verificação: fmt, clippy (com e sem `demo`), testes, doc, Rust 1.94, app real.

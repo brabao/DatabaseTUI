@@ -20,7 +20,6 @@
 
 mod ai;
 mod buttons;
-pub use ai::AI_KEY_ID;
 pub mod completion;
 mod connect;
 mod dbpanel;

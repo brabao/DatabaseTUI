@@ -21,9 +21,6 @@ use crate::secrets::{Secret, SecretError};
 use crate::ui::modal::{Modal, PasswordInput};
 use crate::ui::statusbar::MessageLevel;
 
-/// The keyring id of the Anthropic API key.
-pub const AI_KEY_ID: &str = "ai-provider:anthropic";
-
 /// Where the keyring lookup of a key stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyLookup {

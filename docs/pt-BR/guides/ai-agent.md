@@ -7,18 +7,36 @@ A aba IA é um agente que conversa com você sobre o banco da aba do editor em q
 
 ![Perguntando ao agente de IA por que uma consulta está lenta e deixando que ele crie um índice](../../media/ai.gif)
 
-A primeira versão fala com a API da Anthropic. As suas perguntas, a estrutura do banco e as linhas das consultas que o agente roda saem da sua máquina (veja [O que vai para o provedor](#o-que-vai-para-o-provedor)).
+Ele roda na API da Anthropic ou em qualquer modelo do [OpenRouter](https://openrouter.ai) que saiba usar ferramentas (GPT, Grok, Gemini, DeepSeek e muitos outros): veja [Escolher o modelo](#escolher-o-modelo). As suas perguntas, a estrutura do banco e as linhas das consultas que o agente roda saem da sua máquina (veja [O que vai para o provedor](#o-que-vai-para-o-provedor)).
 
 ## Configurar a chave de API
 
-A chave vem de um de dois lugares:
+Cada provedor tem a sua chave, e só o que você usa precisa dela:
 
-- A variável de ambiente `ANTHROPIC_API_KEY`. Quando ela existe, ela vale, e uma chave salva no diálogo não é usada enquanto isso.
-- O chaveiro do sistema, com o id `ai-provider:anthropic`, como as senhas das conexões. Ele é consultado na primeira vez que a aba IA é mostrada.
+| Provedor | Variável de ambiente | Id no chaveiro do sistema |
+|---|---|---|
+| Anthropic | `ANTHROPIC_API_KEY` | `ai-provider:anthropic` |
+| OpenRouter | `OPENROUTER_API_KEY` | `ai-provider:openrouter` |
 
-Para digitar uma chave, tecle `Ctrl+P` e execute "IA: configurar a chave de API" (ou envie uma pergunta sem chave: o diálogo abre sozinho e a pergunta segue assim que a chave é salva). `Enter` salva, `Ctrl+D` apaga a chave salva e `Esc` cancela. Quando o chaveiro não está disponível, a chave fica só na memória, durante a execução, e a barra de status avisa.
+A variável de ambiente vale quando existe: uma chave salva no diálogo não é usada enquanto isso. O chaveiro do sistema, onde também ficam as senhas das conexões, é consultado na primeira vez que a aba IA é mostrada com aquele provedor.
+
+Para digitar a chave do provedor em uso, tecle `Ctrl+P` e execute "IA: configurar a chave de API" (ou envie uma pergunta sem chave: o diálogo abre sozinho e a pergunta segue assim que a chave é salva). `Enter` salva, `Ctrl+D` apaga a chave salva e `Esc` cancela. Quando o chaveiro não está disponível, a chave fica só na memória, durante a execução, e a barra de status avisa.
 
 A chave nunca aparece no `config.toml`, no histórico, numa mensagem de erro nem na tela. Uma chave que o provedor rejeita mostra um erro com a tecla que abre o diálogo de novo.
+
+## Escolher o modelo
+
+Tecle `Ctrl+P` e execute "IA: escolher o modelo" (ou clique em `❖` na borda de cima da aba). A lista traz o modelo do seu `config.toml`, na API da Anthropic se você não mudou isso, e os modelos do OpenRouter que sabem usar ferramentas, cada um com quantos tokens consegue ler (o contexto) e o preço em dólares por milhão de tokens de entrada e de saída. Digite para buscar, `Enter` escolhe e `Esc` não muda nada.
+
+- `★` marca os modelos **recomendados**. Cada um explorou um banco pequeno nos nossos testes e descobriu por que uma soma saiu errada. Muitos outros usam as ferramentas e depois respondem errado com confiança, principalmente os pequenos e baratos: confira o SQL deles.
+- `●` marca o modelo em uso.
+- Um provedor sem chave a pede logo depois da escolha.
+- A escolha fica em `session.toml` para as próximas execuções e vale mais que `[ai] provider`. Escolha de novo o modelo do seu `config.toml` para voltar a ele.
+- Uma conversa fica com o modelo que a começou. Escolher outro começa uma **conversa nova** na aba atual do editor (com a transação do agente aberta, pergunta antes se é commit ou rollback); as outras abas seguem com o delas até você começar uma conversa nova nelas.
+
+A lista vem do OpenRouter quando você a abre, sem a sua chave, e é guardada até você sair. Sem rede, a lista avisa e continua oferecendo os modelos do seu `config.toml`.
+
+O OpenRouter cobra na sua conta de lá. Nele uma resposta tem até 16.000 tokens (64.000 na API da Anthropic), porque ele reserva o custo da resposta mais longa antes de começar. Quando o crédito que resta não cobre isso, a aba avisa que o crédito é insuficiente: adicione créditos no OpenRouter ou escolha um modelo mais barato.
 
 ## A aba IA
 
@@ -43,7 +61,7 @@ O cabeçalho mostra a conexão, o modelo e o modo; depois de cada resposta, uma 
 | `F9` | Cancelar a resposta em andamento e a consulta do agente em execução |
 | `F7` / `F8` | Commit / rollback da transação do agente (modo Livre, aba IA focada) |
 
-O que você digita vai para a linha da pergunta, então `Space`, `y` e `o` só agem com uma chamada selecionada (o texto colado também vai para ela, com as quebras de linha trocadas por espaços): com a linha vazia, `↑` seleciona a última chamada e `↑`/`↓` andam entre as chamadas; `Esc` ou digitar um caractere volta para a linha. `PgUp`/`PgDn` rolam. "Configurar a chave de API" fica só na paleta. Todas as teclas são remapeáveis em `[keys]` e `[keys.ai]` (veja [Remapear teclas](../customization/remapping-keys.md)) e estão em [Atalhos](../reference/shortcuts.md#ia-painel-em-foco).
+O que você digita vai para a linha da pergunta, então `Space`, `y` e `o` só agem com uma chamada selecionada (o texto colado também vai para ela, com as quebras de linha trocadas por espaços): com a linha vazia, `↑` seleciona a última chamada e `↑`/`↓` andam entre as chamadas; `Esc` ou digitar um caractere volta para a linha. `PgUp`/`PgDn` rolam. "Escolher o modelo" e "configurar a chave de API" ficam só na paleta. Todas as teclas são remapeáveis em `[keys]` e `[keys.ai]` (veja [Remapear teclas](../customization/remapping-keys.md)) e estão em [Atalhos](../reference/shortcuts.md#ia-painel-em-foco).
 
 O agente roda fora da thread da interface: o editor continua utilizável enquanto ele trabalha, e uma pergunta pode ser cancelada com `F9` a qualquer momento (a conversa fica como estava até ali). `Ctrl+L` é recusado enquanto uma pergunta roda; `Ctrl+N` a cancela e recomeça.
 
@@ -94,14 +112,16 @@ Isso protege os seus dados e o seu schema. **Não** cobre o que uma transação 
 
 ## O que vai para o provedor
 
-Com o provedor Anthropic, cada pergunta envia:
+Cada pergunta envia ao provedor:
 
 - O **prompt de sistema**: o papel, as regras de trabalho, o motor e a versão, o banco atual, o caminho de busca de schemas e, quando há no máximo 200 tabelas e views no cache, os nomes delas. Acima disso, o agente usa `list_tables`. Ele também traz o modo; uma troca posterior vai como mensagem.
 - As suas **perguntas** e as mensagens anteriores do próprio agente, inclusive o resumo do raciocínio.
 - Os **resultados das ferramentas**: schemas e tabelas (do cache de metadados); de cada tabela que ele descreve, as colunas, a chave primária, os índices (nomes e colunas), as chaves estrangeiras e as chaves estrangeiras de outras tabelas que apontam para ela; e as linhas de cada `run_sql`, cortadas como descrito [abaixo](#limites-e-custo). São linhas reais do seu banco.
 - O **contexto do editor**, só quando o agente o pede (`get_editor_context`): o statement sob o cursor ou a seleção, e o último executado na aba, com um resumo do resultado.
 
-A chave de API vai como credencial do pedido e em mais nenhum lugar. Não há mascaramento de colunas nem restrição por conexão: o que o usuário da conexão consegue ler, o agente consegue enviar. Na primeira pergunta numa conexão, um aviso diz o provedor e o modelo e pede para aceitar (`Enter`). A aceitação é salva junto da conexão como `ai_notice_accepted = true` no `connections.toml` e não é perguntada de novo; recusar (`Esc`) não envia nada e mantém o texto que você digitou.
+A chave de API vai como credencial do pedido e em mais nenhum lugar. Não há mascaramento de colunas nem restrição por conexão: o que o usuário da conexão consegue ler, o agente consegue enviar. Na primeira pergunta numa conexão, um aviso diz o provedor e o modelo e pede para aceitar (`Enter`). A aceitação é salva junto da conexão no `connections.toml` (`ai_notice_accepted = true` para a Anthropic, `ai_notice_accepted_for = ["openrouter"]` para o OpenRouter) e não é perguntada de novo para aquele provedor; recusar (`Esc`) não envia nada e mantém o texto que você digitou.
+
+Com o OpenRouter, tudo isso vai para o OpenRouter **e** para a empresa que roda o modelo escolhido, agora ou depois. Quais empresas podem guardar os seus dados ou treinar com eles se define nas opções de privacidade da sua conta do OpenRouter; o databasetui não envia nada sobre isso.
 
 Os comandos do agente entram no histórico da Saída marcados com `[IA]`, com os seus resultados, como os seus.
 
@@ -117,4 +137,4 @@ As opções de `[ai.agent]` no `config.toml` limitam o que o agente faz (veja a 
 
 Um resultado enviado ao modelo também tem limites fixos: no máximo 32 KB de texto, e cada célula cortada em 500 caracteres. Valores binários vão como `<N bytes>`. Os erros do banco voltam para o agente como erros que ele consegue ler e corrigir.
 
-O provedor e o modelo ficam em `[ai]` e `[ai.providers.<nome>]`: por padrão `claude-opus-5-5` com esforço `high`. Os tokens de cada pergunta (entrada, saída e lidos do cache) aparecem depois da resposta; não há conversão para dinheiro, porque os preços mudam. Uma investigação longa, com muitas chamadas, custa mais: use "nova conversa" (`Ctrl+N`) ao mudar de assunto, e um `effort` ou `max_steps` menor para gastar menos.
+O provedor e o modelo ficam em `[ai]` e `[ai.providers.<nome>]`, a não ser que você tenha [escolhido outro](#escolher-o-modelo) na tela: por padrão `claude-opus-5-5` com esforço `high`. Os tokens de cada pergunta (entrada, saída e lidos do cache) aparecem depois da resposta; não há conversão para dinheiro, porque os preços mudam. Uma investigação longa, com muitas chamadas, custa mais: use "nova conversa" (`Ctrl+N`) ao mudar de assunto, e um `effort` ou `max_steps` menor para gastar menos.
