@@ -636,7 +636,7 @@ histórico do CLI e do MCP com "parcial: " (Task 5); o tempo informado de um res
 do cancelamento (Task 5); o guia do MCP ainda não diz que fechar a entrada interrompe o que roda
 (Task 12).
 
-## Etapa 4 — transações, explain, agente e autocomplete: em andamento
+## Etapa 4 — transações, explain, agente e autocomplete: concluída
 
 Plano `2026-12-22-mongodb-etapa-4.md` (12 tarefas), com a revisão independente já aplicada. Varredura de
 conflitos feita sobre `cd4f515`: os nomes que o plano cita existem, e cinco ambiguidades foram
@@ -664,6 +664,12 @@ decididas:
 | 11. servidor real | concluída | `85a7793`, `6b6100e`, `82ad01f`, `b77d9fc`, `a6b519d` |
 | 12. documentação e verificação final | concluída | `d6506d9`, `218ba2e`, `1f74446`, `11b67d6`, `ba0e665`, `99622f6`, `9b28765` |
 
+Revisão da branch inteira: três achados importantes (o diálogo de sair oferecia desfazer um trabalho já
+salvo; a pergunta de produção não dizia que a escrita rodava fora da transação; uma transação expirada
+não deixava rastro) e os menores, corrigidos em `df62a5e..02c8474` (12 commits), com uma nova revisão
+da correção. Em `af9bedf` sozinho, um teste de `tests/net_mongo_tx.rs` falha num servidor real; o commit
+seguinte o corrige.
+
 Decisões do controlador na etapa 4 que continuam valendo, com o motivo e o custo se erradas (as do
 plano estão no próprio plano; as cinco acima também valem).
 
@@ -688,7 +694,17 @@ Transação da aba:
 - a aba ganha uma linha no painel Saída quando uma operação salva o que veio antes, e um F8 sem nada
   aberto não diz "desfeita", porque o único sinal era o indicador sumir — custo: uma linha a mais;
 - a pergunta de produção diz que um servidor standalone não tem transações, porque a pessoa conta com
-  o F8 — custo: uma linha a mais no diálogo.
+  o F8 — custo: uma linha a mais no diálogo;
+- numa aba de produção em modo manual, a pergunta sobre uma escrita diz se ela roda fora da transação,
+  se salva o que veio antes e se a coleção é capped, porque ninguém deve dizer sim sem saber que o F8
+  não desfaz — custo: um `listCollections` antes da pergunta;
+- na mesma aba, uma operação que salvaria o que veio antes sempre pergunta, seja de que classe for
+  (muda o spec §7.11), porque o modo manual promete que nada é salvo sem um sim — custo: um "y" a mais
+  quando há trabalho pendente;
+- se o tipo da coleção não pode ser lido e nada está aberto, a pergunta diz que a escrita roda fora, e
+  ela roda fora; com uma transação aberta, a escrita falha — custo: uma escrita recusada;
+- um clique que muda de aba limpa a barra de status, em todos os bancos, como uma tecla já fazia —
+  custo: uma mensagem some antes de ser lida.
 
 Worker e prazo:
 - uma checagem que passa dos 2 s é uma leitura que não mudou nada, e a transação fica como estava —
@@ -767,6 +783,17 @@ Fica para depois (limites aceitos, sem etapa marcada):
   interrompe, embora o trabalho esteja salvo; a barra diz que não há transação aberta;
 - `{0x10: …}` num documento é oferecido como o campo "0x10";
 - uma pergunta de muitos megabytes leva segundos para ser montada;
+- um `F7` que descobre sozinho que a transação expirou diz isso só na barra de status;
+- a conexão que cai com a aba parada e uma transação aberta aparece só na barra de status, em todos os
+  bancos;
+- um `createIndexes`, `dropIndexes` ou `collMod` recusado num replica set é dito ao modelo como "ninguém
+  sabe", porque num cluster shardado ele pode ficar pela metade; medido: num replica set, nada muda.
+  Custo: uma conferência a mais do modelo;
+- quando o script salva o trabalho da transação e depois falha, com um diálogo de sair respondido, a
+  barra mostra só o erro do script, e o que foi salvo aparece só na Saída;
+- em produção, com trabalho pendente, uma escrita numa coleção cujo tipo o usuário não pode ler falha
+  antes da pergunta e encerra a transação;
+- um `:q!` durante um commit sem resposta fecha sem dizer que ninguém sabe se ele valeu;
 - o driver (3.10.2, `connection_requester.rs:42`) entra em pânico quando o runtime termina logo depois
   do último cliente: 2 vezes em 400, e 11 em 400 com uma transação aberta (e em 31 dos 400 a transação
   ficou aberta no servidor, até o prazo dele). Nenhuma escrita confirmada se perdeu. Com 0,5 s antes do fim, ou com

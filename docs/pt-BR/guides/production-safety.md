@@ -76,8 +76,8 @@ statement.
 No modo manual, atualizações e remoções esperam na transação como qualquer outra escrita,
 também depois de um `y`, e o diálogo não tem nenhuma dessas duas linhas. Um `drop` e as outras
 operações que não cabem numa transação rodam fora, e antes fazem o commit do que ela guarda
-(veja [Transações](transactions.md#mongodb)). Como no modo manual nada é salvo sem o seu sim,
-cada uma delas pergunta quando há algo para confirmar, também um `createIndex`, um `$out`, um
+(veja [Transações](transactions.md#mongodb)). Como o que espera na transação nunca é salvo sem o
+seu sim, cada uma delas pergunta quando há algo para confirmar, também um `createIndex`, um `$out`, um
 `$merge` ou uma inserção numa coleção capped.
 
 Sem nada para confirmar, inserções, atualizações e remoções com filtro, `createIndex`, `$out` e

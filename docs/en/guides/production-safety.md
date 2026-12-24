@@ -76,9 +76,9 @@ statement's time.
 In manual mode, updates and deletes wait in the transaction like any other write, also after a
 `y`, and the dialog has none of those two lines. A `drop` and the other operations that do not
 fit in one run outside, and first commit what the transaction holds (see
-[Transactions](transactions.md#mongodb)). As nothing in manual mode is saved without your yes,
-each of them asks when there is something to commit, also a `createIndex`, a `$out`, a
-`$merge` or an insert into a capped collection.
+[Transactions](transactions.md#mongodb)). As what waits in the transaction is never saved without
+your yes, each of them asks when there is something to commit, also a `createIndex`, a `$out`,
+a `$merge` or an insert into a capped collection.
 
 With nothing to commit, inserts, updates and deletes with a filter, `createIndex`, `$out` and
 `$merge` run without a question, except in `admin`, `config`, `local` or a `system.*`
