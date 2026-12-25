@@ -81,7 +81,7 @@ The models and prices above are an example; the list always shows the current on
 | `context` | How many tokens the model can read at once (`262k`, `1M`) |
 | `in / out` | US dollars per million tokens sent / received; `free`, or `—` when it varies or is not known. `own key`: see the price at the company. `local`: free, it runs on your Ollama |
 
-Type to search (part of the name is enough), `↑`/`↓` and `PgUp`/`PgDn` move, `Enter` chooses and `Esc` changes nothing. The same model can be there twice (`xAI · grok-4.7` with your xAI key and `x-ai/grok-4.7` through OpenRouter); a search shows the one whose key you have first.
+Type to search (part of the name is enough), `↑`/`↓` and `PgUp`/`PgDn` move, `Enter` chooses and `Esc` changes nothing. The same model can be there twice (`xAI · grok-4.7` with your xAI key and `x-ai/grok-4.7` through OpenRouter); a search shows first the one whose key is in use or in its environment variable.
 
 > **Models without `★` need care.** Many of them, the small and cheap ones above all, use the tools correctly and then answer wrongly with confidence. Read the SQL the agent shows before you trust the number.
 
@@ -157,7 +157,7 @@ model = "qwen3:14b"
 base_url = "http://192.168.0.10:11434"
 ```
 
-Then the data goes to that machine, over plain HTTP with an `http://` address, and the notice names it. LM Studio and other local servers are not supported yet.
+Then the data goes to that machine, over plain HTTP with an `http://` address, and the notice names it. If your system has a proxy (`HTTP_PROXY`), add the address to `NO_PROXY`. LM Studio and other local servers are not supported yet.
 
 ## The AI tab
 

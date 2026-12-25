@@ -8,6 +8,7 @@
 //! other tabs go on with theirs until they start a new one.
 
 use super::App;
+use crate::ai::ollama::LocalModel;
 use crate::ai::openrouter::ModelInfo;
 use crate::ai::types::ProviderError;
 use crate::app::event::AppEvent;
@@ -54,16 +55,26 @@ pub(super) enum ModelCatalog {
     Ready(Vec<ModelInfo>),
 }
 
-/// The models of an Ollama server, asked every time the list opens: they
-/// are installed and removed outside the app.
+/// The models of an Ollama server, asked the first time the AI tab uses it
+/// and every time the list opens: they are installed and removed outside
+/// the app.
 #[derive(Debug, Default)]
 pub(super) struct LocalModels {
     /// An answer is on its way.
     loading: bool,
-    /// The models that can call tools, as last told.
-    models: Vec<String>,
+    /// The editor tab whose question waits for it.
+    waiting: Option<u64>,
+    /// The models as last told (`None`: never).
+    models: Option<Vec<LocalModel>>,
     /// Why the last answer did not come.
     error: Option<ProviderError>,
+}
+
+impl LocalModels {
+    /// Those that can run the agent.
+    fn usable(&self) -> impl Iterator<Item = &LocalModel> {
+        self.models.iter().flatten().filter(|m| m.tools)
+    }
 }
 
 /// Whether `a` and `b` name the same Ollama model: `x` is `x:latest`.
@@ -210,9 +221,9 @@ impl App {
                     }
                 }
             }
-            for m in self.ai.local.get(name).iter().flat_map(|l| &l.models) {
-                if !models.iter().any(|have| same_local(have, m)) {
-                    models.push(m);
+            for m in self.ai.local.get(name).iter().flat_map(|l| l.usable()) {
+                if !models.iter().any(|have| same_local(have, &m.name)) {
+                    models.push(&m.name);
                 }
             }
             entries.extend(models.into_iter().map(|model| AiEntry {
@@ -258,7 +269,7 @@ impl App {
                     ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::XAi => {
                         tr(Msg::AiModelsDirect).to_string()
                     }
-                    ProviderKind::Ollama if e.cfg.ollama_cloud() => {
+                    ProviderKind::Ollama if self.ai_runs_in_cloud(&e) == Some(true) => {
                         tr(Msg::AiModelsCloud).to_string()
                     }
                     ProviderKind::Ollama => tr(Msg::AiModelsLocal).to_string(),
@@ -307,12 +318,13 @@ impl App {
             // Most people have no Ollama: only who uses it is told that it
             // does not answer.
             let uses = used.as_ref().is_some_and(|e| e.name == *name)
+                || local.models.is_some()
                 || *cfg != ProviderSettings::of(ProviderKind::Ollama);
             match &local.error {
                 Some(e @ ProviderError::NotRunning(_)) if uses => said.push(e.localized()),
                 Some(ProviderError::NotRunning(_)) => {}
                 Some(e) => said.push(failed(name, &e.localized())),
-                None if !local.loading && local.models.is_empty() => {
+                None if !local.loading && local.usable().next().is_none() => {
                     said.push(failed(cfg.kind.name(), tr(Msg::AiModelsNoneLocal)));
                 }
                 None => {}
@@ -345,22 +357,12 @@ impl App {
                 let _ = events.send(AppEvent::AiModelsLoaded(models));
             });
         }
-        for (name, cfg) in &self.ai.settings.providers {
-            if cfg.kind != ProviderKind::Ollama {
-                continue;
-            }
-            let local = self.ai.local.entry(name.clone()).or_default();
-            if std::mem::replace(&mut local.loading, true) {
-                continue;
-            }
-            local.error = None;
-            let (name, url) = (name.clone(), cfg.base_url.clone());
-            let factory = self.ai.factory.clone();
-            let events = self.events.clone();
-            self.rt.spawn(async move {
-                let models = factory.ollama_models(&url).await;
-                let _ = events.send(AppEvent::AiLocalModelsLoaded(name, models));
-            });
+        let servers: Vec<(String, String)> = (self.ai.settings.providers.iter())
+            .filter(|(_, cfg)| cfg.kind == ProviderKind::Ollama)
+            .map(|(name, cfg)| (name.clone(), cfg.base_url.clone()))
+            .collect();
+        for (name, url) in servers {
+            self.ai_fetch_local(name, url);
         }
         let used = self.ai_active_entry().map(|e| e.name);
         self.modal = Some(Modal::AiModels(AiModelsState::new(
@@ -383,23 +385,88 @@ impl App {
         self.ai_refresh_list();
     }
 
-    /// The models of the Ollama server of `entry` came, or why they did not.
+    /// Asks the Ollama server of `entry` for its models, unless the answer
+    /// is on its way.
+    fn ai_fetch_local(&mut self, entry: String, url: String) {
+        let local = self.ai.local.entry(entry.clone()).or_default();
+        if std::mem::replace(&mut local.loading, true) {
+            return;
+        }
+        local.error = None;
+        let factory = self.ai.factory.clone();
+        let events = self.events.clone();
+        self.rt.spawn(async move {
+            let models = factory.ollama_models(&url).await;
+            let _ = events.send(AppEvent::AiLocalModelsLoaded(entry, models));
+        });
+    }
+
+    /// With the AI tab shown and Ollama in use, asks its server (once) for
+    /// its models, so that they are known before the first question.
+    pub(super) fn ai_prefetch_local(&mut self) {
+        let Some(e) = self.ai_active_entry() else {
+            return;
+        };
+        if e.cfg.kind == ProviderKind::Ollama && !self.ai.local.contains_key(&e.name) {
+            self.ai_fetch_local(e.name, e.cfg.base_url);
+        }
+    }
+
+    /// Whether the model of `e` is one that an Ollama server passes on to a
+    /// cloud; `None` when its server has not told yet.
+    pub(super) fn ai_runs_in_cloud(&self, e: &AiEntry) -> Option<bool> {
+        if e.cfg.kind != ProviderKind::Ollama {
+            return Some(false);
+        }
+        if e.cfg.ollama_cloud() {
+            return Some(true);
+        }
+        let models = self.ai.local.get(&e.name)?.models.as_ref()?;
+        let told = models.iter().find(|m| same_local(&m.name, &e.cfg.model));
+        Some(told.is_some_and(|m| m.cloud))
+    }
+
+    /// The active tab's question waits until the Ollama server of `e` tells
+    /// about its model.
+    pub(super) fn ai_wait_local(&mut self, e: &AiEntry) {
+        self.ai_fetch_local(e.name.clone(), e.cfg.base_url.clone());
+        let tab = self.tabs.active().id;
+        if let Some(local) = self.ai.local.get_mut(&e.name) {
+            local.waiting = Some(tab);
+        }
+        self.set_status(tr(Msg::AiModelsChecking), MessageLevel::Info);
+    }
+
+    /// The models of the Ollama server of `entry` came, or why they did not
+    /// (those told before stay). The question that waited goes on, unless
+    /// the user moved elsewhere or nothing is known of its model: then it
+    /// stays in the input line.
     pub(in crate::app) fn on_ai_local_models_loaded(
         &mut self,
         entry: String,
-        models: Result<Vec<String>, ProviderError>,
+        models: Result<Vec<LocalModel>, ProviderError>,
     ) {
-        let (models, error) = match models {
-            Ok(models) => (models, None),
-            Err(e) => (Vec::new(), Some(e)),
-        };
-        let local = LocalModels {
-            loading: false,
-            models,
-            error,
-        };
-        self.ai.local.insert(entry, local);
+        let local = self.ai.local.entry(entry.clone()).or_default();
+        local.loading = false;
+        let waited = local.waiting.take() == Some(self.tabs.active().id);
+        match models {
+            Ok(models) => local.models = Some(models),
+            Err(e) => local.error = Some(e),
+        }
+        let known = local.models.is_some();
+        let error = local.error.as_ref().map(ProviderError::localized);
         self.ai_refresh_list();
+        let here = self.modal.is_none()
+            && self.ai_focused()
+            && self.ai_active_entry().is_some_and(|e| e.name == entry);
+        if !waited || !here {
+            return;
+        }
+        if known {
+            self.ai_send();
+        } else if let Some(error) = error {
+            self.set_status(error, MessageLevel::Error);
+        }
     }
 
     /// Shows what came in the list, if it is still open.

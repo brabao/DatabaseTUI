@@ -101,6 +101,7 @@ impl App {
         if !self.ai_shown() {
             return;
         }
+        self.ai_prefetch_local();
         let kind = self.ai_kind();
         if kind.needs_key()
             && self.ai_lookup(kind) == KeyLookup::Idle
@@ -231,20 +232,26 @@ impl App {
 
     /// Whether the active tab's connection still has to accept the notice
     /// for the provider its question goes to.
-    pub(super) fn ai_notice_pending(&self, cfg: &ProviderSettings) -> bool {
+    pub(super) fn ai_notice_pending(&self, cfg: &ProviderSettings, cloud: bool) -> bool {
         self.tabs
             .active()
             .connection_id
             .as_deref()
             .and_then(|id| self.store.get(id))
-            .is_some_and(|c| !c.ai_notice_accepted_by(&cfg.notice_id()))
+            .is_some_and(|c| !c.ai_notice_accepted_by(&cfg.notice_id(cloud)))
     }
 
     /// Asks for the notice before the question waiting in the input line
     /// (it stays there whatever the answer).
-    pub(super) fn ai_ask_notice(&mut self, cfg: ProviderSettings, provider_label: String) {
+    pub(super) fn ai_ask_notice(
+        &mut self,
+        cfg: ProviderSettings,
+        cloud: bool,
+        provider_label: String,
+    ) {
         self.modal = Some(Modal::AiNotice {
             cfg: Box::new(cfg),
+            cloud,
             conv_tab: self.tabs.active().id,
             provider_label,
         });
@@ -254,7 +261,13 @@ impl App {
     /// saved, even when it came from a workspace file binding), then the
     /// waiting question is sent.
     pub(in crate::app) fn ai_notice_accepted(&mut self) {
-        let Some(Modal::AiNotice { conv_tab, cfg, .. }) = self.modal.take() else {
+        let Some(Modal::AiNotice {
+            conv_tab,
+            cfg,
+            cloud,
+            ..
+        }) = self.modal.take()
+        else {
             return;
         };
         let conn = self
@@ -264,7 +277,7 @@ impl App {
             .and_then(|id| self.store.get(id))
             .cloned();
         if let Some(mut c) = conn {
-            c.accept_ai_notice(&cfg.notice_id());
+            c.accept_ai_notice(&cfg.notice_id(cloud));
             self.store.upsert(c);
             self.persist_connections();
         }

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::http::HttpProvider;
-use super::ollama;
+use super::ollama::{self, LocalModel};
 use super::openrouter::{self, ModelInfo};
 use super::types::{Delta, ProviderError, Reply, ToolSpec, Turn};
 use crate::config::settings::ProviderSettings;
@@ -51,9 +51,8 @@ pub trait ProviderFactory: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// The models of the Ollama server at `base_url` that can run the
-    /// agent. The default is for scripted factories: none.
-    async fn ollama_models(&self, _base_url: &str) -> Result<Vec<String>, ProviderError> {
+    /// The models of the Ollama server at `base_url`. The default is for scripted factories: none.
+    async fn ollama_models(&self, _base_url: &str) -> Result<Vec<LocalModel>, ProviderError> {
         Ok(Vec::new())
     }
 }
@@ -68,7 +67,7 @@ impl ProviderFactory for DefaultProviders {
         openrouter::fetch().await
     }
 
-    async fn ollama_models(&self, base_url: &str) -> Result<Vec<String>, ProviderError> {
+    async fn ollama_models(&self, base_url: &str) -> Result<Vec<LocalModel>, ProviderError> {
         ollama::fetch(base_url).await
     }
 

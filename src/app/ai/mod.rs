@@ -602,10 +602,15 @@ impl App {
         let Some((used, provider)) = self.ai_provider() else {
             return;
         };
-        if self.ai_notice_pending(&used.cfg) {
+        // Whether it is a cloud model decides what the notice says.
+        let Some(cloud) = self.ai_runs_in_cloud(&used) else {
+            self.ai_wait_local(&used);
+            return;
+        };
+        if self.ai_notice_pending(&used.cfg, cloud) {
             // The question stays in the input line while the notice is
             // open (and if it is declined).
-            self.ai_ask_notice(used.cfg, provider.label());
+            self.ai_ask_notice(used.cfg, cloud, provider.label());
             return;
         }
         let cx = self.ai_prompt_context(tab_id);
