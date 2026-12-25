@@ -815,7 +815,7 @@ Spec próprio: `../specs/2026-12-23-sql-para-mongo-design.md`. Plano `2026-12-23
 | 6. rodar, explicar, avisar | concluída | `5ffc52c`, `451d8a9`, `6f27387` |
 | 7. mostrar o JavaScript gerado | concluída | `d463d2d`, `199054a`, `da4c129`, `8dba7b2`, `e425454`, `401e5b1`, `4c5c8b9` |
 | 8. autocomplete | concluída | `4a0409a`, `1ea59bb`, `b6b74e8`, `11def39`, `bf0945e`, `cfe5e10`, `047ebf9` |
-| 9. servidor real | pendente | |
+| 9. servidor real | concluída | `70d1f05`, `605ee5a`, `982f5f6`, `9ff4607`, `08a516b` |
 | 10. documentação e verificação final | pendente | |
 
 ## Fork do driver
