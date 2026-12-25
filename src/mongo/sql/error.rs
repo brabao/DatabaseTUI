@@ -94,6 +94,8 @@ pub enum SqlErrorKind {
     ConditionAsValue(String),
     /// A condition in a `SUM` or an `AVG`.
     ConditionInSum(String),
+    /// A condition in a `COUNT`, which would count every row.
+    ConditionInCount(String),
     /// A value where a condition goes.
     ValueAsCondition(String),
     /// `IS TRUE`, `IS NOT FALSE` and the like.
@@ -310,6 +312,7 @@ impl SqlErrorKind {
             NullInNotIn => tr(Msg::SqlNullInNotIn).into(),
             ConditionAsValue(p) => with(Msg::SqlConditionAsValue, p),
             ConditionInSum(p) => with(Msg::SqlConditionInSum, p),
+            ConditionInCount(p) => with(Msg::SqlConditionInCount, p),
             ValueAsCondition(p) => with(Msg::SqlValueAsCondition, p),
             IsTruth(p) => with(Msg::SqlIsTruth, p),
             DistinctAll(p) => with(Msg::SqlDistinctAll, p),
@@ -423,6 +426,7 @@ mod tests {
             NullInNotIn,
             ConditionAsValue("total > 5".into()),
             ConditionInSum("total > 5".into()),
+            ConditionInCount("total > 5".into()),
             ValueAsCondition(p()),
             IsTruth("IS NOT FALSE".into()),
             DistinctAll("p.*".into()),

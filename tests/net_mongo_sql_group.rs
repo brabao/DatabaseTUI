@@ -117,6 +117,10 @@ const QUERIES: &[&str] = &[
     "SELECT UPPER(k) AS c, UPPER(k) || '-x' AS d, COUNT(*) AS n FROM t GROUP BY c, d",
     "SELECT n * 2 AS c, n * 2 + 1 AS w, COUNT(*) AS q FROM t GROUP BY c, w",
     "SELECT n * 2 AS c, m AS d, n * 2 * 100 + m AS w, COUNT(*) AS q FROM t GROUP BY c, d, w",
+    "SELECT UPPER(k) AS c, UPPER(k) || '-x' AS u, COUNT(*) AS n FROM t GROUP BY c, u HAVING t.u = 'a'",
+    "SELECT UPPER(k) AS c, UPPER(k) || '-x' AS d FROM t GROUP BY c, d HAVING UPPER(k) || '-x' = 'A-x'",
+    "SELECT UPPER(k) AS c, UPPER(k) || '-x' AS d FROM t GROUP BY c, d ORDER BY d DESC",
+    "SELECT DISTINCT UPPER(k) AS c, UPPER(k) || '-x' AS d FROM t GROUP BY c, d ORDER BY LOWER(d) DESC",
     // Which groups stay.
     "SELECT k FROM t GROUP BY k HAVING COUNT(*) > 30",
     "SELECT k, l FROM t GROUP BY k, l HAVING k IS NULL AND COUNT(*) > 1",
@@ -189,9 +193,13 @@ fn is_field(sql: &str) -> bool {
 
 /// The fields in `sql`, out of its texts.
 fn fields_of(sql: &str) -> Vec<&str> {
+    words(sql).filter(|word| is_field(word)).collect()
+}
+
+/// The words in `sql`, out of its texts.
+fn words(sql: &str) -> impl Iterator<Item = &str> {
     let out_of_texts = sql.split('\'').step_by(2);
-    let words = out_of_texts.flat_map(|part| part.split(|c: char| !c.is_alphanumeric()));
-    words.filter(|word| is_field(word)).collect()
+    out_of_texts.flat_map(|part| part.split(|c: char| !c.is_alphanumeric()))
 }
 
 /// Whether a group by `keys` has the value of `sql`, which has no aggregate: each field is
@@ -217,7 +225,7 @@ struct Select {
     /// What is between `SELECT` and the columns, and between them and the `GROUP BY`.
     around: (&'static str, String),
     by: Vec<String>,
-    /// The keys in the `HAVING`.
+    /// The keys and the names of columns in the `HAVING`, out of its aggregates.
     in_having: Vec<String>,
     /// The `HAVING`, and what comes after it.
     rest: String,
@@ -229,6 +237,8 @@ enum Meaning {
     Refused,
     /// Two fields of a `GROUP BY` may be there, and not both.
     Ambiguous,
+    /// The name of a column is in the `HAVING`, which reads the field if there is one.
+    NameInHaving,
     /// Its answer is the one of this `GROUP BY`.
     By(Vec<String>),
 }
@@ -258,6 +268,21 @@ impl Select {
         columns.all(|(sql, _)| is_of_keys(sql, by))
     }
 
+    /// Whether a column uses the field called `name`, which is then there.
+    fn uses(&self, name: &str) -> bool {
+        let mut columns = self.columns.iter();
+        columns.any(|(sql, _)| fields_of(sql).contains(&name))
+    }
+
+    /// Whether the `HAVING` has a name that is of a column and of no field that is known.
+    fn has_name_in_having(&self) -> bool {
+        let mut columns = self.columns.iter().filter(|(_, name)| !self.uses(name));
+        columns.any(|(_, name)| {
+            let mut texts = self.in_having.iter().map(|sql| sql.replace("t.l", ""));
+            texts.any(|sql| words(&sql).any(|word| word == name))
+        })
+    }
+
     /// The rule of a name in a `GROUP BY`, tried with each set of fields that there may be:
     /// it is the field if there is one, and the column if not. A field that a column uses is
     /// there.
@@ -269,10 +294,7 @@ impl Select {
                 continue;
             }
             let position = by.parse::<usize>().ok().map(|n| &self.columns[n - 1].0);
-            let is_used = self
-                .columns
-                .iter()
-                .any(|(sql, _)| fields_of(sql).contains(&by.as_str()));
+            let is_used = self.uses(by);
             let column = self.columns.iter().find(|(_, name)| name == by && !is_used);
             keys.push(match (position, column) {
                 (Some(sql), _) => (sql.clone(), None),
@@ -297,6 +319,7 @@ impl Select {
         match () {
             () if working.is_empty() => Meaning::Refused,
             () if !works(&all) => Meaning::Ambiguous,
+            () if self.has_name_in_having() => Meaning::NameInHaving,
             () if !self.in_having.iter().all(|key| is_of_keys(key, &read(all))) => Meaning::Refused,
             () => {
                 // SQLite has the fields it has.
@@ -377,7 +400,7 @@ impl Selects {
         self.0.of(&all).to_string()
     }
 
-    /// A condition of groups, with the `keys` it has in `used`.
+    /// A condition of groups, with the ones of `keys` it has in `used`.
     fn having(&mut self, keys: &[String], depth: usize, used: &mut Vec<String>) -> String {
         if depth > 0 && self.0.below(2) == 0 {
             let a = self.having(keys, depth - 1, used);
@@ -460,6 +483,11 @@ impl Selects {
         }
         let (mut in_having, mut rest) = (Vec::new(), String::new());
         if self.0.below(2) == 0 {
+            // Sometimes with the name of a column.
+            let mut keys = keys.clone();
+            if self.0.below(4) == 0 {
+                keys.push(self.0.of(&columns).1.clone());
+            }
             rest += &format!(" HAVING {}", self.having(&keys, 2, &mut in_having));
         }
         if self.0.below(2) == 0 {
@@ -508,7 +536,7 @@ async fn random_groups_are_the_ones_of_sqlite() {
         seed(&t, DB, scratch.name(), docs.clone()).await;
         let (mut mongo, mut lite) = (open(&t).await, sqlite(&docs).await);
         let mut selects = Selects(Random(seed_of_selects));
-        let (mut found, mut ambiguous) = (0, 0);
+        let (mut found, mut ambiguous, mut in_having) = (0, 0, 0);
         for n in 0..3_000 {
             let select = selects.select();
             let sql = select.sql(&select.by);
@@ -526,6 +554,13 @@ async fn random_groups_are_the_ones_of_sqlite() {
                     ambiguous += 1;
                     continue;
                 }
+                Meaning::NameInHaving => {
+                    let err = translate(&sql).map_err(|err| err.what);
+                    let is_meant = matches!(err, Err(SqlErrorKind::ColumnInHaving(_)));
+                    assert!(is_meant, "{what}: {sql}\n{err:?}");
+                    in_having += 1;
+                    continue;
+                }
             };
             let both = (sql.as_str(), other.as_str());
             let rows = check_select((&mut mongo, scratch.name()), &mut lite, both, &what).await;
@@ -534,6 +569,7 @@ async fn random_groups_are_the_ones_of_sqlite() {
         // One that finds nothing says little.
         assert!(found > 1_000, "{found}");
         assert!(ambiguous > 10, "{ambiguous}");
+        assert!(in_having > 50, "{in_having}");
     }
 }
 

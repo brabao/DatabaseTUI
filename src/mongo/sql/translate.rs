@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::lang::token::{Token, TokenKind};
 use crate::sql::{self, Dialect};
 
-use super::ast::{Expr, ExprKind, Item, Name, Node, Order, Select};
+use super::ast::{Cond, Expr, ExprKind, Item, Name, Node, Order, Select};
 use super::error::{part, SqlError, SqlErrorKind};
 use super::expr::{is_a_choice, may_be_null, paths_read, value, written};
 use super::js::{collection, Js, Key};
@@ -59,6 +59,7 @@ pub fn translate(statement: &str) -> Result<Translation, SqlError> {
         columns.stage(&names.afresh())?;
     }
     if let Some(having) = &select.having {
+        no_column(having, &columns, &documents)?;
         let unseen = columns.values.iter().map(|(name, _)| name.clone());
         let filter = cond::filter(having, true, &names.in_having(unseen.collect()))?;
         stages.having.push(Js::op("$match", filter));
@@ -341,6 +342,30 @@ fn sort(order: &[Order], columns: &Columns<'_>, names: &Names<'_>) -> Result<Vec
 /// A column that an expression names, its expression and whether it
 /// [has parts](Column::has_parts).
 type Used<'t> = (Name, &'t Expr, bool);
+
+/// Refuses the first name in `having`, out of the aggregates, that is of a column and is
+/// not known to be of a field. As the field, which may not be there, it would find
+/// nothing and not say why; and this is so in what the groups are by too.
+fn no_column(having: &Cond, columns: &Columns<'_>, names: &Names<'_>) -> Result<(), SqlError> {
+    let fields = group::fields_of(columns, names);
+    let mut found = None;
+    Node::Cond(having).walk(&mut |node| {
+        let Node::Expr(e) = node else {
+            return found.is_none();
+        };
+        if let (ExprKind::Field(path), None) = (&e.kind, found) {
+            let column = columns.named(&path[0]);
+            let column = column.filter(|_| !names.is_qualified(path) && !fields.contains(&path[0]));
+            let is_in = |column| path.len() == 1 || is_another_field(column, &path[0], names);
+            found = column.filter(|column| is_in(column)).map(|_| e.span);
+        }
+        found.is_none() && !matches!(e.kind, ExprKind::Aggregate(_))
+    });
+    match found {
+        Some(span) => Err(names.refusal(SqlErrorKind::ColumnInHaving, span)),
+        None => Ok(()),
+    }
+}
 
 /// Whether `column`, called `name`, is a field of the document with another name.
 fn is_another_field(column: &Expr, name: &Name, names: &Names<'_>) -> bool {

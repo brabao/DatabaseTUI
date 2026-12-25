@@ -223,6 +223,12 @@ fn conditions_and_values_that_are_refused() {
             ConditionAsValue(s("a > 5")),
         ),
         ("SELECT MAX(^a > 5) FROM t", ConditionAsValue(s("a > 5"))),
+        // A count takes `FALSE` for one more; and there are two of them, or one.
+        ("SELECT COUNT(^a > 5) FROM t", ConditionInCount(s("a > 5"))),
+        (
+            "SELECT COUNT(DISTINCT ^a > 5) FROM t",
+            ConditionAsValue(s("a > 5")),
+        ),
         (
             "SELECT ^a = 1 OR b = 2 FROM t",
             ConditionAsValue(s("a = 1 OR b = 2")),

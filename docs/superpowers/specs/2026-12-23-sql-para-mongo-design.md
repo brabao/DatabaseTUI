@@ -141,7 +141,10 @@ mudam a divisão nem o realce.
   dos nomes, com `*`, grupos e `DISTINCT` também. `a + b + c` é `(a + b) + c`, então `a + b` está nela, e
   `b + c` não; o mesmo vale para `*`, para `||` e para as chaves de um `GROUP BY`.
 - Num `WHERE`, um apelido não existe, como em SQL: o nome é lido como campo, com um aviso (§5.4). Num
-  `HAVING` também não, e ali é um erro que diz para repetir a expressão. Um nome entre aspas duplas que não
+  `HAVING` também não, e ali é um erro que diz para repetir a expressão, também quando o nome está no
+  `GROUP BY` ou dentro de uma expressão: lido como um campo que não existe, ele não acharia nada, sem
+  dizer por quê. Só é o campo quando alguma coluna usa o campo (`LOWER(uf) AS uf … GROUP BY uf HAVING uf =
+  'SP'`), dentro de um agregado, ou como `t.uf`. Um nome entre aspas duplas que não é de uma coluna nem
   está no `GROUP BY` é um erro que lembra que um texto vai entre aspas simples.
 - Num `GROUP BY`, um nome é o campo, como em SQL, onde ele só é a coluna quando não há esse campo. Aqui não
   há esquema que diga isso, então o nome é o campo quando alguma coluna usa o campo (`LOWER(uf) AS uf …

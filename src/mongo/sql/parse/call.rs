@@ -101,13 +101,16 @@ impl Parser<'_> {
         }
         let is_aggregate = is_count || matches!(function.call, Call::Aggregate(_));
         let distinct = is_aggregate && self.eat_word("DISTINCT");
+        // What to use instead of a condition depends on what is done with it.
+        let refusal = match function.name {
+            "SUM" | "AVG" => SqlErrorKind::ConditionInSum,
+            "COUNT" if !distinct => SqlErrorKind::ConditionInCount,
+            _ => SqlErrorKind::ConditionAsValue,
+        };
         let mut height = 0;
         let mut args = match self.sign_at(0, ")") {
             true => Vec::new(),
-            false if matches!(function.name, "SUM" | "AVG") => {
-                nodes(self.list(Self::tall_number)?, &mut height)
-            }
-            false => nodes(self.list(Self::tall_value)?, &mut height),
+            false => nodes(self.list(|p| p.tall_value_or(refusal))?, &mut height),
         };
         if !self.sign_at(0, ")") {
             return Err(self.refuse(Wanted::Either(",", ")")));

@@ -43,15 +43,16 @@ impl Parser<'_> {
     }
 
     pub(super) fn tall_value(&mut self) -> Parsed<Tall<Expr>> {
-        let read = self.under(false, Self::or)?;
-        self.as_value(read)
+        self.tall_value_or(SqlErrorKind::ConditionAsValue)
     }
 
-    /// A value to add up, where a condition has an advice of its own: the numbers to
-    /// count with.
-    pub(super) fn tall_number(&mut self) -> Parsed<Tall<Expr>> {
+    /// A value where a condition has a `refusal` of its own.
+    pub(super) fn tall_value_or(
+        &mut self,
+        refusal: fn(String) -> SqlErrorKind,
+    ) -> Parsed<Tall<Expr>> {
         match self.under(false, Self::or)? {
-            Read::Cond(c) => Err(self.refusal(SqlErrorKind::ConditionInSum, c.node.span)),
+            Read::Cond(c) => Err(self.refusal(refusal, c.node.span)),
             read => self.as_value(read),
         }
     }

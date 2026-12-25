@@ -306,7 +306,8 @@ struct Doubtful<'e> {
 /// SQL takes a `SELECT` where a name is the field only when the column of that name can
 /// be calculated from the other keys. Its groups are then the same without the field,
 /// where the column would only repeat the others: so the name is the field, whether
-/// there is one or not. Any other name is the column.
+/// there is one or not. Any other name is the column. A `HAVING` would tell the field
+/// from the column, and [does not take](SqlErrorKind::ColumnInHaving) such a name.
 ///
 /// With more names as fields, less can be calculated. So the names that can be fields
 /// are the ones that can be the only one, if they can all be at once: when they cannot,
@@ -374,7 +375,7 @@ fn decide<'e>(
 }
 
 /// The fields of the document that `columns` have, by the first part of their paths.
-fn fields_of(columns: &Columns<'_>, names: &Names<'_>) -> HashSet<Name> {
+pub(super) fn fields_of(columns: &Columns<'_>, names: &Names<'_>) -> HashSet<Name> {
     let mut fields = HashSet::new();
     for (_, column) in &columns.values {
         Node::Expr(column).walk(&mut |node| {

@@ -2138,6 +2138,8 @@ pub enum Msg {
     SqlConditionAsValue,
     /// SELECT on MongoDB: condition `{part}` in a `SUM` or an `AVG`.
     SqlConditionInSum,
+    /// SELECT on MongoDB: condition `{part}` in a `COUNT`.
+    SqlConditionInCount,
     /// SELECT on MongoDB: value `{part}` used as a condition.
     SqlValueAsCondition,
     /// SELECT on MongoDB: `{part}` is `IS TRUE` or another of its kind.
@@ -4769,6 +4771,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlConditionAsValue) => "`{part}` é uma condição, não um valor: use `CASE WHEN … THEN TRUE ELSE FALSE END`.",
         (Locale::En, Msg::SqlConditionInSum) => "`{part}` is a condition, and SUM and AVG take numbers: use `CASE WHEN … THEN 1 ELSE 0 END`.",
         (Locale::PtBr, Msg::SqlConditionInSum) => "`{part}` é uma condição, e SUM e AVG aceitam números: use `CASE WHEN … THEN 1 ELSE 0 END`.",
+        (Locale::En, Msg::SqlConditionInCount) => "`{part}` is a condition, and a COUNT counts the false ones too: use `CASE WHEN … THEN 1 END`.",
+        (Locale::PtBr, Msg::SqlConditionInCount) => "`{part}` é uma condição, e um COUNT conta também as falsas: use `CASE WHEN … THEN 1 END`.",
         (Locale::En, Msg::SqlValueAsCondition) => "`{part}` alone is not a condition: compare it, as in `a = TRUE`.",
         (Locale::PtBr, Msg::SqlValueAsCondition) => "`{part}` sozinho não é uma condição: compare, como em `a = TRUE`.",
         (Locale::En, Msg::SqlIsTruth) => "`{part}` is not accepted: use `= TRUE` or `= FALSE`, with `OR … IS NULL` to keep the empty ones.",

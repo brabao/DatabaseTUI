@@ -309,6 +309,111 @@ fn a_name_in_a_group_by() {
     ]);
 }
 
+/// The answer is the same with the field or without it, but for a `HAVING` that reads the
+/// name: of a field that is not there it would find nothing, and not say why.
+#[test]
+fn a_having_does_not_read_a_name_that_may_be_a_column() {
+    use SqlErrorKind::ColumnInHaving;
+    for (sql, name) in [
+        (
+            "SELECT YEAR(d) AS ano, MONTH(d) AS mes, YEAR(d) * 100 + MONTH(d) AS periodo, \
+             COUNT(*) AS n FROM t GROUP BY ano, mes, periodo HAVING ^periodo >= 202601",
+            "periodo",
+        ),
+        (
+            "SELECT UPPER(uf) AS estado, UPPER(uf) || '-BR' AS sigla, COUNT(*) AS n FROM t \
+             GROUP BY estado, sigla HAVING ^sigla = 'SP-BR'",
+            "sigla",
+        ),
+        (
+            "SELECT YEAR(d) AS ano, YEAR(d) + 1 AS prox FROM t GROUP BY ano, prox \
+             HAVING ^prox > 2000",
+            "prox",
+        ),
+        (
+            "SELECT n, n * 2 AS dobro, COUNT(*) FROM t GROUP BY n, dobro HAVING ^dobro > 0",
+            "dobro",
+        ),
+        (
+            "SELECT 'x' AS tipo, uf FROM t GROUP BY tipo, uf HAVING ^tipo = 'x'",
+            "tipo",
+        ),
+        // Wherever it is, also in what is a key.
+        (
+            "SELECT 'x' AS tipo, uf FROM t GROUP BY tipo, uf \
+             HAVING COUNT(*) > 1 AND NOT (uf IS NULL OR 1 + LENGTH(^tipo) > 1)",
+            "tipo",
+        ),
+        (
+            "SELECT uf, UPPER(uf) AS estado FROM t GROUP BY uf, LOWER(estado) \
+             HAVING LOWER(^estado) = 'sp'",
+            "estado",
+        ),
+        // Inside a column that is another field.
+        (
+            "SELECT endereco AS e FROM t GROUP BY endereco, e HAVING ^e.uf = 'SP'",
+            "e.uf",
+        ),
+    ] {
+        let at = sql.find('^').unwrap();
+        let sql = sql.replace('^', "");
+        assert_eq!(refusal(&sql), (ColumnInHaving(name.into()), &sql[at..]));
+    }
+    check(&[
+        // A qualified name is the field, and so is one in an aggregate.
+        (
+            "SELECT n, n * 2 AS dobro FROM t GROUP BY n, dobro HAVING t.dobro > 0",
+            &["{$match: {\"_id.k1\": {$gt: 0}}}"],
+        ),
+        (
+            "SELECT n, n * 2 AS dobro FROM t GROUP BY n, dobro HAVING MAX(dobro) > 0",
+            &["{$max: \"$dobro\"}", "{$match: {a0: {$gt: 0}}}"],
+        ),
+        // A column that has the field in it says that there is one.
+        (
+            "SELECT LOWER(uf) AS uf FROM t GROUP BY uf HAVING uf = 'SP'",
+            &["{$match: {\"_id.k0\": \"SP\"}}"],
+        ),
+        (
+            "SELECT LOWER(uf) AS sigla FROM t GROUP BY uf HAVING uf = 'SP'",
+            &["{$match: {\"_id.k0\": \"SP\"}}"],
+        ),
+        (
+            "SELECT LOWER(cliente.uf) AS cliente FROM t GROUP BY cliente HAVING cliente.uf = 'SP'",
+            &["{$match: {\"_id.k0.uf\": \"SP\"}}"],
+        ),
+    ]);
+}
+
+/// What comes after the groups has the column for such a name, and not the key.
+#[test]
+fn the_rest_reads_a_name_that_may_be_a_column_as_the_column() {
+    let select = "a, a * 2 AS b FROM t GROUP BY a, b";
+    let twice = "{$multiply: [\"$_id.k0\", 2]}";
+    let column = format!("{{$project: {{_id: 0, a: \"$_id.k0\", b: {twice}}}}}");
+    for (sql, parts) in [
+        (format!("SELECT {select}"), vec![column.clone()]),
+        (
+            format!("SELECT {select} ORDER BY b"),
+            vec![format!("k0: {twice}}}"), column.clone()],
+        ),
+        (
+            format!("SELECT {select} ORDER BY ABS(b)"),
+            vec![format!("vars: {{v0: {twice}}}"), column],
+        ),
+        (
+            format!("SELECT DISTINCT {select} ORDER BY b"),
+            vec![
+                format!("k1: {{$ifNull: [{twice}, null]}}"),
+                "{$sort: {\"_id.k1\": 1}}".into(),
+            ],
+        ),
+    ] {
+        let parts: Vec<_> = parts.iter().map(String::as_str).collect();
+        check(&[(&sql, &parts)]);
+    }
+}
+
 #[test]
 fn no_name_of_a_person_is_a_name_of_the_translation() {
     let js = stages(
