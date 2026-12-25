@@ -12,6 +12,7 @@ use super::expr::{is_a_choice, may_be_null, paths_read, value, written};
 use super::js::{collection, Js, Key};
 use super::names::{Column, Names, Place, Texts, Within};
 use super::notes::{self, Note};
+use super::nothing::{self, Nothing};
 use super::{cond, group, join, literal, parse};
 
 /// What a `SELECT` becomes.
@@ -33,6 +34,10 @@ pub struct Translation {
     /// are, and with a `LIMIT 0` or an `OFFSET`, which always do. Then there may be no
     /// rows, as in any other `SELECT`.
     pub single_row: bool,
+    /// With [`single_row`](Self::single_row), what the columns give when nothing was found,
+    /// by their positions. A row with any other value there is of documents that were found.
+    /// Without the columns that have some other value, or one only the server knows.
+    pub nothing: Vec<(usize, Nothing)>,
 }
 
 /// The `aggregate` that gives what the `SELECT` `statement` asks for: one
@@ -91,7 +96,7 @@ pub fn translate(statement: &str) -> Result<Translation, SqlError> {
     }
     if (names.grouped().is_some() || names.is_joined()) && select.limit == Some(0) {
         // The one after a group or a `JOIN` would read all of the documents first.
-        stages.first_filter.insert(0, nothing());
+        stages.first_filter.insert(0, no_documents());
     }
     let keys = sort_keys(&select.order, &columns, &names)?;
     match keys_of_first(&keys, &names) {
@@ -102,11 +107,16 @@ pub fn translate(statement: &str) -> Result<Translation, SqlError> {
     stages.columns.extend(columns.stage(&names)?);
     let collection = collection(&select.from.collection);
     let may_lose_it = select.having.is_some() || select.offset > Some(0);
+    let single_row = is_one_row && !may_lose_it && select.limit != Some(0);
+    let of_nothing = columns.values.iter().enumerate();
+    let of_nothing = of_nothing.filter(|_| single_row);
+    let nothing = of_nothing.filter_map(|(i, (_, e))| Some((i, nothing::of(e)?)));
     Ok(Translation {
+        nothing: nothing.collect(),
         js: format!("{collection}.aggregate({})", stages.pipeline()),
         columns: columns.names,
         notes: notes::of(&select, &documents),
-        single_row: is_one_row && !may_lose_it && select.limit != Some(0),
+        single_row,
     })
 }
 
@@ -531,7 +541,7 @@ fn key_of(e: &Expr, names: &Names<'_>) -> Result<SortKey, SqlError> {
 }
 
 /// The stage that finds nothing, and reads nothing when it is the first one.
-fn nothing() -> Js {
+fn no_documents() -> Js {
     let of_none = Js::ops("$in", Vec::new());
     Js::op("$match", Js::Object(vec![(Key::Op("_id"), of_none)]))
 }
@@ -545,7 +555,7 @@ fn page(select: &Select) -> Vec<Js> {
     }
     stages.extend(select.limit.map(|limit| match limit {
         // `$limit` does not take a zero.
-        0 => nothing(),
+        0 => no_documents(),
         limit => Js::op("$limit", count(limit)),
     }));
     stages

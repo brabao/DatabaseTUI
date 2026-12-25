@@ -11,7 +11,7 @@
 //! `aggregate` of the tree: `translate` has the stages and their order, `cond` the
 //! conditions, `expr` the values, `group` the aggregates and the groups, `join` the
 //! other collections, and `names` what each name is; `js` is what writes the JavaScript,
-//! and `notes` what to say when there are no rows.
+//! `notes` what to say when there are no rows, and `nothing` how to know it of an aggregate.
 
 use crate::lang::token::TokenKind;
 use crate::sql::{self, Dialect};
@@ -29,12 +29,14 @@ mod literal;
 mod moment;
 mod names;
 mod notes;
+mod nothing;
 pub(crate) mod parse;
 mod translate;
 pub(crate) mod words;
 
 pub use error::{NameFault, SqlError, SqlErrorKind, Wanted};
 pub use notes::Note;
+pub use nothing::Nothing;
 pub use translate::{translate, Translation};
 
 /// What a statement of a MongoDB tab is.
@@ -66,6 +68,11 @@ pub fn kind(statement: &str) -> Kind {
         };
     }
     other_sql(code).map_or(Kind::Script, Kind::OtherSql)
+}
+
+/// Where the first word of `statement` starts, after the comments before it.
+pub(crate) fn start_of_code(statement: &str) -> usize {
+    statement.len() - skip_comments(statement).len()
 }
 
 /// The tokens of code of `text`, read as SQL, with what each reads.
@@ -193,20 +200,23 @@ fn skip_comments(text: &str) -> &str {
     }
 }
 
+/// The statements of SQL that [`Kind::OtherSql`] names: the first word of each, and the second
+/// one, but for the one that has a name there.
+const STATEMENTS: &[(&str, &str)] = &[
+    ("INSERT", "INTO"),
+    ("DELETE", "FROM"),
+    ("UPDATE", ""),
+    ("CREATE", "TABLE"),
+    ("DROP", "TABLE"),
+    ("ALTER", "TABLE"),
+    ("TRUNCATE", "TABLE"),
+    ("EXPLAIN", "SELECT"),
+];
+
 /// The first word of `code` when it starts with a statement of SQL other
 /// than a `SELECT`. None of them is JavaScript that runs, but for a template
 /// with a tag and a blank between them (``update `x` ``).
 fn other_sql(code: &str) -> Option<&'static str> {
-    const STATEMENTS: &[(&str, &str)] = &[
-        ("INSERT", "INTO"),
-        ("DELETE", "FROM"),
-        ("UPDATE", ""),
-        ("CREATE", "TABLE"),
-        ("DROP", "TABLE"),
-        ("ALTER", "TABLE"),
-        ("TRUNCATE", "TABLE"),
-        ("EXPLAIN", "SELECT"),
-    ];
     let end = code.find(|c| !is_ident_part(c)).unwrap_or(code.len());
     let &(word, second) = STATEMENTS
         .iter()

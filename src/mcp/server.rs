@@ -787,4 +787,44 @@ pub(super) mod tests {
             .is_ok());
         assert_eq!(s.sessions.opened(), 2, "the timed-out session was replaced");
     }
+
+    /// A read, in a server that may not write too, with the columns that it names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_select() {
+        let host = "fake://mcp-select";
+        let docs = vec![doc! {"b": 1}, doc! {"b": 2, "a": "x"}];
+        register_fake_docs(FakeDocs::new(host).answer_aggregate("loja", "c", docs));
+        for (write, production) in [(false, true), (true, false)] {
+            let (_d, s) = server_on(host, write, write, production);
+            let v = call(&s, query("SELECT a, b FROM c")).await.unwrap();
+            let rows = r#"[{"a":null,"b":1},{"a":"x","b":2}]"#;
+            assert_eq!(v["rows"].to_string(), rows);
+            assert_eq!(v["columns"][0]["name"], "a", "{v}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_sql_that_is_not_a_select_is_refused() {
+        let host = "fake://mcp-other-sql";
+        let srv = register_fake_docs(FakeDocs::new(host));
+        let (_d, s) = server(host, true);
+        for (sql, word) in [
+            ("INSERT INTO c (a) VALUES (1)", "INSERT"),
+            ("UPDATE c SET a = 1", "UPDATE"),
+            ("DELETE FROM c", "DELETE"),
+            ("CREATE TABLE c (a INT)", "CREATE"),
+            ("DROP TABLE c", "DROP"),
+            ("ALTER TABLE c ADD b INT", "ALTER"),
+            ("TRUNCATE TABLE c", "TRUNCATE"),
+            ("EXPLAIN SELECT a FROM c", "EXPLAIN"),
+        ] {
+            for tool in [query(sql), execute(sql)] {
+                let e = call(&s, tool).await.unwrap_err();
+                let text = crate::mongo::sql::SqlErrorKind::OtherStatement(word).message();
+                assert_eq!(e.message, format!("{text} (line 1, column 1)"));
+                assert_eq!(e.code, ErrorCode::Database);
+            }
+        }
+        assert_untouched(&srv);
+    }
 }

@@ -2607,6 +2607,49 @@ fn mongo_agent_reads() {
     assert!(t.screen().contains("db.c.find()"));
 }
 
+/// A `SELECT` is a read in both modes, on production too: it asks nothing.
+#[test]
+fn mongo_agent_runs_a_select() {
+    let sql = "SELECT s, x FROM c WHERE s = '2026-01-01'";
+    let note = databasetui::mongo::sql::translate(sql).unwrap().notes[0].clone();
+    for free in [false, true] {
+        let name = format!("ai-mongo-select-{free}");
+        let docs = replica(&name)
+            .answer_aggregate("test", "c", vec![doc! {"s": "um"}])
+            .answer_aggregate("test", "vazia", vec![]);
+        let (mut t, fake, server) = mongo_ai_app(
+            docs,
+            "production = true",
+            queries(&[
+                "SELECT x, s FROM c;",
+                "-- nada\nSELECT s, x FROM vazia WHERE s = '2026-01-01'",
+                "INSERT INTO c (s) VALUES ('dois')",
+            ]),
+            |_| {},
+        );
+        if free {
+            toggle_mode(&mut t);
+        }
+        ask(&mut t, "leia");
+        until_done(&mut t);
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        let out = heard(&fake, 1);
+        assert!(!out.is_error, "{out:?}");
+        assert_eq!(out.content, "x\ts\nNULL\tum\n-- 1 rows\n");
+        let out = heard(&fake, 2);
+        assert!(!out.is_error, "{out:?}");
+        assert!(out.content.contains("s\tx\n"), "{out:?}");
+        let said = format!("> {}\n", note.message());
+        assert!(out.content.contains(&said), "{out:?}");
+        let out = heard(&fake, 3);
+        assert!(
+            out.is_error && out.content.contains("`insertOne`"),
+            "{out:?}"
+        );
+        assert_eq!(ids(&server), [1]);
+    }
+}
+
 #[test]
 fn run_sql_is_accepted_as_run_query() {
     let (mut t, fake, _server) = mongo_ai_app(

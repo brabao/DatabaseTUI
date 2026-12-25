@@ -373,6 +373,45 @@ fn mongo_cli_script_json_and_log() {
     }
 }
 
+/// SQL and JavaScript in one script, and what a `SELECT` that finds nothing says.
+#[test]
+fn mongo_cli_select() {
+    for t in mongo_targets() {
+        let scratch = Scratch::new(&t, "cli_select");
+        let c = scratch.name();
+        let docs = vec![doc! {"_id": 1, "b": 1}, doc! {"_id": 2, "a": "x", "b": 2}];
+        block_on(seed(&t, DB, c, docs));
+        let home = Home::new(&saved("m", &t, false));
+        let query = |format: &str, script: &str| {
+            home.run(
+                &["query", "-c", "m", "-d", DB, "--format", format, script],
+                &[("DATABASETUI_PASSWORD_M", PASSWORD)],
+            )
+        };
+        let script = format!("const n = 1;\nprint('ação', n)\nSELECT a, b FROM {c} ORDER BY b;");
+        let v = ok(&query("json", &script));
+        assert_eq!(v["log"], serde_json::json!(["ação 1"]), "{}: {v}", t.name);
+        let rows = r#"[{"a":null,"b":1},{"a":"x","b":2}]"#;
+        assert_eq!(v["rows"].to_string(), rows, "{}", t.name);
+        let o = query(
+            "csv",
+            &format!("SELECT b, a FROM {c} WHERE a = '2026-01-01'"),
+        );
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+        assert_eq!(o.status.code(), Some(0), "{}", t.name);
+        assert_eq!(text(&o.stdout).trim_end(), "b,a", "{}", t.name);
+        assert!(text(&o.stderr).contains("DATE '"), "{}", text(&o.stderr));
+        let o = query(
+            "json",
+            &format!("print('é')\r\nINSERT INTO {c} (a) VALUES (1)"),
+        );
+        assert_eq!(o.status.code(), Some(1), "{}", t.name);
+        let said = json(&o)["error"]["message"].as_str().unwrap().to_owned();
+        assert!(said.contains("`insertOne`"), "{said}");
+        assert!(said.ends_with("(line 2, column 1)"), "{said}");
+    }
+}
+
 #[test]
 fn mongo_cli_write_without_the_flag_is_refused() {
     for t in mongo_targets() {

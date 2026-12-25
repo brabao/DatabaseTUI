@@ -293,10 +293,13 @@ fn object_id(s: &str) -> Option<ObjectId> {
 ///
 /// Columns are the top-level keys in the order they first appear, with `_id` first when any
 /// document has one. Keys that only show up in later batches are added with [`Shape::admit`].
+/// The columns may also be [known](Shape::known) before the documents.
 #[derive(Debug, Clone, Default)]
 pub struct Shape {
     columns: Vec<Column>,
     index: HashMap<String, usize>,
+    /// How many of the columns, the first ones, were known before the documents.
+    known: usize,
 }
 
 /// The type name of a column given the distinct non-null types seen in it.
@@ -308,26 +311,33 @@ fn type_of(seen: &[&'static str]) -> &'static str {
     }
 }
 
+/// The top-level keys of `docs` in the order they first appear, and the distinct types of each
+/// one's values, without `null`.
+fn types_in(docs: &[Document]) -> (Vec<&str>, HashMap<&str, Vec<&'static str>>) {
+    let mut order: Vec<&str> = Vec::new();
+    let mut seen: HashMap<&str, Vec<&'static str>> = HashMap::new();
+    for doc in docs {
+        for (k, v) in doc {
+            let types = seen.entry(k.as_str()).or_insert_with(|| {
+                order.push(k.as_str());
+                Vec::new()
+            });
+            let t = bson_type_name(v);
+            if t != "null" && !types.contains(&t) {
+                types.push(t);
+            }
+        }
+    }
+    (order, seen)
+}
+
 impl Shape {
     /// Builds the columns from the first batch of documents.
     ///
     /// A column's `type_name` is the BSON type seen, `mixed` when more than one type shows up
     /// (`null` is not counted), and `null` when only nulls were seen.
     pub fn from_first_batch(docs: &[Document]) -> Shape {
-        let mut order: Vec<&str> = Vec::new();
-        let mut seen: HashMap<&str, Vec<&'static str>> = HashMap::new();
-        for doc in docs {
-            for (k, v) in doc {
-                let types = seen.entry(k.as_str()).or_insert_with(|| {
-                    order.push(k.as_str());
-                    Vec::new()
-                });
-                let t = bson_type_name(v);
-                if t != "null" && !types.contains(&t) {
-                    types.push(t);
-                }
-            }
-        }
+        let (mut order, seen) = types_in(docs);
         if let Some(pos) = order.iter().position(|k| *k == "_id") {
             let id = order.remove(pos);
             order.insert(0, id);
@@ -336,6 +346,20 @@ impl Shape {
         for name in order {
             shape.push(name, type_of(&seen[name]));
         }
+        shape
+    }
+
+    /// The columns `names`, in that order, whatever the documents have: a document without one
+    /// has a null there ([`Shape::row`]). Their types are the ones of `docs`, the first batch,
+    /// as in [`Shape::from_first_batch`].
+    pub fn known(names: &[String], docs: &[Document]) -> Shape {
+        let (_, seen) = types_in(docs);
+        let mut shape = Shape::default();
+        for name in names {
+            let types = seen.get(name.as_str()).map_or(&[][..], Vec::as_slice);
+            shape.push(name, type_of(types));
+        }
+        shape.known = names.len();
         shape
     }
 
@@ -366,11 +390,17 @@ impl Shape {
     }
 
     /// Turns a document into a row in column order; a key the document lacks is
-    /// [`Value::Missing`], and keys with no column are left out.
+    /// [`Value::Missing`], or [`Value::Null`] in a [known](Shape::known) column, and keys with
+    /// no column are left out.
     pub fn row(&self, doc: &Document) -> Vec<Value> {
+        let absent = |i| match i < self.known {
+            true => Value::Null,
+            false => Value::Missing,
+        };
         self.columns
             .iter()
-            .map(|c| doc.get(&c.name).map_or(Value::Missing, to_value))
+            .enumerate()
+            .map(|(i, c)| doc.get(&c.name).map_or_else(|| absent(i), to_value))
             .collect()
     }
 }
@@ -712,5 +742,44 @@ mod tests {
         let row: Vec<Value> = d.values().map(to_value).collect();
         let expected = relaxed_json(&Bson::Document(d));
         assert_eq!(document_json(&keys, &row), expected);
+    }
+
+    /// The columns of a `SELECT` are there before the documents, which may lack them.
+    #[test]
+    fn known_columns_do_not_depend_on_the_documents() {
+        let names = ["b", "a", "z", "_id"].map(String::from);
+        let docs = [
+            doc! {"_id": 1, "a": "x"},
+            doc! {"_id": 2, "a": 1, "b": null, "z": 2.5},
+        ];
+        let mut shape = Shape::known(&names, &docs);
+        let columns = |shape: &Shape| -> Vec<(String, String)> {
+            let all = shape.columns().iter();
+            all.map(|c| (c.name.clone(), c.type_name.clone())).collect()
+        };
+        let pair = |(name, of): (&str, &str)| (name.to_string(), of.to_string());
+        let want = [
+            ("b", "null"),
+            ("a", "mixed"),
+            ("z", "double"),
+            ("_id", "int"),
+        ]
+        .map(pair);
+        assert_eq!(columns(&shape), want);
+        assert_eq!(
+            shape.row(&docs[0]),
+            [
+                Value::Null,
+                Value::Text("x".into()),
+                Value::Null,
+                Value::Int(1)
+            ]
+        );
+        // One more, which only the documents know, is missing where it is not there.
+        assert_eq!(shape.admit(&doc! {"a": 1, "more": true}).len(), 1);
+        assert_eq!(shape.row(&docs[0])[4], Value::Missing);
+        let empty = Shape::known(&names, &[]);
+        assert!(empty.columns().iter().all(|c| c.type_name == "null"));
+        assert_eq!(empty.columns().len(), 4);
     }
 }

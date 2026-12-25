@@ -1752,7 +1752,7 @@ fn statement_event(
         SessionEvent::Log { run_id, text } => {
             if current(tab, run_id) {
                 if let Some(t) = tab.results.current_mut() {
-                    t.rs.log.push(text);
+                    t.rs.push_log(text);
                 }
             }
             (Vec::new(), None)

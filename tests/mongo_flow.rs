@@ -3068,3 +3068,151 @@ fn a_commit_that_did_not_work_is_no_saved_work() {
         assert!(server.commands().is_empty(), "{name}");
     }
 }
+
+/// An app on a server whose `test.c` answers every `aggregate` with `docs`.
+fn app_answering(name: &str, docs: Vec<Document>) -> (TestApp, FakeDocsServer) {
+    let host = format!("fake://{name}");
+    let server = register_fake_docs(FakeDocs::new(&host).answer_aggregate("test", "c", docs));
+    (bound(&TOML.replace("fake://mongo-flow", &host)), server)
+}
+
+/// `F5` runs the `SELECT` under the cursor alone, and the history has the SQL.
+#[test]
+fn f5_runs_the_select_under_the_cursor() {
+    let found = vec![doc! {"b": 1}, doc! {"b": 2, "a": "x"}];
+    let (mut t, server) = app_answering("mongo-flow-select", found);
+    t.type_str("db.c.drop()\nSELECT a, b\nFROM c\nWHERE b > 0;\ndb.c.drop()");
+    t.plain(KeyCode::Up);
+    t.plain(KeyCode::F(5));
+    until_idle(&mut t);
+    let rs = TestApp::result(&t.app).unwrap();
+    let names: Vec<&str> = rs.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!((names, rs.row_count()), (vec!["a", "b"], 2));
+    let ops = server.ops();
+    assert!(!ops.iter().any(|op| op.starts_with("drop")), "{ops:?}");
+    let e = only_entry(&mut t);
+    assert_eq!(e.sql, "SELECT a, b\nFROM c\nWHERE b > 0");
+    assert_eq!(
+        (e.kind, e.status, e.rows),
+        (StatementKind::Select, RunStatus::Ok, Some(2))
+    );
+    // The grid copies what it shows.
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    t.key(KeyCode::Down, KeyModifiers::SHIFT);
+    t.key(KeyCode::Right, KeyModifiers::SHIFT);
+    t.take_osc();
+    t.key(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+    assert!(matches!(t.app.modal(), Some(Modal::CopyAs(_))));
+    t.plain(KeyCode::Right);
+    t.plain(KeyCode::Right);
+    t.plain(KeyCode::Enter);
+    let out = t.app.take_terminal_output();
+    let want =
+        databasetui::clipboard::osc52_sequence("{\"a\":null,\"b\":1}\n{\"a\":\"x\",\"b\":2}\n")
+            .unwrap();
+    assert!(out.contains(&want), "{out:?}");
+    // And exports it, but for the whole result, which would run the statement again.
+    t.plain(KeyCode::Char('e'));
+    let Some(Modal::Export(st)) = t.app.modal() else {
+        panic!("{:?}", t.app.modal());
+    };
+    assert!(st.documents && st.validate().is_ok());
+}
+
+/// The cursor goes to what a translation refuses, wherever the statement is in the text.
+#[test]
+fn an_error_in_a_select_takes_the_cursor_there() {
+    let (mut t, server) = app_answering("mongo-flow-select-error", vec![]);
+    t.type_str("print('ação')\n\nSELECT 'é', a\nFROM c WHERE COUNT(*) > 1");
+    let line = "FROM c WHERE COUNT(*) > 1";
+    let want = |t: &TestApp| {
+        let at = t.app.tabs().active().buffer.cursor();
+        assert_eq!((at.line, at.col), (3, line.find("COUNT").unwrap()));
+    };
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    until_idle(&mut t);
+    let said = status(&t).expect("the error");
+    assert!(said.contains("COUNT(*)"), "{said}");
+    let place = trf(Msg::ErrorAt, &[("line", &4), ("col", &14), ("msg", &"")]);
+    assert!(said.starts_with(&place), "{said}");
+    // `Enter` on the entry of the Output goes there.
+    t.pump_until("the entries", TIMEOUT, |a| a.output().entries.len() == 2);
+    let e = t.app.output().entries[0].clone();
+    assert_eq!(
+        (e.status, e.kind),
+        (RunStatus::Error, StatementKind::Select)
+    );
+    assert_eq!(e.error_pos, e.sql.find("COUNT"));
+    t.key(KeyCode::Home, KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Enter);
+    want(&t);
+    let ops = server.ops();
+    assert!(!ops.iter().any(|op| op.contains("test.c")), "{ops:?}");
+}
+
+/// The plan of a `SELECT` is the one of its `aggregate`; the history has the SQL.
+#[test]
+fn ctrl_e_and_alt_e_explain_a_select() {
+    let host = "fake://mongo-flow-select-explain";
+    let server = register_fake_docs(FakeDocs::new(host).explained(doc! {
+        "queryPlanner": {"winningPlan": {"stage": "COLLSCAN"}},
+        "ok": 1.0,
+    }));
+    let mut t = bound(&TOML.replace("fake://mongo-flow", host));
+    let sql = "SELECT a FROM c WHERE a = 1";
+    t.type_str(sql);
+    for (i, key) in [KeyModifiers::CONTROL, KeyModifiers::ALT]
+        .into_iter()
+        .enumerate()
+    {
+        t.key(KeyCode::Char('e'), key);
+        t.pump_until("the plan", TIMEOUT, |a| {
+            a.tabs().active().running.is_none() && a.output().entries.len() > i
+        });
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        let e = t.app.output().entries[0].clone();
+        assert_eq!((e.sql.as_str(), e.status), (sql, RunStatus::Ok));
+        let (_, command) = server.commands().remove(i);
+        let explained = command.get_document("explain").unwrap();
+        assert_eq!(explained.get_str("aggregate").unwrap(), "c");
+    }
+    retype(&mut t, "INSERT INTO c (a) VALUES (1)");
+    t.key(KeyCode::Char('e'), KeyModifiers::CONTROL);
+    t.pump_until("the error", TIMEOUT, |a| a.output().entries.len() == 3);
+    let said = status(&t).unwrap();
+    assert!(said.contains("`insertOne`"), "{said}");
+}
+
+/// A grid without rows has room to say why.
+#[test]
+fn the_notes_of_a_select_show_below_its_grid() {
+    app_language();
+    let (mut t, _) = app_answering("mongo-flow-select-notes", vec![]);
+    let sql = "SELECT a FROM c WHERE a = '2026-01-01'";
+    run(&mut t, sql);
+    let notes = databasetui::mongo::sql::translate(sql).unwrap().notes;
+    let note = notes[0].message();
+    let rs = TestApp::result(&t.app).unwrap();
+    assert_eq!(
+        (rs.log.as_slice(), rs.row_count()),
+        (&[note.clone()][..], 0)
+    );
+    // The columns still show: it is the grid, not the text.
+    assert!(text_view(&t).is_none());
+    let flat = |s: &str| s.replace(|c: char| c == '│' || c.is_whitespace(), "");
+    for (w, h) in [(120, 30), (80, 24)] {
+        let screen = t.screen_sized(w, h);
+        assert!(flat(&screen).contains(&flat(&note)), "{note}\n{screen}");
+    }
+    t.plain(KeyCode::F(3));
+    let screen = without_timing(&t.screen_sized(80, 24));
+    insta::assert_snapshot!("select_note_80x24", screen);
+    // What a script prints is in the text view, as always.
+    retype(&mut t, "print('oi'), db.c.aggregate([])");
+    t.plain(KeyCode::F(5));
+    until_idle(&mut t);
+    let screen = t.screen();
+    assert!(!screen.lines().any(|l| l.contains("│oi ")), "{screen}");
+}

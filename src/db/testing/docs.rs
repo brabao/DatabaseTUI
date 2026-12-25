@@ -186,6 +186,8 @@ pub struct FakeDocs {
     tx_check_failure: Option<DbError>,
     /// The error every `aggregate` cursor of a `(database, collection)` opens with.
     aggregate_failures: Vec<(String, String, DbError)>,
+    /// What every `aggregate` cursor of a `(database, collection)` gives.
+    aggregate_answers: Vec<(String, String, Vec<Document>)>,
     /// The error `list_indexes` fails with per `(database, collection)`.
     list_indexes_failures: Vec<(String, String, DbError)>,
     /// Whether `$sample` answers every document, whatever its `size`.
@@ -225,6 +227,7 @@ impl FakeDocs {
             hold_tx_checks: false,
             tx_check_failure: None,
             aggregate_failures: Vec::new(),
+            aggregate_answers: Vec::new(),
             list_indexes_failures: Vec::new(),
             oversample: false,
             explained: doc! {"queryPlanner": {}, "ok": 1.0},
@@ -519,6 +522,14 @@ impl FakeDocs {
     pub fn fail_aggregate(mut self, db: &str, coll: &str, error: DbError) -> Self {
         self.aggregate_failures
             .push((db.to_owned(), coll.to_owned(), error));
+        self
+    }
+
+    /// Makes every `aggregate` cursor on `db.coll` give `docs`, whatever its pipeline is: the
+    /// stages the fake does not run too.
+    pub fn answer_aggregate(mut self, db: &str, coll: &str, docs: Vec<Document>) -> Self {
+        self.aggregate_answers
+            .push((db.to_owned(), coll.to_owned(), docs));
         self
     }
 
@@ -965,16 +976,11 @@ fn run_pipeline(
     Ok(docs)
 }
 
-/// The error `failures` holds for `db.coll`, if any.
-fn failure<'f>(
-    failures: &'f [(String, String, DbError)],
-    db: &str,
-    coll: &str,
-) -> Option<&'f DbError> {
-    failures
-        .iter()
+/// What `all` holds for `db.coll`, if anything.
+fn of_collection<'f, T>(all: &'f [(String, String, T)], db: &str, coll: &str) -> Option<&'f T> {
+    all.iter()
         .find(|(d, c, _)| d == db && c == coll)
-        .map(|(_, _, error)| error)
+        .map(|(_, _, held)| held)
 }
 
 /// The transaction of a [`FakeDocsBackend`].
@@ -1141,7 +1147,7 @@ impl FakeDocsBackend {
                 };
                 self.state.record(format!("aggregate {ns}"), comment);
                 let rejections = &self.state.spec.rejections;
-                if let Some(error) = coll.as_ref().and_then(|c| failure(rejections, db, c)) {
+                if let Some(error) = coll.as_ref().and_then(|c| of_collection(rejections, db, c)) {
                     lock(&self.tx).spare();
                     return Err(error.clone());
                 }
@@ -1149,14 +1155,17 @@ impl FakeDocsBackend {
                 let docs = docs?;
                 if let Some(error) = coll
                     .as_ref()
-                    .and_then(|c| failure(&self.state.spec.aggregate_failures, db, c))
+                    .and_then(|c| of_collection(&self.state.spec.aggregate_failures, db, c))
                 {
                     return Err(error.clone());
                 }
-                (
-                    ns,
-                    run_pipeline(docs, pipeline, self.state.spec.oversample)?,
-                )
+                let answers = &self.state.spec.aggregate_answers;
+                let answer = coll.as_ref().and_then(|c| of_collection(answers, db, c));
+                let docs = match answer {
+                    Some(docs) => docs.clone(),
+                    None => run_pipeline(docs, pipeline, self.state.spec.oversample)?,
+                };
+                (ns, docs)
             }
         };
         let tx = tx.then(|| (self.tx.clone(), lock(&self.tx).begun));
@@ -1423,7 +1432,7 @@ impl MongoBackend for FakeDocsBackend {
     ) -> Result<Vec<Document>, DbError> {
         self.state
             .record(format!("listIndexes {db}.{coll}"), comment);
-        if let Some(error) = failure(&self.state.spec.list_indexes_failures, db, coll) {
+        if let Some(error) = of_collection(&self.state.spec.list_indexes_failures, db, coll) {
             return Err(error.clone());
         }
         let data = lock(&self.state.data);
@@ -1481,7 +1490,7 @@ impl MongoBackend for FakeDocsBackend {
         if held.any(|(db, coll)| (db, coll) == (&ns.db, &ns.coll)) {
             std::future::pending::<()>().await;
         }
-        if let Some(error) = failure(&self.state.spec.lookup_failures, &ns.db, &ns.coll) {
+        if let Some(error) = of_collection(&self.state.spec.lookup_failures, &ns.db, &ns.coll) {
             return Err(error.clone());
         }
         let data = lock(&self.state.data);

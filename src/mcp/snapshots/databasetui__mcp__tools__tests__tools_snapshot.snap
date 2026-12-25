@@ -132,7 +132,7 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
   },
   {
     "name": "query",
-    "description": "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...), or on a MongoDB connection a mongosh-style JavaScript script, and return its columns and rows as JSON. On SQL the database itself enforces read-only; a MongoDB script that writes is refused before the write is sent. Select only the columns you need.",
+    "description": "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...), or on a MongoDB connection a mongosh-style JavaScript script, and return its columns and rows as JSON. On SQL the database itself enforces read-only; a MongoDB script that writes is refused before the write is sent. On MongoDB a SELECT is translated to an aggregate. Select only the columns you need.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -150,7 +150,7 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         },
         "script": {
           "type": "string",
-          "description": "A mongosh-style script for a MongoDB connection (several statements allowed; the last one's result is returned). A synonym of sql: give one of the two."
+          "description": "A mongosh-style script for a MongoDB connection (several statements allowed; the last one's result is returned). A SELECT in it is translated to an aggregate; other SQL does not run. A synonym of sql: give one of the two."
         },
         "database": {
           "type": "string",
@@ -195,7 +195,7 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         },
         "script": {
           "type": "string",
-          "description": "A mongosh-style script for a MongoDB connection (several statements allowed; the last one's result is returned). A synonym of sql: give one of the two."
+          "description": "A mongosh-style script for a MongoDB connection (several statements allowed; the last one's result is returned). A SELECT in it is translated to an aggregate; other SQL does not run. A synonym of sql: give one of the two."
         },
         "database": {
           "type": "string",

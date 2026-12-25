@@ -45,6 +45,9 @@ pub struct ResultSet {
     pub error: Option<String>,
     /// What the statement printed, in order (MongoDB); empty for SQL.
     pub log: Vec<String>,
+    /// How many of the last lines of `log` are about the rows, and not what the statement
+    /// printed ([`ResultSet::notes`]).
+    notes: usize,
     /// Cached display widths, kept up to date by `new`, `push_rows` and
     /// `extend_columns`.
     widths: Vec<u16>,
@@ -77,6 +80,18 @@ impl ResultSet {
         let log = std::mem::take(&mut self.log);
         *self = next;
         self.log = log;
+    }
+
+    /// Adds `line` to the log. One that comes after the columns is a note about the rows.
+    pub fn push_log(&mut self, line: String) {
+        self.log.push(line);
+        self.notes += usize::from(!self.columns.is_empty());
+    }
+
+    /// The lines of the log about the rows, which show with them: why a `SELECT` on MongoDB
+    /// may have found nothing.
+    pub fn notes(&self) -> &[String] {
+        &self.log[self.log.len().saturating_sub(self.notes)..]
     }
 
     /// Result columns.
@@ -1130,6 +1145,22 @@ mod tests {
         assert_eq!(rs.log, ["a", "b"]);
         assert_eq!(rs.error, None);
         assert_eq!(rs.columns().len(), 1);
+    }
+
+    /// What was printed before the columns is not about the rows.
+    #[test]
+    fn the_notes_are_the_log_after_the_columns() {
+        let mut rs = ResultSet::default();
+        rs.push_log("printed".into());
+        assert!(rs.notes().is_empty());
+        rs.replace_keeping_log(ResultSet::new(vec![col("a")]));
+        assert!(rs.notes().is_empty());
+        rs.push_rows(Vec::new(), true);
+        rs.push_log("note".into());
+        assert_eq!(rs.notes(), ["note"]);
+        assert_eq!(rs.log, ["printed", "note"]);
+        rs.replace_keeping_log(ResultSet::failed("e".into(), None));
+        assert!(rs.notes().is_empty());
     }
 
     #[test]

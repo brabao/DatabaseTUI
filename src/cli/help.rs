@@ -29,7 +29,8 @@ Access rules (query):
                                  or a bulkWrite holding one of the last two)
 
 MongoDB: query takes a mongosh-style script (several statements; the result is the
-last one's, and what print wrote comes back as the log). With --write it runs in one
+last one's, and what print wrote comes back as the log). A SELECT in it is translated
+to an aggregate, with its columns in the order written. With --write it runs in one
 transaction on a replica set or sharded cluster. On a standalone server, and for DDL
 (createCollection, createView, createIndex, drop*, renameCollection), $out, $merge and
 capped or time-series collections, it does not: the result says \"atomic\": false
@@ -191,7 +192,8 @@ Filter:
              On MongoDB, runs a mongosh-style script: several statements, the result\n\
              of the last one, and what print wrote as the log (\"log\" in JSON; above\n\
              the table, or on stderr in the other formats). Documents come out as\n\
-             Extended JSON in json and jsonl. It reads only, unless --write.\n\n\
+             Extended JSON in json and jsonl. A SELECT is translated to an aggregate;\n\
+             no other SQL statement runs. It reads only, unless --write.\n\n\
              A script that writes runs in one transaction on a replica set or sharded\n\
              cluster: all or nothing. Not on a standalone server, nor createCollection,\n\
              createView, createIndex, drop, dropIndex, dropDatabase, renameCollection,\n\
@@ -212,6 +214,7 @@ Query:
             "databasetui query -c sales \"select * from orders where id = 42\"\n  \
              databasetui query -c sales --write \"update orders set status = 'paid' where id = 42\"\n  \
              databasetui query -c events \"db.orders.find({status: 'paid'}).limit(5)\"\n  \
+             databasetui query -c events \"select status, count(*) from orders group by status\"\n  \
              databasetui query -c events --write 'db.orders.updateOne({_id: 1}, {$set: {status: \"paid\"}})'",
         ),
         CommandName::Mcp => unreachable!("returned above"),
@@ -272,6 +275,11 @@ mod tests {
         assert!(COMMANDS.contains("MongoDB                        the same flags"));
         for word in ["--write", "deleteMany({})", "administrative", "\"atomic\""] {
             assert!(COMMANDS.contains(word), "{word}: {COMMANDS}");
+        }
+        for text in [query.as_str(), COMMANDS] {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let text = words.join(" ");
+            assert!(text.contains("is translated to an aggregate"), "{text}");
         }
         // Both tools of `mcp` take scripts.
         for tool in [

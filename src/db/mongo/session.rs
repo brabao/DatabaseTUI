@@ -37,6 +37,12 @@
 //! mentions a write the server never answered. Both count only what stays: in autocommit, all
 //! of it.
 //!
+//! **SQL.** A `SELECT` ([`crate::mongo::sql`]) is translated here, and its `aggregate` runs in
+//! the engine as one somebody typed: under the same policy, in the same transaction and with
+//! the same cancel and limits. Its columns are the ones it names, in that order and known before
+//! the documents, and its notes go to the log after the rows when it found nothing. Another
+//! statement of SQL is an error that says what to use, and sends nothing.
+//!
 //! **Transactions.** [`Session::set_tx_mode`] takes the manual mode when the server has
 //! transactions and the session may write ([`Session::manual_tx`]). [`TxControl`] then sends
 //! the statements' operations in one transaction, whatever the statement, until
@@ -98,6 +104,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{channel, unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinSet;
 
+use self::select::Select;
 use super::backend::{
     CursorRequest, DatabaseEntry, DocStream, MongoBackend, TxSupport, Verbosity,
     DEFAULT_TX_LIFETIME,
@@ -118,7 +125,7 @@ use crate::db::net::READ_ONLY_MANUAL;
 use crate::db::types::{
     ColumnInfo, ExecSummary, ForeignKey, OpQuestion, Product, RowSink, SchemaInfo, ServerVersion,
     SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
-    WriteCounts,
+    Value, WriteCounts,
 };
 use crate::db::{
     CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, SavedHandle, Session,
@@ -126,6 +133,8 @@ use crate::db::{
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{parse, ShellCommand};
 use crate::plan::{PlanFormat, PlanNote, RawPlan};
+
+mod select;
 
 /// How long the session waits for the server to say how long a transaction lasts: whether there
 /// is a manual mode is already known, and does not wait for more.
@@ -306,7 +315,14 @@ impl MongoSession {
                         }
                     })
                     .collect();
-                send_docs(out, Docs::new(docs), "name", &stop, generation).await?;
+                send_docs(
+                    out,
+                    Docs::new(docs),
+                    Columns::OfDocs("name"),
+                    &stop,
+                    generation,
+                )
+                .await?;
                 Ok(summary(StatementKind::Select))
             }
             Some(ShellCommand::ShowCollections) => {
@@ -321,15 +337,22 @@ impl MongoSession {
                     .into_iter()
                     .map(|(name, _)| doc! {"name": name})
                     .collect();
-                send_docs(out, Docs::new(docs), "name", &stop, generation).await?;
+                send_docs(
+                    out,
+                    Docs::new(docs),
+                    Columns::OfDocs("name"),
+                    &stop,
+                    generation,
+                )
+                .await?;
                 Ok(summary(StatementKind::Select))
             }
             None => self.javascript(sql, out, &stop, generation).await,
         }
     }
 
-    /// Runs JavaScript statement `sql` in the engine and sends its log and final value
-    /// (plan decision 23).
+    /// Runs statement `sql`, JavaScript or a `SELECT`, in the engine and sends its log and
+    /// final value (plan decision 23).
     async fn javascript(
         &mut self,
         sql: &str,
@@ -337,12 +360,15 @@ impl MongoSession {
         stop: &Interrupter,
         generation: u64,
     ) -> Result<ExecSummary, DbError> {
+        if let Some(select) = select::read(sql)? {
+            return self.select(&select, out, stop, generation).await;
+        }
         let evaluated = self.eval(sql, None, out, stop, generation).await?;
         let Evaluated { log, result } = evaluated;
         for line in log {
             out.send(SinkMsg::Log(line)).await;
         }
-        let docs = match result? {
+        let docs = match result.map_err(select::with_hint)? {
             Final::Nothing => return Ok(summary(StatementKind::Other)),
             Final::Cursor(cursor) => self.open(cursor, stop, generation).await?,
             Final::Docs(docs) => Docs::new(docs),
@@ -355,7 +381,32 @@ impl MongoSession {
                 return Ok(summary(StatementKind::Select));
             }
         };
-        send_docs(out, docs, "_id", stop, generation).await?;
+        send_docs(out, docs, Columns::OfDocs("_id"), stop, generation).await?;
+        Ok(summary(StatementKind::Select))
+    }
+
+    /// Runs `select` as the `aggregate` it is, under the session's policy and in its
+    /// transaction, and logs its notes after the rows when it found nothing.
+    async fn select(
+        &mut self,
+        select: &Select,
+        out: &mut Out,
+        stop: &Interrupter,
+        generation: u64,
+    ) -> Result<ExecSummary, DbError> {
+        let evaluated = self.eval(&select.js, None, out, stop, generation).await?;
+        let Final::Cursor(cursor) = evaluated.result.map_err(select::not_run)? else {
+            return Err(select::not_a_cursor());
+        };
+        let docs = self.open(cursor, stop, generation).await?;
+        let columns = match &select.columns {
+            Some(names) => Columns::Known(names),
+            None => Columns::OfDocs("_id"),
+        };
+        let sent = send_docs(out, docs, columns, stop, generation).await?;
+        for line in select.notes(sent.rows, sent.first.as_deref()) {
+            out.send(SinkMsg::Log(line)).await;
+        }
         Ok(summary(StatementKind::Select))
     }
 
@@ -381,13 +432,22 @@ impl MongoSession {
             open: false,
         };
         let policy = Some(Policy::Explain);
-        let evaluated = self.eval(sql, policy, &mut out, &stop, generation).await?;
+        let select = select::read(sql)?;
+        let js = select.as_ref().map_or(sql, |select| &select.js);
+        let evaluated = self.eval(js, policy, &mut out, &stop, generation).await?;
+        let result = evaluated.result.map_err(|error| match select {
+            Some(_) => select::not_run(error),
+            None => select::with_hint(error),
+        })?;
         let Final::Cursor(PendingCursor {
             source: CursorSource::Unopened(req),
             ..
-        }) = evaluated.result?
+        }) = result
         else {
-            return Err(needs_cursor());
+            return Err(match select {
+                Some(_) => select::not_a_cursor(),
+                None => needs_cursor(),
+            });
         };
         let verbosity = if analyze {
             Verbosity::ExecutionStats
@@ -1139,38 +1199,64 @@ impl Docs {
     }
 }
 
-/// Sends documents as a grid: the columns of the first batch (or the lone column `empty`
-/// when it has no keys, as an empty cursor has), then each batch's new columns and rows.
+/// The columns of a grid of documents.
+enum Columns<'a> {
+    /// The keys of the first batch, or this one alone when it has none, as an empty cursor has.
+    OfDocs(&'a str),
+    /// These ones, whatever the documents have.
+    Known(&'a [String]),
+}
+
+/// What [`send_docs`] sent.
+#[derive(Default)]
+struct Sent {
+    /// How many rows.
+    rows: usize,
+    /// The first of them.
+    first: Option<Vec<Value>>,
+}
+
+/// Sends documents as a grid: its `columns`, then each batch's new columns and rows.
 /// Stops once the receiver is gone; dropping `docs` then closes its cursor (decision 16).
 async fn send_docs(
     out: &mut Out,
     mut docs: Docs,
-    empty: &str,
+    columns: Columns<'_>,
     stop: &Interrupter,
     generation: u64,
-) -> Result<(), DbError> {
+) -> Result<Sent, DbError> {
+    let mut sent = Sent::default();
     let mut batch = docs.batch(stop, generation).await?;
-    let mut shape = Shape::from_first_batch(&batch);
-    if shape.columns().is_empty() {
-        let mut key = Document::new();
-        key.insert(empty, Bson::Null);
-        shape = Shape::from_first_batch(&[key]);
-    }
+    let mut shape = match columns {
+        Columns::Known(names) => Shape::known(names, &batch),
+        Columns::OfDocs(empty) => match Shape::from_first_batch(&batch) {
+            shape if shape.columns().is_empty() => {
+                let mut key = Document::new();
+                key.insert(empty, Bson::Null);
+                Shape::from_first_batch(&[key])
+            }
+            shape => shape,
+        },
+    };
     if !out.send(SinkMsg::Columns(shape.columns().to_vec())).await {
-        return Ok(());
+        return Ok(sent);
     }
     while !batch.is_empty() {
         let more: Vec<_> = batch.iter().flat_map(|d| shape.admit(d)).collect();
         if !more.is_empty() && !out.send(SinkMsg::MoreColumns(more)).await {
-            return Ok(());
+            return Ok(sent);
         }
-        let rows = batch.iter().map(|d| shape.row(d)).collect();
+        let rows: Vec<_> = batch.iter().map(|d| shape.row(d)).collect();
+        sent.rows += rows.len();
+        if sent.first.is_none() {
+            sent.first = rows.first().cloned();
+        }
         if !out.send(SinkMsg::Rows(rows)).await {
-            return Ok(());
+            return Ok(sent);
         }
         batch = docs.batch(stop, generation).await?;
     }
-    Ok(())
+    Ok(sent)
 }
 
 /// Sends values that are not documents as the column `result`, one row each.
@@ -1193,6 +1279,9 @@ mod agent_tests;
 
 #[cfg(test)]
 mod explain_tests;
+
+#[cfg(test)]
+mod select_tests;
 
 #[cfg(test)]
 mod tests {

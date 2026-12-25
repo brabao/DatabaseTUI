@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, StatefulWidget, Widget};
 use unicode_width::UnicodeWidthChar;
 
+use super::ai_panel::wrap;
 use crate::app::keys::{Action, Bindings};
 use crate::db::types::Value;
 use crate::fuzzy::fold;
@@ -528,6 +529,14 @@ fn draw_result(
                 style,
             )
         });
+    }
+    // What there is to say about the rows takes the lines they leave.
+    let used = 1 + rows.len().saturating_sub(st.top).min(data_h);
+    let notes = rs.notes().iter();
+    let lines = notes.flat_map(|note| wrap(note, inner.width as usize));
+    for (i, line) in lines.enumerate().take(inner.height as usize - used) {
+        let y = inner.y + (used + i) as u16;
+        buf.set_string(inner.x, y, line, Style::default().fg(t.warning));
     }
 }
 

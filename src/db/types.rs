@@ -249,8 +249,9 @@ pub enum SinkMsg {
     /// them.
     MoreColumns(Vec<Column>),
     /// Text the statement printed (MongoDB `print`, a write's reply); sent
-    /// before `Columns`, but for the line of a statement that failed after it
-    /// had written, which is the last message. SQL sessions never send it.
+    /// before `Columns`, but for the last messages: the line of a statement that
+    /// failed after it had written, and the notes of a `SELECT` on MongoDB that
+    /// found nothing. The sessions of SQL databases never send it.
     Log(String),
     /// The statement waits for a person to say whether an operation may run
     /// (MongoDB on a production connection, or in the AI agent's session).

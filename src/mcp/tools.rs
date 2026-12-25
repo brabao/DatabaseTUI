@@ -92,8 +92,9 @@ const TABLE: &str = "Table, or schema.table when schema is not given. On MongoDB
 const SQL: &str = "Exactly one SQL statement, in the connection's dialect. On MongoDB, a \
                    mongosh-style script (see script).";
 const SCRIPT: &str = "A mongosh-style script for a MongoDB connection (several statements \
-                      allowed; the last one's result is returned). A synonym of sql: give one \
-                      of the two.";
+                      allowed; the last one's result is returned). A SELECT in it is \
+                      translated to an aggregate; other SQL does not run. A synonym of sql: \
+                      give one of the two.";
 
 fn string(description: &str) -> Json {
     json!({ "type": "string", "description": description })
@@ -197,7 +198,8 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
             "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...), or on a \
              MongoDB connection a mongosh-style JavaScript script, and return its columns and \
              rows as JSON. On SQL the database itself enforces read-only; a MongoDB script that \
-             writes is refused before the write is sent. Select only the columns you need.",
+             writes is refused before the write is sent. On MongoDB a SELECT is translated to an \
+             aggregate. Select only the columns you need.",
             schema(
                 &[
                     conn.clone(),

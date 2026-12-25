@@ -31,6 +31,8 @@ impl SqlError {
 /// is not accepted, as the person wrote it, cut when it is long.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlErrorKind {
+    /// A statement of SQL that is not a `SELECT`, by its [first word](super::Kind::OtherSql).
+    OtherStatement(&'static str),
     /// A line that is not SQL, after a `SELECT` with no `;`.
     Script(String),
     /// A part where another was expected.
@@ -303,6 +305,20 @@ impl SqlErrorKind {
         use SqlErrorKind::*;
         let with = |msg: Msg, part: &dyn Display| trf(msg, &[("part", part)]);
         match self {
+            OtherStatement(word) => {
+                let (statement, instead) = match *word {
+                    "INSERT" => ("INSERT", Msg::SqlInsteadOfInsert),
+                    "UPDATE" => ("UPDATE", Msg::SqlInsteadOfUpdate),
+                    "DELETE" => ("DELETE", Msg::SqlInsteadOfDelete),
+                    "CREATE" => ("CREATE TABLE", Msg::SqlInsteadOfCreate),
+                    "DROP" => ("DROP TABLE", Msg::SqlInsteadOfDrop),
+                    "ALTER" => ("ALTER TABLE", Msg::SqlInsteadOfAlter),
+                    "TRUNCATE" => ("TRUNCATE TABLE", Msg::SqlInsteadOfTruncate),
+                    "EXPLAIN" => ("EXPLAIN", Msg::SqlInsteadOfExplain),
+                    other => (other, Msg::SqlInsteadOfOther),
+                };
+                with(instead, &statement)
+            }
             Script(p) => with(Msg::SqlScript, p),
             Unexpected(p, w) => trf(Msg::SqlUnexpected, &[("wanted", &w.text()), ("part", p)]),
             Unfinished(w) => trf(Msg::SqlUnfinished, &[("wanted", &w.text())]),
@@ -468,6 +484,7 @@ mod tests {
         use SqlErrorKind::*;
         let p = || "cliente.nome".to_string();
         let mut all = vec![
+            OtherStatement("OTHER"),
             Script("db.b.find()".into()),
             ClauseOrder("WHERE".into()),
             ReservedName("order".into()),
@@ -566,6 +583,7 @@ mod tests {
             Wanted::Either(",", "FROM"),
             Wanted::Clause,
         ];
+        all.extend(super::super::STATEMENTS.iter().map(|s| OtherStatement(s.0)));
         all.extend(wanted.map(Unfinished));
         all.extend(wanted.map(|w| Unexpected(p(), w)));
         for (text, fault) in [

@@ -1617,4 +1617,73 @@ mod tests {
         assert_eq!(o.log[0].len(), LOG_LIMIT - 3);
         assert!(cut.contains(&o.log[1].as_str()), "{:?}", o.log[1]);
     }
+
+    fn names(o: &QueryOutcome) -> Vec<&str> {
+        o.columns.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    /// SQL and JavaScript in one script: each one in its place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_script_with_selects() {
+        let host = "fake://run-select";
+        let found = doc! {"b": 2};
+        let docs = FakeDocs::new(host).answer_aggregate("loja", "c", vec![found.clone(), found]);
+        register_fake_docs(docs);
+        let script = "const x = 1; SELECT a, b FROM c\n\nprint('é', x)\nSELECT b, a FROM c;";
+        let o = mongo_run(host, script, None).await.unwrap();
+        assert_eq!(o.log, ["é 1"]);
+        assert_eq!(names(&o), ["b", "a"]);
+        assert_eq!(o.rows, vec![vec![Value::Int(2), Value::Null]; 2]);
+        // The limit is the one of any result.
+        let o = mongo_run(host, script, Some(1)).await.unwrap();
+        assert_eq!((o.rows.len(), o.truncated), (1, true));
+        // A result that is not the last one is dropped.
+        let o = mongo_run(host, "SELECT a FROM c;\n5", None).await.unwrap();
+        assert_eq!(names(&o), ["result"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_script_says_why_a_select_found_nothing() {
+        let host = "fake://run-select-notes";
+        let docs = FakeDocs::new(host).answer_aggregate("loja", "c", vec![]);
+        register_fake_docs(docs);
+        let sql = "SELECT a FROM c WHERE a = '2026-01-01'";
+        let note = |l| {
+            let note = crate::mongo::sql::translate(sql).unwrap().notes.remove(0);
+            with_locale(l, || note.message())
+        };
+        let o = mongo_run(host, &format!("print('x')\n{sql}"), None).await;
+        let o = o.unwrap();
+        assert_eq!((names(&o), o.rows.len()), (vec!["a"], 0));
+        assert_eq!(o.log.len(), 2, "{:?}", o.log);
+        assert!([Locale::En, Locale::PtBr].map(note).contains(&o.log[1]));
+    }
+
+    /// Lines and columns count the whole file: its accents, its `\r\n` and the JavaScript
+    /// before the statement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_script_error_in_a_select_says_where() {
+        let host = "fake://run-select-where";
+        let srv = register_fake_docs(FakeDocs::new(host));
+        for (sql, column) in [
+            ("SELECT 'é', a FROM c WHERE COUNT(*) > 1", 28),
+            ("DELETE FROM c", 1),
+        ] {
+            for end in ["\n", "\r\n"] {
+                let script = format!("const ação = 'é';{end}{end}/* é */ print(ação){end}{sql}");
+                let e = mongo_run(host, &script, None).await.unwrap_err();
+                assert!(
+                    e.message.ends_with(&format!(" (line 4, column {column})")),
+                    "{script:?}: {}",
+                    e.message
+                );
+                assert_eq!(e.log, ["é"]);
+            }
+        }
+        // On a line of its own, and after code on the same one.
+        let script = "print('é');\r\nvar b = 'é'; SELECT 'ç',\r\n  a.b.c + FROM c";
+        let e = mongo_run(host, script, None).await.unwrap_err();
+        assert!(e.message.ends_with(" (line 3, column 11)"), "{}", e.message);
+        assert!(srv.ops().is_empty(), "{:?}", srv.ops());
+    }
 }

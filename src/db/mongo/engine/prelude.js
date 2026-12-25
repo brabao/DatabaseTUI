@@ -494,6 +494,16 @@
     configurable: false,
   });
 
+  // What the text that a `SELECT` becomes uses (`session/select.rs`), whatever the scripts of
+  // the session put in the globals of these names.
+  defineProperty(host, "sql", {
+    __proto__: null,
+    value: freeze({ __proto__: null, ObjectId, ISODate, NumberLong, UUID, Date: NativeDate }),
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+
   defineProperty(globalThis, "__dbtui", {
     value: freeze(host),
     writable: false,

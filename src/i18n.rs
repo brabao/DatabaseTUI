@@ -2271,6 +2271,30 @@ pub enum Msg {
     /// Note about a SELECT on MongoDB with no rows: `{name}` is a name between double
     /// quotes, and `{text}` the same as a text.
     SqlQuotedName,
+    /// SQL on MongoDB that is not a SELECT (`{part}`): what to use for an `INSERT`.
+    SqlInsteadOfInsert,
+    /// The same for an `UPDATE`.
+    SqlInsteadOfUpdate,
+    /// The same for a `DELETE`.
+    SqlInsteadOfDelete,
+    /// The same for a `CREATE TABLE`.
+    SqlInsteadOfCreate,
+    /// The same for a `DROP TABLE`.
+    SqlInsteadOfDrop,
+    /// The same for an `ALTER TABLE`.
+    SqlInsteadOfAlter,
+    /// The same for a `TRUNCATE TABLE`.
+    SqlInsteadOfTruncate,
+    /// The same for an `EXPLAIN SELECT`.
+    SqlInsteadOfExplain,
+    /// The same for any other statement.
+    SqlInsteadOfOther,
+    /// SELECT on MongoDB: the engine failed with `{error}` on what it was translated to.
+    SqlNotRun,
+    /// SELECT on MongoDB: why it was not run, in [`Msg::SqlNotRun`], when `db` is another value.
+    SqlDbReplaced,
+    /// MongoDB shell: the engine's `{error}` is about a name `select` that is not defined.
+    SqlSelectAlone,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -4929,6 +4953,30 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlAliasInWhere) => "`{alias}`, num WHERE ou num agregado, é um campo, não a coluna: repita a expressão ali.",
         (Locale::En, Msg::SqlQuotedName) => "`{name}`, between double quotes, is a field. For a text, write `{text}`.",
         (Locale::PtBr, Msg::SqlQuotedName) => "`{name}`, entre aspas duplas, é um campo. Para um texto, escreva `{text}`.",
+        (Locale::En, Msg::SqlInsteadOfInsert) => "`{part}` is not run here, only SELECT: to add documents use `insertOne` or `insertMany`.",
+        (Locale::PtBr, Msg::SqlInsteadOfInsert) => "`{part}` não roda aqui, só SELECT: para incluir documentos use `insertOne` ou `insertMany`.",
+        (Locale::En, Msg::SqlInsteadOfUpdate) => "`{part}` is not run here, only SELECT: to change documents use `updateOne` or `updateMany`.",
+        (Locale::PtBr, Msg::SqlInsteadOfUpdate) => "`{part}` não roda aqui, só SELECT: para mudar documentos use `updateOne` ou `updateMany`.",
+        (Locale::En, Msg::SqlInsteadOfDelete) => "`{part}` is not run here, only SELECT: to remove documents use `deleteOne` or `deleteMany`.",
+        (Locale::PtBr, Msg::SqlInsteadOfDelete) => "`{part}` não roda aqui, só SELECT: para apagar documentos use `deleteOne` ou `deleteMany`.",
+        (Locale::En, Msg::SqlInsteadOfCreate) => "`{part}` is not run here, only SELECT: use `db.createCollection`, or just insert a document.",
+        (Locale::PtBr, Msg::SqlInsteadOfCreate) => "`{part}` não roda aqui, só SELECT: use `db.createCollection`, ou só inclua um documento.",
+        (Locale::En, Msg::SqlInsteadOfDrop) => "`{part}` is not run here, only SELECT: to remove a collection use its method `drop`.",
+        (Locale::PtBr, Msg::SqlInsteadOfDrop) => "`{part}` não roda aqui, só SELECT: para apagar uma coleção use o método `drop` dela.",
+        (Locale::En, Msg::SqlInsteadOfAlter) => "`{part}` is not run here: a collection has no fixed columns. Change its documents with `updateMany`.",
+        (Locale::PtBr, Msg::SqlInsteadOfAlter) => "`{part}` não roda aqui: uma coleção não tem colunas fixas. Mude os documentos com `updateMany`.",
+        (Locale::En, Msg::SqlInsteadOfTruncate) => "`{part}` is not run here, only SELECT: to empty a collection use `deleteMany` with no condition.",
+        (Locale::PtBr, Msg::SqlInsteadOfTruncate) => "`{part}` não roda aqui, só SELECT: para esvaziar uma coleção use `deleteMany` sem condição.",
+        (Locale::En, Msg::SqlInsteadOfExplain) => "`{part}` is not run here: explain the SELECT alone in the app, or use `explain` on an `aggregate`.",
+        (Locale::PtBr, Msg::SqlInsteadOfExplain) => "`{part}` não roda aqui: peça o plano só do SELECT no app, ou use `explain` num `aggregate`.",
+        (Locale::En, Msg::SqlInsteadOfOther) => "`{part}` is not run here: of SQL, only SELECT is.",
+        (Locale::PtBr, Msg::SqlInsteadOfOther) => "`{part}` não roda aqui: de SQL, só SELECT.",
+        (Locale::En, Msg::SqlNotRun) => "The SELECT could not be run: {error}",
+        (Locale::PtBr, Msg::SqlNotRun) => "O SELECT não pôde ser rodado: {error}",
+        (Locale::En, Msg::SqlDbReplaced) => "a script gave `db` another value.",
+        (Locale::PtBr, Msg::SqlDbReplaced) => "um script deu outro valor a `db`.",
+        (Locale::En, Msg::SqlSelectAlone) => "{error}. To use SQL, write the columns on the same line as SELECT.",
+        (Locale::PtBr, Msg::SqlSelectAlone) => "{error}. Para usar SQL, escreva as colunas na mesma linha do SELECT.",
     }
 }
 

@@ -880,4 +880,76 @@ mod tests {
             "{out}"
         );
     }
+
+    /// The columns of the `SELECT`, in its order, in every format; a row without one of them
+    /// has it too, as `null`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_select_in_every_format() {
+        let host = "fake://cli-select";
+        let docs = vec![bson::doc! {"b": 1}, bson::doc! {"b": 2, "a": "x"}];
+        register_fake_docs(FakeDocs::new(host).answer_aggregate("loja", "c", docs));
+        let target = mongo_target(host, true);
+        let flags = WriteFlags::default();
+        let script = "const x = 1\nprint('oi')\nSELECT a, b FROM c";
+        let (code, out, err) = query_in(OutFormat::Json, &target, flags, script).await;
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rows = r#"[{"a":null,"b":1},{"a":"x","b":2}]"#;
+        assert_eq!(v["rows"].to_string(), rows);
+        assert_eq!(v["log"], serde_json::json!(["oi"]));
+        let (code, out, err) = query_in(OutFormat::Csv, &target, flags, script).await;
+        assert_eq!((code, err.as_str()), (0, "oi\n"), "{out}");
+        assert_eq!(out.replace('\r', ""), "a,b\n,1\nx,2\n");
+        let (code, out, _) = query_in(OutFormat::Table, &target, flags, script).await;
+        assert_eq!(code, 0);
+        let head = out.lines().nth(1).unwrap();
+        assert!(head.find('a') < head.find('b'), "{out}");
+        // `SELECT *` has what each document has.
+        let (_, v) = mongo_query(&target, flags, "SELECT * FROM c").await;
+        assert_eq!(v["rows"][0].to_string(), r#"{"b":1}"#);
+    }
+
+    /// The note goes where the log goes, and never among the rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_select_with_no_rows_says_why() {
+        let host = "fake://cli-select-none";
+        register_fake_docs(FakeDocs::new(host).answer_aggregate("loja", "c", vec![]));
+        let target = mongo_target(host, false);
+        let flags = WriteFlags::default();
+        let sql = "SELECT a FROM c WHERE a = '2026-01-01'";
+        let (code, v) = mongo_query(&target, flags, sql).await;
+        assert_eq!((code, &v["rows"]), (0, &serde_json::json!([])), "{v}");
+        let log = v["log"].as_array().unwrap();
+        assert_eq!(log.len(), 1, "{v}");
+        let (code, out, err) = query_in(OutFormat::Csv, &target, flags, sql).await;
+        assert_eq!((code, out.trim_end()), (0, "a"));
+        assert_eq!(err.trim_end(), log[0].as_str().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_sql_that_is_not_a_select_is_refused() {
+        let host = "fake://cli-other-sql";
+        let srv = register_fake_docs(FakeDocs::new(host));
+        let target = mongo_target(host, false);
+        for (sql, word) in OTHER_SQL {
+            let (code, v) = mongo_query(&target, WRITE, sql).await;
+            assert_eq!((code, &v["error"]["code"]), (1, &"database".into()), "{v}");
+            let message = v["error"]["message"].as_str().unwrap();
+            let text = crate::mongo::sql::SqlErrorKind::OtherStatement(word).message();
+            assert_eq!(message, format!("{text} (line 1, column 1)"));
+            assert_eq!(v["error"].get("hint"), None, "{v}");
+        }
+        assert!(!srv.ops().iter().any(|op| op.contains("loja.c")));
+    }
+
+    const OTHER_SQL: [(&str, &str); 8] = [
+        ("INSERT INTO c (a) VALUES (1)", "INSERT"),
+        ("UPDATE c SET a = 1", "UPDATE"),
+        ("DELETE FROM c", "DELETE"),
+        ("CREATE TABLE c (a INT)", "CREATE"),
+        ("DROP TABLE c", "DROP"),
+        ("ALTER TABLE c ADD b INT", "ALTER"),
+        ("TRUNCATE TABLE c", "TRUNCATE"),
+        ("EXPLAIN SELECT a FROM c", "EXPLAIN"),
+    ];
 }

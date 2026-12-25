@@ -64,8 +64,12 @@ pub struct Translation {
     pub js: String,
     /// Os nomes das colunas, quando o SELECT os diz (sem `*`).
     pub columns: Option<Vec<String>>,
-    /// Avisos para a pessoa, que vão para o log do statement.
+    /// Avisos para a pessoa, que vão para o log do statement quando nada foi encontrado (§7).
     pub notes: Vec<Note>,
+    /// Se há uma linha sejam quais forem os documentos (um agregado sem `GROUP BY`).
+    pub single_row: bool,
+    /// O que as colunas dessa linha dão quando nada foi encontrado: `NULL` ou zero, por posição.
+    pub nothing: Vec<(usize, Nothing)>,
 }
 pub fn translate(statement: &str) -> Result<Translation, SqlError>; // com a posição em bytes
 ```
@@ -442,13 +446,23 @@ Vai para a documentação, com exemplos:
 - **Resultado:** a mesma grade. Quando o `SELECT` diz as colunas, elas aparecem na ordem dele, também
   com zero linhas, e um campo ausente é `NULL`; hoje uma coluna só apareceria no primeiro documento que a
   tem.
+- **Avisos:** vão para o log depois das linhas, e só quando o `SELECT` não encontrou nada: com zero linhas,
+  ou na linha única de um agregado sem `GROUP BY` quando cada coluna de `nothing` tem o valor de "nada
+  encontrado" (`COUNT` e `SUM` 0, os outros `NULL`, e o que se calcula deles). Sem nenhuma coluna que diga, o
+  aviso aparece. Na TUI, ficam abaixo das linhas da grade.
+- **Variáveis da sessão:** o texto gerado não cria nem muda nenhuma, e não vê as que um script chamou de
+  `ObjectId`, `ISODate`, `NumberLong`, `UUID` ou `Date`. Só o `db` é o da sessão, que `use` muda.
+- **Outro SQL:** `INSERT INTO`, `UPDATE`, `DELETE FROM`, `CREATE`/`DROP`/`ALTER`/`TRUNCATE TABLE` e
+  `EXPLAIN SELECT` são um erro que diz o que usar, igual em toda parte, e nada vai ao servidor. `SELECT` sozinho
+  na linha é um nome do JavaScript; o erro do motor ganha uma dica.
 - **Mostrar o JavaScript gerado:** comando na paleta, para o statement sob o cursor. Abre uma aba nova
   na mesma conexão, com o texto traduzido, e não roda nada. Fora de um `SELECT`, diz por quê.
 - **Autocomplete:** o de SQL, com o que a tradução aceita: palavras, as funções de §5.4, coleções,
   campos. Os campos vêm da mesma amostra da etapa 4, com as mesmas regras (uma vez por coleção e
   conexão, só coleções da lista). Sem sugestões de `JOIN` por chave estrangeira.
 - **Explain:** o plano do pipeline gerado, pelo caminho de um `aggregate` digitado.
-- **Erro:** a mensagem diz a parte que não foi aceita e o cursor vai até ela.
+- **Erro:** a mensagem diz a parte que não foi aceita e o cursor vai até ela. Um erro do servidor fica como
+  o servidor o escreveu; um do motor sobre o texto gerado diz que o `SELECT` não pôde ser rodado, sem posição.
 - **CLI, MCP e agente:** nada a ligar. A descrição da ferramenta do MCP e a ajuda do CLI dizem que
   `SELECT` funciona. O prompt do agente não muda: ele escreve JavaScript melhor do que SQL traduzido.
 

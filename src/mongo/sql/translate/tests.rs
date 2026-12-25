@@ -62,8 +62,10 @@ fn what_a_select_becomes() {
             columns,
             notes,
             single_row,
+            nothing,
         } = read(sql);
         assert!(notes.is_empty() && !single_row, "{sql}: {notes:?}");
+        assert!(nothing.is_empty(), "{sql}: {nothing:?}");
         let columns = columns.map_or("*".into(), |names| names.join(" | "));
         all.push_str(&format!("{sql}\n-- {columns}\n{js}\n\n"));
     }
