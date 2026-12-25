@@ -2208,7 +2208,8 @@ pub enum Msg {
     SqlNotGrouped,
     /// SELECT on MongoDB: `{part}`, between `"` in a `HAVING`, is not in the `GROUP BY`.
     SqlQuotedInHaving,
-    /// SELECT on MongoDB: `{part}` is the name of a column in a `HAVING`.
+    /// SELECT on MongoDB: `{part}` is the name of a column in a `HAVING`, and `{field}` the
+    /// field with that name.
     SqlColumnInHaving,
     /// SELECT on MongoDB: `{part}` is an aggregate in a `WHERE`.
     SqlAggregateInWhere,
@@ -4841,8 +4842,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlNotGrouped) => "`{part}` não está no GROUP BY: ponha lá, ou use dentro de um agregado, como em `MAX(…)`.",
         (Locale::En, Msg::SqlQuotedInHaving) => "`{part}` is a name, not in the GROUP BY. For a text, use single quotes: `'…'`.",
         (Locale::PtBr, Msg::SqlQuotedInHaving) => "`{part}` é um nome, e não está no GROUP BY. Para um texto, use aspas simples: `'…'`.",
-        (Locale::En, Msg::SqlColumnInHaving) => "`{part}` is a column, which a HAVING does not see: repeat its expression there.",
-        (Locale::PtBr, Msg::SqlColumnInHaving) => "`{part}` é uma coluna, que um HAVING não enxerga: repita a expressão dela ali.",
+        (Locale::En, Msg::SqlColumnInHaving) => "`{part}` is a column, which a HAVING does not see: repeat its expression, or write `{field}` for a field.",
+        (Locale::PtBr, Msg::SqlColumnInHaving) => "`{part}` é uma coluna, que um HAVING não vê: repita a expressão dela, ou escreva `{field}` se é um campo.",
         (Locale::En, Msg::SqlAggregateInWhere) => "`{part}` is not accepted in a WHERE, which comes before the groups: use a HAVING.",
         (Locale::PtBr, Msg::SqlAggregateInWhere) => "`{part}` não é aceito num WHERE, que vem antes dos grupos: use um HAVING.",
         (Locale::En, Msg::SqlAggregateInGroupBy) => "`{part}` is an aggregate, not accepted in a GROUP BY: group by a field or an expression.",
@@ -4865,8 +4866,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlTextForObjectId) => "`{field}` foi comparado com um texto. Se é um ObjectId, escreva `ObjectId('…')`.",
         (Locale::En, Msg::SqlTextForDate) => "`{field}` was compared with a text. If it is a date, write `DATE '…'` or `TIMESTAMP '…'`.",
         (Locale::PtBr, Msg::SqlTextForDate) => "`{field}` foi comparado com um texto. Se é uma data, escreva `DATE '…'` ou `TIMESTAMP '…'`.",
-        (Locale::En, Msg::SqlAliasInWhere) => "`{alias}` in the WHERE is a field, not the column: repeat the expression there.",
-        (Locale::PtBr, Msg::SqlAliasInWhere) => "`{alias}` no WHERE é um campo, não a coluna: repita a expressão ali.",
+        (Locale::En, Msg::SqlAliasInWhere) => "`{alias}`, in a WHERE or an aggregate, is a field, not the column: repeat the expression there.",
+        (Locale::PtBr, Msg::SqlAliasInWhere) => "`{alias}`, num WHERE ou num agregado, é um campo, não a coluna: repita a expressão ali.",
         (Locale::En, Msg::SqlQuotedName) => "`{name}`, between double quotes, is a field. For a text, write `{text}`.",
         (Locale::PtBr, Msg::SqlQuotedName) => "`{name}`, entre aspas duplas, é um campo. Para um texto, escreva `{text}`.",
     }

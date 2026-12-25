@@ -250,11 +250,21 @@ impl<'t> Names<'t> {
     }
 
     /// The refusal of what is at `span`.
-    pub(super) fn refusal(&self, what: fn(String) -> SqlErrorKind, span: Span) -> SqlError {
+    pub(super) fn refusal(
+        &self,
+        what: impl FnOnce(String) -> SqlErrorKind,
+        span: Span,
+    ) -> SqlError {
         SqlError {
             what: what(part(self.text(span))),
             at: span.start,
         }
+    }
+
+    /// The refusal of the name of a column at `span` in a `HAVING`.
+    pub(super) fn column_in_having(&self, span: Span) -> SqlError {
+        let field = part(&self.qualified(span));
+        self.refusal(|name| SqlErrorKind::ColumnInHaving(name, field), span)
     }
 
     /// The number of a variable that no other expression around has.
@@ -301,12 +311,13 @@ impl<'t> Names<'t> {
                 Place::Field(path) => grouped.place_of_path(&path),
                 Place::Variable(..) => None,
             };
-            let refusal = match (&self.unseen, path) {
-                (Some(unseen), [name]) if unseen.contains(name) => SqlErrorKind::ColumnInHaving,
-                (Some(_), [name]) if name.is_in_double_quotes() => SqlErrorKind::QuotedInHaving,
-                _ => grouped.refusal,
-            };
-            return place.ok_or_else(|| self.refusal(refusal, span));
+            return place.ok_or_else(|| match (&self.unseen, path) {
+                (Some(unseen), [name]) if unseen.contains(name) => self.column_in_having(span),
+                (Some(_), [name]) if name.is_in_double_quotes() => {
+                    self.refusal(SqlErrorKind::QuotedInHaving, span)
+                }
+                _ => self.refusal(grouped.refusal, span),
+            });
         } else if is_qualified {
             (Place::Field(Vec::new()), &path[1..])
         } else if let Some(written) = self.wrong_qualifier(path) {

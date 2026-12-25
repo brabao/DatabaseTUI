@@ -399,6 +399,25 @@ fn an_alias_and_a_quoted_name_have_a_note() {
         notes("SELECT a AS b FROM t WHERE LOWER(b.c) = 'x'"),
         [alias("b")]
     );
+    // In an aggregate too, wherever it is.
+    for sql in [
+        "SELECT uf AS e, COUNT(*) FROM t GROUP BY uf HAVING MAX(e) = 'SP'",
+        "SELECT uf AS e, COUNT(*) FROM t GROUP BY uf HAVING NOT (1 + MAX(LOWER(e)) = 2)",
+        "SELECT uf AS e, MAX(e) AS m FROM t WHERE a = 1 GROUP BY uf",
+        "SELECT uf AS e FROM t GROUP BY uf ORDER BY COUNT(e)",
+        "SELECT cliente AS e FROM t GROUP BY cliente HAVING MAX(e.uf) = 'SP'",
+    ] {
+        assert_eq!(notes(sql), [alias("e")], "{sql}");
+    }
+    // Not when the column is of that field, which is then there, nor when it is qualified.
+    for sql in [
+        "SELECT SUM(total) AS total FROM t HAVING SUM(total) > 5",
+        "SELECT ROUND(AVG(a), 2) AS a FROM t GROUP BY b HAVING MAX(a) > 5",
+        "SELECT uf AS e FROM t GROUP BY uf HAVING MAX(t.e) = 'SP'",
+        "SELECT uf AS e FROM t GROUP BY uf ORDER BY e",
+    ] {
+        assert_eq!(notes(sql), [], "{sql}");
+    }
     // The same field, a qualified one and an order.
     assert_eq!(notes("SELECT a AS a FROM t WHERE a = 1"), []);
     assert_eq!(notes("SELECT a AS b FROM t WHERE t.b = 1"), []);

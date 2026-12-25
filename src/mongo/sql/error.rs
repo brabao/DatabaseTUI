@@ -164,8 +164,9 @@ pub enum SqlErrorKind {
     NotGrouped(String),
     /// A name between `"` in a `HAVING` that is not in the `GROUP BY`.
     QuotedInHaving(String),
-    /// The name of a column in a `HAVING`.
-    ColumnInHaving(String),
+    /// The name of a column in a `HAVING`, and what is the field with that name, if there is
+    /// one.
+    ColumnInHaving(String, String),
     /// An aggregate in a `WHERE`.
     AggregateInWhere(String),
     /// An aggregate in a `GROUP BY`.
@@ -353,7 +354,9 @@ impl SqlErrorKind {
             SubstringStart(p) => with(Msg::SqlSubstringStart, p),
             NotGrouped(p) => with(Msg::SqlNotGrouped, p),
             QuotedInHaving(p) => with(Msg::SqlQuotedInHaving, p),
-            ColumnInHaving(p) => with(Msg::SqlColumnInHaving, p),
+            ColumnInHaving(p, field) => {
+                trf(Msg::SqlColumnInHaving, &[("field", field), ("part", p)])
+            }
             AggregateInWhere(p) => with(Msg::SqlAggregateInWhere, p),
             AggregateInGroupBy(p) => with(Msg::SqlAggregateInGroupBy, p),
             NestedAggregate(p) => with(Msg::SqlNestedAggregate, p),
@@ -457,7 +460,7 @@ mod tests {
             NotGrouped(p()),
             QuotedInHaving("\"SP\"".into()),
             ColumnOrField("estado".into(), "p.estado".into()),
-            ColumnInHaving("pedidos".into()),
+            ColumnInHaving("pedidos".into(), "p.pedidos".into()),
             AggregateInWhere("SUM(total)".into()),
             AggregateInGroupBy("SUM(total)".into()),
             NestedAggregate("SUM(total)".into()),

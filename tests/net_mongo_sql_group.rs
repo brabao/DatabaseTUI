@@ -556,7 +556,7 @@ async fn random_groups_are_the_ones_of_sqlite() {
                 }
                 Meaning::NameInHaving => {
                     let err = translate(&sql).map_err(|err| err.what);
-                    let is_meant = matches!(err, Err(SqlErrorKind::ColumnInHaving(_)));
+                    let is_meant = matches!(err, Err(SqlErrorKind::ColumnInHaving(..)));
                     assert!(is_meant, "{what}: {sql}\n{err:?}");
                     in_having += 1;
                     continue;

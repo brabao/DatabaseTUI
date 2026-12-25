@@ -141,8 +141,8 @@ mudam a divisão nem o realce.
   dos nomes, com `*`, grupos e `DISTINCT` também. `a + b + c` é `(a + b) + c`, então `a + b` está nela, e
   `b + c` não; o mesmo vale para `*`, para `||` e para as chaves de um `GROUP BY`.
 - Num `WHERE`, um apelido não existe, como em SQL: o nome é lido como campo, com um aviso (§5.4). Num
-  `HAVING` também não, e ali é um erro que diz para repetir a expressão, também quando o nome está no
-  `GROUP BY` ou dentro de uma expressão: lido como um campo que não existe, ele não acharia nada, sem
+  `HAVING` também não, e ali é um erro que diz para repetir a expressão, ou escrever `t.x` se é um campo,
+  também quando o nome está no `GROUP BY` ou dentro de uma expressão: lido como um campo que não existe, ele não acharia nada, sem
   dizer por quê. Só é o campo quando alguma coluna usa o campo (`LOWER(uf) AS uf … GROUP BY uf HAVING uf =
   'SP'`), dentro de um agregado, ou como `t.uf`. Um nome entre aspas duplas que não é de uma coluna nem
   está no `GROUP BY` é um erro que lembra que um texto vai entre aspas simples.
@@ -269,7 +269,8 @@ sugestão de `CASE`, porque ali "não se sabe" precisaria virar `NULL`.
 - **Avisos**, que só aparecem quando a resposta não tem linhas, ou é a linha única de um agregado sem
   `GROUP BY`: um texto de 24 dígitos hexadecimais comparado com `_id` ou com um campo terminado em `_id`
   ("use ObjectId('…')"); um texto em forma de data comparado com um campo ("se o campo é uma data, use
-  DATE '…'"), ou com uma expressão que dá uma data; um apelido de coluna usado no `WHERE`; um nome entre
+  DATE '…'"), ou com uma expressão que dá uma data; um apelido de coluna usado no `WHERE` ou
+  dentro de um agregado (`uf AS e … HAVING MAX(e) = 'SP'`); um nome entre
   aspas duplas comparado com um campo, ou num item de um `IN` (`uf = "SP"`: é um campo; para um texto,
   use aspas simples), mas não um comparado com um valor (`"status" = 'pago'`). No máximo cinco por
   consulta. São os enganos mais comuns, e a resposta vazia não explica nada.

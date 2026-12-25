@@ -81,7 +81,7 @@ pub fn translate(statement: &str) -> Result<Translation, SqlError> {
     Ok(Translation {
         js: format!("{collection}.aggregate({})", stages.pipeline()),
         columns: columns.names(),
-        notes: notes::of_where(&select, &documents),
+        notes: notes::of(&select, &documents),
         single_row: is_one_row && !may_lose_it && select.limit != Some(0),
     })
 }
@@ -362,7 +362,7 @@ fn no_column(having: &Cond, columns: &Columns<'_>, names: &Names<'_>) -> Result<
         found.is_none() && !matches!(e.kind, ExprKind::Aggregate(_))
     });
     match found {
-        Some(span) => Err(names.refusal(SqlErrorKind::ColumnInHaving, span)),
+        Some(span) => Err(names.column_in_having(span)),
         None => Ok(()),
     }
 }

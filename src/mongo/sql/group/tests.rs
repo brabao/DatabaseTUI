@@ -357,7 +357,8 @@ fn a_having_does_not_read_a_name_that_may_be_a_column() {
     ] {
         let at = sql.find('^').unwrap();
         let sql = sql.replace('^', "");
-        assert_eq!(refusal(&sql), (ColumnInHaving(name.into()), &sql[at..]));
+        let what = ColumnInHaving(name.into(), format!("t.{name}"));
+        assert_eq!(refusal(&sql), (what, &sql[at..]));
     }
     check(&[
         // A qualified name is the field, and so is one in an aggregate.
@@ -627,11 +628,11 @@ fn what_a_select_with_groups_may_not_have() {
         ),
         (
             "SELECT uf, COUNT(*) AS n FROM t GROUP BY uf HAVING ^n > 5",
-            of(ColumnInHaving, "n"),
+            ColumnInHaving("n".into(), "t.n".into()),
         ),
         (
             "SELECT uf, COUNT(*) AS \"n x\" FROM t GROUP BY uf HAVING ^\"n x\" > 5",
-            of(ColumnInHaving, "\"n x\""),
+            ColumnInHaving("\"n x\"".into(), "t.\"n x\"".into()),
         ),
         (
             "SELECT * FROM t WHERE ^COUNT(*) > 5",

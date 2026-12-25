@@ -25,7 +25,7 @@ pub enum Note {
         /// The field, or the expression that gives a date, as written.
         field: String,
     },
-    /// The alias of a column in the `WHERE`, where it is a field.
+    /// The alias of a column in the `WHERE` or in an aggregate, where it is a field.
     AliasInWhere {
         /// The alias.
         alias: String,
@@ -57,8 +57,9 @@ impl Note {
 /// The most notes of a statement: with more, nobody would read them.
 const MAX_NOTES: usize = 5;
 
-/// The notes about the `WHERE` of `select`, each one once, up to [`MAX_NOTES`].
-pub(super) fn of_where(select: &Select, names: &Names<'_>) -> Vec<Note> {
+/// The notes about the `WHERE` and the aggregates of `select`, each one once, up to
+/// [`MAX_NOTES`].
+pub(super) fn of(select: &Select, names: &Names<'_>) -> Vec<Note> {
     let aliases = select.items.iter().filter_map(|item| match item {
         Item::Value(value, Some(alias)) => Some((&alias.name, value)),
         _ => None,
@@ -72,7 +73,27 @@ pub(super) fn of_where(select: &Select, names: &Names<'_>) -> Vec<Note> {
     if let Some(filter) = &select.filter {
         found.look(Node::Cond(filter));
     }
+    let columns = select.items.iter().filter_map(|item| match item {
+        Item::Value(column, _) => Some(Node::Expr(column)),
+        Item::All(_) | Item::AllOf(..) => None,
+    });
+    let having = select.having.iter().map(Node::Cond);
+    let order = select.order.iter().map(|order| Node::Expr(&order.by));
+    for node in columns.chain(having).chain(order) {
+        found.look_for_aggregates(node);
+    }
     found.notes
+}
+
+/// The path of `node`, when it is a field, and the field.
+fn as_field(node: Node<'_>) -> Option<(&Expr, &[Name])> {
+    match node {
+        Node::Expr(e) => match &e.kind {
+            ExprKind::Field(path) => Some((e, path)),
+            _ => None,
+        },
+        Node::Cond(_) => None,
+    }
 }
 
 struct Found<'t> {
@@ -118,6 +139,37 @@ impl Found<'_> {
         for child in node.children() {
             self.look(child);
         }
+    }
+
+    /// Looks for the alias of a column in the aggregates in `node`. In `SUM(a) AS a`, the
+    /// name is the field that it seems to be.
+    fn look_for_aggregates(&mut self, node: Node<'_>) {
+        node.walk(&mut |node| {
+            let Node::Expr(e) = node else {
+                return true;
+            };
+            if !matches!(e.kind, ExprKind::Aggregate(_)) {
+                return true;
+            }
+            node.walk(&mut |node| {
+                if let Some((e, path)) = as_field(node) {
+                    let column = self.aliases.get(&path[0]);
+                    if !column.is_some_and(|column| self.uses(column, &path[0])) {
+                        self.look_at_field(e, path);
+                    }
+                }
+                !self.is_full()
+            });
+            false
+        });
+    }
+
+    /// Whether `column` has the field of the document called `name` in it.
+    fn uses(&self, column: &Expr, name: &Name) -> bool {
+        Node::Expr(column).any(&mut |node| {
+            let place = as_field(node).map(|(e, path)| self.names.place(path, e.span));
+            matches!(place, Some(Ok(Place::Field(path))) if path.first() == Some(name))
+        })
     }
 
     fn compared<'e>(&mut self, a: &'e Expr, others: impl IntoIterator<Item = &'e Expr>) {
