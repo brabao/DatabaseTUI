@@ -19,7 +19,7 @@ use databasetui::app::keys::Action;
 use databasetui::app::layout::{BottomTab, Focus};
 use databasetui::app::tx::{AfterTx, TxTarget};
 use databasetui::app::{App, Control};
-use databasetui::config::settings::{ProviderSettings, Settings};
+use databasetui::config::settings::{ProviderKind, ProviderSettings, Settings};
 use databasetui::db::testing::{
     register_fake, register_fake_docs, FakeBehaviour, FakeConnect, FakeDocs, FakeDocsServer,
     FakeExec, FakeServer,
@@ -2812,6 +2812,93 @@ fn mongo_free_mode_writes_in_the_users_transaction() {
         // Again: nothing is open.
         t.plain(KeyCode::F(key));
         assert!(status_is(&t.app, tr(Msg::NoTransaction)));
+    }
+}
+
+/// Chooses in the model list the best match of `query`.
+fn choose_model(t: &mut TestApp, query: &str) {
+    open_model_list(t);
+    t.type_str(query);
+    t.plain(KeyCode::Enter);
+}
+
+fn open_model_list(t: &mut TestApp) {
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyAiChooseModel));
+    t.plain(KeyCode::Enter);
+    assert!(matches!(t.app.modal(), Some(Modal::AiModels(_))));
+}
+
+/// Another model starts over with what a MongoDB connection has, once the
+/// transaction of the first one has an end.
+#[test]
+fn another_model_takes_over_on_mongodb() {
+    let mut script = queries(&[INSERT_2]);
+    script.push(FakeStep::Reply(text("oi")));
+    let (mut t, fake, server) = mongo_ai_app(replica("ai-mongo-other-model"), "", script, |_| {});
+    t.app
+        .set_ai_env_key_for(ProviderKind::OpenAi, Some("openai-key".into()));
+    ask_free(&mut t);
+    until_done(&mut t);
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+    choose_model(&mut t, "OpenAI · gpt-6.2-sol");
+    assert!(matches!(t.app.modal(), Some(Modal::TxClose { .. })));
+    t.plain(KeyCode::Char('r'));
+    t.pump_until("a new conversation", TIMEOUT, |a| {
+        a.ai_conversation().is_none()
+    });
+    assert_eq!(ids(&server), [1]);
+    ask(&mut t, "quantos?");
+    // Another company gets the data: it is asked about on its own.
+    assert!(matches!(t.app.modal(), Some(Modal::AiNotice { .. })));
+    t.plain(KeyCode::Enter);
+    until_done(&mut t);
+    let last = fake.requests().pop().expect("a request");
+    assert!(last.system.contains("You are a MongoDB assistant"));
+    assert!(last.tools.iter().any(|t| t.name == "run_query"));
+    assert_eq!(last.turns.len(), 1);
+}
+
+/// The agent's question waits behind the model list, and choosing another
+/// model there leaves it without an answer: nothing runs.
+#[test]
+fn a_mongo_agent_question_waits_behind_the_model_list() {
+    for other in [false, true] {
+        let hold = Arc::new(Notify::new());
+        let script = vec![
+            FakeStep::Hold(
+                hold.clone(),
+                call("c0", "run_query", json!({ "query": INDEX })),
+            ),
+            FakeStep::Reply(text("feito")),
+        ];
+        let docs = replica(&format!("ai-mongo-behind-list-{other}"));
+        let (mut t, fake, server) = mongo_ai_app(docs, "", script, |_| {});
+        t.app
+            .set_ai_env_key_for(ProviderKind::OpenAi, Some("openai-key".into()));
+        ask_free(&mut t);
+        open_model_list(&mut t);
+        hold.notify_one();
+        t.pump_for(Duration::from_millis(300));
+        assert!(matches!(t.app.modal(), Some(Modal::AiModels(_))));
+        if other {
+            t.type_str("OpenAI · gpt-6.2-sol");
+            t.plain(KeyCode::Enter);
+            // As with a new conversation, what is running may have written.
+            assert!(matches!(t.app.modal(), Some(Modal::TxClose { .. })));
+            t.plain(KeyCode::Char('r'));
+            t.pump_until("a new conversation", TIMEOUT, |a| {
+                a.ai_conversation().is_none()
+            });
+            assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        } else {
+            t.plain(KeyCode::Esc);
+            until_agent_asks(&mut t, ASKS_INDEX);
+            answer_op(&mut t, 'n');
+            until_done(&mut t);
+            assert!(heard(&fake, 1).is_error);
+        }
+        assert!(server.commands().is_empty(), "{other}");
     }
 }
 
