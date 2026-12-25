@@ -412,6 +412,164 @@ fn mongo_cli_select() {
     }
 }
 
+/// `SELECT`s for the command line, the same on MongoDB and on SQLite. `t` and `u` are the
+/// collections. With no `ORDER BY`, the order of the rows does not count.
+const THE_SAME: &[&str] = &[
+    "SELECT _id, n, s, day FROM t",
+    "SELECT n AS s, s AS n, _id AS day FROM t ORDER BY _id DESC",
+    "SELECT _id FROM t WHERE n = 5",
+    "SELECT _id FROM t WHERE n <> 5",
+    "SELECT _id FROM t WHERE NOT (n < 5)",
+    "SELECT _id FROM t WHERE n IN (1, 5, NULL) OR s NOT IN ('x', 'it''s')",
+    "SELECT _id FROM t WHERE NOT (n BETWEEN 2 AND 5)",
+    "SELECT _id FROM t WHERE n IS NULL AND s IS NOT NULL",
+    "SELECT _id FROM t WHERE s LIKE 'x%' OR s NOT LIKE '%s'",
+    "SELECT _id FROM t WHERE NOT (n > m OR s = 'x')",
+    "SELECT _id FROM t WHERE n <> m",
+    "SELECT _id FROM t WHERE day >= '2026-02-01' AND day < '2026-06-01'",
+    "SELECT _id, CASE WHEN n > 2 THEN 'big' WHEN n <= 2 THEN 'small' ELSE '?' END AS k FROM t",
+    "SELECT _id, n + m * 2 AS a, n - m - 1 AS b, -n AS c, ABS(n - 9) AS d, n % 3 AS e FROM t",
+    "SELECT _id, COALESCE(n, m, 0) AS a, IFNULL(s, '-') AS b, NULLIF(n, 5) AS c FROM t",
+    "SELECT _id, LOWER(s) AS a, UPPER(s) AS b, LENGTH(s) AS c, TRIM(s) AS d FROM t",
+    "SELECT _id, SUBSTRING(s, 2, 1) AS a, s || '$n' AS b, '$n' AS c, NULL AS d FROM t",
+    "SELECT _id, n FROM t ORDER BY n DESC, _id LIMIT 4 OFFSET 3",
+    "SELECT _id FROM t ORDER BY COALESCE(n, 3), s DESC, _id LIMIT 2, 6",
+    "SELECT _id FROM t ORDER BY _id LIMIT 0",
+    "SELECT COUNT(*) AS a, COUNT(n) AS b, COUNT(DISTINCT s) AS c FROM t",
+    "SELECT COUNT(*) AS a, MIN(n) AS b, MAX(s) AS c FROM t WHERE n > 1000",
+    "SELECT s, COUNT(*) AS n, SUM(m) AS m, MIN(day) AS day FROM t GROUP BY s",
+    "SELECT n AS k, COUNT(s) AS n FROM t GROUP BY n HAVING COUNT(*) > 1 ORDER BY 2 DESC, k",
+    "SELECT LOWER(s) AS s, MAX(n) AS n FROM t GROUP BY LOWER(s) ORDER BY s DESC",
+    "SELECT AVG(n) AS a FROM t HAVING COUNT(*) > 2",
+    "SELECT DISTINCT n, s FROM t ORDER BY n, s DESC",
+    "SELECT DISTINCT m FROM t",
+    "SELECT a._id AS a, b._id AS b FROM t a JOIN u b ON a.n = b.n",
+    "SELECT a._id AS a, b._id AS b FROM t a LEFT JOIN u b ON b.n = a.n AND b._id > 2",
+    "SELECT a._id AS a FROM t a LEFT JOIN u b ON a.n = b.n WHERE b._id IS NULL ORDER BY a",
+    "SELECT b.s AS s, COUNT(*) AS n FROM t a JOIN u b ON a.s = b.s GROUP BY b.s ORDER BY n, s",
+    "SELECT a.s AS s, COUNT(c._id) AS n FROM t a LEFT JOIN u b ON a.n = b.n LEFT JOIN t c \
+     ON c.m = b.m AND c.n > a.m WHERE a._id > 1 GROUP BY a.s HAVING COUNT(*) > 1 \
+     ORDER BY n DESC, s LIMIT 3",
+];
+
+/// The command line gives the same JSON for a `SELECT` of a MongoDB collection and of a SQLite
+/// table.
+#[test]
+fn mongo_cli_select_answers_as_sqlite() {
+    let targets = mongo_targets();
+    if targets.is_empty() {
+        return;
+    }
+    // Half of what has no value is `null` on MongoDB, and the other half is missing.
+    let texts = [Some("x"), None, Some("it's"), Some(" Xy "), Some("x"), None];
+    let of = |i: i32, count: i32, seed: i32| {
+        let n = [Some(1), Some(5), None, Some(2), Some(-3), None, Some(5)];
+        let mut fields: Vec<(&str, Option<Value>)> = vec![("_id", Some(json!(i)))];
+        fields.push(("n", n[((i * seed) % 7) as usize].map(|n| json!(n))));
+        fields.push(("m", n[((i + seed) % 7) as usize].map(|n| json!(n))));
+        fields.push(("s", texts[((i * seed + 1) % 6) as usize].map(|s| json!(s))));
+        let day = (i % 4 > 0).then(|| json!(format!("2026-0{}-15", 1 + i * 8 / count)));
+        fields.push(("day", day));
+        fields
+    };
+    let tables = [("t", 17, 1), ("u", 11, 3)];
+    let rows = |(_, count, seed): (&str, i32, i32)| -> Vec<_> {
+        (1..=count).map(|i| of(i, count, seed)).collect()
+    };
+    let home = Home::new("");
+    let file = home.path().join("same.db");
+    let lite = format!("sqlite:{}", file.display());
+    std::fs::File::create(&file).unwrap();
+    for table in tables {
+        let name = table.0;
+        let write = |sql: &str| {
+            home.run(
+                &["query", "--write", "--not-production", "--url", &lite, sql],
+                &[],
+            )
+        };
+        ok(&write(&format!("CREATE TABLE {name} (_id, n, m, s, day)")));
+        let row = |fields: Vec<(&str, Option<Value>)>| {
+            let value = |value: Option<Value>| match value {
+                None => "NULL".to_string(),
+                Some(Value::String(s)) => format!("'{}'", s.replace('\'', "''")),
+                Some(other) => other.to_string(),
+            };
+            let values: Vec<_> = fields.into_iter().map(|(_, v)| value(v)).collect();
+            format!("({})", values.join(", "))
+        };
+        let values: Vec<_> = rows(table).into_iter().map(row).collect();
+        ok(&write(&format!(
+            "INSERT INTO {name} VALUES {}",
+            values.join(", ")
+        )));
+    }
+    // `LIKE` does not tell the cases apart there: no text of these shows it.
+    let on_lite = THE_SAME.iter().map(|sql| {
+        let query = ["query", "--url", &lite, "--limit", "0", "--format", "json"];
+        ok(&home.run(&[&query[..], &[sql]].concat(), &[]))
+    });
+    let on_lite: Vec<_> = on_lite.collect();
+    for t in targets {
+        let mut scratch = Scratch::new(&t, "cli_same");
+        let first = scratch.name().to_string();
+        let names = [
+            first.clone(),
+            scratch.also(format!("{first}_u")).to_string(),
+        ];
+        for (name, table) in names.iter().zip(tables) {
+            let docs = rows(table).into_iter().enumerate().map(|(i, fields)| {
+                let is_there = |v: &Option<Value>| v.is_some() || i % 2 == 0;
+                let fields = fields.into_iter().filter(|(_, v)| is_there(v));
+                let bson =
+                    |v: Option<Value>| bson::serialize_to_bson(&v.unwrap_or(Value::Null)).unwrap();
+                fields.map(|(k, v)| (k.to_string(), bson(v))).collect()
+            });
+            block_on(seed(&t, DB, name, docs.collect()));
+        }
+        let home = Home::new(&saved("m", &t, false));
+        for (sql, lite) in THE_SAME.iter().zip(&on_lite) {
+            let mut of_mongo = sql.to_string();
+            for (table, name) in ["t", "u"].iter().zip(&names) {
+                for word in ["FROM", "JOIN"] {
+                    let whole = format!("{of_mongo} ");
+                    let whole =
+                        whole.replace(&format!("{word} {table} "), &format!("{word} {name} "));
+                    of_mongo = whole.trim_end().to_string();
+                }
+            }
+            let v = ok(&home.run(
+                &[
+                    "query", "-c", "m", "--limit", "0", "--format", "json", &of_mongo,
+                ],
+                &[("DATABASETUI_PASSWORD_M", PASSWORD)],
+            ));
+            let shown = |v: &Value| {
+                let row = |row: &Value| {
+                    let fields = row.as_object().unwrap().iter();
+                    let field = |(name, value): (&String, &Value)| match value.as_f64() {
+                        Some(n) => format!("{name}: {n}"),
+                        None => format!("{name}: {value}"),
+                    };
+                    fields.map(field).collect::<Vec<_>>().join(", ")
+                };
+                let mut rows: Vec<_> = v["rows"].as_array().unwrap().iter().map(row).collect();
+                if !sql.contains("ORDER BY") {
+                    rows.sort();
+                }
+                rows
+            };
+            let names = |v: &Value| -> Vec<Value> {
+                let columns = v["columns"].as_array().unwrap().iter();
+                columns.map(|column| column["name"].clone()).collect()
+            };
+            assert_eq!(names(&v), names(lite), "{}: {sql}", t.name);
+            assert_eq!(shown(&v), shown(lite), "{}: {sql}", t.name);
+            assert_eq!(v["row_count"], lite["row_count"], "{}: {sql}", t.name);
+        }
+    }
+}
+
 #[test]
 fn mongo_cli_write_without_the_flag_is_refused() {
     for t in mongo_targets() {

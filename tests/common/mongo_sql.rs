@@ -7,7 +7,7 @@ use databasetui::db::Session;
 use databasetui::mongo::sql::translate;
 use sqlx::{AssertSqlSafe, Column, Connection, Row, SqliteConnection, TypeInfo, ValueRef};
 
-use super::mongo_session::run;
+use super::mongo_session::{run, Output};
 
 /// A value, as both databases are compared.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +64,25 @@ pub async fn answer(s: &mut Box<dyn Session>, sql: &str) -> Answer {
     let out = run(s, &translated.js).await;
     let out = out.unwrap_or_else(|e| panic!("{sql}\n{}\n{e}", translated.js));
     let columns = translated.columns.unwrap_or_else(|| out.columns.clone());
+    let rows = cells(sql, &out, &columns);
+    (columns, rows)
+}
+
+/// What the session, and not only the translation, answers to `sql`.
+pub async fn through(s: &mut Box<dyn Session>, sql: &str) -> Answer {
+    let out = run(s, sql).await;
+    let out = out.unwrap_or_else(|e| {
+        let js = translate(sql).map(|t| t.js);
+        panic!("{sql}\n{}\n{e}", js.unwrap_or_else(|e| e.message()))
+    });
+    // The notes say why there is nothing.
+    assert!(out.rows.len() < 2 || out.log.is_empty(), "{sql}: {out:?}");
+    let rows = cells(sql, &out, &out.columns);
+    (out.columns, rows)
+}
+
+/// The values of `columns` in what `sql` answered.
+fn cells(sql: &str, out: &Output, columns: &[String]) -> Vec<Vec<Cell>> {
     // The documents say in which order their fields are, and leave out some.
     let index = |name: &String| out.columns.iter().position(|c| c == name);
     let places: Vec<_> = columns.iter().map(index).collect();
@@ -79,7 +98,7 @@ pub async fn answer(s: &mut Box<dyn Session>, sql: &str) -> Answer {
     };
     let rows = out.rows.iter();
     let rows = rows.map(|row| places.iter().map(|place| cell(row, place)).collect());
-    (columns, rows.collect())
+    rows.collect()
 }
 
 /// `sql` for SQLite: with its dates and booleans as the blobs that they are there, and `TOTAL`
@@ -226,7 +245,18 @@ pub async fn check_same(
     what: &str,
 ) -> usize {
     // SQLite has no `OFFSET` alone.
-    let (columns, mut got) = answer(mongo, &sql.replace("LIMIT -1 ", "")).await;
+    let got = answer(mongo, &sql.replace("LIMIT -1 ", "")).await;
+    check_answer(got, lite, (sql, other), what).await
+}
+
+/// Checks that `answer`, which MongoDB gave to `sql`, is what `other` answers on SQLite, as
+/// [`check_select`] does.
+pub async fn check_answer(
+    (columns, mut got): Answer,
+    lite: &mut SqliteConnection,
+    (sql, other): (&str, &str),
+    what: &str,
+) -> usize {
     let other = for_sqlite(other);
     let (names, mut want) = on_sqlite(lite, &other).await;
     if !want.is_empty() {

@@ -435,6 +435,8 @@ Vai para a documentação, com exemplos:
   para uma data também os lê, e não segundos. `NOW() - prazo` conta milissegundos quando `prazo` é um número.
 - `EXTRACT(SECOND FROM x)` não tem a fração.
 - `CAST(x AS TEXT)` escreve como o servidor: `5.0` vira `5`, e uma data vira `2026-01-31T00:00:00.000Z`.
+- `CONCAT(a, b)` é `NULL` quando uma das partes é, como `a || b`; em alguns bancos, o SQLite entre eles, ele
+  pula o `NULL`: use `COALESCE(b, '')`.
 - `LOWER` e `UPPER` só mudam letras sem acento.
 - Datas e horas sem fuso são UTC. Somar um número a um campo de data soma milissegundos: use `INTERVAL`.
 - `SELECT *, x AS s` troca o campo `s` do documento.
