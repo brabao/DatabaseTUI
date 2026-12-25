@@ -4,12 +4,12 @@
 use super::*;
 use crate::i18n::{trf, Msg};
 
-fn read(sql: &str) -> Translation {
+pub(in crate::mongo::sql) fn read(sql: &str) -> Translation {
     translate(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
 }
 
 /// What refuses `sql`, and the text from there on.
-fn refusal(sql: &str) -> (SqlErrorKind, &str) {
+pub(in crate::mongo::sql) fn refusal(sql: &str) -> (SqlErrorKind, &str) {
     match translate(sql) {
         Err(e) => (e.what, &sql[e.at..]),
         Ok(t) => panic!("{sql}: {}", t.js),
@@ -164,21 +164,10 @@ fn what_has_no_safe_translation_is_refused_with_its_place() {
             SubstringStart("0".into()),
             "0) = 'x'",
         ),
-        // For the next tasks.
-        (
-            "SELECT DISTINCT a FROM t",
-            NotYet("DISTINCT".into()),
-            "SELECT DISTINCT a FROM t",
-        ),
-        ("SELECT a FROM t GROUP BY a", NotYet("GROUP BY".into()), "a"),
-        (
-            "SELECT COUNT(*) FROM t",
-            NotYet("COUNT(*)".into()),
-            "COUNT(*) FROM t",
-        ),
     ] {
         assert_eq!(refusal(sql), (what, at), "{sql}");
     }
+    // For the next task.
     assert!(matches!(
         refusal("SELECT * FROM t JOIN u ON t.a = u.a").0,
         NotYet(part) if part == "JOIN"

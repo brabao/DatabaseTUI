@@ -78,7 +78,8 @@ pub async fn on_mongo(s: &mut Box<dyn Session>, name: &str, sql: &str) -> Answer
     (columns, rows.collect())
 }
 
-/// `sql` for SQLite: with its dates and booleans as the blobs that they are there.
+/// `sql` for SQLite: with its dates and booleans as the blobs that they are there, and `TOTAL`
+/// for `SUM`, which of no numbers is 0 as in MongoDB (§6 of the spec).
 pub fn for_sqlite(sql: &str) -> String {
     let mut out = String::new();
     let mut rest = sql;
@@ -92,6 +93,7 @@ pub fn for_sqlite(sql: &str) -> String {
     (out + rest)
         .replace("TRUE", boolean(true))
         .replace("FALSE", boolean(false))
+        .replace("SUM(", "TOTAL(")
 }
 
 fn boolean(b: bool) -> &'static str {
@@ -194,6 +196,31 @@ pub fn check_rows(got: &[Vec<Cell>], want: &[Vec<Cell>], what: &str) {
         let (got, want) = (got.get(i), want.get(i));
         panic!("{what}\nrow {i}\nMongoDB: {got:?}\n SQLite: {want:?}");
     }
+}
+
+/// Checks that `sql` answers on MongoDB, where `t` is the collection `name`, what `other`
+/// answers on SQLite: the same columns and rows, and in the same order with an `ORDER BY`.
+/// Gives how many rows there are.
+pub async fn check_select(
+    (mongo, name): (&mut Box<dyn Session>, &str),
+    lite: &mut SqliteConnection,
+    (sql, other): (&str, &str),
+    what: &str,
+) -> usize {
+    // SQLite has no `OFFSET` alone.
+    let (columns, mut got) = on_mongo(mongo, name, &sql.replace("LIMIT -1 ", "")).await;
+    let other = for_sqlite(other);
+    let (names, mut want) = on_sqlite(lite, &other).await;
+    if !want.is_empty() {
+        let names: Vec<_> = names.iter().map(|n| n.replace("TOTAL(", "SUM(")).collect();
+        assert_eq!(columns, names, "{what}: {sql}");
+    }
+    if !sql.contains("ORDER BY") {
+        got.sort_by_key(|row| format!("{row:?}"));
+        want.sort_by_key(|row| format!("{row:?}"));
+    }
+    check_rows(&got, &want, &format!("{what}: {sql}\n{other}"));
+    got.len()
 }
 
 /// The `_id`s that `SELECT _id FROM t WHERE condition` gives.

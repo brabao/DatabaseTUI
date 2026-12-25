@@ -10,9 +10,9 @@ use super::ast::{Expr, ExprKind, Item, Name, Node, Order, Select};
 use super::error::{part, SqlError, SqlErrorKind};
 use super::expr::{is_a_choice, may_be_null, value, written};
 use super::js::{collection, Js, Key};
-use super::names::{Names, Place};
+use super::names::{Column, Names, Place};
 use super::notes::{self, Note};
-use super::{cond, literal, parse};
+use super::{cond, group, literal, parse};
 
 /// What a `SELECT` becomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +24,13 @@ pub struct Translation {
     pub columns: Option<Vec<String>>,
     /// What to tell the person when the `SELECT` finds nothing.
     pub notes: Vec<Note>,
-    /// Whether it always gives one row, as an aggregate with no `GROUP BY` does.
-    /// Such a row is what a `SELECT` that finds nothing gives.
+    /// Whether it gives one row whatever the documents are, as an aggregate with no
+    /// `GROUP BY` does: the row is there when the `SELECT` finds nothing, so it does
+    /// not say that something was found, and the [`notes`](Self::notes) go with it.
+    ///
+    /// It is false with a `HAVING`, which may take the row out for what the documents
+    /// are, and with a `LIMIT 0` or an `OFFSET`, which always do. Then there may be no
+    /// rows, as in any other `SELECT`.
     pub single_row: bool,
 }
 
@@ -34,22 +39,49 @@ pub struct Translation {
 pub fn translate(statement: &str) -> Result<Translation, SqlError> {
     let select = parse::parse(statement)?;
     refuse_what_is_to_come(statement, &select)?;
-    let names = Names::new(statement, &select.from);
-    let columns = Columns::of(&select, &names)?;
+    let documents = Names::new(statement, &select.from);
+    let columns = Columns::of(&select, &documents)?;
     let mut stages = Stages::default();
     if let Some(filter) = &select.filter {
-        let filter = cond::filter(filter, true, &names)?;
+        let refusal = SqlErrorKind::AggregateInWhere;
+        group::no_aggregate(Node::Cond(filter), refusal, &documents)?;
+        let filter = cond::filter(filter, true, &documents)?;
         stages.first_filter.push(Js::op("$match", filter));
+    }
+    // What the rest finds: the documents, or what a group left of them.
+    let mut names = documents.clone();
+    let mut is_one_row = false;
+    if let Some((group, after)) = group::group_by(&select, &columns, &documents)? {
+        is_one_row = select.group.is_empty();
+        stages.group = group;
+        names = after;
+        // Of a column that cannot be there, the column is the place to say so.
+        columns.stage(&names.afresh())?;
+    }
+    if let Some(having) = &select.having {
+        let unseen = columns.values.iter().map(|(name, _)| name.clone());
+        let filter = cond::filter(having, true, &names.without_columns(unseen.collect()))?;
+        stages.having.push(Js::op("$match", filter));
+    }
+    if select.distinct {
+        let (distinct, after) = group::distinct(&columns, &names)?;
+        stages.distinct = distinct;
+        names = after;
+    }
+    if names.grouped().is_some() && select.limit == Some(0) {
+        // The one after a group would read all of the documents first.
+        stages.first_filter.insert(0, nothing());
     }
     stages.sort = sort(&select.order, &columns, &names)?;
     stages.page = page(&select);
     stages.columns.extend(columns.stage(&names)?);
     let collection = collection(&select.from.collection);
+    let may_lose_it = select.having.is_some() || select.offset > Some(0);
     Ok(Translation {
         js: format!("{collection}.aggregate({})", stages.pipeline()),
         columns: columns.names(),
-        notes: notes::of_where(&select, &names),
-        single_row: false,
+        notes: notes::of_where(&select, &documents),
+        single_row: is_one_row && !may_lose_it && select.limit != Some(0),
     })
 }
 
@@ -98,25 +130,20 @@ impl Stages {
     }
 }
 
-/// Refuses the parts that are read and not translated yet.
+/// Refuses the part that is read and not translated yet.
 fn refuse_what_is_to_come(statement: &str, select: &Select) -> Result<(), SqlError> {
-    let (group, having) = (select.group.first(), select.having.as_ref());
-    let join = select.joins.first().map(|join| ("JOIN", join.source.at.0));
-    let distinct = select.distinct.then_some(("DISTINCT", 0));
-    let group = group.map(|e| ("GROUP BY", e.span.start));
-    let having = having.map(|c| ("HAVING", c.span.start));
-    let found = join.or(distinct).or(group).or(having);
-    found.map_or(Ok(()), |(name, at)| {
-        let what = SqlErrorKind::NotYet(name.into());
-        let at = at.min(statement.len());
-        Err(SqlError { what, at })
-    })
+    let Some(join) = select.joins.first() else {
+        return Ok(());
+    };
+    let what = SqlErrorKind::NotYet("JOIN".into());
+    let at = join.source.at.0.min(statement.len());
+    Err(SqlError { what, at })
 }
 
 /// The columns of a `SELECT`.
-struct Columns<'t> {
+pub(super) struct Columns<'t> {
     /// The ones with an expression, each with its name.
-    values: Vec<(Name, &'t Expr)>,
+    pub(super) values: Vec<(Name, &'t Expr)>,
     /// Whether all the fields of the document are columns too.
     all: bool,
 }
@@ -126,35 +153,27 @@ impl<'t> Columns<'t> {
         let (mut values, mut all) = (Vec::new(), false);
         let mut seen = HashSet::new();
         for item in &select.items {
-            let at = match item {
-                Item::All(at) => at.0,
-                Item::AllOf(name, at) => {
-                    names.check_qualifier(name, at.0)?;
-                    at.0
-                }
-                Item::Value(value, alias) => {
-                    let name = match alias {
-                        Some(alias) => alias.name.clone(),
-                        None => name_of(value, names)?,
-                    };
-                    if !seen.insert(name.clone()) {
-                        let what = SqlErrorKind::DuplicateColumn(part(name.as_str()));
-                        let at = value.span.start;
-                        return Err(SqlError { what, at });
-                    }
-                    values.push((name, value));
-                    continue;
-                }
-            };
-            if all {
-                let what = match item {
-                    Item::AllOf(name, _) => format!("{}.*", name.as_str()),
-                    _ => "*".into(),
-                };
-                let what = SqlErrorKind::SecondAll(part(&what));
+            if let Item::AllOf(name, at) = item {
+                names.check_qualifier(name, at.0)?;
+            }
+            if let Some((text, at)) = item.all().filter(|_| all) {
+                let what = SqlErrorKind::SecondAll(part(&text));
                 return Err(SqlError { what, at });
             }
-            all = true;
+            let Item::Value(value, alias) = item else {
+                all = true;
+                continue;
+            };
+            let name = match alias {
+                Some(alias) => alias.name.clone(),
+                None => name_of(value, names)?,
+            };
+            if !seen.insert(name.clone()) {
+                let what = SqlErrorKind::DuplicateColumn(part(name.as_str()));
+                let at = value.span.start;
+                return Err(SqlError { what, at });
+            }
+            values.push((name, value));
         }
         Ok(Columns { values, all })
     }
@@ -195,16 +214,22 @@ impl<'t> Columns<'t> {
 
     /// The column of the position `n`, which counts from 1. With a `*`, nobody
     /// knows which one it is.
-    fn at_position(&self, n: i64) -> Option<&'t Expr> {
+    pub(super) fn at_position(&self, n: i64) -> Option<&'t Expr> {
         let i = usize::try_from(n).ok()?.checked_sub(1)?;
         let (_, column) = self.values.get(i).filter(|_| !self.all)?;
         Some(column)
     }
 
     /// The column called `name`.
-    fn named(&self, name: &Name) -> Option<&'t Expr> {
+    pub(super) fn named(&self, name: &Name) -> Option<&'t Expr> {
         let found = self.values.iter().find(|(n, _)| n == name);
         found.map(|(_, column)| *column)
+    }
+
+    /// The JavaScript of each one, written afresh.
+    fn texts(&self, names: &Names<'_>) -> HashSet<String> {
+        let columns = self.values.iter();
+        columns.filter_map(|(_, e)| text(e, names)).collect()
     }
 }
 
@@ -261,12 +286,22 @@ enum SortKey {
     Value(Js),
 }
 
+/// The JavaScript of `e`, written [afresh](Names::afresh), when nothing in it is
+/// refused.
+fn text(e: &Expr, names: &Names<'_>) -> Option<String> {
+    Some(value(e, &names.afresh()).ok()?.to_string())
+}
+
 /// The stages of an `ORDER BY`.
 fn sort(order: &[Order], columns: &Columns<'_>, names: &Names<'_>) -> Result<Vec<Js>, SqlError> {
     let mut keys: Vec<(SortKey, bool)> = Vec::new();
     let mut seen = HashSet::new();
+    let texts = match order {
+        [] => return Ok(Vec::new()),
+        _ => columns.texts(names),
+    };
     for Order { by, descending } in order {
-        let key = sort_key(by, columns, names)?;
+        let key = sort_key(by, columns, &texts, names)?;
         // The first time decides; and an object has a key only once.
         let is_new = match &key {
             SortKey::Field(path) => seen.insert(path.clone()),
@@ -275,9 +310,6 @@ fn sort(order: &[Order], columns: &Columns<'_>, names: &Names<'_>) -> Result<Vec
         if is_new {
             keys.push((key, *descending));
         }
-    }
-    if keys.is_empty() {
-        return Ok(Vec::new());
     }
     let direction = |descending| Js::Int(if descending { -1 } else { 1 });
     let mut directions = Vec::with_capacity(keys.len());
@@ -299,7 +331,7 @@ fn sort(order: &[Order], columns: &Columns<'_>, names: &Names<'_>) -> Result<Vec
         wrapped.push((Key::Internal("k", n), js));
         directions.push((Key::Internal("k", n), direction(descending)));
     }
-    let document = Js::Field(vec![Name::new("d", 0)?]);
+    let document = Js::Field(vec![Name::internal("d", None)]);
     Ok(vec![
         Js::op("$replaceWith", Js::Object(wrapped)),
         Js::op("$sort", Js::Object(directions)),
@@ -307,9 +339,27 @@ fn sort(order: &[Order], columns: &Columns<'_>, names: &Names<'_>) -> Result<Vec
     ])
 }
 
-/// What `by` sorts by: a column by its position or its name, or an expression of
-/// columns and fields.
-fn sort_key(by: &Expr, columns: &Columns<'_>, names: &Names<'_>) -> Result<SortKey, SqlError> {
+/// A column that an expression names, its expression and whether it
+/// [has parts](Column::has_parts).
+type Used<'t> = (Name, &'t Expr, bool);
+
+/// Whether `column`, called `name`, is a field of the document with another name.
+fn is_another_field(column: &Expr, name: &Name, names: &Names<'_>) -> bool {
+    let ExprKind::Field(path) = &column.kind else {
+        return false;
+    };
+    let place = names.of_documents().place(path, column.span);
+    matches!(place, Ok(Place::Field(path)) if path.first() != Some(name))
+}
+
+/// What `by` sorts by: a column by its position, its name or its expression, which is
+/// one of `texts`, or an expression of columns and fields.
+fn sort_key(
+    by: &Expr,
+    columns: &Columns<'_>,
+    texts: &HashSet<String>,
+    names: &Names<'_>,
+) -> Result<SortKey, SqlError> {
     let column = match &by.kind {
         ExprKind::Int(n) => columns.at_position(*n),
         ExprKind::Field(path) if path.len() == 1 => columns.named(&path[0]),
@@ -321,29 +371,35 @@ fn sort_key(by: &Expr, columns: &Columns<'_>, names: &Names<'_>) -> Result<SortK
     if written(by).is_some() || by.kind == ExprKind::Null {
         return Err(names.refusal(SqlErrorKind::NoOrder, by.span));
     }
+    // `ORDER BY -a` is by the column `-a AS a`, and not by the opposite of it.
+    let is_name = matches!(by.kind, ExprKind::Field(_));
+    let is_column = !is_name && text(by, names).is_some_and(|text| texts.contains(&text));
+    if is_column || group::calculated(by, names)?.is_some() {
+        return key_of(by, names);
+    }
     // The columns that the expression names, each one once: the ones that are not
-    // a field are variables around it.
-    let mut used = Vec::new();
-    Node::Expr(by).any(&mut |node| {
-        if let Node::Expr(e) = node {
-            if let ExprKind::Field(path) = &e.kind {
-                let is_new = |name: &Name| !used.iter().any(|(n, _)| n == name);
-                let leads = |column: &Expr| match &column.kind {
-                    ExprKind::Field(to) => names
-                        .place(to, column.span)
-                        .is_ok_and(|place| place.leads(path)),
-                    _ => path.len() == 1,
-                };
-                let column = columns.named(&path[0]).filter(|column| leads(column));
-                let column = column.filter(|_| !names.is_qualified(path) && is_new(&path[0]));
-                used.extend(column.map(|column| (path[0].clone(), column)));
+    // a field are variables around it. In an aggregate, a name is a field.
+    let mut used: Vec<Used> = Vec::new();
+    Node::Expr(by).walk(&mut |node| {
+        let Node::Expr(e) = node else {
+            return true;
+        };
+        if let ExprKind::Field(path) = &e.kind {
+            let is_new = !used.iter().any(|(name, ..)| *name == path[0]);
+            let column = columns.named(&path[0]);
+            let column = column.filter(|_| is_new && !names.is_qualified(path));
+            if let Some(column) = column {
+                let has_parts = is_another_field(column, &path[0], names);
+                if path.len() == 1 || has_parts {
+                    used.push((path[0].clone(), column, has_parts));
+                }
             }
         }
-        false
+        !matches!(e.kind, ExprKind::Aggregate(_))
     });
     let mut places = Vec::with_capacity(used.len());
     let mut variables = Vec::new();
-    for (name, column) in used {
+    for (name, column, has_parts) in used {
         let place = match key_of(column, names)? {
             SortKey::Field(path) => Place::Field(path),
             SortKey::Value(js) => {
@@ -352,7 +408,11 @@ fn sort_key(by: &Expr, columns: &Columns<'_>, names: &Names<'_>) -> Result<SortK
                 Place::Variable(n, Vec::new())
             }
         };
-        places.push((name, place));
+        places.push(Column {
+            name,
+            place,
+            has_parts,
+        });
     }
     let key = key_of(by, &names.with_columns(places))?;
     if variables.is_empty() {
@@ -374,6 +434,12 @@ fn key_of(e: &Expr, names: &Names<'_>) -> Result<SortKey, SqlError> {
     })
 }
 
+/// The stage that finds nothing, and reads nothing when it is the first one.
+fn nothing() -> Js {
+    let of_none = Js::ops("$in", Vec::new());
+    Js::op("$match", Js::Object(vec![(Key::Op("_id"), of_none)]))
+}
+
 /// The stages of the `OFFSET` and the `LIMIT`.
 fn page(select: &Select) -> Vec<Js> {
     let count = |n: u64| Js::Int(i64::try_from(n).unwrap_or(i64::MAX));
@@ -382,15 +448,12 @@ fn page(select: &Select) -> Vec<Js> {
         stages.push(Js::op("$skip", count(offset)));
     }
     stages.extend(select.limit.map(|limit| match limit {
-        // `$limit` does not take a zero. This finds nothing and reads nothing.
-        0 => {
-            let nothing = Js::ops("$in", Vec::new());
-            Js::op("$match", Js::Object(vec![(Key::Op("_id"), nothing)]))
-        }
+        // `$limit` does not take a zero.
+        0 => nothing(),
         limit => Js::op("$limit", count(limit)),
     }));
     stages
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

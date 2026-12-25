@@ -9,8 +9,9 @@
 //! `parse` reads one of those statements into the tree of `ast`, or says with
 //! an [`SqlError`] which part of it is not accepted. [`translate`] makes an
 //! `aggregate` of the tree: `translate` has the stages and their order, `cond` the
-//! conditions, `expr` the values and `names` what each name is; `js` is what
-//! writes the JavaScript, and `notes` what to say when there are no rows.
+//! conditions, `expr` the values, `group` the aggregates and the groups, and
+//! `names` what each name is; `js` is what writes the JavaScript, and `notes` what
+//! to say when there are no rows.
 
 use crate::lang::token::TokenKind;
 use crate::sql::{self, Dialect};
@@ -21,6 +22,7 @@ pub(crate) mod ast;
 mod cond;
 mod error;
 mod expr;
+mod group;
 pub(crate) mod js;
 mod literal;
 mod moment;

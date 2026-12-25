@@ -156,6 +156,24 @@ pub enum SqlErrorKind {
     DateAndNumber(String),
     /// A `SUBSTRING` that starts before the first character.
     SubstringStart(String),
+    /// A field that is neither in the `GROUP BY` nor in an aggregate.
+    NotGrouped(String),
+    /// The name of a column in a `HAVING`.
+    ColumnInHaving(String),
+    /// An aggregate in a `WHERE`.
+    AggregateInWhere(String),
+    /// An aggregate in a `GROUP BY`.
+    AggregateInGroupBy(String),
+    /// An aggregate inside another.
+    NestedAggregate(String),
+    /// A value that is never a number, in a `SUM` or an `AVG`.
+    NotANumber(String),
+    /// A `*` in a `SELECT` with a `GROUP BY`, a `HAVING` or an aggregate.
+    AllWithGroup(String),
+    /// A value in a `GROUP BY` that is no position of a column.
+    NoGroup(String),
+    /// What a `SELECT DISTINCT` is sorted by and is not one of its columns.
+    DistinctOrder(String),
     /// A part of a `SELECT` that is read and has no translation yet.
     NotYet(String),
 }
@@ -322,6 +340,15 @@ impl SqlErrorKind {
             NoOrder(p) => with(Msg::SqlNoOrder, p),
             DateAndNumber(p) => with(Msg::SqlDateAndNumber, p),
             SubstringStart(p) => with(Msg::SqlSubstringStart, p),
+            NotGrouped(p) => with(Msg::SqlNotGrouped, p),
+            ColumnInHaving(p) => with(Msg::SqlColumnInHaving, p),
+            AggregateInWhere(p) => with(Msg::SqlAggregateInWhere, p),
+            AggregateInGroupBy(p) => with(Msg::SqlAggregateInGroupBy, p),
+            NestedAggregate(p) => with(Msg::SqlNestedAggregate, p),
+            NotANumber(p) => with(Msg::SqlNotANumber, p),
+            AllWithGroup(p) => with(Msg::SqlAllWithGroup, p),
+            NoGroup(p) => with(Msg::SqlNoGroup, p),
+            DistinctOrder(p) => with(Msg::SqlDistinctOrder, p),
             NotYet(p) => with(Msg::SqlNotYet, p),
         }
     }
@@ -412,7 +439,16 @@ mod tests {
             NoOrder("'nome'".into()),
             DateAndNumber("7".into()),
             SubstringStart("0".into()),
-            NotYet("GROUP BY".into()),
+            NotGrouped(p()),
+            ColumnInHaving("pedidos".into()),
+            AggregateInWhere("SUM(total)".into()),
+            AggregateInGroupBy("SUM(total)".into()),
+            NestedAggregate("SUM(total)".into()),
+            NotANumber("LOWER(nome)".into()),
+            AllWithGroup("p.*".into()),
+            NoGroup("9".into()),
+            DistinctOrder(p()),
+            NotYet("JOIN".into()),
         ];
         let wanted = [
             Wanted::Value,

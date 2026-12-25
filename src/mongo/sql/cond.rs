@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use super::ast::{Comparison, Cond, CondKind, Expr, ExprKind, Name};
 use super::error::SqlError;
 use super::expr::{all_of, bind, is_not_null, kind, may_be_null, value, written, Kind, Used};
+use super::group;
 use super::js::{regex_quote, Js, Key};
 use super::names::{Names, Place};
 
@@ -106,10 +107,10 @@ pub(crate) fn filter(c: &Cond, truth: bool, names: &Names<'_>) -> Result<Js, Sql
             let op = if truth { *op } else { op.opposite() };
             return compared(a, op, b, names);
         }
-        CondKind::Between { of, low, high } if is_short(of) => {
+        CondKind::Between { of, low, high } if is_short(of, names) => {
             return between(of, low, high, truth, names);
         }
-        CondKind::In(of, list) if is_short(of) => {
+        CondKind::In(of, list) if is_short(of, names) => {
             if let Some(js) = one_of(of, list, truth, names)? {
                 return Ok(js);
             }
@@ -205,20 +206,23 @@ fn on(path: Vec<Name>, test: Js) -> Js {
     Js::Object(vec![(Key::Path(path), test)])
 }
 
-/// The path of `e` when it is a field of the document.
+/// The path of `e` when it is a field of the document, or what a group has
+/// [calculated](group::calculated).
 fn field(e: &Expr, names: &Names<'_>) -> Result<Option<Vec<Name>>, SqlError> {
-    Ok(match &e.kind {
-        ExprKind::Field(path) => match names.place(path, e.span)? {
-            Place::Field(path) => Some(path),
-            Place::Variable(..) => None,
-        },
-        _ => None,
+    let place = match &e.kind {
+        ExprKind::Field(path) => Some(names.place(path, e.span)?),
+        _ => group::calculated(e, names)?,
+    };
+    Ok(match place {
+        Some(Place::Field(path)) => Some(path),
+        Some(Place::Variable(..)) | None => None,
     })
 }
 
 /// Whether `e` is a field or a written value, which may be written many times.
-fn is_short(e: &Expr) -> bool {
-    matches!(e.kind, ExprKind::Field(_)) || written(e).is_some()
+fn is_short(e: &Expr, names: &Names<'_>) -> bool {
+    let is_name = matches!(e.kind, ExprKind::Field(_)) || written(e).is_some();
+    is_name || matches!(field(e, names), Ok(Some(_)))
 }
 
 fn compared(a: &Expr, op: Comparison, b: &Expr, names: &Names<'_>) -> Result<Js, SqlError> {

@@ -18,7 +18,8 @@ use databasetui::mongo::sql::translate;
 use common::mongo::{seed, targets, Scratch, DB};
 use common::mongo_session::open;
 use common::mongo_sql::{
-    check_rows, date, for_sqlite, ids, moment, on_mongo, on_sqlite, sqlite, text, Cell, Random,
+    check_rows, check_select, date, for_sqlite, ids, moment, on_mongo, on_sqlite, sqlite, text,
+    Cell, Random,
 };
 
 /// Documents with every kind of value in `a`, `b` and `c`; numbers in `n` and `m`; texts in
@@ -189,20 +190,8 @@ async fn a_select_answers_as_in_sqlite() {
         seed(&t, DB, scratch.name(), docs.clone()).await;
         let (mut mongo, mut lite) = (open(&t).await, sqlite(&docs).await);
         let same = QUERIES.iter().map(|sql| (*sql, *sql));
-        for (sql, other) in same.chain(IN_OTHER_WORDS.iter().copied()) {
-            // SQLite has no `OFFSET` alone.
-            let mongo_sql = sql.replace("LIMIT -1 ", "");
-            let (columns, mut got) = on_mongo(&mut mongo, scratch.name(), &mongo_sql).await;
-            let (names, mut want) = on_sqlite(&mut lite, &for_sqlite(other)).await;
-            if !want.is_empty() {
-                assert_eq!(columns, names, "{}: {sql}", t.name);
-            }
-            if !sql.contains("ORDER BY") {
-                let by_text = |rows: &mut Vec<Vec<Cell>>| rows.sort_by_key(|r| format!("{r:?}"));
-                by_text(&mut got);
-                by_text(&mut want);
-            }
-            check_rows(&got, &want, &format!("{}: {sql}", t.name));
+        for queries in same.chain(IN_OTHER_WORDS.iter().copied()) {
+            check_select((&mut mongo, scratch.name()), &mut lite, queries, t.name).await;
         }
     }
 }

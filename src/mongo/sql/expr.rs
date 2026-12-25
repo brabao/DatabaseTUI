@@ -10,11 +10,11 @@
 //! variable. Every level of the tree becomes at most six of JavaScript, and most
 //! become two or three, so that the deepest tree fits in what the engine takes.
 
-use super::ast::{Expr, ExprKind, Function, Node, Term, Type, Unit};
-use super::cond;
+use super::ast::{Aggregate, Expr, ExprKind, Function, Node, Term, Type, Unit};
 use super::error::{SqlError, SqlErrorKind};
 use super::js::{Js, Key};
-use super::names::{variable, Names, Place};
+use super::names::{variable, Names};
+use super::{cond, group, words};
 
 /// The type of a value, when it is known without a document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +51,8 @@ pub(crate) fn kind(e: &Expr) -> Option<Kind> {
         Trim, Upper,
     };
     Some(match &e.kind {
-        ExprKind::Null | ExprKind::Field(_) | ExprKind::Aggregate(_) => return None,
+        ExprKind::Null | ExprKind::Field(_) => return None,
+        ExprKind::Aggregate(Aggregate::Min(of) | Aggregate::Max(of)) => return kind(of),
         ExprKind::Bool(_) => Kind::Bool,
         ExprKind::Int(_)
         | ExprKind::Double(_)
@@ -59,7 +60,8 @@ pub(crate) fn kind(e: &Expr) -> Option<Kind> {
         | ExprKind::Mul(_)
         | ExprKind::Div(..)
         | ExprKind::Rem(..)
-        | ExprKind::Extract(..) => Kind::Number,
+        | ExprKind::Extract(..)
+        | ExprKind::Aggregate(_) => Kind::Number,
         ExprKind::Text(_) | ExprKind::Concat(_) => Kind::Text,
         ExprKind::Date(_) | ExprKind::Shift { .. } | ExprKind::DateTrunc(..) => Kind::Date,
         ExprKind::ObjectId(_) => Kind::ObjectId,
@@ -139,10 +141,12 @@ pub(crate) fn may_be_null(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Null
         | ExprKind::Field(_)
-        | ExprKind::Aggregate(_)
+        | ExprKind::Aggregate(Aggregate::Avg(_) | Aggregate::Min(_) | Aggregate::Max(_))
         | ExprKind::Case { .. }
         | ExprKind::CaseOf { .. }
         | ExprKind::Call(Function::NullIf, _) => true,
+        // A count is a number, and so is the server's sum of nothing.
+        ExprKind::Aggregate(_) => false,
         ExprKind::Call(Function::Coalesce, args) => args.iter().all(may_be_null),
         // The rest is `NULL` only of a `NULL`.
         other => other.children().into_iter().any(|child| match child {
@@ -256,15 +260,16 @@ pub(super) fn is_a_choice(js: &Js) -> bool {
     }
 }
 
-/// The value of `e`, as an expression of the server.
+/// The value of `e`, as an expression of the server. After a group, it is made of
+/// what the group has [calculated](group::calculated).
 pub(crate) fn value(e: &Expr, names: &Names<'_>) -> Result<Js, SqlError> {
+    if let Some(place) = group::calculated(e, names)? {
+        return Ok(place.value());
+    }
     let of = |e: &Expr| value(e, names);
     let all = |all: &[Expr]| all.iter().map(of).collect::<Result<Vec<_>, _>>();
     Ok(match &e.kind {
-        ExprKind::Field(path) => match names.place(path, e.span)? {
-            Place::Field(path) => Js::Field(path),
-            Place::Variable(n, path) => variable(n, path),
-        },
+        ExprKind::Field(path) => names.place(path, e.span)?.value(),
         ExprKind::Neg(a) => Js::ops("$multiply", vec![of(a)?, Js::Int(-1)]),
         ExprKind::Add(terms) => sum(terms, names)?,
         ExprKind::Mul(factors) => Js::ops("$multiply", all(factors)?),
@@ -310,11 +315,17 @@ pub(crate) fn value(e: &Expr, names: &Names<'_>) -> Result<Js, SqlError> {
         ExprKind::Cast(a, to) => cast(a, *to, names)?,
         ExprKind::Extract(unit, a) => match part_of_date(*unit) {
             Some(name) => Js::op(name, of(a)?),
-            None => return Err(names.refusal(SqlErrorKind::NotYet, e.span)),
+            None => {
+                let refused = |p| SqlErrorKind::Unit(p, words::EXTRACT_UNITS);
+                return Err(names.refusal(refused, e.span));
+            }
         },
         ExprKind::DateTrunc(unit, a) => truncated(of(a)?, *unit),
         ExprKind::Call(function, args) => call(*function, args, names)?,
-        ExprKind::Aggregate(_) => return Err(names.refusal(SqlErrorKind::NotYet, e.span)),
+        // Of a document there is only the value inside another one.
+        ExprKind::Aggregate(_) => {
+            return Err(names.refusal(SqlErrorKind::NestedAggregate, e.span));
+        }
         // Without this it would be a field.
         ExprKind::Text(text) if text.starts_with('$') => Js::op("$literal", Js::Str(text.clone())),
         // As a plain number it would be a double, and a sum of integers would lose

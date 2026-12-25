@@ -89,6 +89,16 @@ impl Name {
         Err(SqlError { what, at })
     }
 
+    /// The name that [`Key::Internal`](super::js::Key::Internal) writes for `word` and `n`:
+    /// one of the translation, and never of the person. `word` alone is one too.
+    pub(super) fn internal(word: &'static str, n: Option<usize>) -> Name {
+        let n = n.map(|n| n.to_string());
+        Name {
+            text: word.to_string() + &n.unwrap_or_default(),
+            in_double_quotes: false,
+        }
+    }
+
     /// The same name, as one written between `"` or not.
     pub(super) fn written_in_double_quotes(self, in_double_quotes: bool) -> Name {
         Name {
@@ -138,6 +148,17 @@ pub(crate) enum Item {
     AllOf(Name, At),
     /// An expression, with the name after `AS` when it has one.
     Value(Expr, Option<Alias>),
+}
+
+impl Item {
+    /// What it is as the person writes it, and where it is, when it is a `*`.
+    pub(super) fn all(&self) -> Option<(String, usize)> {
+        match self {
+            Item::All(at) => Some(("*".into(), at.0)),
+            Item::AllOf(name, at) => Some((format!("{}.*", name.as_str()), at.0)),
+            Item::Value(..) => None,
+        }
+    }
 }
 
 /// Where a part that holds nothing else starts. It counts as [`Span`] does in
@@ -428,6 +449,15 @@ impl<'t> Node<'t> {
     /// Whether `test` holds for this node or for any inside it.
     pub(crate) fn any(self, test: &mut dyn FnMut(Node<'t>) -> bool) -> bool {
         test(self) || self.children().into_iter().any(|child| child.any(test))
+    }
+
+    /// Gives this node to `visit` and, where it says so, the ones inside it.
+    pub(crate) fn walk(self, visit: &mut dyn FnMut(Node<'t>) -> bool) {
+        if visit(self) {
+            for child in self.children() {
+                child.walk(visit);
+            }
+        }
     }
 }
 

@@ -1,4 +1,8 @@
-//! What a name of a `SELECT` is: a field of the document, or a column.
+//! What a name of a `SELECT` is: a field of the document, a column, or what a
+//! group has of it.
+
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::ast::{Name, Source, Span};
 use super::error::{part, SqlError, SqlErrorKind};
@@ -11,9 +15,61 @@ pub(crate) struct Names<'t> {
     source: &'t Source,
     /// The columns, which only an `ORDER BY` knows. One goes before a field of
     /// the same name.
-    columns: Vec<(Name, Place)>,
+    columns: Vec<Column>,
+    /// The names of the columns that this part does not see, to say so.
+    unseen: Vec<Name>,
+    /// What there is in the place of the documents, after a `$group`.
+    grouped: Option<Rc<Grouped<'t>>>,
     /// The number of the next variable.
     next: std::cell::Cell<usize>,
+}
+
+/// A column that an expression names.
+#[derive(Debug, Clone)]
+pub(crate) struct Column {
+    pub(crate) name: Name,
+    /// Where its value is.
+    pub(crate) place: Place,
+    /// Whether a path that starts with `name` is inside the column: it is a
+    /// field with another name. With the name of the column in both, it is the
+    /// document that has the part.
+    pub(crate) has_parts: bool,
+}
+
+impl Column {
+    /// Whether the value of `path` is in this column.
+    fn leads(&self, path: &[Name]) -> bool {
+        self.name == path[0] && (path.len() == 1 || self.has_parts)
+    }
+}
+
+/// What a `$group` leaves: the values that it has calculated, and no document.
+pub(super) struct Grouped<'t> {
+    /// The names before it, in which its values are written.
+    pub(super) before: Names<'t>,
+    /// The path to each value, by the JavaScript it has [before](Self::before)
+    /// the group, [written afresh](Names::afresh).
+    pub(super) places: HashMap<String, Vec<Name>>,
+    /// The refusal of what is not one of its values.
+    pub(super) refusal: fn(String) -> SqlErrorKind,
+}
+
+impl Grouped<'_> {
+    /// Where the value that is `js` before the group is.
+    pub(super) fn place(&self, js: &Js) -> Option<Place> {
+        let path = self.places.get(&js.to_string())?;
+        Some(Place::Field(path.clone()))
+    }
+
+    /// Where the value that is at `path` before the group is: it, or what it is
+    /// inside of, is a value of the group.
+    fn place_of_path(&self, path: &[Name]) -> Option<Place> {
+        (1..=path.len()).rev().find_map(|n| {
+            let (start, inside) = path.split_at(n);
+            let start = self.place(&Js::Field(start.to_vec()))?;
+            Some(start.inside(inside))
+        })
+    }
 }
 
 /// Where the value of a name is.
@@ -26,20 +82,20 @@ pub(crate) enum Place {
 }
 
 impl Place {
-    /// Whether `path`, which starts with the name of a column that is here, is
-    /// inside it: the column alone, or a part of another field of the document.
-    /// With the name of the column in both, it is the document that has the part.
-    pub(super) fn leads(&self, path: &[Name]) -> bool {
-        let is_other = |to: &Vec<Name>| to.first() != path.first();
-        path.len() == 1 || matches!(self, Place::Field(to) if is_other(to))
-    }
-
     /// The place of `path` inside this one.
     fn inside(mut self, path: &[Name]) -> Place {
         match &mut self {
             Place::Field(to) | Place::Variable(_, to) => to.extend_from_slice(path),
         }
         self
+    }
+
+    /// The value there.
+    pub(super) fn value(self) -> Js {
+        match self {
+            Place::Field(path) => Js::Field(path),
+            Place::Variable(n, path) => variable(n, path),
+        }
     }
 }
 
@@ -55,14 +111,55 @@ impl<'t> Names<'t> {
             statement,
             source,
             columns: Vec::new(),
+            unseen: Vec::new(),
+            grouped: None,
             next: std::cell::Cell::new(0),
         }
     }
 
     /// The same names, and `columns`.
-    pub(crate) fn with_columns(&self, columns: Vec<(Name, Place)>) -> Names<'t> {
+    pub(crate) fn with_columns(&self, columns: Vec<Column>) -> Names<'t> {
         Names {
             columns,
+            ..self.clone()
+        }
+    }
+
+    /// The same names, for a part that does not see the columns called `unseen`.
+    pub(crate) fn without_columns(&self, unseen: Vec<Name>) -> Names<'t> {
+        Names {
+            unseen,
+            ..self.clone()
+        }
+    }
+
+    /// The names after a group.
+    pub(super) fn after(grouped: Grouped<'t>) -> Names<'t> {
+        let before = grouped.before.afresh();
+        Names {
+            grouped: Some(Rc::new(grouped)),
+            ..before
+        }
+    }
+
+    /// What there is after a group, if these are the names after one.
+    pub(super) fn grouped(&self) -> Option<&Grouped<'t>> {
+        self.grouped.as_deref()
+    }
+
+    /// The names of the documents of the collection.
+    pub(super) fn of_documents(&self) -> &Names<'t> {
+        match &self.grouped {
+            Some(grouped) => grouped.before.of_documents(),
+            None => self,
+        }
+    }
+
+    /// The same names with no variables yet. Two expressions that mean the same are
+    /// then the same JavaScript.
+    pub(super) fn afresh(&self) -> Names<'t> {
+        Names {
+            next: std::cell::Cell::new(0),
             ..self.clone()
         }
     }
@@ -106,12 +203,23 @@ impl<'t> Names<'t> {
 
     /// Where the value of `path`, written at `span`, is.
     pub(crate) fn place(&self, path: &[Name], span: Span) -> Result<Place, SqlError> {
-        let mut columns = self.columns.iter();
-        let column = columns.find(|(name, place)| *name == path[0] && place.leads(path));
-        let (place, inside) = if self.is_qualified(path) {
+        let is_qualified = self.is_qualified(path);
+        let mut columns = self.columns.iter().filter(|_| !is_qualified);
+        let (place, inside) = if let Some(column) = columns.find(|column| column.leads(path)) {
+            (column.place.clone(), &path[1..])
+        } else if let Some(grouped) = &self.grouped {
+            let place = match grouped.before.place(path, span)? {
+                Place::Field(path) => grouped.place_of_path(&path),
+                Place::Variable(..) => None,
+            };
+            let is_unseen = path.len() == 1 && self.unseen.contains(&path[0]);
+            let refusal = match is_unseen {
+                true => SqlErrorKind::ColumnInHaving,
+                false => grouped.refusal,
+            };
+            return place.ok_or_else(|| self.refusal(refusal, span));
+        } else if is_qualified {
             (Place::Field(Vec::new()), &path[1..])
-        } else if let Some((_, column)) = column {
-            (column.clone(), &path[1..])
         } else if let Some(written) = self.wrong_qualifier(path) {
             return Err(self.not_the_qualifier(&written, span.start));
         } else {

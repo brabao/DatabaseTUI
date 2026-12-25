@@ -135,8 +135,15 @@ mudam a divisão nem o realce.
 - Num `ORDER BY`, um nome que é de uma coluna e de um campo é a coluna, também dentro de uma expressão.
   Um caminho de duas partes ou mais só segue a coluna quando ela é um campo com outro nome (`cliente AS x
   … ORDER BY x.nome`); senão, é o campo do documento: `LOWER(cliente.nome) AS cliente … ORDER BY
-  cliente.uf` ordena pelo `uf`. Num `GROUP BY`, o nome é o campo. Num `WHERE`, um
-  apelido não existe, como em SQL: o nome é lido como campo, com um aviso (§5.4).
+  cliente.uf` ordena pelo `uf`. A expressão de uma coluna, escrita de novo, é essa coluna: `-a AS a …
+  ORDER BY -a` ordena por `-a`, e não pelo oposto. Num `WHERE`, um apelido não existe, como em SQL: o nome
+  é lido como campo, com um aviso (§5.4). Num `HAVING` também não, e ali é um erro que diz para repetir a
+  expressão.
+- Num `GROUP BY`, um nome é o campo, como em SQL, onde ele só é a coluna quando não há esse campo. Aqui não
+  há esquema que diga isso, então o nome é o campo quando alguma coluna usa o campo (`LOWER(uf) AS uf …
+  GROUP BY uf`), ou quando a coluna com esse nome pode ser calculada a partir dos grupos do campo: aí a
+  resposta é a mesma, exista ele ou não. Em qualquer outro caso o SQL recusaria o campo, e o nome é a
+  coluna (`YEAR(d) AS ano … GROUP BY ano`). `t.ano` é sempre o campo.
 
 ### 5.2 Ordem dos estágios
 
@@ -147,9 +154,10 @@ mudam a divisão nem o realce.
 | com `JOIN`: guarda o documento sob o apelido | `$replaceWith: {p: "$$ROOT"}` |
 | cada `JOIN` | `$lookup` (campos iguais, mais um `pipeline`) e `$unwind` |
 | o resto do `WHERE` | `$match` |
-| `GROUP BY`, agregados | `$group` |
+| `GROUP BY`, agregados | `$group`, e um `$set` com o tamanho de cada `COUNT(DISTINCT x)` |
+| agregados ou `HAVING` sem `GROUP BY`: a linha que há sempre (§5.5) | `$facet` e `$replaceWith` |
 | `HAVING` | `$match` |
-| `DISTINCT` | `$group` pelas colunas e `$replaceWith: "$_id"` |
+| `DISTINCT` | `$group` pelas colunas |
 | `ORDER BY` por campos | `$sort` |
 | `ORDER BY` por expressão | `$replaceWith: {d: "$$ROOT", k0: …}`, `$sort`, `$replaceWith: "$d"` |
 | `OFFSET`, `LIMIT` | `$skip`, `$limit` |
@@ -160,7 +168,9 @@ dele, lê a coleção inteira (20.000). "Os 20 últimos pedidos com o nome do cl
 documentos com índice: 5 ms com o `$sort` antes do `$replaceWith`, 5,5 s com ele depois (8.0).
 
 **Cada chave do `$group`, a do `DISTINCT` também, é `{$ifNull: [expressão, null]}`.** Com duas chaves, o
-servidor separa `null` de ausente (medido: 6 grupos em vez de 3); com uma só, não.
+servidor separa `null` de ausente (medido: 6 grupos em vez de 3); com uma só, não. As chaves ficam em `_id`
+como `k0`, `k1`…, e os agregados ao lado, como `a0`, `a1`…: nenhum nome da pessoa entra no `$group`, e o
+`$project` do fim dá os nomes das colunas.
 
 ### 5.3 Condições e `NULL`
 
@@ -260,13 +270,28 @@ sugestão de `CASE`, porque ali "não se sabe" precisaria virar `NULL`.
 `ORDER BY`; o mesmo agregado escrito duas vezes é calculado uma. Coluna fora do `GROUP BY` e de um
 agregado é um erro, como em SQL.
 
-`COUNT(DISTINCT x)` não conta `null`, que o `$addToSet` guarda. `SUM(DISTINCT x)` e os outros com
-`DISTINCT` são recusados, e `SELECT DISTINCT *` também.
+Duas expressões são a mesma chave, ou o mesmo agregado, quando dão o mesmo JavaScript: `p.uf` e `uf`,
+`YEAR(d)` e `EXTRACT(YEAR FROM d)`. Uma chave pode estar dentro de uma expressão (`YEAR(d) + 1`), e uma
+parte de uma chave é dela (`GROUP BY cliente`, coluna `cliente.uf`). Dentro de um agregado, um nome é
+sempre um campo do documento. Num `HAVING` e nas colunas valem as regras de `NULL` de §5.3 e §5.4, sobre o
+resultado do `$group`; `COUNT` e `SUM` nunca são `NULL`.
+
+`COUNT(x)` conta tudo o que não é `NULL`, também `0`, `''` e `FALSE`. `COUNT(DISTINCT x)` não conta `null`,
+que o `$addToSet` guardaria: ele vira `$$REMOVE`. `SUM(DISTINCT x)` e os outros com `DISTINCT` são
+recusados, e `SELECT DISTINCT *` também.
+
+São recusados, cada um com o que usar no lugar: um agregado num `WHERE`, num `GROUP BY`, também pela
+posição ou pelo apelido, ou dentro de outro; `SELECT *` com `GROUP BY`, `HAVING` ou um agregado; `SUM` e
+`AVG` do que se sabe que não é número (`SUM(LOWER(a))`, `SUM(CASE … THEN TRUE END)`), que o servidor
+ignoraria; e agrupar por um valor escrito que não é a posição de uma coluna. `GROUP BY 1` é a primeira
+coluna, também quando ela é uma constante, que dá um grupo só.
 
 **Sem `GROUP BY` há sempre uma linha.** `SELECT COUNT(*)` de uma coleção vazia dá 0, e `$group` sozinho
 não devolve nada (medido). Depois do `$group` vem `{$facet: {r: [{$limit: 1}]}}`, e um `$replaceWith` põe
-a linha padrão quando `r` é vazio; funciona numa coleção que não existe e dentro de uma transação
-(medido), onde o `$unionWith` não entra.
+a linha padrão quando `r` é vazio (`COUNT` e `SUM` 0, os outros `NULL`); funciona numa coleção que não
+existe e dentro de uma transação (medido), onde o `$unionWith` não entra. Um `HAVING` sem `GROUP BY` também
+faz um grupo só. Ele pode tirar a linha, e um `LIMIT 0` ou um `OFFSET` tiram: nesses casos os avisos de §5.4
+só aparecem quando não há linhas.
 
 ### 5.6 `JOIN`
 
@@ -287,11 +312,14 @@ esconderia um `_id` atrás do outro. `SELECT p.*, c.nome` abre um deles; dois `x
 Por coluna, apelido, posição (`ORDER BY 2`) ou expressão, `ASC` ou `DESC`. Um valor escrito que não é a
 posição de uma coluna (`ORDER BY 'nome'`, `ORDER BY 9`) é recusado, porque não ordenaria nada. `NULLS
 FIRST` e `NULLS LAST` só são aceitos quando pedem o que o servidor faz: `null` antes no crescente,
-depois no decrescente. Uma chave repetida (`ORDER BY a DESC, a`) vale na primeira vez. Com `DISTINCT`,
-só por colunas da lista. `LIMIT n`, `OFFSET m`, os dois em qualquer ordem, uma vez cada, e `LIMIT m, n`;
+depois no decrescente. Uma chave repetida (`ORDER BY a DESC, a`) vale na primeira vez. Com `GROUP BY`,
+só por chaves e agregados, também fora da lista, e com `DISTINCT` só por colunas da lista; uma expressão
+delas é aceita (`DISTINCT uf … ORDER BY LENGTH(uf)`). Ordenar por uma chave ou por um agregado é um `$sort`
+de um campo. `LIMIT n`, `OFFSET m`, os dois em qualquer ordem, uma vez cada, e `LIMIT m, n`;
 `LIMIT 0` traz as colunas sem linhas, com `{$match: {_id: {$in: []}}}` (o `$limit` do servidor não
-aceita 0), que não lê nada. Mais de uma chave de ordenação em que uma é um número inteiro como nome é
-recusada: um objeto JavaScript mudaria a ordem delas (medido).
+aceita 0), que não lê nada; com grupos ele vai também antes do `$group`, para nada ser lido. Mais de uma chave
+de ordenação em que uma é um número inteiro como nome é recusada: um objeto JavaScript mudaria a ordem delas
+(medido).
 
 ## 6. O que continua diferente do SQL
 
@@ -303,7 +331,9 @@ Vai para a documentação, com exemplos:
   campo dentro de um array de documentos junta por qualquer elemento, menos quando algum elemento não
   tem o campo. `tags <> 'x'` e `NOT IN` pedem que nenhum elemento seja `'x'`; um `null` dentro do array
   conta como `NULL`; as duas pontas de um `BETWEEN` podem valer por elementos diferentes; e um `ORDER
-  BY` olha o menor elemento, ou o maior no `DESC`.
+  BY` olha o menor elemento, ou o maior no `DESC`. Num `GROUP BY`, num `DISTINCT`, em `COUNT`, `MIN` e
+  `MAX`, o array é um valor só: `[1, 2]` e `[2, 1]` são dois grupos. `SUM` e `AVG` ignoram um array, então
+  `SUM(itens.valor)` é 0 quando `itens` é um array de documentos: use JavaScript, com `$unwind`.
 - Valores de tipos diferentes não são iguais: `'10'` não é `10`, e um texto não é uma data. Um valor de
   outro tipo não passa em `a < 5` nem em `NOT (a < 5)`. Entre dois campos de tipos diferentes, `<` e `>`
   seguem a ordem de tipos do MongoDB.
@@ -318,15 +348,22 @@ Vai para a documentação, com exemplos:
   array em que um elemento termina em `z` e outro, longo, não: com `'%a%qual'` e `["qual", 100 mil letras
   a]`, 38 segundos no 6.0 e 3 milissegundos no 8.0 (medido).
 - Os textos são ordenados e comparados byte a byte: `Z` vem antes de `a`, e `é` depois de `z`.
-- Um `NaN` não passa em `WHERE a < 5`; num `CASE`, entre dois campos e contra uma expressão (`a < 10 / 2`),
-  é menor que qualquer número.
+- Um `NaN` não passa em `WHERE a < 5`; num `CASE`, entre dois campos, contra uma expressão (`a < 10 / 2`) e
+  num `MIN` ou `MAX`, é menor que qualquer número.
 - `19.9` não é igual a um `Decimal128` de 19.9: use `CAST(19.9 AS DECIMAL)`.
 - Uma função que recebe um valor do tipo errado faz a consulta falhar, e não só aquela linha.
-- `SUM` de nenhum número é 0, e ignora o que não é número.
+- `SUM` de nenhum número é 0, e não `NULL`: `SUM(a) IS NULL` nunca vale, e `SUM(a) / COUNT(*)` de nenhuma
+  linha é uma divisão por zero (`AVG(a)` dá `NULL`). `SUM` e `AVG` ignoram o que não é número, também `'10'`
+  e `TRUE`.
+- `MIN` e `MAX` de valores de tipos diferentes seguem a ordem de tipos do MongoDB.
+- Os valores de um `COUNT(DISTINCT x)` ficam na memória do servidor: acima de 100 MB num grupo a
+  consulta falha. Com textos de 22 letras, isso foi perto de 3 milhões no 8.0, e entre 1,5 e 4 milhões no
+  6.0 (medido).
 - `/` não arredonda; dividir por zero, também com `%`, é um erro do servidor. `ROUND(2.5)` é 2, o par mais
   próximo. `CAST(3.7 AS INT)` é 3.
-- Um inteiro que passa de 64 bits numa conta vira um decimal, e perde os últimos dígitos. Numa soma ou
-  num produto com parênteses, o servidor pode mudar a ordem das contas e, com ela, o último dígito.
+- Um inteiro que passa de 64 bits numa conta, ou num `SUM`, vira um decimal, e perde os últimos dígitos.
+  Numa soma ou num produto com parênteses, o servidor pode mudar a ordem das contas e, com ela, o último
+  dígito.
 - Uma data menos outra, e o `CAST` de uma data para `BIGINT`, são milissegundos; o `CAST` de um número
   para uma data também os lê, e não segundos. `NOW() - prazo` conta milissegundos quando `prazo` é um número.
 - `EXTRACT(SECOND FROM x)` não tem a fração.

@@ -302,9 +302,44 @@ const CONDITIONS: &[&str] = &[
     "(?) OR (?) OR (?)",
 ];
 
-/// `text` with something of [`VALUES`] and [`CONDITIONS`] in the place of its `$` and `?`,
-/// with at most `depth` levels of them. A name or a text has its `$` before a quote or a
-/// letter, which is no place.
+/// Random texts of a `SELECT` with groups: `#` is an aggregate and `~` a value of them, to
+/// choose again. All the fields of [`VALUES`] are keys, so any value may be next to them.
+const GROUPED: &[&str] = &[
+    "SELECT # AS x FROM t|",
+    "SELECT ~ AS x, # AS \"2\" FROM t| HAVING ~ > # LIMIT 0",
+    "SELECT DISTINCT ~ AS x FROM t| ORDER BY x DESC OFFSET 3",
+    "SELECT $ AS x FROM t| GROUP BY $, a, b.c, t.\"x y\", \"x$\\\"",
+    "SELECT ~ AS x, $ AS \"2\", # AS _id, a FROM t| GROUP BY a, b.c, t.\"x y\", \"x$\\\" \
+     HAVING ? AND ~ < ~ ORDER BY x + 1, #, $, a DESC LIMIT 5 OFFSET 7",
+    "SELECT ~ AS x, a AS a0 FROM t| GROUP BY \"x$\\\", a, b.c, t.\"x y\" HAVING NOT (~ IN (#, $) OR ?)",
+    "SELECT DISTINCT $ AS x, ~ AS b FROM t| GROUP BY a, b.c, t.\"x y\", \"x$\\\" ORDER BY 2, x",
+    "SELECT DISTINCT $ AS x, b.c FROM t| ORDER BY x, LOWER(b.c)",
+];
+
+const AGGREGATES: &[&str] = &[
+    "COUNT(*)",
+    "COUNT($)",
+    "COUNT(DISTINCT $)",
+    "SUM(a * ($))",
+    "AVG(-($))",
+    "MIN($)",
+    "MAX($)",
+];
+
+/// Values with an aggregate in them.
+const OF_AGGREGATES: &[&str] = &[
+    "#",
+    "# / (# + 1)",
+    "CASE WHEN # > # THEN # ELSE 'x' END",
+    "CASE # WHEN 1 THEN # WHEN # THEN 2 END",
+    "COALESCE(#, ~)",
+    "LOWER(~)",
+    "SUBSTRING(#, 1, ~)",
+];
+
+/// `text` with something of [`VALUES`], [`CONDITIONS`], [`AGGREGATES`] and [`OF_AGGREGATES`]
+/// in the place of its `$`, `?`, `#` and `~`, with at most `depth` levels of them. A name or
+/// a text has its `$` before a quote or a letter, which is no place.
 fn filled(text: &str, random: &mut Random, depth: usize) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
@@ -312,6 +347,8 @@ fn filled(text: &str, random: &mut Random, depth: usize) -> String {
         let list = match c {
             '$' if !chars.peek().is_some_and(|c| "a\\".contains(*c)) => VALUES,
             '?' => CONDITIONS,
+            '#' => AGGREGATES,
+            '~' => OF_AGGREGATES,
             c => {
                 out.push(c);
                 continue;
@@ -319,6 +356,8 @@ fn filled(text: &str, random: &mut Random, depth: usize) -> String {
         };
         let chosen = match (depth, c) {
             (0, '$') => random.of(&VALUES[..16]),
+            (0, '~') => "#",
+            (0, '#') => random.of(&["COUNT(*)", "COUNT(DISTINCT a)", "SUM(b.c)"]),
             (0, _) => "a = 1",
             _ => random.of(list),
         };
@@ -327,57 +366,75 @@ fn filled(text: &str, random: &mut Random, depth: usize) -> String {
     out
 }
 
+/// A random `SELECT` of the documents of a collection.
+fn random_select(random: &mut Random) -> String {
+    let columns = [
+        "*",
+        "*, $ AS x",
+        "$ AS x",
+        "$ AS x, $ AS \"2\", _id, b",
+        "t.*",
+    ];
+    let order = [
+        "",
+        " ORDER BY $",
+        " ORDER BY a DESC, $, b.c",
+        " ORDER BY x, x + 1",
+    ];
+    let page = [
+        "",
+        " LIMIT 0",
+        " LIMIT 5 OFFSET 7",
+        " OFFSET 9223372036854775807",
+    ];
+    format!(
+        "SELECT {} FROM {}{}{}{}",
+        random.of(&columns),
+        random.of(&["t", "app.logs AS t", "\"a'b\" t"]),
+        random.of(FILTERS),
+        random.of(&order),
+        random.of(&page),
+    )
+}
+
+const FILTERS: &[&str] = &["", " WHERE ?", " WHERE ? AND ? OR ?"];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_generated_is_a_read() {
     let e = engine("fake://engine-sql-read", Policy::ReadOnly);
     let random = &mut Random(0x2026_1225);
-    let mut accepted = 0;
-    for generation in 1..=3_000 {
-        let columns = [
-            "*",
-            "*, $ AS x",
-            "$ AS x",
-            "$ AS x, $ AS \"2\", _id, b",
-            "t.*",
-        ];
-        let filter = ["", " WHERE ?", " WHERE ? AND ? OR ?"];
-        let order = [
-            "",
-            " ORDER BY $",
-            " ORDER BY a DESC, $, b.c",
-            " ORDER BY x, x + 1",
-        ];
-        let page = [
-            "",
-            " LIMIT 0",
-            " LIMIT 5 OFFSET 7",
-            " OFFSET 9223372036854775807",
-        ];
-        let sql = format!(
-            "SELECT {} FROM {}{}{}{}",
-            random.of(&columns),
-            random.of(&["t", "app.logs AS t", "\"a'b\" t"]),
-            random.of(&filter),
-            random.of(&order),
-            random.of(&page),
-        );
+    let mut accepted = [0; 2];
+    for generation in 1..=6_000 {
+        let is_grouped = generation % 2 == 0;
+        let sql = match is_grouped {
+            true => random.of(GROUPED).replace('|', random.of(FILTERS)),
+            false => random_select(random),
+        };
         let depth = random.below(4);
         let sql = filled(&sql, random, depth);
         let translated = match translate(&sql) {
             Ok(translated) => translated,
             Err(err) => {
                 use SqlErrorKind::{
-                    DateAndNumber, NoOrder, NullComparison, NullInNotIn, NullLimit,
+                    DateAndNumber, NoGroup, NoOrder, NotANumber, NullComparison, NullInNotIn,
+                    NullLimit, SubstringStart,
                 };
                 let is_meant = matches!(
                     err.what,
-                    DateAndNumber(_) | NoOrder(_) | NullComparison(_) | NullLimit(_) | NullInNotIn
+                    DateAndNumber(_)
+                        | NoGroup(_)
+                        | NoOrder(_)
+                        | NotANumber(_)
+                        | NullComparison(_)
+                        | NullLimit(_)
+                        | NullInNotIn
+                        | SubstringStart(_)
                 );
                 assert!(is_meant, "{sql}\n{:?}", err.what);
                 continue;
             }
         };
-        accepted += 1;
+        accepted[usize::from(is_grouped)] += 1;
         let stages = pipeline(&e, &sql, &translated.js, generation).await;
         let project = stages
             .last()
@@ -389,7 +446,7 @@ async fn what_is_generated_is_a_read() {
             }
         }
     }
-    assert!(accepted > 1_500, "{accepted}");
+    assert!(accepted.iter().all(|n| *n > 1_500), "{accepted:?}");
 }
 
 /// What opens and closes a level of an expression, for every operator and function that
@@ -445,29 +502,70 @@ const LEVELS: &[(&str, &str)] = &[
     ("CASE a WHEN b THEN 1 WHEN c THEN ", " END"),
 ];
 
-/// Where an expression is in a `SELECT`: each place has its own levels around it.
-const PLACES: &[(&str, &str)] = &[
-    ("SELECT ", " AS k FROM t"),
-    ("SELECT *, ", " AS k FROM t"),
-    ("SELECT * FROM t WHERE ", " <> b"),
+/// Where an expression is in a `SELECT`, with what is inside all of its levels: each place
+/// has its own levels around it.
+const PLACES: &[(&str, &str, &str)] = &[
+    ("SELECT ", "a", " AS k FROM t"),
+    ("SELECT *, ", "a", " AS k FROM t"),
+    ("SELECT * FROM t WHERE ", "a", " <> b"),
     (
         "SELECT * FROM t WHERE a = 1 OR b < c AND NOT (a = 1 AND b IN (c, ",
+        "a",
         "))",
     ),
-    ("SELECT * FROM t ORDER BY ", ""),
-    ("SELECT ", " AS k FROM t ORDER BY k + 1, k"),
-    ("SELECT a + 1 AS a FROM t ORDER BY ", ""),
+    ("SELECT * FROM t ORDER BY ", "a", ""),
+    ("SELECT ", "a", " AS k FROM t ORDER BY k + 1, k"),
+    ("SELECT a + 1 AS a FROM t ORDER BY ", "a", ""),
+    // In an aggregate.
+    ("SELECT COUNT(", "a", ") + 1 AS k FROM t"),
+    (
+        "SELECT a FROM t GROUP BY a HAVING NOT (a = 1 AND a IN (2, COUNT(DISTINCT ",
+        "a",
+        ")))",
+    ),
+    ("SELECT a FROM t GROUP BY a ORDER BY 1 + MAX(", "a", ")"),
+    // Around one, next to the keys.
+    (
+        "SELECT ",
+        "MAX(a)",
+        " AS k FROM t GROUP BY a, b, c, d, e, f, g, h, i",
+    ),
+    (
+        "SELECT a FROM t GROUP BY a, b, c, d, e, f, g, h, i HAVING a = 1 OR b < c AND NOT \
+         (a = 1 AND b IN (c, ",
+        "MAX(a)",
+        "))",
+    ),
+    (
+        "SELECT a + 1 AS a FROM t GROUP BY a, b, c, d, e, f, g, h, i ORDER BY ",
+        "MAX(a)",
+        "",
+    ),
+    // A key, and a part of one.
+    ("SELECT COUNT(*) AS n FROM t GROUP BY ", "a", ""),
+    (
+        "SELECT ",
+        "a",
+        " AS k, COUNT(*) AS n FROM t GROUP BY 1 ORDER BY k + 1",
+    ),
+    ("SELECT DISTINCT ", "a", " AS k FROM t ORDER BY k + 1"),
+    (
+        "SELECT DISTINCT ",
+        "MAX(a)",
+        " AS k FROM t GROUP BY a, b, c, d, e, f, g, h, i ORDER BY k",
+    ),
 ];
 
-/// `a` in `place` with as many of `levels` around it, in turns, as the translation takes:
-/// with more, it is too deep. Nothing when they add a number to a date.
-fn deepest(place: (&str, &str), levels: &[(&str, &str)]) -> Option<String> {
+/// `place` with as many of `levels` in it, in turns, as the translation takes: with more, it
+/// is too deep. Nothing when they add a number to a date.
+fn deepest(place: (&str, &str, &str), levels: &[(&str, &str)]) -> Option<String> {
+    let (before, core, after) = place;
     for n in (0..=MAX_DEPTH + 1).rev() {
         let around = (0..n).rev().map(|n| levels[n % levels.len()]);
         let (open, mut close): (Vec<_>, Vec<_>) = around.unzip();
         close.reverse();
         let (open, close) = (open.concat(), close.concat());
-        let text = format!("{}{open}a{close}{}", place.0, place.1);
+        let text = format!("{before}{open}{core}{close}{after}");
         match translate(&text).map_err(|err| err.what) {
             Ok(_) => return Some(text),
             Err(SqlErrorKind::TooDeep) => {}
@@ -489,7 +587,7 @@ async fn the_deepest_select_runs() {
         texts.extend(LEVELS.iter().map(|&b| (PLACES[0], vec![a, b])));
     }
     let random = &mut Random(0x2026_1225);
-    for _ in 0..500 {
+    for _ in 0..1_000 {
         let levels = (0..16).map(|_| LEVELS[random.below(LEVELS.len())]);
         let levels = levels.collect();
         texts.push((PLACES[random.below(PLACES.len())], levels));
@@ -503,7 +601,7 @@ async fn the_deepest_select_runs() {
         let js = translate(&sql).unwrap().js;
         pipeline(&e, &sql, &js, generation).await;
     }
-    assert!(generation > 1_500, "{generation}");
+    assert!(generation > 2_000, "{generation}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -518,6 +616,12 @@ async fn a_long_select_runs() {
         format!("SELECT * FROM t WHERE {}", long(" AND ", "a < b")),
         format!("SELECT * FROM t WHERE NOT ({})", long(" OR ", "a = 1")),
         format!("SELECT * FROM t WHERE a IN ({})", long(", ", "b + 1")),
+        format!("SELECT {} AS k FROM t", long(" - ", "SUM(a)")),
+        format!(
+            "SELECT DISTINCT a + 1 AS k FROM t GROUP BY {} HAVING {}",
+            long(", ", "a + 1"),
+            long(" OR ", "a + 1 < MAX(b)")
+        ),
     ]) {
         let js = translate(&sql).unwrap().js;
         pipeline(&e, &sql[..60], &js, generation).await;

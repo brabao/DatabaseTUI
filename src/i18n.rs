@@ -2200,6 +2200,24 @@ pub enum Msg {
     SqlDateAndNumber,
     /// SELECT on MongoDB: `{part}` is where a `SUBSTRING` starts.
     SqlSubstringStart,
+    /// SELECT on MongoDB: `{part}` is a field outside the `GROUP BY` and of any aggregate.
+    SqlNotGrouped,
+    /// SELECT on MongoDB: `{part}` is the name of a column in a `HAVING`.
+    SqlColumnInHaving,
+    /// SELECT on MongoDB: `{part}` is an aggregate in a `WHERE`.
+    SqlAggregateInWhere,
+    /// SELECT on MongoDB: `{part}` is an aggregate in a `GROUP BY`.
+    SqlAggregateInGroupBy,
+    /// SELECT on MongoDB: `{part}` is an aggregate inside another.
+    SqlNestedAggregate,
+    /// SELECT on MongoDB: `{part}` is not a number, in a `SUM` or an `AVG`.
+    SqlNotANumber,
+    /// SELECT on MongoDB: `{part}` is a `*` in a SELECT with groups.
+    SqlAllWithGroup,
+    /// SELECT on MongoDB: `{part}` is a value in a `GROUP BY`.
+    SqlNoGroup,
+    /// SELECT on MongoDB: `{part}` orders a `SELECT DISTINCT` and is not a column.
+    SqlDistinctOrder,
     /// SELECT on MongoDB: `{part}` has no translation yet.
     SqlNotYet,
     /// Note about a SELECT on MongoDB with no rows: `{field}` is compared with a text
@@ -4807,6 +4825,24 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlDateAndNumber) => "`{part}` com uma data contaria milissegundos: use um intervalo, como `INTERVAL '7 days'`.",
         (Locale::En, Msg::SqlSubstringStart) => "`{part}` is not accepted: the first character of a SUBSTRING is 1.",
         (Locale::PtBr, Msg::SqlSubstringStart) => "`{part}` não é aceito: o primeiro caractere de um SUBSTRING é 1.",
+        (Locale::En, Msg::SqlNotGrouped) => "`{part}` is not in the GROUP BY: add it there, or use it in an aggregate, as in `MAX(…)`.",
+        (Locale::PtBr, Msg::SqlNotGrouped) => "`{part}` não está no GROUP BY: ponha lá, ou use dentro de um agregado, como em `MAX(…)`.",
+        (Locale::En, Msg::SqlColumnInHaving) => "`{part}` is a column, which a HAVING does not see: repeat its expression there.",
+        (Locale::PtBr, Msg::SqlColumnInHaving) => "`{part}` é uma coluna, que um HAVING não enxerga: repita a expressão dela ali.",
+        (Locale::En, Msg::SqlAggregateInWhere) => "`{part}` is not accepted in a WHERE, which comes before the groups: use a HAVING.",
+        (Locale::PtBr, Msg::SqlAggregateInWhere) => "`{part}` não é aceito num WHERE, que vem antes dos grupos: use um HAVING.",
+        (Locale::En, Msg::SqlAggregateInGroupBy) => "`{part}` is an aggregate, not accepted in a GROUP BY: group by a field or an expression.",
+        (Locale::PtBr, Msg::SqlAggregateInGroupBy) => "`{part}` é um agregado, não aceito num GROUP BY: agrupe por um campo ou uma expressão.",
+        (Locale::En, Msg::SqlNestedAggregate) => "`{part}` is inside another aggregate, which is not accepted: use JavaScript, with two `$group`.",
+        (Locale::PtBr, Msg::SqlNestedAggregate) => "`{part}` está dentro de outro agregado, o que não é aceito: use JavaScript, com dois `$group`.",
+        (Locale::En, Msg::SqlNotANumber) => "`{part}` is not a number, which is all SUM and AVG take: use `CASE WHEN … THEN 1 END` to count.",
+        (Locale::PtBr, Msg::SqlNotANumber) => "`{part}` não é um número, o único que SUM e AVG aceitam: use `CASE WHEN … THEN 1 END` para contar.",
+        (Locale::En, Msg::SqlAllWithGroup) => "`{part}` is not accepted with a GROUP BY, a HAVING or an aggregate: name the columns.",
+        (Locale::PtBr, Msg::SqlAllWithGroup) => "`{part}` não é aceito com um GROUP BY, um HAVING ou um agregado: diga as colunas.",
+        (Locale::En, Msg::SqlNoGroup) => "`{part}` is not the position of a column of this SELECT: group by a field or an expression.",
+        (Locale::PtBr, Msg::SqlNoGroup) => "`{part}` não é a posição de uma coluna deste SELECT: agrupe por um campo ou uma expressão.",
+        (Locale::En, Msg::SqlDistinctOrder) => "`{part}` is not a column of this SELECT DISTINCT: add it there, or order by one that is.",
+        (Locale::PtBr, Msg::SqlDistinctOrder) => "`{part}` não é uma coluna deste SELECT DISTINCT: ponha lá, ou ordene por uma que seja.",
         (Locale::En, Msg::SqlNotYet) => "`{part}` is not translated yet: use JavaScript (`db.c.aggregate([…])`).",
         (Locale::PtBr, Msg::SqlNotYet) => "`{part}` ainda não é traduzido: use JavaScript (`db.c.aggregate([…])`).",
         (Locale::En, Msg::SqlTextForObjectId) => "`{field}` was compared with a text. If it is an ObjectId, write `ObjectId('…')`.",
