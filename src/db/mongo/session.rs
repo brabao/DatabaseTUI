@@ -48,7 +48,7 @@
 //! **SQL.** A `SELECT` ([`crate::mongo::sql`]) is translated here, and its `aggregate` runs in
 //! the engine as one somebody typed: under the same policy, in the same transaction and with
 //! the same cancel and limits. Its columns are the ones it names, in that order and known before
-//! the documents, and its notes go to the log after the rows when it found nothing. Another
+//! the documents, and its notes go to the log after the rows. Another
 //! statement of SQL is an error that says what to use, and sends nothing.
 //!
 //! **Transactions.** [`Session::set_tx_mode`] takes the manual mode when the server has
@@ -396,7 +396,7 @@ impl MongoSession {
     }
 
     /// Runs `select` as the `aggregate` it is, under the session's policy and in its
-    /// transaction, and logs its notes after the rows when it found nothing.
+    /// transaction, and logs its notes after the rows.
     async fn select(
         &mut self,
         select: &Select,

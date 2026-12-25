@@ -12,7 +12,9 @@ pub(super) struct Select {
     pub(super) js: String,
     /// The columns, when the `SELECT` says which ones they are.
     pub(super) columns: Option<Vec<String>>,
+    /// The notes for when nothing was found, and for when something was.
     notes: Vec<Note>,
+    notes_with_rows: Vec<Note>,
     /// What the columns of its one row give when nothing was found
     /// ([`Translation::nothing`]). `None` when it has rows only for what was found.
     nothing: Option<Vec<(usize, Nothing)>>,
@@ -29,6 +31,7 @@ pub(super) fn read(text: &str) -> Result<Option<Select>, DbError> {
             js,
             columns,
             notes,
+            notes_with_rows,
             single_row,
             nothing,
         } = translation;
@@ -36,6 +39,7 @@ pub(super) fn read(text: &str) -> Result<Option<Select>, DbError> {
             js: alone(&js),
             columns,
             notes,
+            notes_with_rows,
             nothing: single_row.then_some(nothing),
         }
     });
@@ -51,8 +55,8 @@ fn alone(js: &str) -> String {
 }
 
 impl Select {
-    /// The lines to log after `rows` rows, of which `first` is the first one: the notes, when
-    /// the `SELECT` found nothing.
+    /// The lines to log after `rows` rows, of which `first` is the first one: the notes.
+    /// The ones about a part that the rows prove right are only for a `SELECT` that found nothing.
     pub(super) fn notes(&self, rows: usize, first: Option<&[Value]>) -> Vec<String> {
         let found_nothing = match (rows, first, &self.nothing) {
             (0, ..) => true,
@@ -62,8 +66,11 @@ impl Select {
             }
             _ => false,
         };
-        let notes = self.notes.iter().filter(|_| found_nothing);
-        notes.map(Note::message).collect()
+        let notes = match found_nothing {
+            true => &self.notes,
+            false => &self.notes_with_rows,
+        };
+        notes.iter().map(Note::message).collect()
     }
 }
 

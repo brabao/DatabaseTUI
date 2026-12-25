@@ -266,6 +266,25 @@ async fn the_notes_are_for_a_select_that_finds_nothing() {
     assert!(runs(&mut s, sql).await.log.is_empty());
 }
 
+/// Where a row proves nothing, it may be a wrong one: the note is there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_that_goes_with_rows() {
+    let host = "fake://select-notes-with-rows";
+    answering(host, vec![doc! {"n": 14}]);
+    let mut s = open(host).await;
+    for sql in [
+        "SELECT COUNT(*) AS n FROM c WHERE uf = 'SP' OR uf = \"RJ\"",
+        "SELECT SUM(CASE WHEN d >= '2026-06-01' THEN 1 ELSE 0 END) AS n FROM c",
+    ] {
+        let note = note_of(sql);
+        let sent = runs(&mut s, sql).await;
+        assert_eq!(
+            sent.order,
+            ["columns n".into(), "rows 1".into(), format!("log {note}")]
+        );
+    }
+}
+
 /// The row of an aggregate is there with nothing found: only its values tell.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_notes_of_a_select_with_one_row() {

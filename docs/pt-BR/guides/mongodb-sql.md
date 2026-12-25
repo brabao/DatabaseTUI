@@ -49,7 +49,7 @@ gerado". Abre uma aba nova com o SQL em comentários e o `aggregate` abaixo dele
 A aba nova é JavaScript como qualquer outro. Quando você a executa, um campo que o documento não
 tem aparece como ausente em vez de `NULL`, as colunas podem vir em outra ordem (ou nem vir, quando
 nenhum documento as tem), e os avisos sobre uma [resposta
-vazia](#um-agregado-sem-group-by) não aparecem. O texto também roda no mongosh: nos nossos
+vazia](#um-agregado-sem-group-by) ou [errada](#datas) não aparecem. O texto também roda no mongosh: nos nossos
 testes, 20 SELECTs diferentes (com `JOIN`, grupos, datas e `LIKE`) deram os mesmos documentos lá,
 no MongoDB 6.0 e no 8.0.
 
@@ -140,6 +140,18 @@ aviso abaixo da grade diz para escrever `DATE '…'`:
 SELECT _id FROM orders WHERE created_at >= '2026-01-01'
 ```
 
+Num `OR`, num `NOT` ou num `CASE`, no `ON` de um `LEFT JOIN` e num `HAVING`, podem vir linhas mesmo
+assim, e elas podem estar erradas. Ali o aviso aparece também com linhas:
+
+```sql
+SELECT CASE WHEN created_at >= '2026-01-01' THEN 'new' ELSE 'old' END AS age, COUNT(*) AS orders
+FROM orders
+GROUP BY 1
+```
+
+Aqui todo pedido é `old`. Se o campo guarda mesmo textos, a resposta está certa, e o aviso, que diz
+"Se é uma data", não é para você.
+
 Para mover uma data use `INTERVAL` (`NOW() - INTERVAL '7 days'`, de segundos a anos): um número
 somado a um campo que é uma data conta milissegundos.
 
@@ -164,7 +176,8 @@ quando é uma palavra do SQL, ou tem um espaço ou um caractere que não é simp
 SELECT "order", "delivery note" FROM shipments WHERE carrier = 'mail'
 ```
 
-Por isso `WHERE carrier = "mail"` compara o campo `carrier` com um campo `mail`. Os nomes
+Por isso `WHERE carrier = "mail"` compara o campo `carrier` com um campo `mail`, e um aviso diz isso
+nos mesmos lugares que o das datas. Os nomes
 diferenciam maiúsculas: `Status` e `status` são dois campos. Um nome que nenhum documento tem não é
 um erro: a coluna fica `NULL`, e uma coleção que não existe não tem linhas.
 
@@ -220,8 +233,8 @@ WHERE created_at >= '2026-01-01'
 ```
 
 É de novo um texto comparado com uma data, então a linha é `0`, `0` e `NULL`, e um aviso abaixo da
-grade diz por quê. Os avisos aparecem quando um `SELECT` não tem linhas, ou quando cada coluna
-dessa linha única é o que nada daria. Os documentos achados também podem somar 0, ou só ter
+grade diz por quê. Num `WHERE` como este, os avisos aparecem quando um `SELECT` não tem linhas, ou
+quando cada coluna dessa linha única é o que uma coleção vazia daria. Os documentos achados também podem somar 0, ou só ter
 `NULL`: aí o aviso aparece abaixo de uma resposta certa. Com um `COUNT(*)` nas colunas, uma
 contagem que não é 0 o evita.
 

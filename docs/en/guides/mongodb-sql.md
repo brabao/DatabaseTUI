@@ -50,7 +50,7 @@ runs, so it is a way to learn the shell, or a starting point for what SQL does n
 The new tab is JavaScript like any other. When you run it, a field that a document does not
 have shows as missing instead of `NULL`, the columns can come in another order (or not at all,
 when no document has them), and the notes about an [empty answer](#an-aggregate-without-group-by)
-do not show. The text also runs in mongosh: in our tests, 20 different SELECTs (with `JOIN`,
+or a [wrong one](#dates) do not show. The text also runs in mongosh: in our tests, 20 different SELECTs (with `JOIN`,
 groups, dates and `LIKE`) gave the same documents there, on MongoDB 6.0 and 8.0.
 
 ## What a SELECT may have
@@ -139,6 +139,18 @@ note below the grid says to write `DATE '…'`:
 SELECT _id FROM orders WHERE created_at >= '2026-01-01'
 ```
 
+In an `OR`, a `NOT` or a `CASE`, in the `ON` of a `LEFT JOIN`, and in a `HAVING`, rows can come all
+the same, and they can be wrong. There the note shows with rows too:
+
+```sql
+SELECT CASE WHEN created_at >= '2026-01-01' THEN 'new' ELSE 'old' END AS age, COUNT(*) AS orders
+FROM orders
+GROUP BY 1
+```
+
+Every order is `old` here. If the field really holds texts, the answer is right, and the note, which
+says "If it is a date", is not for you.
+
 To move a date use `INTERVAL` (`NOW() - INTERVAL '7 days'`, from seconds to years): a number
 added to a field that is a date counts milliseconds.
 
@@ -163,8 +175,8 @@ it is a word of SQL, or has a space or a character that is not plain:
 SELECT "order", "delivery note" FROM shipments WHERE carrier = 'mail'
 ```
 
-So `WHERE carrier = "mail"` compares the field `carrier` with a field `mail`. Names keep their
-case: `Status` and `status` are two fields. A name that no document has is not an error: the
+So `WHERE carrier = "mail"` compares the field `carrier` with a field `mail`, and a note says so in
+the same places as the one about dates. Names keep their case: `Status` and `status` are two fields. A name that no document has is not an error: the
 column is `NULL`, and a collection that does not exist has no rows.
 
 ### LIKE
@@ -219,8 +231,8 @@ WHERE created_at >= '2026-01-01'
 ```
 
 That is a text compared with a date again, so the row is `0`, `0` and `NULL`, and a note below
-the grid says why. The notes show when a `SELECT` has no rows, or when every column of this one
-row is what nothing gives. The documents found can also add up to 0, or have only `NULL`: then
+the grid says why. In a `WHERE` like this one the notes show when a `SELECT` has no rows, or when
+every column of this one row is what an empty collection would give. The documents found can also add up to 0, or have only `NULL`: then
 the note shows below a right answer. With a `COUNT(*)` in the columns, a count that is not 0
 keeps it away.
 

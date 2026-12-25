@@ -11,7 +11,7 @@
 //! `aggregate` of the tree: `translate` has the stages and their order, `cond` the
 //! conditions, `expr` the values, `group` the aggregates and the groups, `join` the
 //! other collections, and `names` what each name is; `js` is what writes the JavaScript,
-//! `notes` what to say when there are no rows, and `nothing` how to know it of an aggregate.
+//! `notes` what to say of the mistakes that give no error, and `nothing` how to know it of an aggregate.
 
 use std::ops::Range;
 

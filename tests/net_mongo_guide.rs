@@ -99,6 +99,7 @@ async fn every_example_of_the_guide_runs() {
         // Dates: with `DATE`, and with a text.
         None,
         Some(vec![]),
+        Some(vec![vec![text("old"), n(5)]]),
         // ObjectId.
         None,
         // Quotes.
@@ -268,6 +269,12 @@ async fn what_the_guide_says_is_so() {
             (
                 "SELECT COUNT(*) AS n, SUM(total) AS s, MAX(total) AS m FROM orders \
                  WHERE created_at >= '2026-01-01'",
+                true,
+            ),
+            // Rows that may be wrong.
+            (
+                "SELECT CASE WHEN created_at >= '2026-01-01' THEN 'new' ELSE 'old' END AS age, \
+                 COUNT(*) AS orders FROM orders GROUP BY 1",
                 true,
             ),
             // Documents that add up to 0: only the count tells.

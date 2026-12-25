@@ -66,6 +66,8 @@ pub struct Translation {
     pub columns: Option<Vec<String>>,
     /// Avisos para a pessoa, que vão para o log do statement quando nada foi encontrado (§7).
     pub notes: Vec<Note>,
+    /// Os que vão também quando algo foi encontrado, porque as linhas podem estar erradas (§7).
+    pub notes_with_rows: Vec<Note>,
     /// Se há uma linha sejam quais forem os documentos (um agregado sem `GROUP BY`).
     pub single_row: bool,
     /// O que as colunas dessa linha dão quando nada foi encontrado: `NULL` ou zero, por posição.
@@ -297,14 +299,16 @@ sugestão de `CASE`, porque ali "não se sabe" precisaria virar `NULL`.
   texto que começa com `$` vai em `$literal`, senão o servidor o leria como um campo; numa coluna,
   números e booleanos também, senão seriam "incluir" e "excluir" (medido). Num documento de consulta, não:
   lá `$literal` é um erro. Um campo chamado `__proto__` é escrito `["__proto__"]`.
-- **Avisos**, que só aparecem quando a resposta não tem linhas, ou é a linha única de um agregado sem
-  `GROUP BY`: um texto de 24 dígitos hexadecimais comparado com `_id` ou com um campo terminado em `_id`
+- **Avisos**, que aparecem quando a resposta não tem linhas, ou é a linha única de um agregado sem
+  `GROUP BY`, e em alguns lugares também com linhas (§7): um texto de 24 dígitos hexadecimais comparado com `_id` ou com um campo terminado em `_id`
   ("use ObjectId('…')"); um texto em forma de data comparado com um campo ("se o campo é uma data, use
   DATE '…'"), ou com uma expressão que dá uma data; um apelido de coluna usado no `WHERE` ou
   dentro de um agregado (`uf AS e … HAVING MAX(e) = 'SP'`); um nome entre
   aspas duplas comparado com um campo, ou num item de um `IN` (`uf = "SP"`: é um campo; para um texto,
   use aspas simples), mas não um comparado com um valor (`"status" = 'pago'`). No máximo cinco por
-  consulta. São os enganos mais comuns, e a resposta vazia não explica nada.
+  consulta. São os enganos mais comuns, e a resposta vazia não explica nada. O aviso da data (também com
+  `MIN` ou `MAX` de um campo) e o do nome entre aspas duplas valem em toda condição, também num `CASE`, num
+  `HAVING`, num `GROUP BY` e num `ORDER BY`; os outros dois, no `WHERE` e no `ON`, e o do apelido nos agregados.
 
 ### 5.5 Agregados
 
@@ -454,7 +458,13 @@ Vai para a documentação, com exemplos:
   com zero linhas, e um campo ausente é `NULL`; hoje uma coluna só apareceria no primeiro documento que a
   tem. Como as colunas saem antes das linhas, o tipo de uma cujo primeiro valor vem depois dos 100 primeiros
   documentos é `null`.
-- **Avisos:** vão para o log depois das linhas, e só quando o `SELECT` não encontrou nada: com zero linhas,
+- **Avisos com linhas:** um nome entre aspas duplas e uma data escrita como texto têm o aviso com linhas ou
+  sem quando a comparação não é uma parte ligada por `AND` do `WHERE` ou do `ON` de um `JOIN` interno. Nessas
+  partes, uma linha encontrada prova que a comparação foi lida como a pessoa queria. Num `OR`, num `NOT`, num `IN` com
+  outros valores, num `CASE`, no `ON` de um `LEFT JOIN`, num `HAVING`, num `GROUP BY` e num `ORDER BY` ela não prova nada: as linhas
+  vêm, e podem estar erradas. O aviso diz "se", porque o campo pode mesmo guardar textos: quem guarda datas
+  como texto vê, num `CASE` ou num `OR`, um aviso que não vale para ele. O contrário seria um número errado em silêncio.
+- **Os outros avisos:** vão para o log depois das linhas, e só quando o `SELECT` não encontrou nada: com zero linhas,
   ou na linha única de um agregado sem `GROUP BY` quando cada coluna de `nothing` tem o valor de "nada
   encontrado" (`COUNT` e `SUM` 0, os outros `NULL`, e o que se calcula deles). Sem nenhuma coluna que diga, não
   há aviso: a linha pode ser uma resposta certa. Um `NULL` ou uma soma 0 de documentos encontrados é igual a

@@ -26,6 +26,9 @@ pub struct Translation {
     pub columns: Option<Vec<String>>,
     /// What to tell the person when the `SELECT` finds nothing.
     pub notes: Vec<Note>,
+    /// What to tell the person when it finds something: the notes about a part that the rows
+    /// do not prove right, as they may be wrong because of it.
+    pub notes_with_rows: Vec<Note>,
     /// Whether it gives one row whatever the documents are, as an aggregate with no
     /// `GROUP BY` does: the row is there when the `SELECT` finds nothing, so it does
     /// not say that something was found, and the [`notes`](Self::notes) go with it.
@@ -111,11 +114,13 @@ pub fn translate(statement: &str) -> Result<Translation, SqlError> {
     let of_nothing = columns.values.iter().enumerate();
     let of_nothing = of_nothing.filter(|_| single_row);
     let nothing = of_nothing.filter_map(|(i, (_, e))| Some((i, nothing::of(e)?)));
+    let notes = notes::of(&select, &documents);
     Ok(Translation {
         nothing: nothing.collect(),
         js: format!("{collection}.aggregate({})", stages.pipeline()),
         columns: columns.names,
-        notes: notes::of(&select, &documents),
+        notes: notes.all,
+        notes_with_rows: notes.with_rows,
         single_row,
     })
 }

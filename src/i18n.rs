@@ -2286,12 +2286,11 @@ pub enum Msg {
     /// Note about a SELECT on MongoDB with no rows: `{field}` is compared with a text
     /// that looks like an ObjectId.
     SqlTextForObjectId,
-    /// Note about a SELECT on MongoDB with no rows: `{field}` is compared with a text
-    /// that looks like a date.
+    /// Note about a SELECT on MongoDB: `{field}` is compared with a text that looks like a date.
     SqlTextForDate,
     /// Note about a SELECT on MongoDB with no rows: `{alias}` of a column in the WHERE.
     SqlAliasInWhere,
-    /// Note about a SELECT on MongoDB with no rows: `{name}` is a name between double
+    /// Note about a SELECT on MongoDB: `{name}` is a name between double
     /// quotes, and `{text}` the same as a text.
     SqlQuotedName,
     /// SQL on MongoDB that is not a SELECT (`{part}`): what to use for an `INSERT`.

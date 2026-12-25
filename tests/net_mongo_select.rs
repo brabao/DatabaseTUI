@@ -99,6 +99,81 @@ async fn the_script_of_a_select_answers_as_the_select() {
     }
 }
 
+/// A text between `"` and a date as a text, where rows come all the same: they are wrong, and the
+/// note is with them. As a part of an `AND`, with what is right, there is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_rows_have_a_note() {
+    for t in targets() {
+        let mut scratch = Scratch::new(&t, "select_wrong_rows");
+        let c = scratch.name().to_owned();
+        let people = scratch.also(format!("{c}_people")).to_owned();
+        let docs = [
+            ("paid", "2026-05-01"),
+            ("paid", "2026-07-01"),
+            ("open", "2026-07-02"),
+        ];
+        let docs = docs.iter().zip(1..).map(|((status, day), id)| {
+            doc! {"_id": id, "status": status, "day": moment(day), "text": day, "person": 1, "total": 10}
+        });
+        seed(&t, DB, &c, docs.collect()).await;
+        seed(&t, DB, &people, vec![doc! {"_id": 1, "name": "Ana"}]).await;
+        let mut s = open_with(&config(&t), Some(DB), &attended(), true).await;
+        let case = "CASE WHEN day >= '2026-06-01' THEN 'new' ELSE 'old' END";
+        let n = Value::Int;
+        let old = || Value::Text("old".into());
+        for (sql, wrong) in [
+            (
+                format!("SELECT COUNT(*) AS n FROM {c} WHERE status = 'paid' OR status = \"open\""),
+                vec![n(2)],
+            ),
+            (
+                format!("SELECT COUNT(*) AS n FROM {c} WHERE status IN ('paid', \"open\")"),
+                vec![n(2)],
+            ),
+            (
+                format!(
+                    "SELECT SUM(CASE WHEN status = \"paid\" THEN total ELSE 0 END) AS paid, \
+                     SUM(total) AS s FROM {c}"
+                ),
+                vec![n(0), n(30)],
+            ),
+            (
+                format!("SELECT {case} AS f, COUNT(*) AS n FROM {c} GROUP BY 1"),
+                vec![old(), n(3)],
+            ),
+            (
+                format!("SELECT COUNT(*) AS n FROM {c} GROUP BY {case}"),
+                vec![n(3)],
+            ),
+            (
+                format!(
+                    "SELECT p.name, COUNT(o._id) AS n FROM {people} p LEFT JOIN {c} o \
+                     ON o.person = p._id AND o.day >= '2026-06-01' GROUP BY p.name"
+                ),
+                vec![Value::Text("Ana".into()), n(0)],
+            ),
+        ] {
+            let out = run(&mut s, &sql).await.unwrap();
+            assert_eq!(out.rows, [wrong], "{}: {sql}", t.name);
+            assert_eq!(out.log, [note(&sql)], "{}: {sql}", t.name);
+        }
+        // A field that holds the days as texts: as a part of an `AND` the rows say so.
+        let of_texts = |filter: &str| format!("SELECT COUNT(*) AS n FROM {c} WHERE {filter}");
+        let sql = of_texts("text >= '2026-06-01'");
+        let out = run(&mut s, &sql).await.unwrap();
+        assert_eq!(
+            (out.rows, out.log),
+            (vec![vec![n(2)]], vec![]),
+            "{}",
+            t.name
+        );
+        let sql = of_texts("text >= '2026-06-01' OR total > 10");
+        let out = run(&mut s, &sql).await.unwrap();
+        assert_eq!(out.rows, [[n(2)]], "{}", t.name);
+        assert_eq!(out.log, [note(&sql)], "{}", t.name);
+    }
+}
+
 /// The row of an aggregate is there with nothing found: the note is too, and only then.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_aggregate_of_nothing_has_its_note() {

@@ -1,17 +1,16 @@
-//! What to tell a person whose `SELECT` found nothing: the mistakes that give no
-//! error and no rows.
+//! What to tell a person about the mistakes that give no error: no rows, or wrong ones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::i18n::{trf, Msg};
 
-use super::ast::{CondKind, Expr, ExprKind, Item, Name, Node, Select};
+use super::ast::{Aggregate, CondKind, Expr, ExprKind, Item, JoinKind, Name, Node, Select};
 use super::error::part;
 use super::expr::{kind, Kind};
 use super::literal::{self, DateFault};
 use super::names::{Names, Place};
 
-/// Why a `SELECT` may have found nothing. The `String`s are the parts of the
+/// Why a `SELECT` may have found nothing, or something wrong. The `String`s are the parts of the
 /// statement it is about, cut when they are long.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Note {
@@ -57,9 +56,29 @@ impl Note {
 /// The most notes of a statement: with more, nobody would read them.
 const MAX_NOTES: usize = 5;
 
-/// The notes about the `WHERE`, each `ON` and the aggregates of `select`, each one once, up
-/// to [`MAX_NOTES`].
-pub(super) fn of(select: &Select, names: &Names<'_>) -> Vec<Note> {
+/// The notes of a `SELECT`, each one once and up to [`MAX_NOTES`] of each list.
+#[derive(Default)]
+pub(super) struct Notes {
+    /// All of them, for when nothing was found.
+    pub(super) all: Vec<Note>,
+    /// The ones to tell also when something was found.
+    pub(super) with_rows: Vec<Note>,
+}
+
+/// Where a part of a `SELECT` is, for what the rows found say of it.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    /// The `WHERE` or the `ON` of an inner `JOIN`, or a part of its `AND`: a row found proves
+    /// it true, so it was read as it was meant.
+    Proved,
+    /// Anywhere else in a `WHERE` or an `ON`.
+    Inside,
+    /// Another clause.
+    Elsewhere,
+}
+
+/// The notes about `select`.
+pub(super) fn of(select: &Select, names: &Names<'_>) -> Notes {
     let aliases = select.items.iter().filter_map(|item| match item {
         Item::Value(value, Some(alias)) => Some((&alias.name, value)),
         _ => None,
@@ -67,23 +86,29 @@ pub(super) fn of(select: &Select, names: &Names<'_>) -> Vec<Note> {
     let mut found = Found {
         aliases: aliases.collect(),
         names,
-        seen: HashSet::new(),
-        notes: Vec::new(),
+        notes: Notes::default(),
     };
     if let Some(filter) = &select.filter {
-        found.look(Node::Cond(filter));
+        found.look(Node::Cond(filter), At::Proved);
     }
     for join in &select.joins {
-        found.look(Node::Cond(&join.on));
+        let at = match join.kind {
+            JoinKind::Inner => At::Proved,
+            // The rows of the left side come whatever it says.
+            JoinKind::Left => At::Inside,
+        };
+        found.look(Node::Cond(&join.on), at);
     }
     let columns = select.items.iter().filter_map(|item| match item {
         Item::Value(column, _) => Some(Node::Expr(column)),
         Item::All(_) | Item::AllOf(..) => None,
     });
+    let group = select.group.iter().map(Node::Expr);
     let having = select.having.iter().map(Node::Cond);
     let order = select.order.iter().map(|order| Node::Expr(&order.by));
-    for node in columns.chain(having).chain(order) {
+    for node in columns.chain(group).chain(having).chain(order) {
         found.look_for_aggregates(node);
+        found.look(node, At::Elsewhere);
     }
     found.notes
 }
@@ -103,44 +128,66 @@ struct Found<'t> {
     /// The columns with an alias, by it.
     aliases: HashMap<&'t Name, &'t Expr>,
     names: &'t Names<'t>,
-    seen: HashSet<Note>,
-    notes: Vec<Note>,
+    notes: Notes,
 }
 
 impl Found<'_> {
     fn is_full(&self) -> bool {
-        self.notes.len() >= MAX_NOTES
+        let Notes { all, with_rows } = &self.notes;
+        all.len() >= MAX_NOTES && with_rows.len() >= MAX_NOTES
     }
 
-    fn add(&mut self, note: Note) {
-        if !self.is_full() && self.seen.insert(note.clone()) {
-            self.notes.push(note);
+    /// Adds `note`, also for when something was found where `with_rows`.
+    fn add(&mut self, note: Note, with_rows: bool) {
+        let Notes {
+            all,
+            with_rows: some,
+        } = &mut self.notes;
+        for list in [Some(all), with_rows.then_some(some)].into_iter().flatten() {
+            if list.len() < MAX_NOTES && !list.contains(&note) {
+                list.push(note.clone());
+            }
         }
     }
 
-    /// Looks at `node` and at what is inside it.
-    fn look(&mut self, node: Node<'_>) {
+    /// Looks at `node`, which is `at` there, and at what is inside it.
+    fn look(&mut self, node: Node<'_>, at: At) {
         if self.is_full() {
             return;
         }
+        let mut inside = match at {
+            At::Proved => At::Inside,
+            at => at,
+        };
         match node {
-            Node::Expr(e) => {
-                if let ExprKind::Field(path) = &e.kind {
-                    self.look_at_field(e, path);
+            Node::Expr(e) => match &e.kind {
+                ExprKind::Field(path) if at != At::Elsewhere => self.look_at_field(e, path),
+                ExprKind::CaseOf { of, branches, .. } => {
+                    self.compared(of, branches.iter().map(|(when, _)| when), at);
                 }
-            }
+                _ => {}
+            },
             Node::Cond(c) => match &c.kind {
+                CondKind::And(_) => inside = at,
                 CondKind::Compare(a, _, b) => {
-                    self.quoted(b, a);
-                    self.compared(a, [b]);
+                    self.quoted(b, a, at);
+                    self.compared(a, [b], at);
                 }
-                CondKind::Between { of, low, high } => self.compared(of, [low, high]),
-                CondKind::In(of, list) => self.compared(of, list),
+                CondKind::Between { of, low, high } => self.compared(of, [low, high], at),
+                CondKind::In(of, list) => {
+                    // A row found may be of a value that was read right.
+                    let is_misread = |e| self.is_quoted(of, e) || self.is_date(of, e);
+                    let at = match list.iter().all(is_misread) {
+                        true => at,
+                        false => inside,
+                    };
+                    self.compared(of, list, at);
+                }
                 _ => {}
             },
         }
         for child in node.children() {
-            self.look(child);
+            self.look(child, inside);
         }
     }
 
@@ -161,7 +208,7 @@ impl Found<'_> {
                         self.look_at_field(e, path);
                     }
                 }
-                !self.is_full()
+                self.notes.all.len() < MAX_NOTES
             });
             false
         });
@@ -174,36 +221,55 @@ impl Found<'_> {
         })
     }
 
-    fn compared<'e>(&mut self, a: &'e Expr, others: impl IntoIterator<Item = &'e Expr>) {
+    /// Looks at `a`, compared with each one of `others`.
+    fn compared<'e>(&mut self, a: &'e Expr, others: impl IntoIterator<Item = &'e Expr>, at: At) {
         for b in others {
             if self.is_full() {
                 return;
             }
-            self.quoted(a, b);
-            self.pair(a, b);
-            self.pair(b, a);
+            self.quoted(a, b, at);
+            self.pair(a, b, at);
+            self.pair(b, a, at);
         }
     }
 
-    /// Looks at `e`, compared with `other`. Where `other` has no field, `e` has to
-    /// be one, and its quotes are right.
-    fn quoted(&mut self, other: &Expr, e: &Expr) {
-        let ExprKind::Field(path) = &e.kind else {
+    /// Whether `e`, compared with `other`, is a name between `"` that may be meant as a text.
+    /// Where `other` has no field, `e` has to be one, and its quotes are right.
+    fn is_quoted(&self, other: &Expr, e: &Expr) -> bool {
+        let is_name = as_field(Node::Expr(e))
+            .is_some_and(|(_, path)| path.len() == 1 && path[0].is_in_double_quotes());
+        is_name && Node::Expr(other).any(&mut |node| as_field(node).is_some())
+    }
+
+    fn quoted(&mut self, other: &Expr, e: &Expr, at: At) {
+        if !self.is_quoted(other, e) {
             return;
-        };
-        let is_field = |node: Node<'_>| match node {
-            Node::Expr(e) => matches!(e.kind, ExprKind::Field(_)),
-            Node::Cond(_) => false,
-        };
-        let is_quoted = path.len() == 1 && path[0].is_in_double_quotes();
-        if is_quoted && Node::Expr(other).any(&mut |node| is_field(node)) {
-            let name = part(path[0].as_str());
-            self.add(Note::QuotedName { name });
         }
+        if let ExprKind::Field(path) = &e.kind {
+            let name = part(path[0].as_str());
+            self.add(Note::QuotedName { name }, at != At::Proved);
+        }
+    }
+
+    /// Whether `value` is a text with the form of a date, and `field` may be one.
+    fn is_date(&self, field: &Expr, value: &Expr) -> bool {
+        let ExprKind::Text(text) = &value.kind else {
+            return false;
+        };
+        // The greatest date of a group is a date.
+        let of = match &field.kind {
+            ExprKind::Aggregate(Aggregate::Min(of) | Aggregate::Max(of)) => of,
+            _ => field,
+        };
+        let is_date = !matches!(
+            literal::timestamp(text),
+            Err(DateFault::Form | DateFault::Year)
+        );
+        is_date && (matches!(of.kind, ExprKind::Field(_)) || kind(of) == Some(Kind::Date))
     }
 
     /// Looks at `value` compared with `field`.
-    fn pair(&mut self, field: &Expr, value: &Expr) {
+    fn pair(&mut self, field: &Expr, value: &Expr, at: At) {
         let ExprKind::Text(text) = &value.kind else {
             return;
         };
@@ -212,17 +278,14 @@ impl Found<'_> {
             _ => None,
         };
         let written = || part(self.names.text(field.span));
-        if literal::object_id(text).is_some() && last.is_some_and(|name| name.ends_with("_id")) {
+        let is_id = last.is_some_and(|name| name.ends_with("_id")) && at != At::Elsewhere;
+        if is_id && literal::object_id(text).is_some() {
             let field = written();
-            self.add(Note::TextForObjectId { field });
+            self.add(Note::TextForObjectId { field }, false);
         }
-        let is_date = !matches!(
-            literal::timestamp(text),
-            Err(DateFault::Form | DateFault::Year)
-        );
-        if is_date && (last.is_some() || kind(field) == Some(Kind::Date)) {
+        if self.is_date(field, value) {
             let field = written();
-            self.add(Note::TextForDate { field });
+            self.add(Note::TextForDate { field }, at != At::Proved);
         }
     }
 
@@ -242,7 +305,7 @@ impl Found<'_> {
         });
         if is_alias && place(e).is_some() {
             let alias = part(path[0].as_str());
-            self.add(Note::AliasInWhere { alias });
+            self.add(Note::AliasInWhere { alias }, false);
         }
     }
 }

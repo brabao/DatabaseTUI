@@ -61,10 +61,12 @@ fn what_a_select_becomes() {
             js,
             columns,
             notes,
+            notes_with_rows,
             single_row,
             nothing,
         } = read(sql);
         assert!(notes.is_empty() && !single_row, "{sql}: {notes:?}");
+        assert!(notes_with_rows.is_empty(), "{sql}: {notes_with_rows:?}");
         assert!(nothing.is_empty(), "{sql}: {nothing:?}");
         let columns = columns.map_or("*".into(), |names| names.join(" | "));
         all.push_str(&format!("{sql}\n-- {columns}\n{js}\n\n"));
@@ -461,6 +463,96 @@ fn a_quoted_name_compared_with_a_value_has_no_note() {
     assert!(said.contains("\"d'água \"\"boa\"\"\""), "{said}");
 }
 
+/// A row found proves that the parts of an `AND` were read as they were meant. Anywhere else,
+/// the rows may be wrong ones, and the note goes with them.
+#[test]
+fn a_note_goes_with_rows_when_they_prove_nothing() {
+    let date = |field: &str| Note::TextForDate {
+        field: field.into(),
+    };
+    let quoted = |name: &str| Note::QuotedName { name: name.into() };
+    let day = "'2026-06-01'";
+    let case = format!("CASE WHEN d >= {day} THEN 'novo' ELSE 'velho' END");
+    for (sql, note) in [
+        (
+            "SELECT a FROM t WHERE s = 'x' OR s = \"y\"".into(),
+            quoted("y"),
+        ),
+        (
+            "SELECT a FROM t WHERE s IN ('x', \"y\")".into(),
+            quoted("y"),
+        ),
+        ("SELECT a FROM t WHERE NOT s = \"y\"".into(), quoted("y")),
+        ("SELECT a FROM t WHERE s NOT IN (\"y\")".into(), quoted("y")),
+        (
+            format!("SELECT a FROM t WHERE a = 1 AND (b = 2 OR d < {day})"),
+            date("d"),
+        ),
+        (
+            format!("SELECT a FROM t WHERE d IN ({day}, NOW())"),
+            date("d"),
+        ),
+        (format!("SELECT a FROM t WHERE {case} = 'novo'"), date("d")),
+        (
+            "SELECT SUM(CASE WHEN s = \"y\" THEN b ELSE 0 END) AS a FROM t".into(),
+            quoted("y"),
+        ),
+        (
+            "SELECT CASE s WHEN 'x' THEN 1 WHEN \"y\" THEN 2 END AS a FROM t".into(),
+            quoted("y"),
+        ),
+        (
+            format!("SELECT {case} AS f, COUNT(*) FROM t GROUP BY 1"),
+            date("d"),
+        ),
+        (format!("SELECT COUNT(*) FROM t GROUP BY {case}"), date("d")),
+        (format!("SELECT a FROM t ORDER BY {case}"), date("d")),
+        (
+            format!("SELECT d, COUNT(*) FROM t GROUP BY d HAVING d >= {day}"),
+            date("d"),
+        ),
+        (
+            format!("SELECT s FROM t GROUP BY s HAVING MAX(d) >= {day}"),
+            date("MAX(d)"),
+        ),
+        (
+            format!("SELECT a.k FROM a LEFT JOIN b ON a.x = b.x AND b.d >= {day}"),
+            date("b.d"),
+        ),
+        (
+            format!("SELECT a.k FROM a JOIN b ON a.x = b.x AND (b.d >= {day} OR b.k = 1)"),
+            date("b.d"),
+        ),
+    ] {
+        let found = read(&sql);
+        assert_eq!(found.notes, found.notes_with_rows, "{sql}");
+        assert_eq!(found.notes_with_rows, [note], "{sql}");
+    }
+    for sql in [
+        format!("SELECT a FROM t WHERE a = 1 AND (b = 2 AND d >= {day})"),
+        format!("SELECT a FROM t WHERE d BETWEEN {day} AND '2026-06-30'"),
+        format!("SELECT a FROM t WHERE d IN ({day}, '2026-06-30')"),
+        "SELECT a FROM t WHERE s IN (\"x\", \"y\")".into(),
+        "SELECT a FROM t WHERE s = \"y\"".into(),
+        format!("SELECT a.k FROM a JOIN b ON a.x = b.x AND b.d >= {day}"),
+        // The other two are of a `WHERE` that finds nothing.
+        "SELECT a + 1 AS n FROM t WHERE n = 2 OR a = 1".into(),
+        "SELECT a FROM t WHERE _id = '64b7c0ffee64b7c0ffee64b7' OR a = 1".into(),
+    ] {
+        let found = read(&sql);
+        assert!(!found.notes.is_empty(), "{sql}");
+        assert_eq!(found.notes_with_rows, [], "{sql}");
+    }
+    // The same one in both places, and a field compared with a value.
+    let both = read(&format!(
+        "SELECT a FROM t WHERE d >= {day} AND (a = 1 OR d < {day})"
+    ));
+    assert_eq!(both.notes, [date("d")]);
+    assert_eq!(both.notes_with_rows, [date("d")]);
+    let field = "SELECT CASE WHEN \"s\" = 'y' THEN 1 END AS n FROM t WHERE \"s\" = 'x' OR a = 1";
+    assert_eq!(read(field).notes, []);
+}
+
 /// A few of them say all there is to say, and a long list takes no longer.
 #[test]
 fn the_notes_are_a_few() {
@@ -473,6 +565,11 @@ fn the_notes_are_a_few() {
         name: format!("a{n}"),
     };
     assert_eq!(notes, (0..5).map(name).collect::<Vec<_>>());
+    // The ones that go with rows are there, whatever is before them.
+    let mixed = read(&format!("{sql} AND (a = 1 OR uf = \"b\")"));
+    assert_eq!(mixed.notes, notes);
+    let last = Note::QuotedName { name: "b".into() };
+    assert_eq!(mixed.notes_with_rows, [last]);
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }
 
