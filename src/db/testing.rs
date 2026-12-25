@@ -883,6 +883,9 @@ impl Session for FakeSession {
         if let Some(tx) = step.and_then(|s| s.tx_after) {
             self.tx = tx;
         }
+        if let ("use", Ok(_), Some(db)) = (&*word, &result, text.split(' ').nth(1)) {
+            self.database = Some(db.to_owned());
+        }
         if self.read_only {
             // Whatever ran was undone.
             self.tx = TxState::Idle;

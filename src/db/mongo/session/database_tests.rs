@@ -290,6 +290,9 @@ async fn the_sink_hears_of_the_database_before_what_waits() {
             "{ db = db.getSiblingDB('loja'); db.x.drop(); db.x.drop(); db = db.getSiblingDB('b') }",
             &["loja", "ask", "ask", "b", "rows"],
         ),
+        ("use loja", &["loja"]),
+        ("use loja", &[]),
+        ("use b", &["b"]),
         ("db = 5", &["rows"]),
         ("db = db.nothing.here", &[]),
     ] {

@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use super::{Answer, Called, Got, MetaLoad, PendingCall, PendingKind};
+use super::{database_is, Answer, Called, Got, MetaLoad, PendingCall, PendingKind};
 use crate::ai::agent::ToolReply;
 use crate::ai::conversation::CallNote;
 use crate::ai::tools::{self, EditorContext, ToolInput};
@@ -187,7 +187,16 @@ impl App {
         a: Answer,
     ) {
         let mut content = a.content;
+        let database = self.ai_database(tab_id);
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            // Where the next statement runs: this one may have moved the
+            // session, or the user, meanwhile.
+            if database.is_some() && database != c.prompt_db {
+                if let Some(db) = &database {
+                    content = format!("{}\n{content}", database_is(db));
+                }
+                c.prompt_db = database;
+            }
             // A transaction lost since the last answer comes first.
             if let Some(said) = c.take_tx_note(run) {
                 content = format!("{said}\n{content}");

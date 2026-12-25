@@ -229,6 +229,7 @@ impl App {
             let _ = self.after_tx(active, then);
             return;
         }
+        self.ai_database_chosen(active);
         if !same_conn {
             self.close_sessions(|t| t.id == active);
             let tab = self.tabs.active_mut();

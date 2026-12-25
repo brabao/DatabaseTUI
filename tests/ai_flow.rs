@@ -4655,3 +4655,153 @@ fn a_write_is_named_by_what_it_writes() {
         );
     }
 }
+
+/// Two databases with a `c`: `test`, with one document, and `loja`, empty.
+fn two_databases(name: &str) -> FakeDocs {
+    replica(name)
+        .collection("loja", "c", vec![])
+        .collection("loja", "d", vec![doc! {"_id": 1}])
+}
+
+const NOW_LOJA: &str = "The current database is now loja.";
+const NOW_TEST: &str = "The current database is now test.";
+
+/// What the app told the model with the question of request `i`.
+fn note_before(fake: &FakeProvider, i: usize) -> Option<String> {
+    match fake.requests()[i].turns.last() {
+        Some(Turn::System(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// The agent's session may leave the database of the tab: the model hears where it is, and the
+/// last one to choose wins, also when the tab already showed that name.
+#[test]
+fn the_model_knows_the_database_its_session_is_in() {
+    let mut script = queries(&[
+        "{ db = db.getSiblingDB('loja'); 1 }",
+        "db.d.countDocuments()",
+    ]);
+    script.extend(queries(&["db.d.countDocuments()"]));
+    script.extend(queries(&["db.getName()"]));
+    let (mut t, fake, _server) = mongo_ai_app(two_databases("ai-mongo-moves"), "", script, |_| {});
+    t.choose_database("test");
+    focus_ai(&mut t);
+    ask(&mut t, "um");
+    until_done(&mut t);
+    let system = system_of(&fake, 0);
+    assert!(system.contains("(what `db` is): test\n"), "{system}");
+    let moved = heard(&fake, 1).content;
+    assert!(moved.starts_with(NOW_LOJA), "{moved}");
+    // Told once.
+    assert_eq!(heard(&fake, 2).content, "result\n1\n-- 1 rows\n");
+    // Nobody moved it: the next question adds nothing.
+    ask(&mut t, "dois");
+    until_done(&mut t);
+    assert_eq!(note_before(&fake, 3), None);
+    assert_eq!(heard(&fake, 4).content, "result\n1\n-- 1 rows\n");
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("test"));
+    t.choose_database("test");
+    focus_ai(&mut t);
+    ask(&mut t, "tres");
+    until_done(&mut t);
+    assert_eq!(note_before(&fake, 5).as_deref(), Some(NOW_TEST));
+    assert_eq!(heard(&fake, 6).content, "result\ntest\n-- 1 rows\n");
+}
+
+/// A session opened again (here for another mode) starts where the one before it was.
+#[test]
+fn another_mode_keeps_the_database_of_the_agent() {
+    let mut script = queries(&["use loja"]);
+    script.extend(queries(&["db.getName()"]));
+    let (mut t, fake, _server) =
+        mongo_ai_app(two_databases("ai-mongo-moves-mode"), "", script, |_| {});
+    ask(&mut t, "um");
+    until_done(&mut t);
+    toggle_mode(&mut t);
+    ask(&mut t, "dois");
+    until_done(&mut t);
+    let told = heard(&fake, 1).content;
+    assert!(told.starts_with(NOW_LOJA), "{told}");
+    let note = note_before(&fake, 2).unwrap();
+    assert!(!note.contains("current database"), "{note}");
+    assert_eq!(heard(&fake, 3).content, "result\nloja\n-- 1 rows\n");
+}
+
+/// A choice in the tab moves the agent's session with its transaction. The tab shows that
+/// name already, so nothing is asked about the transaction.
+#[test]
+fn a_database_chosen_moves_the_agent_inside_its_transaction() {
+    let mut script = queries(&["use loja", INSERT_2]);
+    script.extend(queries(&[INSERT_3]));
+    let (mut t, fake, server) =
+        mongo_ai_app(two_databases("ai-mongo-moves-tx"), "", script, |_| {});
+    t.choose_database("test");
+    focus_ai(&mut t);
+    ask_free(&mut t);
+    until_done(&mut t);
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+    t.choose_database("test");
+    focus_ai(&mut t);
+    ask(&mut t, "dois");
+    until_done(&mut t);
+    assert_eq!(note_before(&fake, 3).as_deref(), Some(NOW_TEST));
+    t.pump_until("both", TIMEOUT, |a| agent_tx(a) == Some(2));
+    let docs = |db: &str| server.docs(db, "c").len();
+    assert_eq!((docs("test"), docs("loja")), (1, 0));
+    t.plain(KeyCode::F(7));
+    t.pump_until("the commit", TIMEOUT, |a| {
+        status_is(a, tr(Msg::TxCommitted))
+    });
+    assert_eq!((docs("test"), docs("loja")), (2, 1));
+}
+
+/// On MySQL a transaction keeps the session, and the model is told the database that is true;
+/// the choice counts once it ends.
+#[test]
+fn the_mysql_agent_follows_a_choice_once_its_transaction_ends() {
+    let (mut t, fake, server) = fake_kind_app(
+        "ai-mysql-moves",
+        DriverKind::Mysql,
+        "",
+        |b| {
+            b.databases(&["app", "crm"])
+                .respond("update t set a = 1", FakeExec::Affected(1))
+        },
+        vec![
+            sql_call("c1", "use crm"),
+            FakeStep::Reply(text("um")),
+            sql_call("c2", "update t set a = 1"),
+            FakeStep::Reply(text("dois")),
+            sql_call("c3", "select 1"),
+            FakeStep::Reply(text("tres")),
+        ],
+    );
+    t.choose_database("app");
+    focus_ai(&mut t);
+    toggle_mode(&mut t);
+    ask(&mut t, "um");
+    until_done(&mut t);
+    t.pump_for(Duration::from_millis(100));
+    t.choose_database("app");
+    focus_ai(&mut t);
+    ask(&mut t, "dois");
+    until_done(&mut t);
+    let note = note_before(&fake, 2).unwrap();
+    assert!(note.ends_with("The current database is now crm."), "{note}");
+    // The metadata has a session of its own.
+    let opened = |server: &databasetui::db::testing::FakeServer| {
+        let all = server.connected_to();
+        all.into_iter().flatten().collect::<Vec<_>>()
+    };
+    assert_eq!(opened(&server), ["app"]);
+    t.plain(KeyCode::F(7));
+    t.pump_until("the commit", TIMEOUT, |a| {
+        status_is(a, tr(Msg::TxCommitted))
+    });
+    ask(&mut t, "tres");
+    until_done(&mut t);
+    let note = note_before(&fake, 4);
+    assert_eq!(note.as_deref(), Some("The current database is now app."));
+    assert_eq!(opened(&server), ["app", "app"]);
+}

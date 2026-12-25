@@ -3412,29 +3412,6 @@ fn the_tab_follows_the_db_of_its_scripts() {
     assert!(matches!(&asked[0], CursorRequest::Aggregate { db, .. } if db == "loja"));
 }
 
-/// `F6` on the tab's connection, then the database `name` of its list.
-fn choose_database(t: &mut TestApp, name: &str) {
-    t.plain(KeyCode::F(6));
-    t.plain(KeyCode::Enter);
-    let listed = |a: &App| match a.modal() {
-        Some(Modal::DatabasePicker {
-            items, selected, ..
-        }) => Some((items.clone()?, *selected)),
-        _ => None,
-    };
-    t.pump_until("the databases", TIMEOUT, |a| listed(a).is_some());
-    let (items, selected) = listed(&t.app).unwrap();
-    let want = items.iter().position(|db| db == name).unwrap();
-    for _ in want..selected {
-        t.plain(KeyCode::Up);
-    }
-    for _ in selected..want {
-        t.plain(KeyCode::Down);
-    }
-    t.plain(KeyCode::Enter);
-    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
-}
-
 /// A tab on `test`, whose `c` has a document, and `docs` in `c` of `loja`.
 fn two_databases(name: &str, docs: usize) -> (TestApp, FakeDocsServer) {
     let host = format!("fake://{name}");
@@ -3466,7 +3443,7 @@ fn a_database_chosen_with_pages_unread_is_the_one_written() {
     .enumerate()
     {
         let (mut t, server) = two_databases(&format!("mongo-flow-unread-{i}"), 1500);
-        choose_database(&mut t, "test");
+        t.choose_database("test");
         t.type_str(script);
         t.plain(KeyCode::F(5));
         until_tab_on(&mut t, "loja");
@@ -3475,7 +3452,7 @@ fn a_database_chosen_with_pages_unread_is_the_one_written() {
         });
         assert!(t.app.tabs().active().running.is_some(), "{script}");
         assert!(t.screen().contains("/loja"), "{}", t.screen());
-        choose_database(&mut t, "test");
+        t.choose_database("test");
         retype(&mut t, "db.c.deleteMany({})");
         run_shown(&mut t);
         until_tab_on(&mut t, "test");
@@ -3489,7 +3466,7 @@ fn a_database_chosen_with_pages_unread_is_the_one_written() {
 #[test]
 fn a_database_chosen_while_a_script_runs_is_the_one_written() {
     let (mut t, server) = two_databases("mongo-flow-choose-running", 3);
-    choose_database(&mut t, "test");
+    t.choose_database("test");
     retype(
         &mut t,
         "(db = db.getSiblingDB('loja')).held.find().toArray()",
@@ -3500,7 +3477,7 @@ fn a_database_chosen_while_a_script_runs_is_the_one_written() {
         asked.batches_asked("loja.held") > 0
     });
     assert_eq!(t.app.tabs().active().database.as_deref(), Some("test"));
-    choose_database(&mut t, "test");
+    t.choose_database("test");
     server.answer_batches();
     t.pump_until("the choice", TIMEOUT, |a| {
         let tab = a.tabs().active();
@@ -3518,11 +3495,11 @@ fn a_database_chosen_while_a_script_runs_is_the_one_written() {
 fn a_database_chosen_again_changes_nothing() {
     let docs = FakeDocs::new("fake://mongo-flow-choose-again").replica_set();
     let (mut t, server) = tx_app(docs.collection("test", "c", vec![]), "production = true\n");
-    choose_database(&mut t, "test");
+    t.choose_database("test");
     retype(&mut t, "db.c.insertOne({_id: 1})");
     run_to(&mut t, TxState::Open);
     let session = t.app.tabs().active().session.as_ref().map(|s| s.id);
-    choose_database(&mut t, "test");
+    t.choose_database("test");
     assert!(t.app.tabs().active().use_pending.is_some());
     t.pump_until("the answer", TIMEOUT, |a| {
         a.tabs().active().use_pending.is_none()

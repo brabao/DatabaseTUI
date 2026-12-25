@@ -518,6 +518,29 @@ impl TestApp {
         );
     }
 
+    /// `F6` on the tab's connection, then the database `name` of its list.
+    pub fn choose_database(&mut self, name: &str) {
+        self.plain(KeyCode::F(6));
+        self.plain(KeyCode::Enter);
+        let listed = |a: &App| match a.modal() {
+            Some(Modal::DatabasePicker {
+                items, selected, ..
+            }) => Some((items.clone()?, *selected)),
+            _ => None,
+        };
+        self.pump_until("the databases", TIMEOUT, |a| listed(a).is_some());
+        let (items, selected) = listed(&self.app).unwrap();
+        let want = items.iter().position(|db| db == name).unwrap();
+        for _ in want..selected {
+            self.plain(KeyCode::Up);
+        }
+        for _ in selected..want {
+            self.plain(KeyCode::Down);
+        }
+        self.plain(KeyCode::Enter);
+        assert!(self.app.modal().is_none(), "{:?}", self.app.modal());
+    }
+
     /// Rows loaded in the active result tab.
     pub fn result_rows(app: &App) -> usize {
         app.tabs()

@@ -18,7 +18,7 @@
 //! ([`Evaluated::database`]). With a `db` that is not a database it stays where it was. A
 //! rollback does not take it back, as it takes back no variable. The sink hears of the new one
 //! ([`SinkMsg::Database`]) as soon as the statement may wait for a person: before a question, and
-//! once the script ended, before its rows.
+//! once the script (or `use`) ended, before its rows.
 //!
 //! **Cancellation.** Every `execute` runs under a generation (1, 2, ...), and every server
 //! operation it makes carries the comment `dbtui:<tag>:<generation>` ([`op_comment`]), with
@@ -300,7 +300,9 @@ impl MongoSession {
         }
         match parse(sql) {
             Some(ShellCommand::Use(name)) => {
+                let mut told = self.database.clone();
                 self.switch(&name).await?;
+                out.moved_to(&name, &mut told).await;
                 let line = trf(Msg::MongoSwitchedDb, &[("name", &name)]);
                 out.send(SinkMsg::Log(line)).await;
                 Ok(summary(StatementKind::Other))
@@ -1694,7 +1696,7 @@ mod tests {
         let (msgs, res) = run(&mut s, "use loja").await;
         assert_eq!(res.unwrap().kind, StatementKind::Other);
         assert!(
-            matches!(&msgs[0], SinkMsg::Log(t) if t == &trf(Msg::MongoSwitchedDb, &[("name", &"loja")]))
+            matches!(&msgs[1], SinkMsg::Log(t) if t == &trf(Msg::MongoSwitchedDb, &[("name", &"loja")]))
         );
         assert_eq!(s.current_database(), Some("loja"));
         let (msgs, _) = run(&mut s, "db.getName()").await;

@@ -43,6 +43,7 @@ use tokio::task::JoinHandle;
 
 use super::keys::Action;
 use super::layout::{BottomTab, Focus};
+use super::tabs::EditorTab;
 use super::tx::AfterTx;
 use super::App;
 use crate::ai::agent::{spawn_turn, AgentEvent, ConversationId, ToolReply, TurnSpec};
@@ -142,14 +143,19 @@ fn add_note(note: Option<String>, add: &str) -> String {
     }
 }
 
-/// What to tell the model when the tab's database went from `recorded`
-/// (the one the prompt or the last note named) to `now`: only a switch
-/// from a known database says anything.
+/// How the model is told that its database changed.
+fn database_is(name: &str) -> String {
+    format!("The current database is now {name}.")
+}
+
+/// What to tell the model when its database went from `recorded` (the one
+/// the prompt, or a note or an answer after it, named) to `now`: only a
+/// move from a known database says anything.
 fn database_note(recorded: Option<&str>, now: Option<&str>) -> Option<String> {
     let old = recorded?;
     match now {
         Some(db) if db == old => None,
-        Some(db) => Some(format!("The user switched the current database to {db}.")),
+        Some(db) => Some(database_is(db)),
         None => Some("The user switched to the connection's default database.".to_string()),
     }
 }
@@ -184,9 +190,22 @@ pub(super) struct AiConv {
     /// another.
     system: Option<String>,
     /// The database the prompt names (or last told the model of): when
-    /// the tab's database differs at a question, the model is told in a
-    /// system note instead of editing the prompt.
+    /// the agent's ([`App::ai_database`]) differs, the model is told with
+    /// the next tool result or question instead of editing the prompt.
     prompt_db: Option<String>,
+    /// The tab's database ([`chosen_database`]) that the agent's session
+    /// last went to: another one is a choice of the user that it has yet to
+    /// follow. `None`: it has to go there whatever the name is.
+    followed: Option<Option<String>>,
+    /// Where the last session was when it closed: the next one opens there,
+    /// unless the user chose another database.
+    left_in: Option<String>,
+}
+
+/// The database that the user chose for `tab`, if any: a choice that its
+/// session did not answer yet is one already.
+fn chosen_database(tab: &EditorTab) -> Option<&String> {
+    tab.use_pending.as_ref().or(tab.database.as_ref())
 }
 
 impl AiConv {
@@ -205,6 +224,8 @@ impl AiConv {
             stories: Vec::new(),
             system: None,
             prompt_db: None,
+            followed: None,
+            left_in: None,
         }
     }
 }
@@ -236,10 +257,9 @@ pub(super) struct AgentSession {
     handle: SessionHandle,
     /// Whether it was opened read-only (Read-only mode).
     read_only: bool,
-    /// The database it was asked to open (the tab's then).
+    /// The database it is in, as it last reported it; until it connects,
+    /// the one it was asked to open.
     database: Option<String>,
-    /// The database it reported once connected.
-    connected_db: Option<String>,
     /// The call waiting for it.
     pending: Option<PendingCall>,
     /// Its transaction state, as the worker last reported it (Free mode).
@@ -519,7 +539,7 @@ impl App {
     /// What the system prompt says about tab `tab_id`'s connection: the
     /// engine and version from the last `Connected` of any session of the
     /// connection (the agent's, the tab's or the metadata worker's; just
-    /// the engine of the connection's kind until one connected), the tab's
+    /// the engine of the connection's kind until one connected), the agent's
     /// database, the search path, and the tables when the cache already
     /// holds all of those of the search path schemas and they are few.
     /// Nothing is loaded for it.
@@ -533,10 +553,8 @@ impl App {
             Some((key, path)) => {
                 let cat = Catalog::new(&self.cache, &key, path.as_deref());
                 let search_path = cat.search_path().to_vec();
-                // The database the tab names, else the one it is in (the
-                // connection's default until it picks one).
-                let database = tab
-                    .and_then(|t| t.database.clone().or_else(|| t.session_database.clone()))
+                let database = self
+                    .ai_database(tab_id)
                     .or_else(|| key.database.clone())
                     .or_else(|| path.as_ref().and_then(|p| p.first().cloned()));
                 let tables = prompt_tables(&self.cache, &key, &cat);

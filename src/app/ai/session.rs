@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 
 use super::mongo::MongoTx;
-use super::{AgentSession, Answer, Called, PendingCall, PendingKind, RunEnd, SqlRun};
+use super::{
+    chosen_database, AgentSession, Answer, Called, PendingCall, PendingKind, RunEnd, SqlRun,
+};
 use crate::ai::agent::ToolReply;
 use crate::ai::conversation::CallNote;
 use crate::ai::guard::{self, AgentMode, Verdict};
@@ -77,24 +79,68 @@ impl Failure {
 }
 
 impl App {
-    /// The agent session of tab `tab_id`'s conversation for its mode and
-    /// the tab's database, opened (or reopened, after the mode or the
-    /// database changed) if needed. A session with a transaction open is
-    /// kept whatever the tab's database: reopening would lose it.
+    /// The database that the next statement of tab `tab_id`'s agent runs in,
+    /// when it is known: where its session is, or the tab's when the user
+    /// chose it since (the last to choose wins).
+    pub(super) fn ai_database(&self, tab_id: u64) -> Option<String> {
+        let tab = self.tabs.get(tab_id)?;
+        let chosen = chosen_database(tab);
+        if let Some(c) = self.ai.convs.get(&tab_id) {
+            let here = c.session.as_ref().map_or(&c.left_in, |s| &s.database);
+            let follows = c.followed.as_ref().map(Option::as_ref) != Some(chosen);
+            let stays = c.session.as_ref().is_some_and(|s| s.stays(chosen));
+            if here.is_some() && (!follows || stays) {
+                return here.clone();
+            }
+        }
+        chosen.or(tab.session_database.as_ref()).cloned()
+    }
+
+    /// The user chose the database of tab `tab_id`: its agent goes there
+    /// before its next statement, also when the tab was there already.
+    pub(in crate::app) fn ai_database_chosen(&mut self, tab_id: u64) {
+        if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            c.followed = None;
+        }
+    }
+
+    /// The agent session of tab `tab_id`'s conversation for its mode, in the
+    /// database of [`App::ai_database`]: opened (or reopened, after the mode
+    /// or the database changed) if needed. A MongoDB session moves as it is,
+    /// with its transaction and its variables. Another one with a transaction
+    /// open is kept where it is, and moves once that ends: reopening would
+    /// lose it, and a `USE` may fail, with the statement right behind it.
     pub(super) fn ai_session(
         &mut self,
         tab_id: u64,
         cfg: &ConnectionConfig,
     ) -> Option<SessionHandle> {
-        let database = self.tabs.get(tab_id)?.database.clone();
+        let chosen = chosen_database(self.tabs.get(tab_id)?).cloned();
         let c = self.ai.convs.get_mut(&tab_id)?;
         let read_only = c.conv.mode == AgentMode::ReadOnly;
-        if let Some(s) = &c.session {
-            if s.read_only == read_only && (s.database == database || s.tx_open()) {
+        let follows = c.followed.as_ref() != Some(&chosen);
+        if let Some(s) = c.session.as_mut().filter(|s| s.read_only == read_only) {
+            if !follows || s.stays(chosen.as_ref()) {
+                return Some(s.handle.clone());
+            }
+            if let (Some(_), Some(db)) = (&s.mongo, &chosen) {
+                // Sent also when it is there: a script that was stopped may
+                // still move it.
+                s.handle.send(SessionCommand::UseDatabase(db.clone()));
+                s.database = Some(db.clone());
+                c.followed = Some(chosen);
+                return Some(s.handle.clone());
+            }
+            if chosen.is_some() && s.database == chosen {
+                c.followed = Some(chosen);
                 return Some(s.handle.clone());
             }
         }
         let old = c.session.take();
+        let left = old.as_ref().and_then(|s| s.database.clone());
+        let left = left.or_else(|| c.left_in.take());
+        let database = if follows { chosen.clone() } else { left };
+        c.followed = Some(chosen);
         let conn_id = c.connection_id.clone();
         if let Some(mut old) = old {
             self.ai_mongo_gone(tab_id, &mut old);
@@ -114,7 +160,6 @@ impl App {
             handle: handle.clone(),
             read_only,
             database,
-            connected_db: None,
             pending: None,
             tx: TxState::Idle,
             writes: 0,
@@ -221,7 +266,7 @@ impl App {
             tab_key: None,
             stmt_offset: None,
             error_pos: None,
-            database: s.connected_db.clone().or_else(|| s.database.clone()),
+            database: s.database.clone(),
             source: RunSource::Agent,
         }
     }
@@ -356,13 +401,18 @@ impl App {
         self.ai_mongo_event(tab_id, &ev);
         match ev {
             SessionEvent::Connected { database, .. } => {
-                if let Some(s) = self.ai_session_mut(tab_id) {
-                    s.connected_db = database;
+                if let (Some(c), true) = (self.ai.convs.get_mut(&tab_id), database.is_some()) {
+                    // A prompt that said "unknown" is not corrected: only a
+                    // move after this is told.
+                    c.prompt_db = c.prompt_db.take().or_else(|| database.clone());
+                    if let Some(s) = &mut c.session {
+                        s.database = database;
+                    }
                 }
             }
             SessionEvent::DatabaseChanged { database } => {
                 if let Some(s) = self.ai_session_mut(tab_id) {
-                    s.connected_db = database;
+                    s.database = database;
                 }
             }
             SessionEvent::ConnectFailed(e) => {
@@ -537,6 +587,7 @@ impl App {
         let Some(mut s) = c.session.take() else {
             return;
         };
+        c.left_in = s.database.clone();
         let conn_id = c.connection_id.clone();
         s.handle.send(SessionCommand::Close);
         if s.mongo.is_some() {

@@ -49,6 +49,12 @@ impl AgentSession {
                     })
                 ))
     }
+
+    /// Whether it stays where it is, although the user chose `database` for
+    /// the tab ([`App::ai_session`]).
+    pub(super) fn stays(&self, database: Option<&String>) -> bool {
+        self.tx_open() && (self.mongo.is_none() || database.is_none())
+    }
 }
 
 impl App {
@@ -306,6 +312,7 @@ impl App {
         let old = c.session.take();
         let conn_id = c.connection_id.clone();
         if let Some(mut s) = old {
+            c.left_in = s.database.clone();
             // A statement that the user stopped may not have ended yet.
             self.ai_mongo_gone(tab_id, &mut s);
             self.ai_close_session(&conn_id, s);
@@ -362,13 +369,13 @@ impl App {
             (None, None) => return,
         };
         let name = cfg.map_or(c.connection_id.as_str(), |cfg| cfg.name.as_str());
-        // The database the session reported, else the one it opens: the
-        // tab's, else the connection's default.
-        let database = c
-            .session
-            .as_ref()
-            .and_then(|s| s.connected_db.clone())
-            .or_else(|| tab.database.clone())
+        // An operation runs where the session is; a statement that waits,
+        // where the session goes with it. Not known yet, it is the
+        // connection's default.
+        let session = c.session.as_ref().filter(|_| op.is_some());
+        let database = session
+            .and_then(|s| s.database.clone())
+            .or_else(|| self.ai_database(tab.id))
             .or_else(|| match cfg.map(|cfg| &cfg.params) {
                 Some(ConnectionParams::Network { database, .. }) => database.clone(),
                 _ => None,
