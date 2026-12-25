@@ -320,14 +320,88 @@ fn regex_code(c: char, f: &mut Formatter<'_>) -> fmt::Result {
     }
 }
 
+/// What `mongosh` reads as its own after `db.`, but for what [`methods`] has and what starts with
+/// `_`: the JavaScript of a `SELECT` is shown to be copied there too. The methods of 2.8 and 2.14,
+/// and what every object of JavaScript has.
+const OF_MONGOSH: &[&str] = &[
+    "auth",
+    "changeUserPassword",
+    "checkMetadataConsistency",
+    "cloneCollection",
+    "cloneDatabase",
+    "commandHelp",
+    "constructor",
+    "copyDatabase",
+    "createEncryptedCollection",
+    "createRole",
+    "createUser",
+    "currentOp",
+    "dropAllRoles",
+    "dropAllUsers",
+    "dropRole",
+    "dropUser",
+    "fsyncLock",
+    "fsyncUnlock",
+    "getLastError",
+    "getLastErrorObj",
+    "getLogComponents",
+    "getMongo",
+    "getProfilingStatus",
+    "getReplicationInfo",
+    "getRole",
+    "getRoles",
+    "getUser",
+    "getUsers",
+    "grantPrivilegesToRole",
+    "grantRolesToRole",
+    "grantRolesToUser",
+    "hasOwnProperty",
+    "hello",
+    "help",
+    "hostInfo",
+    "isMaster",
+    "isPrototypeOf",
+    "killOp",
+    "listCommands",
+    "logout",
+    "printCollectionStats",
+    "printReplicationInfo",
+    "printSecondaryReplicationInfo",
+    "printShardingStatus",
+    "printSlaveReplicationInfo",
+    "propertyIsEnumerable",
+    "revokePrivilegesFromRole",
+    "revokeRolesFromRole",
+    "revokeRolesFromUser",
+    "rotateCertificates",
+    "serverBits",
+    "serverBuildInfo",
+    "serverCmdLineOpts",
+    "serverStatus",
+    "setLogLevel",
+    "setProfilingLevel",
+    "setSecondaryOk",
+    "shutdownServer",
+    "sql",
+    "then",
+    "toJSON",
+    "toLocaleString",
+    "toString",
+    "updateRole",
+    "updateUser",
+    "valueOf",
+    "version",
+    "watch",
+];
+
 /// The collection called `name`, as an expression of the shell: `db.name`, or
 /// `db.getCollection("…")` when the name is not a plain word or the shell reads
 /// it in its own way.
 pub(crate) fn collection(name: &str) -> String {
     let is_of_the_shell = methods::DATABASE.contains(&name)
         || methods::COLLECTION.contains(&name)
-        || ["then", "toString", "toJSON", "valueOf"].contains(&name)
-        || name.starts_with("__");
+        || OF_MONGOSH.contains(&name)
+        || name.starts_with('_');
     if is_plain(name) && !is_of_the_shell {
         return format!("db.{name}");
     }
@@ -471,7 +545,7 @@ mod tests {
 
     #[test]
     fn only_a_plain_name_is_a_property_of_db() {
-        for name in ["pedidos", "_a1", "Pedido", "select", "constructor"] {
+        for name in ["pedidos", "a_1", "Pedido", "select"] {
             assert_eq!(collection(name), format!("db.{name}"));
         }
         for name in [
@@ -489,6 +563,12 @@ mod tests {
             "a$b",
             "__proto__",
             "",
+            // What only `mongosh` has.
+            "_name",
+            "constructor",
+            "version",
+            "auth",
+            "sql",
         ] {
             let mut inside = String::new();
             text_inside(name, &mut inside).unwrap();
