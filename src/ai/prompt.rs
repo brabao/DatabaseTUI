@@ -65,14 +65,7 @@ fn sql_prompt(cx: &PromptContext) -> String {
             p.push_str("The list of tables is not included here; call list_tables to see it.\n")
         }
     }
-    // Said as where it starts: some models (GPT-6.2 Sol) trust what the
-    // system prompt states over any later message.
-    p.push_str("\n## Mode\nThe conversation starts in this mode:\n");
-    p.push_str(mode_text(AgentMode::ReadOnly, cx.language));
-    p.push_str(
-        "\nThe user can switch the mode at any time; a message then tells you the new one, \
-         which replaces this.",
-    );
+    push_first_mode(&mut p, cx.language);
     p.push_str(
         "\n\n## Working rules\n\
          - Investigate with small, aggregated queries (COUNT, MIN/MAX, GROUP BY) before \
@@ -116,8 +109,7 @@ fn mongo_prompt(cx: &PromptContext) -> String {
              name to see it.\n",
         ),
     }
-    p.push_str("\n## Mode\n");
-    p.push_str(mode_text(AgentMode::ReadOnly, Language::MongoShell));
+    push_first_mode(&mut p, Language::MongoShell);
     p.push_str(
         "\n\n## What run_query runs\n\
          - JavaScript of the MongoDB shell, one statement per call. The value of the statement \
@@ -158,6 +150,18 @@ fn mongo_prompt(cx: &PromptContext) -> String {
          - Answer in the language the user writes in.\n",
     );
     p
+}
+
+/// Adds the mode every conversation starts in.
+fn push_first_mode(p: &mut String, lang: Language) {
+    // Said as where it starts: some models (GPT-6.2 Sol) trust what the
+    // system prompt states over any later message.
+    p.push_str("\n## Mode\nThe conversation starts in this mode:\n");
+    p.push_str(mode_text(AgentMode::ReadOnly, lang));
+    p.push_str(
+        "\nThe user can switch the mode at any time; a message then tells you the new one, \
+         which replaces this.",
+    );
 }
 
 fn mode_text(mode: AgentMode, lang: Language) -> &'static str {
@@ -221,13 +225,15 @@ mod tests {
     /// messages said.
     #[test]
     fn the_mode_of_the_prompt_is_only_the_first() {
-        let p = system_prompt(&cx());
-        let mode = &p[p.find("## Mode").unwrap()..p.find("## Working rules").unwrap()];
-        assert!(
-            mode.contains("starts in this mode:\nRead-only mode"),
-            "{mode}"
-        );
-        assert!(mode.contains("replaces this"), "{mode}");
+        for cx in [cx(), mongo_cx()] {
+            let p = system_prompt(&cx);
+            let mode = &p[p.find("## Mode").unwrap()..p.find("## Working rules").unwrap()];
+            assert!(
+                mode.contains("starts in this mode:\nRead-only mode"),
+                "{mode}"
+            );
+            assert!(mode.contains("replaces this"), "{mode}");
+        }
     }
 
     fn cx() -> PromptContext {
