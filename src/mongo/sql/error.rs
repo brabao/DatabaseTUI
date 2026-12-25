@@ -604,6 +604,8 @@ mod tests {
                     let said = kind.message();
                     let width = crate::result::text_width(&said);
                     assert!(width <= 110, "{width}: {said}");
+                    // No `{key}` left, but for the `{}` of a call.
+                    let said = said.replace("({})", "()");
                     assert!(!said.contains(['{', '}', '\n']), "{said}");
                 }
                 // The one that shows a list is longer.

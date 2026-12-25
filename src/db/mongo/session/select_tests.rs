@@ -324,7 +324,7 @@ const OTHERS: &[(&str, &str, &str)] = &[
     ("CREATE TABLE c (a INT)", "CREATE", "`db.createCollection`"),
     ("DROP TABLE c", "DROP", "`drop`"),
     ("ALTER TABLE c ADD b INT", "ALTER", "`updateMany`"),
-    ("TRUNCATE TABLE c", "TRUNCATE", "`deleteMany`"),
+    ("TRUNCATE TABLE c", "TRUNCATE", "`deleteMany({})`"),
     ("EXPLAIN SELECT a FROM c", "EXPLAIN", "`explain`"),
 ];
 
