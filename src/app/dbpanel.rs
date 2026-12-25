@@ -270,7 +270,9 @@ impl App {
     /// has yet to answer an earlier choice of another database.
     fn tells_database(&self, cfg: &ConnectionConfig, database: Option<&str>) -> bool {
         let tab = self.tabs.active();
-        let waits_for_another = tab.use_pending.is_some() && tab.use_pending.as_deref() != database;
+        let waits_for_another = tab
+            .use_pending()
+            .is_some_and(|db| Some(db.as_str()) != database);
         tab.session.is_some()
             && database.is_some()
             && (cfg.kind == DriverKind::Mongodb || waits_for_another)
@@ -287,7 +289,7 @@ impl App {
             // The tab follows once the session confirms (`TxDone`).
             Some((s, db)) => {
                 s.send(SessionCommand::UseDatabase(db.clone()));
-                self.tabs.active_mut().use_pending = Some(db);
+                self.tabs.active_mut().uses_pending.push_back(db);
             }
             // PostgreSQL opens the next session in the new database (as
             // does MySQL to go back to the connection's default, which

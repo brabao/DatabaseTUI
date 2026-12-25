@@ -318,8 +318,8 @@ impl App {
             let mongo_default = (cfg.kind == DriverKind::Mongodb)
                 .then(|| crate::db::mongo::DEFAULT_DATABASE.to_string());
             let database = tab
-                .use_pending
-                .clone()
+                .use_pending()
+                .cloned()
                 .or_else(|| tab.session_database.clone())
                 .or_else(|| tab.database.clone())
                 .or(default)

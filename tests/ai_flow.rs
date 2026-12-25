@@ -4936,13 +4936,13 @@ fn a_yes_does_not_follow_a_choice_that_failed() {
         server.executed().contains(&"select 1".to_string())
     });
     t.choose_database("gone");
-    assert!(t.app.tabs().active().use_pending.is_some());
+    assert!(t.app.tabs().active().use_pending().is_some());
     focus_ai(&mut t);
     ask(&mut t, "apague");
     t.pump_until("the question", TIMEOUT, |a| dialog_names(a).is_some());
     gate.notify_one();
     t.pump_until("the failure", TIMEOUT, |a| {
-        a.tabs().active().use_pending.is_none()
+        a.tabs().active().use_pending().is_none()
     });
     let (names, ran) = approve_drop(&mut t, &server);
     assert_eq!(names.last().map(String::as_str), Some("fake/app"));

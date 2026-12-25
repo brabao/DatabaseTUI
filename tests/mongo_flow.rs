@@ -3481,7 +3481,7 @@ fn a_database_chosen_while_a_script_runs_is_the_one_written() {
     server.answer_batches();
     t.pump_until("the choice", TIMEOUT, |a| {
         let tab = a.tabs().active();
-        tab.running.is_none() && tab.use_pending.is_none()
+        tab.running.is_none() && tab.use_pending().is_none()
     });
     until_tab_on(&mut t, "test");
     retype(&mut t, "db.c.deleteMany({})");
@@ -3500,7 +3500,10 @@ fn the_history_names_the_database_just_chosen() {
     run_shown(&mut t);
     t.choose_database("loja");
     retype(&mut t, "db.c.deleteMany({})");
-    assert_eq!(t.app.tabs().active().use_pending.as_deref(), Some("loja"));
+    assert_eq!(
+        t.app.tabs().active().use_pending().map(String::as_str),
+        Some("loja")
+    );
     run_shown(&mut t);
     assert_eq!(server.docs("loja", "c").len(), 0);
     t.pump_until("both entries", TIMEOUT, |a| a.output().entries.len() == 2);
@@ -3515,6 +3518,38 @@ fn the_history_names_the_database_just_chosen() {
     );
 }
 
+/// A script that moves: each statement has the database where it started.
+#[test]
+fn the_history_names_the_database_of_each_statement() {
+    let (mut t, server) = two_databases("mongo-flow-history-each", 1);
+    t.choose_database("test");
+    retype(
+        &mut t,
+        "db.c.countDocuments();\nuse loja\ndb.c.insertOne({_id: 77})",
+    );
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the entries", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.output().entries.len() == 3
+    });
+    let has = |db: &str| {
+        server
+            .docs(db, "c")
+            .iter()
+            .any(|d| d.get_i32("_id").ok() == Some(77))
+    };
+    assert_eq!((has("test"), has("loja")), (false, true));
+    let entries = &t.app.output().entries;
+    let named = |sql: &str| {
+        let e = entries.iter().find(|e| e.sql.contains(sql)).unwrap();
+        e.database.clone().unwrap()
+    };
+    assert_eq!(
+        [named("count"), named("use"), named("insert")],
+        ["test", "test", "loja"]
+    );
+}
+
 /// Choosing the database that the session is on says, asks and undoes nothing.
 #[test]
 fn a_database_chosen_again_changes_nothing() {
@@ -3525,9 +3560,9 @@ fn a_database_chosen_again_changes_nothing() {
     run_to(&mut t, TxState::Open);
     let session = t.app.tabs().active().session.as_ref().map(|s| s.id);
     t.choose_database("test");
-    assert!(t.app.tabs().active().use_pending.is_some());
+    assert!(t.app.tabs().active().use_pending().is_some());
     t.pump_until("the answer", TIMEOUT, |a| {
-        a.tabs().active().use_pending.is_none()
+        a.tabs().active().use_pending().is_none()
     });
     let tab = t.app.tabs().active();
     assert_eq!(tab.session.as_ref().map(|s| s.id), session);

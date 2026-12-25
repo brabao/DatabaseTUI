@@ -1,5 +1,6 @@
 //! Editor tabs: consoles and workspace files, each with its own session.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +40,8 @@ pub struct PendingStatement {
     pub waited: Duration,
     /// When the question it waits on now was asked.
     pub asked: Option<Instant>,
+    /// The database the session was in when it started, once it did.
+    pub database: Option<String>,
     /// Whether its history entry was already produced (each statement is
     /// recorded exactly once).
     pub recorded: bool,
@@ -110,7 +113,8 @@ pub struct PendingRun {
     /// [`Buffer::version`] of the tab's buffer when the run was sent: while
     /// it is unchanged, the statements' offsets still hold.
     pub buffer_version: u64,
-    /// Database the run uses, when known (recorded with its entries).
+    /// Database the run goes to, when known: the one recorded with a statement
+    /// that did not start, or whose session names none.
     pub database: Option<String>,
     /// What the run does with its statements.
     pub kind: RunKind,
@@ -144,6 +148,7 @@ impl PendingRun {
                     started: None,
                     waited: Duration::ZERO,
                     asked: None,
+                    database: None,
                     recorded: false,
                     entry_key: None,
                     origin: None,
@@ -182,7 +187,7 @@ impl PendingRun {
             tab_key: Some(self.tab_key.clone()),
             stmt_offset: Some(st.offset),
             error_pos: None,
-            database: self.database.clone(),
+            database: st.database.clone().or_else(|| self.database.clone()),
             source: RunSource::User,
         })
     }
@@ -439,9 +444,10 @@ pub struct EditorTab {
     /// The database the session reported it is in (`Connected`,
     /// `DatabaseChanged`), which `database` may leave unnamed (`None`).
     pub session_database: Option<String>,
-    /// The database of a `UseDatabase` sent and not answered yet: the tab
-    /// takes it when the session confirms (`TxDone`).
-    pub use_pending: Option<String>,
+    /// The databases of the `UseDatabase` sent and not answered yet, in order:
+    /// the tab takes each one when the session confirms it (`TxDone`). The last
+    /// one is where the user wants to be ([`EditorTab::use_pending`]).
+    pub uses_pending: VecDeque<String>,
     /// A DDL statement ran inside the open manual transaction: the
     /// completion metadata is refreshed once it commits (a rollback
     /// clears the mark).
@@ -519,6 +525,11 @@ impl EditorTab {
         tab
     }
 
+    /// The database chosen last, while the session has yet to answer.
+    pub fn use_pending(&self) -> Option<&String> {
+        self.uses_pending.back()
+    }
+
     /// Makes `settings` the tab's and applies the indentation ones to its buffer.
     pub fn set_settings(&mut self, settings: EditorSettings) {
         self.buffer.set_indent_tabs(settings.indent_tabs);
@@ -560,7 +571,7 @@ impl EditorTab {
             run_params: None,
             run_part: None,
             session_database: None,
-            use_pending: None,
+            uses_pending: VecDeque::new(),
             ddl_pending: false,
             draining: None,
             session: None,
@@ -822,7 +833,7 @@ impl EditorTab {
         self.draining = None;
         self.tx = TxState::Idle;
         self.session_database = None;
-        self.use_pending = None;
+        self.uses_pending.clear();
         self.ddl_pending = false;
         // The next session starts in the connection's initial mode, which
         // the app puts in `tx_mode` (it knows the connection).

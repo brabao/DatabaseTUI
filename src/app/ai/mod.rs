@@ -205,7 +205,7 @@ pub(super) struct AiConv {
 /// The database that the user chose for `tab`, if any: a choice that its
 /// session did not answer yet is one already.
 fn chosen_database(tab: &EditorTab) -> Option<&String> {
-    tab.use_pending.as_ref().or(tab.database.as_ref())
+    tab.use_pending().or(tab.database.as_ref())
 }
 
 impl AiConv {

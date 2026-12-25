@@ -436,8 +436,8 @@ impl App {
         run.kind = kind;
         // A choice not answered yet comes before this run in the session.
         run.database = tab
-            .use_pending
-            .clone()
+            .use_pending()
+            .cloned()
             .or_else(|| tab.session_database.clone())
             .or_else(|| tab.database.clone());
         let count = run.statements.len();
@@ -1081,7 +1081,10 @@ impl App {
             // A database picked while connecting (a `UseDatabase` the
             // session never answered) is not lost: the next session opens
             // there.
-            SessionEvent::ConnectFailed(_) => picked = tab.use_pending.take(),
+            SessionEvent::ConnectFailed(_) => {
+                picked = tab.uses_pending.pop_back();
+                tab.uses_pending.clear();
+            }
             _ => {}
         }
         if let Some(db) = picked {
@@ -1615,7 +1618,7 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
     tab.session_down = true;
     tab.connecting_via = None;
     tab.connecting_hop = None;
-    tab.use_pending = None;
+    tab.uses_pending.clear();
     tab.running = None;
     tab.fetching = false;
     tab.question = None;
@@ -1713,6 +1716,8 @@ fn statement_event(
             }
             let replaced = replaced_runs(tab, run_id);
             tab.set_run_mark(run_id, index, RunMark::Running);
+            // Told after every move of the session before it.
+            let here = tab.session_database.clone();
             let mut conn = None;
             if let Some(run) = tab.run_mut(run_id) {
                 conn = Some(run.connection_id.clone());
@@ -1723,6 +1728,7 @@ fn statement_event(
                 if let Some(st) = run.statements.get_mut(index) {
                     st.at = Some(Timestamp::now());
                     st.started = Some(Instant::now());
+                    st.database = here;
                     st.waited = Duration::ZERO;
                     st.asked = None;
                 }

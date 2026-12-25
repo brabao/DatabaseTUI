@@ -796,15 +796,12 @@ impl App {
             let Some(tab) = self.tabs.get_mut(tab_id) else {
                 return Control::Continue;
             };
-            let db = tab.use_pending.take();
+            let db = tab.uses_pending.pop_front();
             if result.is_ok() && db.is_some() {
                 tab.database = db.clone();
                 if let (Some(path), Some(conn)) = (tab.path.clone(), tab.connection_id.clone()) {
                     self.remember_file_connection(&path, &conn, db);
                 }
-            } else if let Some(run) = tab.pending.as_mut().filter(|r| r.database == db) {
-                // Sent behind it, that run stays where the session is.
-                run.database.clone_from(&tab.session_database);
             }
             return Control::Continue;
         }

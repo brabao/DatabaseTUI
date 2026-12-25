@@ -5674,13 +5674,16 @@ fn connect_failure_resets_use_pending() {
     t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
     // `other` while connecting: a `USE` waits for the session.
     pick_fake_database(&mut t, 1);
-    assert_eq!(t.app.tabs().active().use_pending.as_deref(), Some("other"));
+    assert_eq!(
+        t.app.tabs().active().use_pending().map(String::as_str),
+        Some("other")
+    );
     hold.notify_one();
     t.pump_until("the failure", TIMEOUT, |a| {
         a.tabs().active().session.is_none()
     });
     let tab = t.app.tabs().active();
-    assert_eq!(tab.use_pending, None);
+    assert_eq!(tab.use_pending(), None);
     // The database picked is not lost: the next session opens there.
     assert_eq!(tab.database.as_deref(), Some("other"));
     let server = register_fake(DriverKind::Mysql, FakeBehaviour::new(host).databases(&dbs));
@@ -7537,13 +7540,16 @@ fn the_last_mysql_database_chosen_while_a_statement_runs_wins() {
         a.tabs().active().session_database.as_deref() == Some("app")
     });
     pick_fake_database(&mut t, 0);
-    assert_eq!(t.app.tabs().active().use_pending, None);
+    assert_eq!(t.app.tabs().active().use_pending(), None);
     pick_fake_database(&mut t, 1);
     pick_fake_database(&mut t, 0);
-    assert_eq!(t.app.tabs().active().use_pending.as_deref(), Some("app"));
+    assert_eq!(
+        t.app.tabs().active().use_pending().map(String::as_str),
+        Some("app")
+    );
     gate.notify_one();
     t.pump_until("the end", TIMEOUT, |a| {
-        a.tabs().active().running.is_none() && a.tabs().active().use_pending.is_none()
+        a.tabs().active().running.is_none() && a.tabs().active().use_pending().is_none()
     });
     t.pump_for(Duration::from_millis(100));
     let tab = t.app.tabs().active();
@@ -7571,7 +7577,7 @@ fn the_history_names_the_mysql_database_the_run_went_to() {
     for (i, choice) in [None, Some(1), Some(2)].into_iter().enumerate() {
         if let Some(index) = choice {
             pick_fake_database(&mut t, index);
-            assert!(t.app.tabs().active().use_pending.is_some());
+            assert!(t.app.tabs().active().use_pending().is_some());
         } else {
             t.type_str("select 1");
         }
@@ -7649,4 +7655,73 @@ fn n_on_a_group_does_nothing() {
     t.plain(KeyCode::Char('n'));
     assert_eq!(t.app.tabs().len(), 1);
     assert_eq!(t.app.focus(), Focus::Databases);
+}
+
+/// Each choice of database has an answer of its own, in the order they were made.
+#[test]
+fn two_choices_of_database_get_an_answer_each() {
+    let host = "fake://two_choices_of_database";
+    let with = |databases: &[&str]| {
+        register_fake(
+            DriverKind::Mysql,
+            FakeBehaviour::new(host).databases(databases),
+        )
+    };
+    for (choices, ran) in [([2, 0], "app"), ([1, 2], "crm"), ([2, 1], "crm")] {
+        with(&["app", "crm", "gone"]);
+        let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+        pick_fake_database(&mut t, 0);
+        let server = with(&["app", "crm"]);
+        t.type_str("select 1");
+        let run = |t: &mut TestApp, n: usize| {
+            t.plain(KeyCode::F(5));
+            t.pump_until("the entry", TIMEOUT, |a| {
+                let tab = a.tabs().active();
+                let answered = tab.running.is_none() && tab.use_pending().is_none();
+                answered && a.output().entries.len() == n
+            });
+        };
+        run(&mut t, 1);
+        for index in choices {
+            pick_fake_database(&mut t, index);
+        }
+        run(&mut t, 2);
+        let entries = &t.app.output().entries;
+        let last = entries.iter().max_by_key(|e| e.at).unwrap();
+        assert_eq!(last.database.as_deref(), Some(ran), "{choices:?}");
+        assert_eq!(
+            server.executed_in().last().unwrap().0.as_deref(),
+            Some(ran),
+            "{choices:?}"
+        );
+        let shown = t.app.tabs().active().database.clone();
+        assert_eq!(shown.as_deref(), Some(ran), "{choices:?}");
+    }
+}
+
+/// The history has the database where each statement of a run started.
+#[test]
+fn each_statement_of_a_run_has_its_own_database() {
+    let host = "fake://each_statement_of_a_run_has_its_own_database";
+    let server = register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host).databases(&["app", "crm"]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    pick_fake_database(&mut t, 0);
+    t.type_str("select 1;\nuse crm;\nselect 2;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the entries", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.output().entries.len() == 3
+    });
+    let mut entries: Vec<_> = t.app.output().entries.iter().cloned().collect();
+    entries.sort_by_key(|e| e.at);
+    let said: Vec<_> = entries
+        .iter()
+        .map(|e| (e.database.clone(), e.sql.clone()))
+        .collect();
+    assert_eq!(said, server.executed_in());
+    let names: Vec<_> = said.iter().map(|(db, _)| db.as_deref()).collect();
+    assert_eq!(names, [Some("app"), Some("app"), Some("crm")]);
 }
