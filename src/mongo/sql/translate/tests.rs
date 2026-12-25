@@ -116,9 +116,7 @@ fn no_sort_has_a_key_that_is_a_number() {
 
 #[test]
 fn what_has_no_safe_translation_is_refused_with_its_place() {
-    use SqlErrorKind::{
-        ColumnName, DuplicateColumn, NoOrder, NotYet, Qualifier, SecondAll, SubstringStart,
-    };
+    use SqlErrorKind::{DuplicateColumn, NoOrder, NotYet, Qualifier, SecondAll, SubstringStart};
     let two = |a: &str, b: &str| Qualifier(a.into(), b.into());
     for (sql, what, at) in [
         (
@@ -131,12 +129,17 @@ fn what_has_no_safe_translation_is_refused_with_its_place() {
             DuplicateColumn("a".into()),
             "b AS a FROM t",
         ),
+        // The same name, whatever they were written with.
         (
-            "SELECT p.total * 1.5 FROM t p",
-            ColumnName("p.total * 1.5".into()),
+            "SELECT LOWER(p.nome), LOWER(cliente.nome) FROM t p",
+            DuplicateColumn("LOWER(nome)".into()),
+            "LOWER(cliente.nome) FROM t p",
+        ),
+        (
+            "SELECT total * 1.5, total*2, p.total * 1.5 FROM t p",
+            DuplicateColumn("total * 1_5".into()),
             "p.total * 1.5 FROM t p",
         ),
-        ("SELECT 1.5 FROM t", ColumnName("1.5".into()), "1.5 FROM t"),
         ("SELECT *, * FROM t", SecondAll("*".into()), "* FROM t"),
         ("SELECT t.*, * FROM t", SecondAll("*".into()), "* FROM t"),
         ("SELECT x.* FROM t", two("x", "t"), "x.* FROM t"),
@@ -190,6 +193,7 @@ fn no_name_is_an_operator() {
         "SELECT * FROM t WHERE \"$comment\" = 'x'",
         "SELECT a AS \"$b\" FROM t",
         "SELECT a AS \"b.c\" FROM t",
+        "SELECT a + 1 AS \"1.5\" FROM t",
         "SELECT \"\" FROM t",
         "SELECT * FROM t ORDER BY \"$natural\"",
     ] {
@@ -198,6 +202,76 @@ fn no_name_is_an_operator() {
     let sql = "SELECT \"__proto__\" FROM t ORDER BY \"__proto__\"";
     let js = read(sql).js;
     assert!(js.contains("{$sort: {[\"__proto__\"]: 1}}"), "{js}");
+}
+
+/// A column with no alias has a name that a document can have.
+#[test]
+fn an_expression_needs_no_alias() {
+    for (column, name) in [
+        ("p.a.b", "b"),
+        ("(p.a)", "a"),
+        ("LOWER(p.nome)", "LOWER(nome)"),
+        ("ROUND(p.itens.total) - (p.x)", "ROUND(total) - (x)"),
+        ("p . a + a", "a + a"),
+        ("LOWER(p.\"Nome do cliente\")", "LOWER(Nome do cliente)"),
+        ("LOWER(`Nome`)", "LOWER(Nome)"),
+        ("total * 1.1", "total * 1_1"),
+        ("1.5", "1_5"),
+        ("'a.b'", "'a_b'"),
+        ("'R$ 1.5'", "'R$ 1_5'"),
+        ("'$a'", "'$a'"),
+        ("'a\0b'", "'a_b'"),
+        ("a  +\n 1", "a + 1"),
+        ("a + /* 1.0 */ 1", "a + 1"),
+        (
+            "CASE WHEN p.a > 1.5 THEN p.b ELSE 'x.y' END",
+            "CASE WHEN a > 1_5 THEN b ELSE 'x_y' END",
+        ),
+        ("DATE '2026-01-31'", "DATE '2026-01-31'"),
+    ] {
+        let sql = format!("SELECT {column} FROM t p");
+        assert_eq!(read(&sql).columns, Some(vec![name.to_string()]), "{sql}");
+    }
+    // The order by the same expression, and by the name it has.
+    let sorted = |by| read(&format!("SELECT p.a * 1.5 FROM t p ORDER BY {by}")).js;
+    assert!(sorted("p.a * 1.5").contains("k0: {$multiply: [\"$a\", 1.5]}"));
+    assert_eq!(sorted("\"a * 1_5\""), sorted("p.a * 1.5"));
+}
+
+/// `cliente.uf` is of the document, whatever the column `cliente` is: only a column that
+/// is another field is one more name for what is inside it.
+#[test]
+fn a_path_in_an_order_is_of_the_document() {
+    for (sql, sorted) in [
+        (
+            "SELECT LOWER(cliente.nome) AS cliente FROM t ORDER BY cliente.uf",
+            "{$sort: {\"cliente.uf\": 1}}",
+        ),
+        (
+            "SELECT cliente.nome AS cliente FROM t ORDER BY cliente.uf DESC",
+            "{$sort: {\"cliente.uf\": -1}}",
+        ),
+        (
+            "SELECT t.cliente FROM t ORDER BY cliente.uf",
+            "{$sort: {\"cliente.uf\": 1}}",
+        ),
+        (
+            "SELECT cliente AS x FROM t ORDER BY x.nome",
+            "{$sort: {\"cliente.nome\": 1}}",
+        ),
+        (
+            "SELECT LOWER(cliente.nome) AS cliente FROM t ORDER BY LOWER(cliente.uf)",
+            "{d: \"$$ROOT\", k0: {$cond: [{$gt: [\"$cliente.uf\", null]}, \
+             {$toLower: \"$cliente.uf\"}, null]}}",
+        ),
+        (
+            "SELECT a + 1 AS a FROM t ORDER BY a * a.b",
+            "k0: {$let: {vars: {v0: {$add: [\"$a\", 1]}}, in: {$multiply: [\"$$v0\", \"$a.b\"]}}}",
+        ),
+    ] {
+        let js = read(sql).js;
+        assert!(js.contains(sorted), "{sql}\n{js}");
+    }
 }
 
 fn notes(sql: &str) -> Vec<Note> {
@@ -283,6 +357,50 @@ fn an_alias_and_a_quoted_name_have_a_note() {
     );
 }
 
+/// `"SP"` is a mistake where a field is compared with it, and a field where a value is.
+#[test]
+fn a_quoted_name_compared_with_a_value_has_no_note() {
+    let found = |c: &str| notes(&format!("SELECT * FROM t WHERE {c}"));
+    let quoted = |name: &str| Note::QuotedName { name: name.into() };
+    for right in [
+        "\"status\" = 'pago' AND _id = 99",
+        "10 < \"Preço\"",
+        "\"criado em\" > NOW() - INTERVAL '7 days'",
+        "\"status\" BETWEEN 1 AND 5",
+        "\"status\" IN ('a', 'b')",
+        "5 IN (\"a\", \"b\")",
+    ] {
+        assert_eq!(found(right), [], "{right}");
+    }
+    assert_eq!(found("LOWER(uf) = \"sp\""), [quoted("sp")]);
+    assert_eq!(
+        found("uf BETWEEN \"A\" AND \"C\""),
+        [quoted("A"), quoted("C")]
+    );
+    // What to write instead is a text of SQL.
+    let note = Note::QuotedName {
+        name: "d'água \"boa\"".into(),
+    };
+    let said = note.message();
+    assert!(said.contains("'d''água \"boa\"'"), "{said}");
+    assert!(said.contains("\"d'água \"\"boa\"\"\""), "{said}");
+}
+
+/// A few of them say all there is to say, and a long list takes no longer.
+#[test]
+fn the_notes_are_a_few() {
+    let names: Vec<String> = (0..50_000).map(|n| format!("\"a{n}\"")).collect();
+    let sql = format!("SELECT * FROM t WHERE uf IN ({})", names.join(", "));
+    let start = std::time::Instant::now();
+    let notes = notes(&sql);
+    let took = start.elapsed();
+    let name = |n: usize| Note::QuotedName {
+        name: format!("a{n}"),
+    };
+    assert_eq!(notes, (0..5).map(name).collect::<Vec<_>>());
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
 #[test]
 fn a_note_is_in_the_language_of_the_interface() {
     let field = || "a_id".to_string();
@@ -301,7 +419,10 @@ fn a_note_is_in_the_language_of_the_interface() {
         ),
         (
             Note::QuotedName { name: field() },
-            trf(Msg::SqlQuotedName, &[("name", &"a_id")]),
+            trf(
+                Msg::SqlQuotedName,
+                &[("name", &"\"a_id\""), ("text", &"'a_id'")],
+            ),
         ),
     ] {
         assert_eq!(note.message(), want);

@@ -105,19 +105,29 @@ fn kind_of_all<'t>(values: impl IntoIterator<Item = &'t Expr>) -> Option<Kind> {
     known.all(|k| k == Some(first)).then_some(first)
 }
 
-/// The type of a sum, or the number in it that would count as milliseconds of a
-/// date.
+/// The type of a sum, or the term of it that would count as milliseconds of a
+/// date. What is added to a date can only be a number: the server takes no two
+/// dates. What is subtracted from one may be another date.
 fn sum_kind(terms: &[Term]) -> Result<Option<Kind>, &Expr> {
+    let is_null = |e: &Expr| e.kind == ExprKind::Null;
     let mut sum = kind(terms[0].of());
-    for term in &terms[1..] {
-        sum = match (sum, term, kind(term.of())) {
-            (Some(Kind::Date), _, Some(Kind::Number)) => return Err(term.of()),
-            (Some(Kind::Number), _, Some(Kind::Date)) => return Err(terms[0].of()),
-            (Some(Kind::Date), Term::Minus(_), Some(Kind::Date))
-            | (Some(Kind::Number), _, Some(Kind::Number)) => Some(Kind::Number),
-            (Some(Kind::Date), Term::Plus(_), _) | (None, Term::Plus(_), Some(Kind::Date)) => {
-                Some(Kind::Date)
+    for (i, term) in terms.iter().enumerate().skip(1) {
+        let this = kind(term.of());
+        let is_plus = matches!(term, Term::Plus(_));
+        sum = match (sum, this) {
+            (Some(Kind::Date), _) if is_plus && is_null(term.of()) => sum,
+            (Some(Kind::Date), Some(Kind::Date)) if !is_plus => Some(Kind::Number),
+            (Some(Kind::Date), _) if is_plus || this == Some(Kind::Number) => {
+                return Err(term.of());
             }
+            (_, Some(Kind::Date)) if is_plus || sum == Some(Kind::Number) => {
+                let mut before = terms[..i].iter().map(Term::of);
+                match before.find(|e| !is_null(e)) {
+                    Some(other) => return Err(other),
+                    None => this,
+                }
+            }
+            (Some(Kind::Number), Some(Kind::Number)) => sum,
             _ => None,
         };
     }
@@ -221,7 +231,13 @@ pub(super) fn written(e: &Expr) -> Option<Js> {
         ExprKind::Int(n) => Js::Int(*n),
         ExprKind::Double(n) => Js::Double(*n),
         ExprKind::Text(text) => Js::Str(text.clone()),
-        ExprKind::Date(date) => call("ISODate", date.to_string()),
+        ExprKind::Date(date) => {
+            let name = match date.is_iso_date() {
+                true => "ISODate",
+                false => "new Date",
+            };
+            call(name, date.to_string())
+        }
         ExprKind::ObjectId(id) => call("ObjectId", id.clone()),
         ExprKind::Uuid(id) => call("UUID", id.clone()),
         _ => return None,

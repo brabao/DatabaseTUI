@@ -435,6 +435,10 @@ const LEVELS: &[(&str, &str)] = &[
     ("CASE ", " WHEN a THEN 1 END"),
     ("CASE ", " WHEN a THEN 1 WHEN b + 1 THEN 2 END"),
     ("CASE a WHEN ", " THEN 1 WHEN 2 THEN 2 END"),
+    (
+        "CASE LOWER(a) WHEN b THEN 1 WHEN ",
+        " THEN 2 ELSE LOWER(c) END",
+    ),
     ("CASE a WHEN b THEN 1 WHEN c THEN ", " END"),
 ];
 
@@ -527,7 +531,12 @@ async fn a_date_comes_back_the_same() {
         ("2026-01-31 10:30:15.25-03:00", 1_769_866_215_250_i64),
         ("0001-01-01", -62_135_596_800_000),
         ("0001-01-01 00:00:00+05:00", -62_135_614_800_000),
+        ("0000-01-01 00:00:00+23:59", -62_167_305_540_000),
         ("9999-12-30 20:00:00", 253_402_200_000_000),
+        ("9999-12-31", 253_402_214_400_000),
+        ("9999-12-31 23:59:59.5", 253_402_300_799_500),
+        ("9999-12-31 23:59:59.999", 253_402_300_799_999),
+        ("9999-12-31 23:59:59-23:59", 253_402_387_139_000),
     ]) {
         let sql = format!("SELECT TIMESTAMP '{text}' AS k FROM t");
         let translated = translate(&sql).unwrap();

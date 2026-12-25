@@ -2158,6 +2158,8 @@ pub enum Msg {
     SqlCountSize,
     /// SELECT on MongoDB: `{part}` is not a date.
     SqlDate,
+    /// SELECT on MongoDB: `{part}` is a date of a year that is not read.
+    SqlDateYear,
     /// SELECT on MongoDB: time `{part}` has more than milliseconds.
     SqlDatePrecision,
     /// SELECT on MongoDB: `{part}` is not an ObjectId.
@@ -2190,8 +2192,6 @@ pub enum Msg {
     SqlQualifier,
     /// SELECT on MongoDB: two columns are called `{part}`.
     SqlDuplicateColumn,
-    /// SELECT on MongoDB: the text of column `{part}` cannot be its name.
-    SqlColumnName,
     /// SELECT on MongoDB: `{part}` is a second `*`.
     SqlSecondAll,
     /// SELECT on MongoDB: value `{part}` in an `ORDER BY`.
@@ -2210,7 +2210,8 @@ pub enum Msg {
     SqlTextForDate,
     /// Note about a SELECT on MongoDB with no rows: `{alias}` of a column in the WHERE.
     SqlAliasInWhere,
-    /// Note about a SELECT on MongoDB with no rows: `{name}` between double quotes.
+    /// Note about a SELECT on MongoDB with no rows: `{name}` is a name between double
+    /// quotes, and `{text}` the same as a text.
     SqlQuotedName,
 }
 
@@ -4764,6 +4765,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlCountSize) => "`{part}` são linhas demais: o máximo é {n}.",
         (Locale::En, Msg::SqlDate) => "`{part}` is not a date here: write `DATE '2026-01-31'` or `TIMESTAMP '2026-01-31 10:30:00'`.",
         (Locale::PtBr, Msg::SqlDate) => "`{part}` não é uma data aqui: escreva `DATE '2026-01-31'` ou `TIMESTAMP '2026-01-31 10:30:00'`.",
+        (Locale::En, Msg::SqlDateYear) => "`{part}` is outside the years a SELECT reads: from 0000 to 9999.",
+        (Locale::PtBr, Msg::SqlDateYear) => "`{part}` está fora dos anos que um SELECT lê: de 0000 a 9999.",
         (Locale::En, Msg::SqlDatePrecision) => "`{part}` is too precise: a date of MongoDB has at most milliseconds.",
         (Locale::PtBr, Msg::SqlDatePrecision) => "`{part}` é preciso demais: uma data do MongoDB tem no máximo milissegundos.",
         (Locale::En, Msg::SqlObjectId) => "`{part}` is not an ObjectId, which has 24 hexadecimal digits.",
@@ -4796,8 +4799,6 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlQualifier) => "`{part}` não é como este SELECT chama a coleção: use `{name}`.",
         (Locale::En, Msg::SqlDuplicateColumn) => "`{part}` is the name of two columns: give one of them another name with `AS`.",
         (Locale::PtBr, Msg::SqlDuplicateColumn) => "`{part}` é o nome de duas colunas: dê outro nome a uma delas com `AS`.",
-        (Locale::En, Msg::SqlColumnName) => "`{part}` cannot be the name of a column, for its `.` or `$`: give it a name with `AS`.",
-        (Locale::PtBr, Msg::SqlColumnName) => "`{part}` não pode ser o nome de uma coluna, pelo `.` ou `$`: dê um nome com `AS`.",
         (Locale::En, Msg::SqlSecondAll) => "`{part}` is not accepted: only one column may be a `*`. Name the others.",
         (Locale::PtBr, Msg::SqlSecondAll) => "`{part}` não é aceito: só uma coluna pode ser um `*`. Diga as outras.",
         (Locale::En, Msg::SqlNoOrder) => "`{part}` is not the position of a column of this SELECT: order by the name of a field.",
@@ -4814,8 +4815,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlTextForDate) => "`{field}` foi comparado com um texto. Se é uma data, escreva `DATE '…'` ou `TIMESTAMP '…'`.",
         (Locale::En, Msg::SqlAliasInWhere) => "`{alias}` in the WHERE is a field, not the column: repeat the expression there.",
         (Locale::PtBr, Msg::SqlAliasInWhere) => "`{alias}` no WHERE é um campo, não a coluna: repita a expressão ali.",
-        (Locale::En, Msg::SqlQuotedName) => "`\"{name}\"`, between double quotes, is a field. For a text, write `'{name}'`.",
-        (Locale::PtBr, Msg::SqlQuotedName) => "`\"{name}\"`, entre aspas duplas, é um campo. Para um texto, escreva `'{name}'`.",
+        (Locale::En, Msg::SqlQuotedName) => "`{name}`, between double quotes, is a field. For a text, write `{text}`.",
+        (Locale::PtBr, Msg::SqlQuotedName) => "`{name}`, entre aspas duplas, é um campo. Para um texto, escreva `{text}`.",
     }
 }
 

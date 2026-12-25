@@ -3,11 +3,10 @@
 
 use crate::lang::token::{Token, TokenKind};
 
-use jiff::Timestamp;
-
 use super::super::ast::{Comparison, Cond, CondKind, Expr, ExprKind, Function, Term};
 use super::super::error::{SqlErrorKind, Wanted};
 use super::super::literal::{self, DateFault, NumberFault};
+use super::super::moment::Moment;
 use super::super::words;
 use super::{is_word, refusal_at, span, tall, Parsed, Parser, Tall};
 
@@ -596,13 +595,14 @@ impl Parser<'_> {
     /// The date that `read` finds in the text of the next token.
     pub(super) fn written_date(
         &mut self,
-        read: fn(&str) -> Result<Timestamp, DateFault>,
+        read: fn(&str) -> Result<Moment, DateFault>,
     ) -> Parsed<ExprKind> {
         let start = self.here();
         let text = self.written()?;
         read(&text).map(ExprKind::Date).map_err(|fault| {
             let what = match fault {
                 DateFault::Form => SqlErrorKind::Date,
+                DateFault::Year => SqlErrorKind::DateYear,
                 DateFault::Precision => SqlErrorKind::DatePrecision,
             };
             self.refusal(what, self.since(start))

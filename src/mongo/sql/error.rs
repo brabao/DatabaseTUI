@@ -114,6 +114,8 @@ pub enum SqlErrorKind {
     CountSize(String),
     /// A text that is not a date.
     Date(String),
+    /// A date of a year with a sign or with more than four digits.
+    DateYear(String),
     /// A time with a part smaller than a millisecond.
     DatePrecision(String),
     /// A text that is not an `ObjectId`.
@@ -146,8 +148,6 @@ pub enum SqlErrorKind {
     Qualifier(String, String),
     /// A name that two columns have.
     DuplicateColumn(String),
-    /// A column with no alias and a text that cannot be a name.
-    ColumnName(String),
     /// A second `*`.
     SecondAll(String),
     /// A value in an `ORDER BY` that is no position of a column.
@@ -295,6 +295,7 @@ impl SqlErrorKind {
             NumberSize(p) => with(Msg::SqlNumberSize, p),
             CountSize(p) => trf(Msg::SqlCountSize, &[("n", &i64::MAX), ("part", p)]),
             Date(p) => with(Msg::SqlDate, p),
+            DateYear(p) => with(Msg::SqlDateYear, p),
             DatePrecision(p) => with(Msg::SqlDatePrecision, p),
             ObjectId(p) => with(Msg::SqlObjectId, p),
             Uuid(p) => with(Msg::SqlUuid, p),
@@ -317,7 +318,6 @@ impl SqlErrorKind {
             TooDeep => trf(Msg::SqlTooDeep, &[("n", &super::ast::MAX_DEPTH)]),
             Qualifier(p, name) => trf(Msg::SqlQualifier, &[("name", name), ("part", p)]),
             DuplicateColumn(p) => with(Msg::SqlDuplicateColumn, p),
-            ColumnName(p) => with(Msg::SqlColumnName, p),
             SecondAll(p) => with(Msg::SqlSecondAll, p),
             NoOrder(p) => with(Msg::SqlNoOrder, p),
             DateAndNumber(p) => with(Msg::SqlDateAndNumber, p),
@@ -394,6 +394,7 @@ mod tests {
             Number("1_000".into()),
             NumberSize("99999999999999999999".into()),
             Date("'2026-13-01'".into()),
+            DateYear("'-0044-03-15'".into()),
             ObjectId("'x'".into()),
             Uuid("'x'".into()),
             Interval("'7 dias'".into()),
@@ -407,7 +408,6 @@ mod tests {
             TooDeep,
             Qualifier("pedidos".into(), "p".into()),
             DuplicateColumn("nome".into()),
-            ColumnName("SUM(p.total)".into()),
             SecondAll("p.*".into()),
             NoOrder("'nome'".into()),
             DateAndNumber("7".into()),
@@ -512,6 +512,7 @@ mod tests {
                     LikePattern(long()),
                     NumberSize(long()),
                     Date(long()),
+                    DateYear(long()),
                     Interval(long()),
                 ] {
                     let said = kind.message();

@@ -3,7 +3,7 @@
 //! `docs/superpowers/specs/2026-12-23-sql-para-mongo-design.md` lists. A difference is a defect or a
 //! line of that list.
 //!
-//! The documents have `null`s, missing fields, numbers, texts and dates, and no arrays: what
+//! The documents have `null`s, missing fields, numbers, texts, booleans and dates, and no arrays: what
 //! those do is in the list, and has a test of its own.
 //!
 //! Skipped unless `DBTUI_IT=1` (run `scripts/it.sh mongo60 mongo80`).
@@ -12,159 +12,14 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use bson::{doc, Bson, DateTime, Document};
-use databasetui::db::types::Value;
-use databasetui::db::Session;
+use bson::{doc, Bson, Document};
 use databasetui::mongo::sql::translate;
-use sqlx::{AssertSqlSafe, Column, Connection, Row, SqliteConnection, TypeInfo, ValueRef};
 
 use common::mongo::{seed, targets, Scratch, DB};
-use common::mongo_session::{open, run};
-
-/// A value, as both databases are compared.
-#[derive(Debug, Clone, PartialEq)]
-enum Cell {
-    Null,
-    Number(f64),
-    Text(String),
-    /// A date. SQLite has none: there it is a blob with this text, which it also puts after
-    /// the numbers and the texts, as MongoDB does with dates.
-    Date(String),
-}
-
-fn text(of: &str) -> Cell {
-    Cell::Text(of.into())
-}
-
-fn date(of: &str) -> Cell {
-    Cell::Date(of.into())
-}
-
-/// The columns and the rows of an answer.
-type Answer = (Vec<String>, Vec<Vec<Cell>>);
-
-/// The milliseconds of `day` (`2026-01-31`, or with a time).
-fn moment(day: &str) -> DateTime {
-    let whole = if day.len() == 10 {
-        format!("{day}T00:00:00Z")
-    } else {
-        format!("{}Z", day.replace(' ', "T"))
-    };
-    DateTime::parse_rfc3339_str(whole).unwrap()
-}
-
-/// How the program shows `date`.
-fn shown(date: DateTime) -> String {
-    let text = date.try_to_rfc3339_string().unwrap();
-    match text.contains('.') {
-        true => text,
-        false => text.replace('Z', ".000Z"),
-    }
-}
-
-/// What `sql`, a `SELECT` from `t`, answers on MongoDB, where `t` is the collection `name`.
-async fn on_mongo(s: &mut Box<dyn Session>, name: &str, sql: &str) -> Answer {
-    let sql = sql.replace("FROM t", &format!("FROM {name} t"));
-    let translated = translate(&sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
-    let out = run(s, &translated.js).await;
-    let out = out.unwrap_or_else(|e| panic!("{sql}\n{}\n{e}", translated.js));
-    let columns = translated.columns.unwrap_or_else(|| out.columns.clone());
-    // The documents say in which order their fields are, and leave out some.
-    let index = |name: &String| out.columns.iter().position(|c| c == name);
-    let places: Vec<_> = columns.iter().map(index).collect();
-    let cell = |row: &Vec<Value>, place: &Option<usize>| match place.and_then(|i| row.get(i)) {
-        None | Some(Value::Missing | Value::Null) => Cell::Null,
-        Some(Value::Int(n)) => Cell::Number(*n as f64),
-        Some(Value::Float(n)) => Cell::Number(*n),
-        Some(Value::Decimal(n)) => Cell::Number(n.parse().unwrap()),
-        Some(Value::Bool(b)) => Cell::Number(f64::from(u8::from(*b))),
-        Some(Value::Text(text)) => Cell::Text(text.clone()),
-        Some(Value::Timestamp(text) | Value::Date(text)) => Cell::Date(text.clone()),
-        Some(other) => panic!("{sql}: {other:?}"),
-    };
-    let rows = out.rows.iter();
-    let rows = rows.map(|row| places.iter().map(|place| cell(row, place)).collect());
-    (columns, rows.collect())
-}
-
-/// `sql` for SQLite: with its dates as the blobs that they are there.
-fn for_sqlite(sql: &str) -> String {
-    let mut out = String::new();
-    let mut rest = sql;
-    while let Some(at) = rest.find("DATE '") {
-        let (before, after) = rest.split_at(at);
-        let (day, after) = after["DATE '".len()..].split_once('\'').unwrap();
-        out.push_str(before);
-        out.push_str(&blob(&shown(moment(day))));
-        rest = after;
-    }
-    out + rest
-}
-
-fn blob(text: &str) -> String {
-    let digits: String = text.bytes().map(|b| format!("{b:02x}")).collect();
-    format!("x'{digits}'")
-}
-
-/// SQLite in memory with `docs` in the table `t`, whose columns have no type.
-async fn sqlite(docs: &[Document]) -> SqliteConnection {
-    let mut c = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-    // As in the standard, and in MongoDB.
-    execute(&mut c, "PRAGMA case_sensitive_like = ON").await;
-    let mut columns: Vec<&String> = Vec::new();
-    for doc in docs {
-        columns.extend(
-            doc.keys()
-                .filter(|key| !columns.contains(key))
-                .collect::<Vec<_>>(),
-        );
-    }
-    let names: Vec<_> = columns.iter().map(|name| format!("\"{name}\"")).collect();
-    execute(&mut c, &format!("CREATE TABLE t ({})", names.join(", "))).await;
-    for doc in docs {
-        let value = |name: &&String| match doc.get(name.as_str()) {
-            None | Some(Bson::Null) => "NULL".into(),
-            Some(Bson::Int32(n)) => n.to_string(),
-            Some(Bson::Double(n)) => format!("{n:?}"),
-            Some(Bson::String(text)) => format!("'{}'", text.replace('\'', "''")),
-            Some(Bson::DateTime(date)) => blob(&shown(*date)),
-            Some(other) => panic!("{other:?}"),
-        };
-        let values: Vec<String> = columns.iter().map(value).collect();
-        execute(
-            &mut c,
-            &format!("INSERT INTO t VALUES ({})", values.join(", ")),
-        )
-        .await;
-    }
-    c
-}
-
-async fn execute(c: &mut SqliteConnection, sql: &str) {
-    let done = sqlx::raw_sql(AssertSqlSafe(sql)).execute(c).await;
-    done.unwrap_or_else(|e| panic!("{sql}: {e}"));
-}
-
-async fn on_sqlite(c: &mut SqliteConnection, sql: &str) -> Answer {
-    let rows = sqlx::query(AssertSqlSafe(sql)).fetch_all(c).await;
-    let rows = rows.unwrap_or_else(|e| panic!("{sql}: {e}"));
-    let first = rows.first();
-    let names = first.map(|row| row.columns().iter().map(|c| c.name().into()).collect());
-    let cell = |row: &sqlx::sqlite::SqliteRow, i: usize| {
-        let raw = row.try_get_raw(i).unwrap();
-        let kind = raw.type_info().name().to_string();
-        match kind.as_str() {
-            _ if raw.is_null() => Cell::Null,
-            "INTEGER" => Cell::Number(row.get_unchecked::<i64, _>(i) as f64),
-            "REAL" => Cell::Number(row.get_unchecked(i)),
-            "TEXT" => Cell::Text(row.get_unchecked(i)),
-            "BLOB" => Cell::Date(String::from_utf8(row.get_unchecked(i)).unwrap()),
-            other => panic!("{sql}: {other}"),
-        }
-    };
-    let row = |row: &sqlx::sqlite::SqliteRow| (0..row.len()).map(|i| cell(row, i)).collect();
-    (names.unwrap_or_default(), rows.iter().map(row).collect())
-}
+use common::mongo_session::open;
+use common::mongo_sql::{
+    check_rows, date, for_sqlite, ids, moment, on_mongo, on_sqlite, sqlite, text, Cell, Random,
+};
 
 /// Documents with every kind of value in `a`, `b` and `c`; numbers in `n` and `m`; texts in
 /// `s`; and all of them `null` or missing in some.
@@ -188,6 +43,8 @@ fn documents() -> Vec<Document> {
         Some(Bson::String("ação 100%".into())),
         Some(Bson::DateTime(moment("2026-01-01"))),
         Some(Bson::DateTime(moment("2026-06-15 10:30:00"))),
+        Some(Bson::Boolean(false)),
+        Some(Bson::Boolean(true)),
     ];
     let numbers = &values[..8];
     let texts = [&values[..2], &values[8..16]].concat();
@@ -212,22 +69,6 @@ fn documents() -> Vec<Document> {
     docs
 }
 
-/// Numbers that are the same in every run (xorshift).
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 16) % n as u64) as usize
-    }
-
-    fn of<'v, T>(&mut self, values: &'v [T]) -> &'v T {
-        &values[self.below(values.len())]
-    }
-}
-
 /// Queries that mean the same in both. With no `ORDER BY`, the order of the rows does not
 /// count.
 const QUERIES: &[&str] = &[
@@ -245,6 +86,8 @@ const QUERIES: &[&str] = &[
     "SELECT _id FROM t WHERE a = 'x' OR a = 10 OR a = '10'",
     "SELECT _id FROM t WHERE a = DATE '2026-01-01'",
     "SELECT _id FROM t WHERE a = '$b' AND b IS NOT NULL",
+    "SELECT _id FROM t WHERE a = TRUE OR b <> FALSE",
+    "SELECT _id, a, b FROM t WHERE a > b",
     "SELECT _id FROM t WHERE n > 1 AND n < 5 AND n <> 2.5",
     "SELECT _id FROM t WHERE NOT (n > 1 AND m IS NULL)",
     "SELECT _id FROM t WHERE NOT (n > 1 OR m < 5)",
@@ -303,6 +146,8 @@ const QUERIES: &[&str] = &[
     "SELECT _id, CASE WHEN n > 1 THEN 'g' END AS k FROM t",
     "SELECT _id, CASE a WHEN 5 THEN 'five' WHEN 'x' THEN b WHEN b THEN 1 END AS k FROM t",
     "SELECT _id, CASE LOWER(s) WHEN 'x' THEN 1 ELSE 0 END AS k FROM t",
+    // A `WHEN` after the one that holds is not calculated: it would divide by zero.
+    "SELECT _id, CASE n WHEN 0 THEN 'z' WHEN 100 / n THEN 'd' END AS k FROM t",
     "SELECT _id, CASE LOWER(s) WHEN 'x' THEN 1 WHEN 'xy' THEN 2 END AS k FROM t",
     "SELECT _id, n + m, n - m, n * m, -n, n + m - 1 + n - m AS x FROM t",
     "SELECT _id, n - m - 1 - n - 2 - m AS x, 1 - (n - m) AS y FROM t",
@@ -360,22 +205,14 @@ async fn a_select_answers_as_in_sqlite() {
     }
 }
 
-/// Checks that `got` is `want`, and shows only the first row that is not.
-fn check_rows(got: &[Vec<Cell>], want: &[Vec<Cell>], what: &str) {
-    let differs = |i: &usize| got.get(*i) != want.get(*i);
-    if let Some(i) = (0..got.len().max(want.len())).find(differs) {
-        let (got, want) = (got.get(i), want.get(i));
-        panic!("{what}\nrow {i}\nMongoDB: {got:?}\n SQLite: {want:?}");
-    }
-}
-
-/// An operand of a random condition: its text for both, and the type it is known to have
-/// (`typeof` of SQLite), as only a comparison with one of those looks at types.
+/// An operand of a random condition: its text for both, and the type it is known to have (a
+/// test of `?` in SQLite), as only a comparison with one of those looks at types.
 type Operand = (String, Option<&'static str>);
 
-const NUMBER: Option<&str> = Some("'integer', 'real'");
-const TEXT: Option<&str> = Some("'text'");
-const DATE: Option<&str> = Some("'blob'");
+const NUMBER: Option<&str> = Some("typeof(?) IN ('integer', 'real')");
+const TEXT: Option<&str> = Some("typeof(?) = 'text'");
+const DATE: Option<&str> = Some("typeof(?) = 'blob' AND length(?) > 1");
+const BOOL: Option<&str> = Some("typeof(?) = 'blob' AND length(?) = 1");
 
 /// A random condition, for MongoDB and for SQLite.
 struct Conditions(Random);
@@ -394,6 +231,8 @@ impl Conditions {
             ("'$b'", TEXT),
             ("DATE '2026-01-01'", DATE),
             ("DATE '2026-03-01'", DATE),
+            ("TRUE", BOOL),
+            ("FALSE", BOOL),
         ];
         let (text, kind) = *self.0.of(&written);
         (text.into(), kind)
@@ -440,10 +279,10 @@ impl Conditions {
         let is_order = op.contains(['<', '>']) && op != "<>";
         let mut types = Vec::new();
         if let (true, Some(kinds)) = (is_order && of_a != of_b, of_b) {
-            types.push(format!("typeof({a}) IN ({kinds})"));
+            types.push(kinds.replace('?', &format!("({a})")));
         }
         if let (true, Some(kinds)) = (is_order && of_a != of_b, of_a) {
-            types.push(format!("typeof({b}) IN ({kinds})"));
+            types.push(kinds.replace('?', &format!("({b})")));
         }
         match types.is_empty() {
             true => format!("({a}) {op} ({b})"),
@@ -760,7 +599,7 @@ fn of_no_field() -> Vec<Function> {
             n(1.0),
             false,
         ),
-        ("TRUE", n(1.0), true),
+        ("TRUE", Cell::Bool(true), true),
         ("DATE '2026-01-31'", date("2026-01-31T00:00:00.000Z"), true),
         (
             "TIMESTAMP '2026-01-31 10:30:00-03'",
@@ -833,17 +672,6 @@ async fn every_function_of_a_value_of_null_and_of_nothing() {
     }
 }
 
-/// The `_id`s that `SELECT _id FROM t WHERE condition` gives.
-async fn ids(s: &mut Box<dyn Session>, name: &str, condition: &str) -> Vec<i64> {
-    let sql = format!("SELECT _id FROM t WHERE {condition} ORDER BY _id");
-    let (_, rows) = on_mongo(s, name, &sql).await;
-    let id = |row: Vec<Cell>| match row[0] {
-        Cell::Number(id) => id as i64,
-        ref other => panic!("{sql}: {other:?}"),
-    };
-    rows.into_iter().map(id).collect()
-}
-
 /// §6 of the spec: what the documentation says that is not as in SQL.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_stays_different_from_sql() {
@@ -886,8 +714,10 @@ async fn what_stays_different_from_sql() {
             ("a < b", &[3]),
             ("v = 19.9", &[]),
             ("v = CAST(19.9 AS DECIMAL)", &[4]),
+            ("tags = LOWER('X')", &[2]),
             // Not a number: less than any other in an expression only.
             ("v < 5", &[]),
+            ("v < 10 / 2", &[5]),
             ("v < f", &[5]),
         ] {
             assert_eq!(
@@ -969,5 +799,69 @@ async fn the_deepest_select_runs_on_the_server() {
         }
         let (_, rows) = on_mongo(&mut s, scratch.name(), &sql).await;
         assert_eq!(rows[0][1], Cell::Number(want), "{}", t.name);
+    }
+}
+
+/// What is not in the documents of the comparison with SQLite: one inside another, a text of
+/// 1 MB and the last day of the calendar.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_a_long_text_and_a_far_date() {
+    let long = "x".repeat(1 << 20);
+    let docs = vec![
+        doc! {"_id": 1, "cliente": {"nome": "Ana", "uf": "SP"}, "s": format!("a{long}z")},
+        doc! {"_id": 2, "cliente": {"nome": "Bia", "uf": "AC"}, "s": format!("a{long}")},
+        doc! {"_id": 3, "cliente": {"nome": "Caio", "uf": "MG"}, "s": format!("b{long}z"),
+        "fim": bson::DateTime::from_millis(253_402_214_400_000)},
+        doc! {"_id": 4, "cliente": {"nome": "Davi", "uf": "RJ"}, "s": format!("lorem{long}\nfim"),
+        "fim": moment("0001-01-01")},
+    ];
+    for t in targets() {
+        let scratch = Scratch::new(&t, "path_long_far");
+        seed(&t, DB, scratch.name(), docs.clone()).await;
+        let mut s = open(&t).await;
+        for column in ["LOWER(cliente.nome) AS cliente", "cliente.nome AS cliente"] {
+            for by in ["cliente.uf", "LOWER(cliente.uf)", "t.cliente.uf"] {
+                let sql = format!("SELECT _id, {column} FROM t ORDER BY {by}");
+                let (_, rows) = on_mongo(&mut s, scratch.name(), &sql).await;
+                let order: Vec<_> = rows.into_iter().map(|row| row[0].clone()).collect();
+                let want = [2.0, 3.0, 4.0, 1.0].map(Cell::Number);
+                assert_eq!(order, want, "{}: {sql}", t.name);
+            }
+        }
+        for (condition, want) in [
+            ("s LIKE 'a%z'", &[1][..]),
+            ("s NOT LIKE 'a%z'", &[2, 3, 4]),
+            ("s LIKE '%x%z'", &[1, 3]),
+            ("s LIKE 'l%r%fim'", &[4]),
+            ("s NOT LIKE 'lorem%fim'", &[1, 2, 3]),
+            ("s ILIKE 'A%Z' AND s LIKE '%z'", &[1]),
+            ("LOWER(s) LIKE 'lorem%fim'", &[4]),
+            ("fim = DATE '9999-12-31'", &[3]),
+            ("fim < TIMESTAMP '9999-12-31 23:59:59'", &[3, 4]),
+            (
+                "fim >= DATE '9999-12-31' OR fim = DATE '0001-01-01'",
+                &[3, 4],
+            ),
+            ("fim + INTERVAL '1 hour' > DATE '9999-12-31'", &[3]),
+            // §6: a `%` between two parts reaches 200 thousand characters.
+            ("s LIKE 'a%z%'", &[]),
+            ("s NOT LIKE 'a%z%'", &[1, 2, 3, 4]),
+            // §6: a number and a date are milliseconds.
+            (
+                "DATE '1970-01-02' - _id = TIMESTAMP '1970-01-01 23:59:59.999'",
+                &[1],
+            ),
+            (
+                "CAST(CAST(5000 AS BIGINT) AS TIMESTAMP) = TIMESTAMP '1970-01-01 00:00:05'",
+                &[1, 2, 3, 4],
+            ),
+            (
+                "EXTRACT(SECOND FROM TIMESTAMP '2026-01-01 00:00:15.5') = 15",
+                &[1, 2, 3, 4],
+            ),
+        ] {
+            let found = ids(&mut s, scratch.name(), condition).await;
+            assert_eq!(found, want, "{}: {condition}", t.name);
+        }
     }
 }

@@ -189,7 +189,14 @@ fn a_like_is_a_pattern_of_the_whole_text() {
         ("%x", r"/x(?![\s\S])/s"),
         ("%x%", "/x/s"),
         ("%%x%%", "/x/s"),
-        ("x%y", r"/^x.*?y(?![\s\S])/s"),
+        // Before a part that ends the text, the `%` takes all it can: it finds the end
+        // at once. The others take as little as they can.
+        ("x%y", r"/^x.*y(?![\s\S])/s"),
+        ("%x%y", r"/x.*y(?![\s\S])/s"),
+        ("x%%_y", r"/^x.*.y(?![\s\S])/s"),
+        ("x%y%", "/^x.*?y/s"),
+        ("x%y%z", r"/^x.*?y.*z(?![\s\S])/s"),
+        ("x%y%z%", "/^x.*?y.*?z/s"),
         ("x_y", r"/^x.y(?![\s\S])/s"),
         ("_", r"/^.(?![\s\S])/s"),
         ("%_%", "/./s"),
@@ -229,6 +236,7 @@ fn a_like_takes_what_it_should() {
         ("x%", &["x", "x\n", "xy"], &["\nx", "yx"]),
         ("%x", &["x", "\nx"], &["x\n"]),
         ("a%b%c", &["abc", "a b\nb c c"], &["abcd", "acb"]),
+        ("a%b%", &["ab", "a\nxbb"], &["ba", "xab"]),
         ("_", &["é", "\n", "🚀"], &["", "xx"]),
         ("%", &["", "\n"], &[]),
         ("", &[""], &["\n", "x"]),

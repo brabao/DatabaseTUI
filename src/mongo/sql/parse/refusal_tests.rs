@@ -277,6 +277,14 @@ fn conditions_and_values_that_are_refused() {
         ("SELECT DATE ^'2026-13-01' FROM t", Date(s("'2026-13-01'"))),
         ("SELECT ISODate(^'x') FROM t", Date(s("'x'"))),
         (
+            "SELECT DATE ^'10000-01-01' FROM t",
+            DateYear(s("'10000-01-01'")),
+        ),
+        (
+            "SELECT TIMESTAMP ^'-0044-03-15 10:00' FROM t",
+            DateYear(s("'-0044-03-15 10:00'")),
+        ),
+        (
             "SELECT TIMESTAMP ^'2026-01-01 10:30:00.123456' FROM t",
             DatePrecision(s("'2026-01-01 10:30:00.123456'")),
         ),

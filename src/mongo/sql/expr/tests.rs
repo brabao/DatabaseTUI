@@ -41,6 +41,17 @@ fn a_value_is_written_again() {
         ("'$a'", r#"{$literal: "$a"}"#),
         ("'a$'", r#""a$""#),
         ("DATE '2026-01-31'", r#"ISODate("2026-01-31T00:00:00Z")"#),
+        ("DATE '0001-01-01'", r#"ISODate("0001-01-01T00:00:00Z")"#),
+        // `ISODate` ends a day before the year does.
+        ("DATE '9999-12-31'", r#"new Date("9999-12-31T00:00:00Z")"#),
+        (
+            "TIMESTAMP '9999-12-31 23:59:59.5'",
+            r#"new Date("9999-12-31T23:59:59.5Z")"#,
+        ),
+        (
+            "TIMESTAMP '9999-12-31 23:59:59-03'",
+            r#"new Date("+010000-01-01T02:59:59Z")"#,
+        ),
         (
             "TIMESTAMP '2026-01-31 10:30:00-03'",
             r#"ISODate("2026-01-31T13:30:00Z")"#,
@@ -205,12 +216,34 @@ fn a_case_checks_the_types_of_its_conditions() {
             "CASE a WHEN 1 THEN 'x' END",
             r#"{$cond: [{$eq: ["$a", 1]}, "x", null]}"#,
         ),
-        // A `NULL` is not equal to another.
+        // A `NULL` is not equal to another: with one side that is none, neither is the
+        // other.
         (
             "CASE a WHEN b THEN 'x' END",
-            r#"{$cond: [{$and: [{$gt: ["$a", null]}, {$gt: ["$b", null]}, {$eq: ["$a", "$b"]}]}, "x", null]}"#,
+            r#"{$cond: [{$and: [{$gt: ["$a", null]}, {$eq: ["$a", "$b"]}]}, "x", null]}"#,
+        ),
+        // The value of the `CASE` is calculated once, and the one of a `WHEN` only when
+        // no other before it holds.
+        (
+            "CASE ABS(a) WHEN 0 THEN 'x' WHEN 12 / a THEN 'y' END",
+            r#"{$let: {vars: {v0: {$abs: "$a"}}, in: {$switch: {branches: [{case: {$eq: ["$$v0", 0]}, then: "x"}, {case: {$and: [{$gt: ["$$v0", null]}, {$eq: ["$$v0", {$divide: [12, "$a"]}]}]}, then: "y"}], default: null}}}}"#,
         ),
     ]);
+}
+
+/// The deepest text has to fit in the engine.
+#[test]
+fn only_a_deep_when_is_calculated_before_the_others() {
+    let case = |n: usize| {
+        let when = format!("{}b{}", "ROUND(".repeat(n), ", a)".repeat(n));
+        text(&format!("CASE a WHEN 1 THEN 2 WHEN {when} THEN 3 END")).unwrap()
+    };
+    assert!(case(12).starts_with("{$switch: "), "{}", case(12));
+    assert!(
+        case(13).starts_with("{$let: {vars: {v0: {$round: "),
+        "{}",
+        case(13)
+    );
 }
 
 /// The server would count milliseconds.
@@ -221,6 +254,18 @@ fn a_number_and_a_date_are_not_added() {
         ("7 + NOW()", "7"),
         ("DATE(a) + LENGTH(b)", "LENGTH(b)"),
         ("a + (CURRENT_DATE + 1)", "1"),
+        // What goes with a date in a sum is not a date.
+        ("DATE(a) + prazo", "prazo"),
+        ("prazo + CURRENT_DATE", "prazo"),
+        ("prazo + b + CURRENT_DATE", "prazo"),
+        ("a - b + CURRENT_DATE", "a"),
+        ("NOW() + INTERVAL '1 day' + prazo", "prazo"),
+        ("NOW() + DATE(a)", "DATE(a)"),
+        ("CURRENT_DATE - prazo + NOW()", "CURRENT_DATE"),
+        (
+            "CASE WHEN a = 1 THEN NOW() ELSE DATE(b) END + prazo",
+            "prazo",
+        ),
     ] {
         let found = text(e).map_err(|err| (err.what, err.at));
         let at = "SELECT ".len() + e.find(number).unwrap();
@@ -230,7 +275,15 @@ fn a_number_and_a_date_are_not_added() {
     let err = translate("SELECT * FROM t WHERE a > NOW() - 7").unwrap_err();
     assert_eq!(err.at, 34);
     // A difference of dates is a number, and a field may be either.
-    for e in ["NOW() - a", "NOW() - DATE(a) + 1", "a + 1", "a - b - NOW()"] {
+    for e in [
+        "NOW() - a",
+        "NOW() - DATE(a) + 1",
+        "a + 1",
+        "a - b - NOW()",
+        "NOW() + NULL",
+        "NULL + NOW()",
+        "NOW() - NULL",
+    ] {
         assert!(text(e).is_ok(), "{e}");
     }
 }

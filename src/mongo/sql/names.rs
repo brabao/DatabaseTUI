@@ -26,6 +26,14 @@ pub(crate) enum Place {
 }
 
 impl Place {
+    /// Whether `path`, which starts with the name of a column that is here, is
+    /// inside it: the column alone, or a part of another field of the document.
+    /// With the name of the column in both, it is the document that has the part.
+    pub(super) fn leads(&self, path: &[Name]) -> bool {
+        let is_other = |to: &Vec<Name>| to.first() != path.first();
+        path.len() == 1 || matches!(self, Place::Field(to) if is_other(to))
+    }
+
     /// The place of `path` inside this one.
     fn inside(mut self, path: &[Name]) -> Place {
         match &mut self {
@@ -98,7 +106,8 @@ impl<'t> Names<'t> {
 
     /// Where the value of `path`, written at `span`, is.
     pub(crate) fn place(&self, path: &[Name], span: Span) -> Result<Place, SqlError> {
-        let column = self.columns.iter().find(|(name, _)| *name == path[0]);
+        let mut columns = self.columns.iter();
+        let column = columns.find(|(name, place)| *name == path[0] && place.leads(path));
         let (place, inside) = if self.is_qualified(path) {
             (Place::Field(Vec::new()), &path[1..])
         } else if let Some((_, column)) = column {

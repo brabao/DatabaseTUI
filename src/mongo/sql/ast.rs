@@ -18,6 +18,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use super::error::{NameFault, SqlError, SqlErrorKind};
+use super::moment::Moment;
 
 /// How many levels an expression or a condition may have, one inside another.
 /// Each one becomes up to a handful of levels of JavaScript, and all of them
@@ -228,7 +229,7 @@ pub(crate) enum ExprKind {
     Text(String),
     /// `DATE '…'`, `TIMESTAMP '…'` or `ISODate('…')`, in UTC when the text has
     /// no offset. The first two of a day alone are its midnight.
-    Date(jiff::Timestamp),
+    Date(Moment),
     /// The 24 hexadecimal digits of an `ObjectId`, in lowercase.
     ObjectId(String),
     /// The digits of a UUID, in lowercase and with the hyphens.

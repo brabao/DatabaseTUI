@@ -296,11 +296,13 @@ fn one_of(
 
 /// The pattern of a `LIKE`: `%` is any text and `_` any character.
 ///
-/// Each `%` takes as little as it can. Where the pattern does match, the server
-/// then finds it at once: it gives up a search with too many steps, and says that
-/// there is no match.
+/// The server gives up a search of more than 200 thousand steps, and says that
+/// there is no match. So a `%` before the part that ends the text takes as much as
+/// it can, and finds the end at once; any other takes as little as it can, one
+/// step a character up to the next part.
 fn like(pattern: &str, ignore_case: bool) -> Js {
     let mut source = String::new();
+    let mut last_any = None;
     let (mut any_before, mut is_first) = (false, true);
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
@@ -311,7 +313,10 @@ fn like(pattern: &str, ignore_case: bool) -> Js {
         // The start is anywhere after a first `%`, with nothing to say so.
         match (is_first, any_before) {
             (true, false) => source.push('^'),
-            (false, true) => source.push_str(".*?"),
+            (false, true) => {
+                source.push_str(".*?");
+                last_any = Some(source.len() - 1);
+            }
             _ => {}
         }
         (any_before, is_first) = (false, false);
@@ -329,6 +334,9 @@ fn like(pattern: &str, ignore_case: bool) -> Js {
         source.push('^');
     }
     if !any_before {
+        if let Some(lazy) = last_any {
+            source.remove(lazy);
+        }
         // `$` would take a line break after the end.
         source.push_str(r"(?![\s\S])");
     }
@@ -550,8 +558,15 @@ fn holds_in(of: &Expr, list: &[Expr], truth: bool, names: &Names<'_>) -> Result<
     }))
 }
 
+/// The most levels of JavaScript of a value that goes inside its condition of a
+/// `CASE x WHEN`, which has up to ten around it. A `CASE` in the value of another,
+/// and so on, would not fit in what the engine takes.
+const MAX_WHEN_LEVELS: usize = 24;
+
 /// What `body` makes of the conditions that `of` is equal to each of `values`, in
-/// their order.
+/// their order. `of` is calculated once, and each value inside its condition: the
+/// server gets to it only when the ones before are false. A value with more than
+/// [`MAX_WHEN_LEVELS`] is calculated before them all.
 pub(super) fn each_equal<'t>(
     of: &Expr,
     values: impl Iterator<Item = &'t Expr>,
@@ -559,18 +574,19 @@ pub(super) fn each_equal<'t>(
     body: impl FnOnce(Vec<Js>) -> Js,
 ) -> Result<Js, SqlError> {
     let of = side(of, names)?;
-    let mut sides = Vec::new();
-    let mut all_guards = Vec::new();
+    let (mut sides, mut guards) = (Vec::new(), Vec::new());
     for value in values {
         let value = side(value, names)?;
-        let guards = guards(&of, Comparison::Equal, &value);
-        sides.push((value.js, used_again(guards[1].is_some())));
-        all_guards.push(guards);
+        // What is equal to a value that is not `NULL` is not one either.
+        let needs_guard = of.may_be_null && value.may_be_null;
+        guards.push([needs_guard.then_some(Guard::NotNull), None]);
+        let is_deep = value.js.levels() > MAX_WHEN_LEVELS;
+        sides.push((value.js, used_again(is_deep)));
     }
-    let again = all_guards.len() > 1 || all_guards.iter().any(|guards| guards[0].is_some());
+    let again = guards.len() > 1 || guards.iter().any(|guards| guards[0].is_some());
     sides.insert(0, (of.js, used_again(again)));
     Ok(bind(sides, names, |sides| {
-        let pairs = sides[1..].iter().zip(all_guards);
+        let pairs = sides[1..].iter().zip(guards);
         let equal = |(value, guards)| all_of(tests(&sides[0], Comparison::Equal, value, guards));
         body(pairs.map(equal).collect())
     }))

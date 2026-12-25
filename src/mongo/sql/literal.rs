@@ -2,11 +2,11 @@
 //! intervals. Each one is read and checked here, and never copied: what comes
 //! out is the value, or nothing when the text is not one.
 
-use jiff::civil::{Date, DateTime, Time};
+use jiff::civil::{Date, Time};
 use jiff::tz::Offset;
-use jiff::Timestamp;
 
 use super::ast::{ExprKind, Unit};
+use super::moment::Moment;
 use super::words;
 
 /// Why a text is not a number.
@@ -99,6 +99,8 @@ fn day(text: &str) -> Option<(Date, &str)> {
 pub(super) enum DateFault {
     /// It has another form, or is a day or an hour that does not exist.
     Form,
+    /// It is of a year with a sign or with more than four digits.
+    Year,
     /// It has a part smaller than a millisecond, which a date of MongoDB does
     /// not hold.
     Precision,
@@ -153,16 +155,27 @@ fn offset(text: &str) -> Option<Offset> {
 }
 
 /// The date of `DATE 'text'`: a day alone, at midnight UTC.
-pub(super) fn date(text: &str) -> Result<Timestamp, DateFault> {
+pub(super) fn date(text: &str) -> Result<Moment, DateFault> {
     let whole = day(text).filter(|(_, rest)| rest.is_empty());
-    let (day, _) = whole.ok_or(DateFault::Form)?;
-    let midnight = Offset::UTC.to_timestamp(DateTime::from(day));
-    midnight.map_err(|_| DateFault::Form)
+    let (day, _) = whole.ok_or_else(|| no_date(text))?;
+    Ok(Moment::new(day.into(), Offset::UTC))
+}
+
+/// Why `text` is not a date: its year, when only that is odd.
+fn no_date(text: &str) -> DateFault {
+    let unsigned = text.strip_prefix(['+', '-']);
+    let (year, rest) = digits(unsigned.unwrap_or(text));
+    let is_far = year.len() > 4 || (year.len() == 4 && unsigned.is_some());
+    // Any year that is read, for the rest to be looked at.
+    match day(&format!("2024{rest}")) {
+        Some(_) if is_far => DateFault::Year,
+        _ => DateFault::Form,
+    }
 }
 
 /// The date of `TIMESTAMP 'text'` and `ISODate('text')`: a day, with a time
 /// after a `T` or a blank and an offset after it, both optional.
-pub(super) fn timestamp(text: &str) -> Result<Timestamp, DateFault> {
+pub(super) fn timestamp(text: &str) -> Result<Moment, DateFault> {
     let day_alone = date(text);
     if day_alone.is_ok() {
         return day_alone;
@@ -170,18 +183,17 @@ pub(super) fn timestamp(text: &str) -> Result<Timestamp, DateFault> {
     match moment(text) {
         Some((_, true)) => Err(DateFault::Precision),
         Some((moment, false)) => Ok(moment),
-        None => Err(DateFault::Form),
+        None => Err(no_date(text)),
     }
 }
 
 /// The date `text` is, a day and a time, and whether it is more than whole
 /// milliseconds.
-fn moment(text: &str) -> Option<(Timestamp, bool)> {
+fn moment(text: &str) -> Option<(Moment, bool)> {
     let (day, rest) = day(text)?;
     let (time, is_finer, rest) = time(rest.strip_prefix(['T', 't', ' '])?)?;
     let offset = offset(rest.strip_prefix(' ').unwrap_or(rest))?;
-    let moment = offset.to_timestamp(day.to_datetime(time)).ok()?;
-    Some((moment, is_finer))
+    Some((Moment::new(day.to_datetime(time), offset), is_finer))
 }
 
 /// The id `text` is, in lowercase: 24 hexadecimal digits.
@@ -277,7 +289,7 @@ mod tests {
 
     #[test]
     fn dates_have_one_form() {
-        let is = |found: Result<Timestamp, DateFault>| found.map(|t| t.to_string()).ok();
+        let is = |found: Result<Moment, DateFault>| found.map(|t| t.to_string()).ok();
         assert_eq!(
             is(date("2024-02-29")).as_deref(),
             Some("2024-02-29T00:00:00Z")
@@ -327,6 +339,14 @@ mod tests {
             "2026-01-31 10:30-é",
         ] {
             assert_eq!(timestamp(text), Err(DateFault::Form), "{text}");
+        }
+        for text in [
+            "10000-01-01",
+            "-0044-03-15",
+            "+2026-01-31",
+            "12026-01-31 10:00",
+        ] {
+            assert_eq!(timestamp(text), Err(DateFault::Year), "{text}");
         }
         for text in ["2026-01-31 10:30:15.1234", "2026-01-31 10:30:15.0000001Z"] {
             assert_eq!(timestamp(text), Err(DateFault::Precision), "{text}");

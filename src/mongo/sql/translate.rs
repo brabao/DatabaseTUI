@@ -3,13 +3,16 @@
 
 use std::collections::HashSet;
 
+use crate::lang::token::{Token, TokenKind};
+use crate::sql::{self, Dialect};
+
 use super::ast::{Expr, ExprKind, Item, Name, Node, Order, Select};
 use super::error::{part, SqlError, SqlErrorKind};
 use super::expr::{is_a_choice, may_be_null, value, written};
 use super::js::{collection, Js, Key};
 use super::names::{Names, Place};
 use super::notes::{self, Note};
-use super::{cond, parse};
+use super::{cond, literal, parse};
 
 /// What a `SELECT` becomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,15 +208,49 @@ impl<'t> Columns<'t> {
     }
 }
 
-/// The name of a column with no alias: the last part of a path, or the text of
-/// the expression.
+/// The name of a column with no alias: the last part of a path, or
+/// [the text](name_of_text) of the expression.
 fn name_of(column: &Expr, names: &Names<'_>) -> Result<Name, SqlError> {
     if let ExprKind::Field(path) = &column.kind {
         return Ok(path[path.len() - 1].clone());
     }
-    let words: Vec<_> = names.text(column.span).split_whitespace().collect();
-    let name = Name::new(&words.join(" "), column.span.start);
-    name.map_err(|_| names.refusal(SqlErrorKind::ColumnName, column.span))
+    Name::new(&name_of_text(names.text(column.span)), column.span.start)
+}
+
+/// `text`, an expression, as the name of a column: each path in it as the name of
+/// its own column would be, no comments, and `_` for what the name of a field
+/// cannot have.
+fn name_of_text(text: &str) -> String {
+    let mut tokens = sql::tokenize(text, Dialect::Mongodb);
+    tokens.retain(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
+    let written = |t: &Token| &text[t.start..t.end];
+    let mut name = String::with_capacity(text.len());
+    let (mut i, mut end) = (0, 0);
+    while i < tokens.len() {
+        let start = tokens[i].start;
+        // Only a path has a dot that is a token.
+        while i + 2 < tokens.len() && written(&tokens[i + 1]) == "." {
+            i += 2;
+        }
+        if start > end {
+            name.push(' ');
+        }
+        let last = written(&tokens[i]);
+        match tokens[i].kind {
+            TokenKind::QuotedIdentifier => {
+                name.push_str(&literal::unquote(last).unwrap_or_else(|| last.into()));
+            }
+            _ => name.push_str(last),
+        }
+        end = tokens[i].end;
+        i += 1;
+    }
+    let words: Vec<_> = name.split_whitespace().collect();
+    let name = words.join(" ").replace(['.', '\0'], "_");
+    match name.strip_prefix('$') {
+        Some(rest) => format!("_{rest}"),
+        None => name,
+    }
 }
 
 /// What a row is sorted by.
@@ -291,7 +328,13 @@ fn sort_key(by: &Expr, columns: &Columns<'_>, names: &Names<'_>) -> Result<SortK
         if let Node::Expr(e) = node {
             if let ExprKind::Field(path) = &e.kind {
                 let is_new = |name: &Name| !used.iter().any(|(n, _)| n == name);
-                let column = columns.named(&path[0]);
+                let leads = |column: &Expr| match &column.kind {
+                    ExprKind::Field(to) => names
+                        .place(to, column.span)
+                        .is_ok_and(|place| place.leads(path)),
+                    _ => path.len() == 1,
+                };
+                let column = columns.named(&path[0]).filter(|column| leads(column));
                 let column = column.filter(|_| !names.is_qualified(path) && is_new(&path[0]));
                 used.extend(column.map(|column| (path[0].clone(), column)));
             }

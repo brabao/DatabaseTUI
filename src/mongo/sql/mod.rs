@@ -23,6 +23,7 @@ mod error;
 mod expr;
 pub(crate) mod js;
 mod literal;
+mod moment;
 mod names;
 mod notes;
 pub(crate) mod parse;
