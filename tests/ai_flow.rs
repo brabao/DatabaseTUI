@@ -21,7 +21,8 @@ use databasetui::app::tx::{AfterTx, TxTarget};
 use databasetui::app::{App, Control};
 use databasetui::config::settings::{ProviderSettings, Settings};
 use databasetui::db::testing::{
-    register_fake, register_fake_docs, FakeBehaviour, FakeDocs, FakeDocsServer, FakeExec,
+    register_fake, register_fake_docs, FakeBehaviour, FakeConnect, FakeDocs, FakeDocsServer,
+    FakeExec, FakeServer,
 };
 use databasetui::db::types::{DriverKind, Product, StatementKind, Value};
 use databasetui::db::DbError;
@@ -1034,6 +1035,18 @@ fn fake_kind_app(
     Arc<FakeProvider>,
     databasetui::db::testing::FakeServer,
 ) {
+    fake_kind_app_with(name, kind, extra, behaviour, script, |_| {})
+}
+
+/// [`fake_kind_app`] with `tweak` applied to the settings.
+fn fake_kind_app_with(
+    name: &str,
+    kind: DriverKind,
+    extra: &str,
+    behaviour: impl FnOnce(FakeBehaviour) -> FakeBehaviour,
+    script: Vec<FakeStep>,
+    tweak: impl FnOnce(&mut Settings),
+) -> (TestApp, Arc<FakeProvider>, FakeServer) {
     let host = format!("fake://{name}");
     let (kind_name, port, product) = match kind {
         DriverKind::Mysql => ("mysql", 3306, Product::Mysql),
@@ -1047,7 +1060,7 @@ fn fake_kind_app(
         "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"{kind_name}\"\nhost = \"{host}\"\n\
          port = {port}\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\nai_notice_accepted = true\n{extra}"
     );
-    let mut t = TestApp::with_toml_and_settings(&toml, |_| {});
+    let mut t = TestApp::with_toml_and_settings(&toml, tweak);
     let fake = FakeProvider::new(script);
     t.app
         .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
@@ -4804,4 +4817,364 @@ fn the_mysql_agent_follows_a_choice_once_its_transaction_ends() {
     let note = note_before(&fake, 4);
     assert_eq!(note.as_deref(), Some("The current database is now app."));
     assert_eq!(opened(&server), ["app", "app"]);
+}
+
+// ---- What a person approves runs in the database they read ----
+
+const DROP: &str = "drop table pedidos";
+
+/// The connection, and the database, that the agent's dialog names.
+fn dialog_names(app: &App) -> Option<String> {
+    match app.modal() {
+        Some(Modal::AiConfirm { connection, .. }) => Some(connection.clone()),
+        _ => None,
+    }
+}
+
+/// The databases where [`DROP`] ran.
+fn dropped_in(server: &FakeServer) -> Vec<String> {
+    let ran = server.executed_in().into_iter();
+    let drops = ran.filter(|(_, sql)| sql == DROP);
+    drops.map(|(db, _)| db.unwrap_or_default()).collect()
+}
+
+/// Says yes to the dialogs of [`DROP`] until it ran: the names they had, and where it ran.
+fn approve_drop(t: &mut TestApp, server: &FakeServer) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    while dropped_in(server).is_empty() {
+        t.pump_until("the question, or the statement", TIMEOUT, |a| {
+            dialog_names(a).is_some() || !dropped_in(server).is_empty()
+        });
+        if let Some(name) = dialog_names(&t.app) {
+            assert!(names.len() < 3, "{names:?}");
+            names.push(name);
+            t.plain(KeyCode::Enter);
+        }
+    }
+    until_done(t);
+    (names, dropped_in(server))
+}
+
+/// A MySQL server with the databases `app` and `crm`, whose agent sends `script`.
+fn two_mysql_databases(
+    name: &str,
+    behaviour: impl FnOnce(FakeBehaviour) -> FakeBehaviour,
+    script: Vec<FakeStep>,
+) -> (TestApp, Arc<FakeProvider>, FakeServer) {
+    let databases = |b: FakeBehaviour| {
+        let b = b.databases(&["app", "crm"]).respond(DROP, FakeExec::Ddl);
+        behaviour(b)
+    };
+    let (mut t, fake, server) = fake_kind_app(name, DriverKind::Mysql, "", databases, script);
+    t.choose_database("app");
+    focus_ai(&mut t);
+    toggle_mode(&mut t);
+    (t, fake, server)
+}
+
+/// Runs `sql` in the tab, and goes back to the agent.
+fn run_in_tab(t: &mut TestApp, sql: &str) {
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    t.type_str(sql);
+    t.plain(KeyCode::Esc);
+    t.plain(KeyCode::F(5));
+}
+
+/// The tab's own `use` ends while the dialog is open.
+#[test]
+fn a_yes_counts_only_for_the_database_of_the_dialog() {
+    let gate = Arc::new(Notify::new());
+    let (mut t, _fake, server) = two_mysql_databases(
+        "ai-mysql-yes-tab",
+        |b| b.respond("use crm", FakeExec::Gated(gate.clone())),
+        vec![sql_call("c1", DROP), FakeStep::Reply(text("feito"))],
+    );
+    run_in_tab(&mut t, "use crm");
+    t.pump_until("the statement of the tab", TIMEOUT, |_| {
+        server.executed().contains(&"use crm".to_string())
+    });
+    focus_ai(&mut t);
+    ask(&mut t, "apague");
+    t.pump_until("the question", TIMEOUT, |a| dialog_names(a).is_some());
+    let screen = t.screen();
+    assert!(!screen.contains(tr(Msg::AiConfirmMoved)), "{screen}");
+    gate.notify_one();
+    t.pump_until("the move", TIMEOUT, |a| {
+        a.tabs().active().database.as_deref() == Some("crm")
+    });
+    // The first yes runs nothing: the question comes back, and says why.
+    t.plain(KeyCode::Enter);
+    t.pump_until("the question again", TIMEOUT, |a| dialog_names(a).is_some());
+    assert_eq!(dropped_in(&server), [] as [&str; 0]);
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::AiConfirmMoved)), "{screen}");
+    let (names, ran) = approve_drop(&mut t, &server);
+    assert_eq!((names, ran), (vec!["fake/crm".into()], vec!["crm".into()]));
+}
+
+/// The tab was told to go to a database that is no longer there.
+#[test]
+fn a_yes_does_not_follow_a_choice_that_failed() {
+    let gate = Arc::new(Notify::new());
+    let name = "ai-mysql-yes-gone";
+    let (mut t, _fake, _) = two_mysql_databases(
+        name,
+        |b| b.databases(&["app", "crm", "gone"]),
+        vec![sql_call("c1", DROP), FakeStep::Reply(text("feito"))],
+    );
+    let server = register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(&format!("fake://{name}"))
+            .version(Product::Mysql, "8.4.0")
+            .databases(&["app", "crm"])
+            .respond("select 1", FakeExec::Gated(gate.clone()))
+            .respond(DROP, FakeExec::Ddl),
+    );
+    run_in_tab(&mut t, "select 1");
+    t.pump_until("the statement of the tab", TIMEOUT, |_| {
+        server.executed().contains(&"select 1".to_string())
+    });
+    t.choose_database("gone");
+    assert!(t.app.tabs().active().use_pending.is_some());
+    focus_ai(&mut t);
+    ask(&mut t, "apague");
+    t.pump_until("the question", TIMEOUT, |a| dialog_names(a).is_some());
+    gate.notify_one();
+    t.pump_until("the failure", TIMEOUT, |a| {
+        a.tabs().active().use_pending.is_none()
+    });
+    let (names, ran) = approve_drop(&mut t, &server);
+    assert_eq!(names.last().map(String::as_str), Some("fake/app"));
+    assert_eq!(ran, ["app"]);
+}
+
+/// Two calls in one message: the second is not asked about before it is known where the first
+/// left the session.
+#[test]
+fn a_question_waits_for_the_state_the_last_statement_left() {
+    let gate = Arc::new(Notify::new());
+    let mut both = call("c1", "run_sql", json!({ "sql": "use crm" }));
+    let drop = call("c2", "run_sql", json!({ "sql": DROP }));
+    both.turn.calls.extend(drop.turn.calls);
+    let (mut t, _fake, server) = two_mysql_databases(
+        "ai-mysql-yes-late",
+        |b| b.hold_state(gate.clone()),
+        vec![FakeStep::Reply(both), FakeStep::Reply(text("feito"))],
+    );
+    ask(&mut t, "apague");
+    t.pump_until("the first call", TIMEOUT, |a| {
+        a.ai_conversation().is_some_and(|c| {
+            let calls = c.items.iter().filter(|i| matches!(i, Item::Call(_)));
+            calls.count() == 2
+        })
+    });
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(dialog_names(&t.app), None);
+    gate.notify_one();
+    let (names, ran) = approve_drop(&mut t, &server);
+    assert_eq!((names, ran), (vec!["fake/crm".into()], vec!["crm".into()]));
+}
+
+/// The transaction that kept the agent's session where it was ends before the yes.
+#[test]
+fn a_yes_after_the_transaction_ended_counts_only_where_it_was_given() {
+    let (commit, gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (mut t, _fake, server) = two_mysql_databases(
+        "ai-mysql-yes-tx",
+        |b| {
+            b.hold_commit(commit.clone())
+                .respond("update t set a = 1", FakeExec::Affected(1))
+        },
+        vec![
+            sql_call("c1", "use crm"),
+            sql_call("c2", "update t set a = 1"),
+            FakeStep::Reply(text("um")),
+            FakeStep::Hold(gate.clone(), call("c3", "run_sql", json!({ "sql": DROP }))),
+            FakeStep::Reply(text("feito")),
+        ],
+    );
+    ask(&mut t, "um");
+    until_done(&mut t);
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a).is_some());
+    t.pump_for(Duration::from_millis(100));
+    // The tab shows that name already: nothing is asked about the transaction.
+    t.choose_database("app");
+    focus_ai(&mut t);
+    ask(&mut t, "apague");
+    t.plain(KeyCode::F(7));
+    gate.notify_one();
+    t.pump_until("the call", TIMEOUT, |a| {
+        a.ai_conversation()
+            .is_some_and(|c| c.status == Status::RunningSql)
+    });
+    t.pump_for(Duration::from_millis(100));
+    let before = dialog_names(&t.app);
+    commit.notify_one();
+    t.pump_until("the commit", TIMEOUT, |a| {
+        status_is(a, tr(Msg::TxCommitted))
+    });
+    let (names, ran) = approve_drop(&mut t, &server);
+    assert_eq!(names.last(), Some(&format!("fake/{}", ran[0])), "{names:?}");
+    assert_eq!(ran, ["app"]);
+    assert_eq!(before, None);
+}
+
+/// The user chose another database while the question waited for its tab: the dialog names it
+/// from the start.
+#[test]
+fn a_question_that_waited_names_the_database_chosen_meanwhile() {
+    let (mut t, _fake, server) = two_mysql_databases(
+        "ai-mysql-yes-hidden",
+        |b| b,
+        vec![sql_call("c1", DROP), FakeStep::Reply(text("feito"))],
+    );
+    ask(&mut t, "apague");
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    let deadline = Instant::now() + TIMEOUT;
+    while !t.screen().contains(tr(Msg::AiWaitingConfirm)) {
+        assert!(Instant::now() < deadline);
+        t.pump_for(Duration::from_millis(10));
+    }
+    t.choose_database("crm");
+    focus_ai(&mut t);
+    let (names, ran) = approve_drop(&mut t, &server);
+    assert_eq!((names, ran), (vec!["fake/crm".into()], vec!["crm".into()]));
+}
+
+/// Nobody is asked about a statement whose session does not open, nor about one that was stopped
+/// before the session said where it is.
+#[test]
+fn no_question_without_a_session() {
+    let refuse = DbError::Unsupported("the door is closed");
+    let (mut t, fake, _server) = fake_kind_app(
+        "ai-mysql-yes-refused",
+        DriverKind::Mysql,
+        "",
+        |b| b.connect(FakeConnect::Fail(refuse.clone())),
+        vec![sql_call("c1", DROP), FakeStep::Reply(text("feito"))],
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "apague");
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    assert!(
+        out.is_error && out.content.contains("the door is closed"),
+        "{out:?}"
+    );
+
+    let (mut t, _fake, server) = fake_kind_app(
+        "ai-mysql-yes-stopped",
+        DriverKind::Mysql,
+        "",
+        |b| b.connect(FakeConnect::Hang),
+        vec![sql_call("c1", DROP)],
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "apague");
+    t.pump_until("the session", TIMEOUT, |a| a.ai_session_id().is_some());
+    t.plain(KeyCode::F(9));
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(dialog_names(&t.app), None);
+    assert_eq!(t.app.ai_conversation().unwrap().status, Status::Idle);
+    assert_eq!(dropped_in(&server), [] as [&str; 0]);
+}
+
+/// The time the user takes to say yes is not the statement's.
+#[test]
+fn the_time_before_a_yes_does_not_count() {
+    let gate = Arc::new(Notify::new());
+    let limit = Duration::from_secs(1);
+    let (mut t, fake, _server) = fake_kind_app_with(
+        "ai-mysql-yes-slow",
+        DriverKind::Mysql,
+        "",
+        |b| b.respond(DROP, FakeExec::Gated(gate.clone())),
+        vec![sql_call("c1", DROP), FakeStep::Reply(text("feito"))],
+        |s| s.ai.agent.query_timeout = limit,
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "apague");
+    t.pump_until("the question", TIMEOUT, |a| dialog_names(a).is_some());
+    t.pump_for(limit + Duration::from_millis(50));
+    t.plain(KeyCode::Enter);
+    t.app.poll_timers(Instant::now());
+    gate.notify_one();
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    assert!(!out.is_error, "{out:?}");
+}
+
+/// The same on MongoDB, where a script asks about an operation of its own: its dialog names the
+/// database of the session, which nothing moves until the script ends.
+#[test]
+fn an_operation_runs_in_the_database_its_dialog_names() {
+    for how in ["same message", "tab moves", "transaction ends"] {
+        let (gate, name) = (Arc::new(Notify::new()), how.replace(' ', "-"));
+        let one = |id: &str, js: &str| call(id, "run_query", json!({ "query": js }));
+        let mut steps = Vec::new();
+        match how {
+            "same message" => {
+                let mut both = one("c1", "use loja");
+                both.turn.calls.extend(one("c2", "db.c.drop()").turn.calls);
+                steps.push(FakeStep::Reply(both));
+            }
+            "tab moves" => steps.push(FakeStep::Reply(one("c1", "db.c.drop()"))),
+            _ => {
+                let write = "{ db.c.insertOne({_id: 7}) }";
+                steps.push(FakeStep::Reply(one("c1", "use loja")));
+                steps.push(FakeStep::Reply(one("c2", write)));
+                steps.push(FakeStep::Reply(text("um")));
+                steps.push(FakeStep::Hold(gate.clone(), one("c3", "db.c.drop()")));
+            }
+        }
+        steps.push(FakeStep::Reply(text("feito")));
+        let big: Vec<_> = (1..=1000).map(|i| doc! {"_id": i}).collect();
+        let docs = two_databases(&format!("ai-mongo-yes-{name}"))
+            .collection("test", "big", big)
+            .hold_batch("test", "big", 4);
+        let (mut t, _fake, server) = mongo_ai_app(docs, "", steps, |_| {});
+        t.choose_database("test");
+        if how == "tab moves" {
+            let script = "{ db.big.find().toArray(); db = db.getSiblingDB('loja'); 1 }";
+            run_in_tab(&mut t, script);
+            t.pump_until("the batch", TIMEOUT, |_| {
+                server.batches_asked("test.big") == 4
+            });
+        }
+        focus_ai(&mut t);
+        ask_free(&mut t);
+        let at = match how {
+            "same message" => "loja",
+            "tab moves" => "test",
+            _ => {
+                until_done(&mut t);
+                t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+                t.choose_database("test");
+                focus_ai(&mut t);
+                ask(&mut t, "apague");
+                t.plain(KeyCode::F(7));
+                gate.notify_one();
+                "test"
+            }
+        };
+        until_agent_asks(&mut t, &format!("{at}.c.drop()"));
+        assert_eq!(dialog_names(&t.app), Some(format!("mongo/{at}")), "{how}");
+        if how == "tab moves" {
+            // The agent goes there with its next statement.
+            server.answer_batches();
+            t.pump_until("the move", TIMEOUT, |a| {
+                a.tabs().active().database.as_deref() == Some("loja")
+            });
+        }
+        answer_op(&mut t, 'y');
+        until_done(&mut t);
+        let drops: Vec<String> = server
+            .ops()
+            .into_iter()
+            .filter(|o| o.contains("drop"))
+            .collect();
+        assert_eq!(drops.len(), 1, "{how}: {drops:?}");
+        assert!(drops[0].contains(at), "{how}: {drops:?}");
+    }
 }

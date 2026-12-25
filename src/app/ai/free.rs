@@ -4,19 +4,27 @@
 //! statements the guard holds back wait for the user's consent
 //! ([`Modal::AiConfirm`]).
 //!
+//! A yes is for the database that its dialog names. The session is asked where
+//! it is before the question opens, after everything sent to it before, and
+//! the statement goes out for that database only: the worker compares again
+//! just before it starts ([`SessionCommand::ExecuteIn`]). Whatever moved the
+//! session meanwhile (the tab, a choice that failed, the end of a transaction),
+//! nothing runs and the question comes back with the name that is true.
+//!
 //! The mode always starts as Read-only (a new conversation, a restarted
 //! app) and is never saved. Switching modes closes the agent's session, so
 //! the next statement opens one for the new mode (SQLite reopens the file
 //! read-write); going back to Read-only with a transaction open asks about
 //! it first ([`AfterTx::AiReadOnly`]).
 
-use super::{AgentSession, AiConv, Answer, Called, Confirm, PendingCall, PendingKind};
+use std::time::Instant;
+
+use super::{AgentSession, AiConv, Answer, Called, Confirm, PendingCall, PendingKind, Unasked};
 use crate::ai::conversation::{CallNote, TX_ROLLED_BACK};
 use crate::ai::guard::AgentMode;
 use crate::app::keys::Action;
 use crate::app::tx::{AfterTx, TxTarget};
 use crate::app::{App, Control};
-use crate::config::connections::ConnectionParams;
 use crate::db::types::TxState;
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, TxOp};
 use crate::db::DbError;
@@ -319,17 +327,91 @@ impl App {
         }
     }
 
-    /// `run_sql`'s statement needs the user's consent: the call waits for
-    /// the [`Modal::AiConfirm`] (opened once no other dialog is).
+    /// `run_sql`'s statement needs the user's consent, which is for one
+    /// database: the session goes where the statement would run, and says
+    /// where that is once it did everything sent before
+    /// ([`App::ai_located`]). `moved`: a yes was given for another one.
     pub(super) fn ai_confirm_ask(
         &mut self,
         tab_id: u64,
         call: Called,
         kind: AiConfirmKind,
         sql: String,
+        moved: bool,
     ) {
+        let Some(cfg) = self.ai_connection(tab_id) else {
+            return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
+        };
+        let Some(handle) = self.ai_session(tab_id, &cfg) else {
+            return call.answer(self, tab_id, Answer::failed(CallNote::NoSession));
+        };
+        self.next_run += 1;
+        let id = self.next_run;
+        handle.send(SessionCommand::Locate { id });
+        let unasked = Unasked {
+            id,
+            kind,
+            sql,
+            moved,
+        };
+        self.ai_set_pending(tab_id, call.pending(PendingKind::Locate(Box::new(unasked))));
+    }
+
+    /// Tab `tab_id`'s agent session said that it is in `database`: the
+    /// statement `id` waits for the [`Modal::AiConfirm`] that names it (opened
+    /// once no other dialog is).
+    pub(super) fn ai_located(&mut self, tab_id: u64, id: u64, database: Option<String>) {
+        let session = self.ai_session_mut(tab_id);
+        let asked = session.and_then(|s| {
+            s.pending
+                .take_if(|p| matches!(&p.kind, PendingKind::Locate(u) if u.id == id))
+        });
+        let Some((PendingKind::Locate(u), call)) = asked.map(PendingCall::split) else {
+            return;
+        };
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
-            c.confirm = Some(Confirm { call, kind, sql });
+            c.confirm = Some(Confirm {
+                call,
+                kind: u.kind,
+                sql: u.sql,
+                database,
+                moved: u.moved,
+            });
+        }
+    }
+
+    /// Statement `run_id` of tab `tab_id`'s agent, which the user approved for
+    /// one database, did not run, because the session is in another one: they
+    /// are asked again.
+    pub(super) fn ai_elsewhere(&mut self, tab_id: u64, run_id: u64) {
+        let session = self.ai_session_mut(tab_id);
+        let approved = session.and_then(|s| {
+            s.pending
+                .take_if(|p| matches!(&p.kind, PendingKind::Sql(r) if r.run_id == run_id))
+        });
+        let Some((PendingKind::Sql(run), call)) = approved.map(PendingCall::split) else {
+            return;
+        };
+        if let Some(s) = self.ai_session_mut(tab_id) {
+            s.implicit_commit = false;
+        }
+        if let Some(kind) = run.approved {
+            self.ai_confirm_ask(tab_id, call, kind, run.sql, true);
+        }
+    }
+
+    /// The statement that waits for the user's yes would run in another
+    /// database now (they chose one before the dialog could open): the
+    /// session goes there first.
+    fn ai_locate_again(&mut self, tab_id: u64) {
+        let now = self.ai_database(tab_id);
+        let Some(c) = self.ai.convs.get_mut(&tab_id) else {
+            return;
+        };
+        // One without a name has nothing to compare.
+        let left = |w: &mut Confirm| w.database.is_some() && now.is_some() && w.database != now;
+        if let Some(w) = c.confirm.take_if(left) {
+            self.ai_confirm_ask(tab_id, w.call, w.kind, w.sql, w.moved);
         }
     }
 
@@ -357,29 +439,23 @@ impl App {
         if self.modal.is_some() || !self.ai_focused() {
             return;
         }
+        self.ai_locate_again(self.tabs.active().id);
         let tab = self.tabs.active();
         let Some(c) = self.ai.convs.get(&tab.id) else {
             return;
         };
         let cfg = self.store.get(&c.connection_id);
         let production = cfg.is_some_and(|cfg| cfg.production);
-        let (kind, sql, op) = match (&c.confirm, self.ai_op_dialog(tab.id, production)) {
-            (Some(w), _) => (w.kind, w.sql.clone(), None),
-            (None, Some((kind, detail, op))) => (kind, detail, Some(op)),
+        // An operation runs where its script is, which nothing else moves
+        // until it ends.
+        let here = c.session.as_ref().and_then(|s| s.database.clone());
+        let moved = c.confirm.as_ref().is_some_and(|w| w.moved);
+        let (kind, sql, op, database) = match (&c.confirm, self.ai_op_dialog(tab.id, production)) {
+            (Some(w), _) => (w.kind, w.sql.clone(), None, w.database.clone()),
+            (None, Some((kind, detail, op))) => (kind, detail, Some(op), here),
             (None, None) => return,
         };
         let name = cfg.map_or(c.connection_id.as_str(), |cfg| cfg.name.as_str());
-        // An operation runs where the session is; a statement that waits,
-        // where the session goes with it. Not known yet, it is the
-        // connection's default.
-        let session = c.session.as_ref().filter(|_| op.is_some());
-        let database = session
-            .and_then(|s| s.database.clone())
-            .or_else(|| self.ai_database(tab.id))
-            .or_else(|| match cfg.map(|cfg| &cfg.params) {
-                Some(ConnectionParams::Network { database, .. }) => database.clone(),
-                _ => None,
-            });
         let connection = match database {
             Some(db) => format!("{name}/{db}"),
             None => name.to_string(),
@@ -388,6 +464,7 @@ impl App {
             conv: c.id,
             kind,
             connection,
+            moved,
             sql,
             op,
         });
@@ -413,12 +490,13 @@ impl App {
             .iter_mut()
             .find(|(_, c)| c.id == conv)
             .and_then(|(tab, c)| Some((*tab, c.confirm.take()?)));
-        let Some((tab_id, w)) = found else {
+        let Some((tab_id, mut w)) = found else {
             return;
         };
         if approve {
-            let implicit = w.kind == AiConfirmKind::ImplicitCommit;
-            self.ai_exec_sql(tab_id, w.call, w.sql, implicit);
+            // The time the user took is not the statement's.
+            w.call.since = Instant::now();
+            self.ai_exec_sql(tab_id, w.call, w.sql, Some((w.kind, w.database)));
         } else {
             w.call
                 .answer(self, tab_id, Answer::refused(CallNote::Declined));

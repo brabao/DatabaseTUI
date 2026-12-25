@@ -217,7 +217,7 @@ impl App {
     pub(super) fn ai_reply_pending(&mut self, tab_id: u64, p: PendingCall, a: Answer) {
         let run = match &p.kind {
             PendingKind::Sql(run) => Some(run.run_id),
-            PendingKind::Metadata(_) => None,
+            PendingKind::Metadata(_) | PendingKind::Locate(_) => None,
         };
         self.ai_reply_of(tab_id, run, (p.item, p.call_id, &p.reply), a);
     }
@@ -313,17 +313,9 @@ impl App {
         if !waits {
             return;
         }
-        let Some(p) = self.ai_take_pending(tab_id) else {
+        let pending = self.ai_take_pending(tab_id).map(PendingCall::split);
+        let Some((PendingKind::Metadata(mut load), call)) = pending else {
             return;
-        };
-        let PendingKind::Metadata(mut load) = p.kind else {
-            return;
-        };
-        let call = Called {
-            item: p.item,
-            call_id: p.call_id,
-            reply: p.reply,
-            since: p.since,
         };
         match result {
             Ok(resp) => {
@@ -353,7 +345,7 @@ impl Called {
         app.ai_reply(tab_id, self.item, self.call_id, &self.reply, a);
     }
 
-    /// Makes it wait for `kind`.
+    /// Makes it wait for `kind`; [`PendingCall::split`] undoes it.
     pub(super) fn pending(self, kind: PendingKind) -> PendingCall {
         PendingCall {
             reply: self.reply,
@@ -362,6 +354,19 @@ impl Called {
             since: self.since,
             item: self.item,
         }
+    }
+}
+
+impl PendingCall {
+    /// What it waits for, and the call.
+    pub(super) fn split(self) -> (PendingKind, Called) {
+        let call = Called {
+            item: self.item,
+            call_id: self.call_id,
+            reply: self.reply,
+            since: self.since,
+        };
+        (self.kind, call)
     }
 }
 

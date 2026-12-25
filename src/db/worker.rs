@@ -223,6 +223,18 @@
 //! it says so); one released by a `Cancel` reports
 //! `Failed { error: Cancelled }`.
 //!
+//! # A statement approved for one database
+//!
+//! A person who says yes to a statement read the name of a database.
+//! [`SessionCommand::Locate`] asks for that name before the question: it is
+//! served between runs, after everything sent before it, so its `Located`
+//! comes after the `DatabaseChanged` of the statement before. And
+//! [`SessionCommand::ExecuteIn`] runs the statement only there: just before it
+//! starts, with the commands sent before it served, the worker compares the
+//! name with where the session is, as it last reported it. If they differ
+//! nothing starts and the run ends with `Elsewhere`, with neither a `Started`
+//! nor a `Failed`.
+//!
 //! # Stopping a result that is enough
 //!
 //! [`SessionCommand::StopReading`] releases the session in the same way, but
@@ -244,7 +256,7 @@
 //!
 //! # Commands between runs
 //!
-//! `LoadMetadata`, `Commit`, `Rollback`, `SetTxMode` and `UseDatabase` are
+//! `LoadMetadata`, `Locate`, `Commit`, `Rollback`, `SetTxMode` and `UseDatabase` are
 //! served between runs; when they arrive during a run they are queued and
 //! served, in order, once the run ends or is released. The order is the one
 //! they were sent in, runs included: behind a new run that still waits for
@@ -415,6 +427,19 @@ pub enum SessionCommand {
         /// Statements, already split.
         statements: Vec<String>,
     },
+    /// Runs `statement` like an [`SessionCommand::Execute`] of it, only if the
+    /// session is in `database` when its turn comes: what a person approved
+    /// for that database. Anywhere else nothing runs, and the answer is a
+    /// [`SessionEvent::Elsewhere`].
+    ExecuteIn {
+        /// Caller-chosen id echoed in the run's events.
+        run_id: u64,
+        /// The statement.
+        statement: String,
+        /// The database, as a [`SessionEvent::Located`] or a
+        /// [`SessionEvent::Elsewhere`] named it.
+        database: Option<String>,
+    },
     /// Explains `statements` in order, one [`Session::explain`] call each,
     /// reporting each plan as [`SessionEvent::Plan`]. A run like
     /// [`SessionCommand::Execute`]: it replaces the previous run the same
@@ -462,6 +487,13 @@ pub enum SessionCommand {
         generation: u64,
         /// What to load.
         request: MetadataRequest,
+    },
+    /// Asks which database the session is in, once everything sent before was
+    /// done; answered by [`SessionEvent::Located`]. Like a transaction command
+    /// it releases a pending result.
+    Locate {
+        /// Caller-chosen id echoed in the answer.
+        id: u64,
     },
     /// Commits the open transaction; queued while a run is in progress.
     Commit,
@@ -615,6 +647,21 @@ pub enum SessionEvent {
         /// Execution time, excluding time spent waiting for `FetchMore` or
         /// for the answer to a question.
         elapsed: Duration,
+    },
+    /// Run `run_id`, a [`SessionCommand::ExecuteIn`], did not start: the
+    /// session is not in the database it was for. The end of the run.
+    Elsewhere {
+        /// The run.
+        run_id: u64,
+        /// The database the session is in.
+        database: Option<String>,
+    },
+    /// The answer to a [`SessionCommand::Locate`].
+    Located {
+        /// The id of the command.
+        id: u64,
+        /// The database the session is in.
+        database: Option<String>,
     },
     /// The answer to a [`SessionCommand::LoadMetadata`].
     Metadata {
@@ -1161,12 +1208,16 @@ enum Queued {
         generation: u64,
         request: MetadataRequest,
     },
+    Locate {
+        id: u64,
+    },
     Tx(TxCommand),
 }
 
 impl Queued {
-    fn is_tx(&self) -> bool {
-        matches!(self, Queued::Tx(_))
+    /// Whether it does not wait behind a pending result, but releases it.
+    fn releases(&self) -> bool {
+        matches!(self, Queued::Tx(_) | Queued::Locate { .. })
     }
 
     fn is_rollback(&self) -> bool {
@@ -1179,6 +1230,8 @@ struct RunRequest {
     run_id: u64,
     statements: Vec<String>,
     kind: RunKind,
+    /// The only database it may run in, for a [`SessionCommand::ExecuteIn`].
+    only_in: Option<Option<String>>,
     /// How many of the commands waiting for the session were sent before it: it starts once
     /// they were served, and the others wait for its end.
     behind: usize,
@@ -1188,7 +1241,9 @@ struct RunRequest {
 fn is_run(cmd: &SessionCommand) -> bool {
     matches!(
         cmd,
-        SessionCommand::Execute { .. } | SessionCommand::Explain { .. }
+        SessionCommand::Execute { .. }
+            | SessionCommand::ExecuteIn { .. }
+            | SessionCommand::Explain { .. }
     )
 }
 
@@ -1200,6 +1255,18 @@ fn run_request(cmd: SessionCommand, behind: usize) -> Result<RunRequest, Session
             run_id,
             statements,
             kind: RunKind::Query,
+            only_in: None,
+            behind,
+        }),
+        SessionCommand::ExecuteIn {
+            run_id,
+            statement,
+            database,
+        } => Ok(RunRequest {
+            run_id,
+            statements: vec![statement],
+            kind: RunKind::Query,
+            only_in: Some(database),
             behind,
         }),
         SessionCommand::Explain {
@@ -1210,6 +1277,7 @@ fn run_request(cmd: SessionCommand, behind: usize) -> Result<RunRequest, Session
             run_id,
             statements,
             kind: RunKind::Explain { analyze },
+            only_in: None,
             behind,
         }),
         other => Err(other),
@@ -1226,6 +1294,7 @@ fn queueable(cmd: SessionCommand) -> Result<Queued, SessionCommand> {
             generation,
             request,
         },
+        SessionCommand::Locate { id } => Queued::Locate { id },
         SessionCommand::Commit => Queued::Tx(TxCommand::Commit),
         SessionCommand::Rollback => Queued::Tx(TxCommand::Rollback),
         SessionCommand::SetTxMode(m) => Queued::Tx(TxCommand::SetMode(m)),
@@ -1466,6 +1535,11 @@ impl<'a> Worker<'a> {
                 });
                 return lost.map_or(Ok(()), Err);
             }
+            Queued::Locate { id } => {
+                let database = self.known.database.clone();
+                self.out.emit(SessionEvent::Located { id, database });
+                return Ok(());
+            }
             Queued::Tx(cmd) => cmd,
         };
         // PostgreSQL's `COMMIT` of a failed transaction succeeds as a rollback;
@@ -1572,8 +1646,16 @@ impl<'a> Worker<'a> {
             run_id,
             statements,
             kind,
+            only_in,
             behind: _,
         } = req;
+        // What was sent before it was served, and nothing else uses the
+        // session until it ends.
+        if only_in.is_some_and(|wanted| wanted != self.known.database) {
+            let database = self.known.database.clone();
+            self.out.emit(SessionEvent::Elsewhere { run_id, database });
+            return RunEnd::Finished;
+        }
         let last = statements.len().saturating_sub(1);
         for (index, sql) in statements.into_iter().enumerate() {
             self.out.emit(SessionEvent::Started {
@@ -1916,7 +1998,7 @@ fn mid_command(cmd: Option<SessionCommand>, queue: &mut VecDeque<Queued>) -> Mid
     };
     match queueable(cmd) {
         Ok(q) => {
-            let tx = q.is_tx().then(|| q.is_rollback());
+            let tx = q.releases().then(|| q.is_rollback());
             queue.push_back(q);
             match tx {
                 Some(rollback) => MidCommand::TxQueued { rollback },
@@ -2370,7 +2452,7 @@ impl Statement<'_> {
 
             // A transaction command waits behind this pending result: it
             // releases the session now rather than waiting for FetchMore.
-            if self.pending_page(&p) && queue.iter().any(Queued::is_tx) {
+            if self.pending_page(&p) && queue.iter().any(Queued::releases) {
                 let rollback = queue.iter().any(Queued::is_rollback);
                 self.stop(&mut p, Abort::Release { rollback }, cancels);
                 continue;

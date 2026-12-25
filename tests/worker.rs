@@ -14,7 +14,7 @@ use databasetui::config::connections::{
 use databasetui::db::journal::{Outcome, TxFate};
 use databasetui::db::testing::{
     fake_docs_backend, register_fake, register_fake_docs, register_fake_ssh, FakeBehaviour,
-    FakeDocs, FakeDocsServer, FakePlan, FakeSsh,
+    FakeDocs, FakeDocsServer, FakeExec, FakePlan, FakeSsh,
 };
 use databasetui::db::tx::Tracker;
 use databasetui::db::types::*;
@@ -2342,6 +2342,84 @@ fn start_fake_server(rt: &Runtime, kind: DriverKind, host: &str) -> (SessionHand
     let h = spawn(rt, fake_cfg(kind, host), tx);
     collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
     (h, rx)
+}
+
+/// What was approved for a database runs there or not at all, whatever was sent before it: the
+/// session answers where it is when its turn comes, and compares then.
+#[test]
+fn an_approved_statement_runs_only_in_its_database() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-approved";
+    let (moves, rows) = (
+        Arc::new(tokio::sync::Notify::new()),
+        vec![vec![Value::Int(1)]; 600],
+    );
+    let server = register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host)
+            .databases(&["app", "crm"])
+            .hold_state(moves.clone())
+            .respond(
+                "select many",
+                FakeExec::Rows {
+                    columns: vec!["a".into()],
+                    rows,
+                },
+            ),
+    );
+    let (h, rx) = start_fake_server(&rt, DriverKind::Mysql, host);
+    let approved = |run_id, database: &str| SessionCommand::ExecuteIn {
+        run_id,
+        statement: format!("drop table t{run_id}"),
+        database: Some(database.into()),
+    };
+    let located = |id, database: &str| SessionEvent::Located {
+        id,
+        database: Some(database.into()),
+    };
+    let elsewhere = |run_id, database: &str| SessionEvent::Elsewhere {
+        run_id,
+        database: Some(database.into()),
+    };
+    // Behind a `use` whose outcome is not known yet.
+    exec(&h, 1, &["use crm"]);
+    collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    h.send(SessionCommand::Locate { id: 7 });
+    assert_quiet(&rx);
+    moves.notify_one();
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Located { .. }), TIMEOUT);
+    let moved = SessionEvent::DatabaseChanged {
+        database: Some("crm".into()),
+    };
+    assert_eq!(evs, [moved, located(7, "crm")]);
+    // The yes was for another one: neither `Started` nor an end of its own.
+    h.send(approved(2, "app"));
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::Elsewhere { .. }),
+        TIMEOUT,
+    );
+    assert_eq!(evs, [elsewhere(2, "crm")]);
+    h.send(approved(3, "crm"));
+    collect_until(&rx, |e| is_end(e, 3), TIMEOUT);
+    // A `USE` in the queue counts too.
+    h.send(SessionCommand::UseDatabase("app".into()));
+    h.send(approved(4, "crm"));
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::Elsewhere { .. }),
+        TIMEOUT,
+    );
+    assert_eq!(evs.last(), Some(&elsewhere(4, "app")));
+    // A result nobody reads on does not hold the answer back.
+    exec(&h, 5, &["select many"]);
+    collect_until(&rx, |e| matches!(e, SessionEvent::Rows { .. }), TIMEOUT);
+    h.send(SessionCommand::Locate { id: 8 });
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Located { .. }), TIMEOUT);
+    assert_eq!(evs.last(), Some(&located(8, "app")));
+    let ran = server.executed_in().into_iter();
+    let dropped: Vec<_> = ran.filter(|(_, sql)| sql.starts_with("drop")).collect();
+    assert_eq!(dropped, [(Some("crm".into()), "drop table t3".to_string())]);
 }
 
 /// A connection of `kind` to the fake server at `host`.

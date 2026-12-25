@@ -240,7 +240,7 @@ impl AiConv {
     }
 }
 
-/// A `run_sql` call that waits for the user's consent.
+/// A `run_sql` call that waits for the user's consent, given in one database.
 pub(super) struct Confirm {
     /// The call.
     call: Called,
@@ -248,6 +248,12 @@ pub(super) struct Confirm {
     kind: AiConfirmKind,
     /// The statement.
     sql: String,
+    /// The database that the session said it is in: the dialog names it, and
+    /// the statement runs there or not at all.
+    database: Option<String>,
+    /// The user said yes for another database: nothing ran, and the dialog
+    /// says why it is back.
+    moved: bool,
 }
 
 /// The agent's own database session (design §5.1): same connection as the
@@ -298,6 +304,20 @@ pub(super) enum PendingKind {
     Sql(Box<SqlRun>),
     /// A metadata answer for a structure tool.
     Metadata(Box<MetaLoad>),
+    /// Where the session is, to ask the user about a `run_sql` statement.
+    Locate(Box<Unasked>),
+}
+
+/// A `run_sql` statement that needs the user's consent, not asked for yet.
+pub(super) struct Unasked {
+    /// The id of the [`SessionCommand::Locate`](crate::db::worker::SessionCommand::Locate).
+    id: u64,
+    /// Why it asks.
+    kind: AiConfirmKind,
+    /// The statement.
+    sql: String,
+    /// See [`Confirm::moved`].
+    moved: bool,
 }
 
 /// A `run_sql` statement running on the agent's session.
@@ -306,6 +326,8 @@ pub(super) struct SqlRun {
     run_id: u64,
     /// The statement.
     sql: String,
+    /// What the user was asked to let it run, if they were.
+    approved: Option<AiConfirmKind>,
     /// When it was sent (for the history).
     at: Timestamp,
     /// Whether it returns rows (`Columns` came).

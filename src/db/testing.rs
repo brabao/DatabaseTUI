@@ -83,8 +83,8 @@ use tokio::sync::Notify;
 use super::mongo::MongoDriver;
 use super::types::{
     Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo,
-    ServerVersion, SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode,
-    TxState, Value,
+    ServerVersion, SinkMsg, StatementKind, SyncedState, TableColumns, TableDetail, TableInfo,
+    TableType, TxMode, TxState, Value,
 };
 use super::worker::MetadataRequest;
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
@@ -294,6 +294,8 @@ pub struct FakeBehaviour {
     release: Release,
     commit_error: Option<DbError>,
     cancel_hold: Option<Arc<Notify>>,
+    state_hold: Option<Arc<Notify>>,
+    commit_hold: Option<Arc<Notify>>,
 }
 
 impl FakeBehaviour {
@@ -320,7 +322,23 @@ impl FakeBehaviour {
             release: Release::CancelThenDrain,
             commit_error: None,
             cancel_hold: None,
+            state_hold: None,
+            commit_hold: None,
         }
+    }
+
+    /// A commit waits until the test signals `hold` (`notify_one`).
+    pub fn hold_commit(mut self, hold: Arc<Notify>) -> Self {
+        self.commit_hold = Some(hold);
+        self
+    }
+
+    /// After a `use X` the state that the statement left is known once the
+    /// test signals `hold` (`notify_one`): the worker reports `Done` before,
+    /// and `DatabaseChanged` after.
+    pub fn hold_state(mut self, hold: Arc<Notify>) -> Self {
+        self.state_hold = Some(hold);
+        self
     }
 
     /// Only `password` is accepted.
@@ -493,6 +511,7 @@ struct Stats {
     cancels: AtomicUsize,
     read_only_seen: AtomicBool,
     executed: Mutex<Vec<String>>,
+    executed_in: Mutex<Vec<Option<String>>>,
     explained: Mutex<Vec<(String, bool)>>,
     connected_to: Mutex<Vec<Option<String>>>,
     metadata: Mutex<Vec<MetadataRequest>>,
@@ -534,6 +553,13 @@ impl FakeServer {
     /// Statements run, in order.
     pub fn executed(&self) -> Vec<String> {
         lock(&self.0.executed).clone()
+    }
+
+    /// The database that each statement ran in (where the session was before
+    /// it), in the order of [`FakeServer::executed`].
+    pub fn executed_in(&self) -> Vec<(Option<String>, String)> {
+        let databases = lock(&self.0.executed_in).clone();
+        databases.into_iter().zip(self.executed()).collect()
     }
 
     /// Statements explained, in order, each with whether it was an
@@ -711,6 +737,7 @@ impl Driver for FakeDriver {
             database,
             tx: TxState::Idle,
             mode: TxMode::Auto,
+            moved: false,
             cancel: Arc::default(),
             read_only: target.read_only,
         }))
@@ -729,6 +756,8 @@ struct FakeSession {
     server: FakeServer,
     version: ServerVersion,
     database: Option<String>,
+    /// The last statement was a `use`.
+    moved: bool,
     tx: TxState,
     mode: TxMode,
     cancel: Arc<Cancel>,
@@ -814,7 +843,9 @@ impl Session for FakeSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
         self.cancel.requested.store(false, Ordering::SeqCst);
         let text = normalize(sql);
+        lock(&self.server.0.executed_in).push(self.database.clone());
         lock(&self.server.0.executed).push(text.clone());
+        self.moved = false;
         let word = first_word(&text);
         let control = matches!(
             word.as_str(),
@@ -885,6 +916,7 @@ impl Session for FakeSession {
         }
         if let ("use", Ok(_), Some(db)) = (&*word, &result, text.split(' ').nth(1)) {
             self.database = Some(db.to_owned());
+            self.moved = true;
         }
         if self.read_only {
             // Whatever ran was undone.
@@ -981,6 +1013,9 @@ impl Session for FakeSession {
         if self.read_only {
             return Ok(());
         }
+        if let Some(hold) = &self.behaviour.commit_hold {
+            hold.notified().await;
+        }
         if let Some(e) = &self.behaviour.commit_error {
             return Err(e.clone());
         }
@@ -1011,6 +1046,17 @@ impl Session for FakeSession {
 
     fn current_database(&self) -> Option<&str> {
         self.database.as_deref()
+    }
+
+    fn sync_after(&self) -> bool {
+        self.moved && self.behaviour.state_hold.is_some()
+    }
+
+    async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
+        if let Some(hold) = &self.behaviour.state_hold {
+            hold.notified().await;
+        }
+        Ok(SyncedState::default())
     }
 
     fn release_policy(&self, _sql: &str) -> Release {

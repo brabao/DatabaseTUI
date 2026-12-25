@@ -608,6 +608,8 @@ pub enum Msg {
     /// The connection the agent's statement would run on; arg `name`
     /// (`connection` or `connection/database`).
     AiConfirmConnection,
+    /// The agent's session is not where the last yes was for: nothing ran.
+    AiConfirmMoved,
     /// Status of a conversation whose statement waits for the user's
     /// consent, until its AI tab is focused.
     AiWaitingConfirm,
@@ -2977,6 +2979,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiConfirmDestructive) => "{reason} numa conexão de produção.",
         (Locale::En, Msg::AiConfirmConnection) => "Connection: {name}",
         (Locale::PtBr, Msg::AiConfirmConnection) => "Conexão: {name}",
+        (Locale::En, Msg::AiConfirmMoved) => {
+            "Nothing ran: the database is no longer the one you were asked about."
+        }
+        (Locale::PtBr, Msg::AiConfirmMoved) => {
+            "Nada foi executado: o banco não é mais o da pergunta anterior."
+        }
         (Locale::En, Msg::AiWaitingConfirm) => {
             "waiting for your confirmation: focus this AI tab to answer"
         }

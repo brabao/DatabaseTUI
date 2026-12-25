@@ -1682,6 +1682,8 @@ fn statement_event(
         SessionEvent::Connecting { .. }
         | SessionEvent::Connected { .. }
         | SessionEvent::Metadata { .. }
+        | SessionEvent::Located { .. }
+        | SessionEvent::Elsewhere { .. }
         | SessionEvent::ConnectFailed(_)
         | SessionEvent::Disconnected { .. }
         | SessionEvent::WorkerDied { .. }

@@ -49,7 +49,7 @@ impl PendingCall {
         let now = Instant::now();
         let waited = match &self.kind {
             PendingKind::Sql(run) => run.waited_until(now),
-            PendingKind::Metadata(_) => Duration::ZERO,
+            PendingKind::Metadata(_) | PendingKind::Locate(_) => Duration::ZERO,
         };
         now.saturating_duration_since(self.since)
             .saturating_sub(waited)
@@ -310,7 +310,7 @@ impl App {
             // barrier lets each operation through, asks or refuses.
             lang @ Language::MongoShell => {
                 return match guard::check_script(&sql) {
-                    Ok(()) => self.ai_exec_sql(tab_id, call, sql, false),
+                    Ok(()) => self.ai_exec_sql(tab_id, call, sql, None),
                     Err(r) => {
                         let note = CallNote::Rejected(r, lang);
                         call.answer(self, tab_id, Answer::refused(note));
@@ -323,23 +323,24 @@ impl App {
                 let note = CallNote::Rejected(r, Language::Sql(dialect));
                 return call.answer(self, tab_id, Answer::refused(note));
             }
-            Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql, false),
+            Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql, None),
             Ok(Verdict::ConfirmImplicitCommit) => AiConfirmKind::ImplicitCommit,
             Ok(Verdict::ConfirmDestructive(reason)) => AiConfirmKind::Destructive(reason),
         };
-        self.ai_confirm_ask(tab_id, call, kind, sql);
+        self.ai_confirm_ask(tab_id, call, kind, sql, false);
     }
 
     /// Runs `run_sql`'s statement (accepted by the guard, or by the user)
     /// on the agent's session.
-    /// `implicit_commit`: the user agreed to a statement that commits the
-    /// transaction (its end is then no loss).
+    /// `approved`: what the user was asked and the database that they read,
+    /// where it runs or not at all ([`App::ai_elsewhere`]). When it was about
+    /// a statement that commits the transaction, its end is then no loss.
     pub(super) fn ai_exec_sql(
         &mut self,
         tab_id: u64,
         call: Called,
         sql: String,
-        implicit_commit: bool,
+        approved: Option<(AiConfirmKind, Option<String>)>,
     ) {
         let Some(cfg) = self.ai_connection(tab_id) else {
             return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
@@ -350,15 +351,29 @@ impl App {
         self.next_run += 1;
         let run_id = self.next_run;
         if let Some(s) = self.ai_session_mut(tab_id) {
-            s.implicit_commit = implicit_commit;
+            let kind = approved.as_ref().map(|(kind, _)| *kind);
+            s.implicit_commit = kind == Some(AiConfirmKind::ImplicitCommit);
         }
-        handle.send(SessionCommand::Execute {
-            run_id,
-            statements: vec![sql.clone()],
-        });
+        let (approved, command) = match approved {
+            Some((kind, database)) => {
+                let statement = sql.clone();
+                let command = SessionCommand::ExecuteIn {
+                    run_id,
+                    statement,
+                    database,
+                };
+                (Some(kind), command)
+            }
+            None => {
+                let statements = vec![sql.clone()];
+                (None, SessionCommand::Execute { run_id, statements })
+            }
+        };
+        handle.send(command);
         let run = SqlRun {
             run_id,
             sql,
+            approved,
             at: Timestamp::now(),
             has_result: false,
             columns: Vec::new(),
@@ -491,6 +506,8 @@ impl App {
                 request,
                 result,
             } => self.ai_metadata(tab_id, generation, request, result),
+            SessionEvent::Located { id, database } => self.ai_located(tab_id, id, database),
+            SessionEvent::Elsewhere { run_id, .. } => self.ai_elsewhere(tab_id, run_id),
             SessionEvent::CancelFailed { error } => {
                 let timed_out = self
                     .ai_session_mut(tab_id)
@@ -785,7 +802,7 @@ impl App {
         let pending = self.ai_session_mut(tab_id).and_then(|s| s.pending.as_mut());
         let failed = pending.and_then(|p| match &mut p.kind {
             PendingKind::Sql(run) => run.failed.take(),
-            PendingKind::Metadata(_) => None,
+            PendingKind::Metadata(_) | PendingKind::Locate(_) => None,
         });
         if let Some((error, elapsed)) = failed {
             self.ai_tell_failed(tab_id, &error, elapsed);
@@ -856,7 +873,7 @@ impl App {
                     Some(p.since + run.waited + timeout + CANCEL_GRACE)
                 }
                 PendingKind::Sql(run) => Some(p.since + run.waited + timeout),
-                PendingKind::Metadata(_) => Some(p.since + timeout),
+                PendingKind::Metadata(_) | PendingKind::Locate(_) => Some(p.since + timeout),
             })
             .min()
     }
@@ -877,7 +894,7 @@ impl App {
             };
             let waited = match &p.kind {
                 PendingKind::Sql(run) => run.waited_until(now),
-                PendingKind::Metadata(_) => Duration::ZERO,
+                PendingKind::Metadata(_) | PendingKind::Locate(_) => Duration::ZERO,
             };
             let ran = now.saturating_duration_since(p.since);
             let ran = ran.saturating_sub(waited);
@@ -896,6 +913,8 @@ impl App {
                     }
                 }
                 PendingKind::Metadata(_) => give_up.push((*tab_id, false)),
+                // The session does not get to it.
+                PendingKind::Locate(_) => give_up.push((*tab_id, true)),
             }
         }
         for (tab_id, sql) in give_up {
