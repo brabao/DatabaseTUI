@@ -508,7 +508,7 @@ async fn a_select_alone_has_a_hint() {
         ("print(1), select", "select"),
     ] {
         let engine = format!("ReferenceError: {name} is not defined");
-        let hint = trf(Msg::SqlSelectAlone, &[("error", &engine)]);
+        let hint = format!("{engine}. {}", tr(Msg::SqlSelectAlone));
         let (message, position) = error(run(&mut s, script).await.1);
         assert_eq!(message, hint, "{script}");
         assert_eq!(position, script.find(name), "{script}");
@@ -538,7 +538,7 @@ async fn sql_that_is_bad_javascript_has_a_hint() {
         ("Select\"a\"FROM c", engine),
     ] {
         let (message, position) = error(run(&mut s, script).await.1);
-        let hint = trf(Msg::SqlSelectSpace, &[("error", &engine)]);
+        let hint = format!("{engine}. {}", tr(Msg::SqlSelectSpace));
         assert_eq!(message, hint, "{script}");
         assert!(position.is_some(), "{script}");
         assert_eq!(error(s.explain(script, false).await), (message, position));

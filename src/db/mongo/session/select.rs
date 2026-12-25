@@ -115,16 +115,14 @@ fn hint(message: &str, script: &str) -> Option<String> {
         let name = rest.strip_suffix(" is not defined")?;
         return name
             .eq_ignore_ascii_case("select")
-            .then(|| trf(Msg::SqlSelectAlone, &[("error", &message)]));
+            .then(|| format!("{message}. {}", tr(Msg::SqlSelectAlone)));
     }
     if !message.starts_with("SyntaxError: ") {
         return None;
     }
-    Some(match mistake(script)? {
-        Mistake::NoBlank => trf(Msg::SqlSelectSpace, &[("error", &message)]),
-        Mistake::NotSelect(word) => {
-            let hint = trf(Msg::SqlInsteadOfOther, &[("part", &word)]);
-            format!("{message}. {hint}")
-        }
-    })
+    let hint = match mistake(script)? {
+        Mistake::NoBlank => tr(Msg::SqlSelectSpace).to_owned(),
+        Mistake::NotSelect(word) => trf(Msg::SqlInsteadOfOther, &[("part", &word)]),
+    };
+    Some(format!("{message}. {hint}"))
 }

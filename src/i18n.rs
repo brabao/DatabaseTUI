@@ -2300,10 +2300,11 @@ pub enum Msg {
     SqlNotRun,
     /// SELECT on MongoDB: why it was not run, in [`Msg::SqlNotRun`], when `db` is another value.
     SqlDbReplaced,
-    /// MongoDB shell: the engine's `{error}` is about a name `select` that is not defined.
+    /// MongoDB shell: what to write for SQL, when a statement is `SELECT` alone: after the
+    /// engine's error about a name that is not defined, or by itself.
     SqlSelectAlone,
-    /// MongoDB shell: the engine's `{error}` is about the syntax of a text that starts with
-    /// `SELECT` and no blank after it.
+    /// MongoDB shell: what to write for SQL, when a statement starts with `SELECT` and no blank
+    /// after it: after the engine's error about its syntax, or by itself.
     SqlSelectSpace,
     /// Result grid: the end of the last note that fits, when there are more; arg `key` (the key
     /// of the text view).
@@ -4994,10 +4995,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlNotRun) => "O SELECT não pôde ser rodado: {error}",
         (Locale::En, Msg::SqlDbReplaced) => "a script gave `db` another value.",
         (Locale::PtBr, Msg::SqlDbReplaced) => "um script deu outro valor a `db`.",
-        (Locale::En, Msg::SqlSelectAlone) => "{error}. To use SQL, write the columns on the same line as SELECT.",
-        (Locale::PtBr, Msg::SqlSelectAlone) => "{error}. Para usar SQL, escreva as colunas na mesma linha do SELECT.",
-        (Locale::En, Msg::SqlSelectSpace) => "{error}. To use SQL, write a space after SELECT.",
-        (Locale::PtBr, Msg::SqlSelectSpace) => "{error}. Para usar SQL, escreva um espaço depois do SELECT.",
+        (Locale::En, Msg::SqlSelectAlone) => "To use SQL, write the columns on the same line as SELECT.",
+        (Locale::PtBr, Msg::SqlSelectAlone) => "Para usar SQL, escreva as colunas na mesma linha do SELECT.",
+        (Locale::En, Msg::SqlSelectSpace) => "To use SQL, write a space after SELECT.",
+        (Locale::PtBr, Msg::SqlSelectSpace) => "Para usar SQL, escreva um espaço depois do SELECT.",
         (Locale::En, Msg::ResultNotesMore) => "… {key} shows all",
         (Locale::PtBr, Msg::ResultNotesMore) => "… {key} mostra tudo",
     }

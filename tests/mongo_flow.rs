@@ -3437,17 +3437,9 @@ fn what_is_not_a_select_has_no_javascript_to_show() {
             already("db.c.find( {a: 1})"),
         ),
         ("use loja", already("use loja")),
-        (
-            "SELECT(a) FROM c",
-            trf(
-                Msg::SqlSelectSpace,
-                &[("error", &already("SELECT(a) FROM c"))],
-            ),
-        ),
-        (
-            "select",
-            trf(Msg::SqlSelectAlone, &[("error", &already("select"))]),
-        ),
+        // Meant as SQL: only what to write for it.
+        ("SELECT(a) FROM c", tr(Msg::SqlSelectSpace).to_owned()),
+        ("select", tr(Msg::SqlSelectAlone).to_owned()),
         (
             "TRUNCATE c",
             trf(Msg::SqlInsteadOfOther, &[("part", &"TRUNCATE")]),

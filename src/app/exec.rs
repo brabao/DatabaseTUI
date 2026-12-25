@@ -225,18 +225,17 @@ fn destructive_items(statements: &[String], dialect: Dialect) -> Vec<(String, De
         .collect()
 }
 
-/// Why `script`, a statement of a MongoDB tab that is not one of SQL, has no JavaScript to show:
-/// it is JavaScript already, unless it was meant as SQL.
+/// What to say of `script`, a statement of a MongoDB tab that is not one of SQL: what to write
+/// when it was meant as SQL, else that it is JavaScript already.
 fn no_generated_javascript(script: &str) -> String {
     let code = &script[sql::start_of_code(script)..];
-    let already = trf(Msg::AlreadyJavaScript, &[("part", &sql::part(code))]);
     if code.trim_end().eq_ignore_ascii_case("select") {
-        return trf(Msg::SqlSelectAlone, &[("error", &already)]);
+        return tr(Msg::SqlSelectAlone).to_owned();
     }
     match sql::mistake(script) {
-        Some(Mistake::NoBlank) => trf(Msg::SqlSelectSpace, &[("error", &already)]),
+        Some(Mistake::NoBlank) => tr(Msg::SqlSelectSpace).to_owned(),
         Some(Mistake::NotSelect(word)) => trf(Msg::SqlInsteadOfOther, &[("part", &word)]),
-        None => already,
+        None => trf(Msg::AlreadyJavaScript, &[("part", &sql::part(code))]),
     }
 }
 

@@ -214,8 +214,7 @@ async fn a_select_sees_the_writes_of_its_transaction() {
     let inside = run(&mut tab, &count).await.unwrap();
     assert_eq!(inside.rows, [[Value::Int(3)]]);
     let hint = message(run(&mut tab, "SELECT").await.unwrap_err());
-    let end = tr(Msg::SqlSelectAlone).trim_start_matches("{error}");
-    assert!(hint.ends_with(end), "{hint}");
+    assert!(hint.ends_with(tr(Msg::SqlSelectAlone)), "{hint}");
     drop(tab);
     assert_no_transaction_left(&t, c).await;
 }
