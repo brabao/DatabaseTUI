@@ -77,6 +77,7 @@ async fn run(s: &mut Box<dyn Session>, text: &str) -> (Sent, Result<ExecSummary,
                 }
                 SinkMsg::Confirm(q) => panic!("asked: {}", q.detail),
                 SinkMsg::Wrote(kind) => format!("wrote {kind:?}"),
+                SinkMsg::Database(name) => format!("database {name}"),
             };
             sent.order.push(line);
         }

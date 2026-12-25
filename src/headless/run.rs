@@ -396,6 +396,8 @@ impl<'a> Collector<'a> {
             SinkMsg::Confirm(question) => drop(question),
             // The counts of the whole script say it.
             SinkMsg::Wrote(_) => {}
+            // The session knows it, and nothing here waits for a person.
+            SinkMsg::Database(_) => {}
             _ if !self.result => return true,
             SinkMsg::Columns(c) => self.columns = c,
             SinkMsg::MoreColumns(more) => {

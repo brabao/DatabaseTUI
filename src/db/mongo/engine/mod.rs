@@ -844,13 +844,7 @@ impl Worker {
         };
         let log = std::mem::take(&mut *self.shared.log.borrow_mut()).into_lines();
         self.own_code();
-        let database = self.context.with(|ctx| {
-            current_db(&ctx).unwrap_or_else(|_| {
-                // No room left for it: the next statement asks again.
-                drop(ctx.catch());
-                None
-            })
-        });
+        let database = self.context.with(|ctx| current_db(&ctx));
         Evaluated {
             log,
             result,

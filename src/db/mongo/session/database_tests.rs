@@ -245,3 +245,55 @@ async fn the_transaction_stays_as_it_was() {
     s.rollback().await.unwrap();
     assert_eq!(s.current_database(), Some("loja"));
 }
+
+/// The names of the databases that the sink heard of, and `rows` and `ask` where those came.
+async fn heard(s: &mut MongoSession, text: &str) -> Vec<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let hear = async {
+        let mut heard = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                SinkMsg::Database(name) => heard.push(name),
+                SinkMsg::Rows(_) => heard.push("rows".into()),
+                SinkMsg::Confirm(q) => {
+                    heard.push("ask".into());
+                    q.answer(true);
+                }
+                _ => {}
+            }
+        }
+        heard
+    };
+    tokio::join!(s.execute(text, tx), hear).1
+}
+
+/// Whoever reads the rows may stop at any of them, and a question may wait for long: the new
+/// database goes before both, and only when there is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sink_hears_of_the_database_before_what_waits() {
+    let host = "fake://database-heard";
+    register_fake_docs(FakeDocs::new(host).collection("loja", "c", vec![doc! {"_id": 1}]));
+    let mut s = attended(host);
+    s.policy = Policy::Ask;
+    for (text, want) in [
+        ("db.c.find()", &[][..]),
+        (
+            "(db = db.getSiblingDB('loja')).c.find()",
+            &["loja", "rows"][..],
+        ),
+        ("db.c.find()", &["rows"]),
+        (
+            "db = db.getSiblingDB('a'), db = db.getSiblingDB('b')",
+            &["b", "rows"],
+        ),
+        (
+            "{ db = db.getSiblingDB('loja'); db.x.drop(); db.x.drop(); db = db.getSiblingDB('b') }",
+            &["loja", "ask", "ask", "b", "rows"],
+        ),
+        ("db = 5", &["rows"]),
+        ("db = db.nothing.here", &[]),
+    ] {
+        assert_eq!(heard(&mut s, text).await, want, "{text}");
+    }
+    assert_eq!(s.current_database(), Some("b"));
+}

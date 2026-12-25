@@ -76,6 +76,7 @@ async fn run(s: &mut Box<dyn Session>, sql: &str) -> Result<Outcome, DbError> {
                 SinkMsg::Log(_) => unreachable!("SQL drivers never print"),
                 SinkMsg::Confirm(_) => unreachable!("SQL drivers never ask"),
                 SinkMsg::Wrote(_) => unreachable!("SQL drivers never say it"),
+                SinkMsg::Database(_) => unreachable!("SQL drivers never say it here"),
             }
         }
         (cols, rows)

@@ -16,7 +16,9 @@
 //! change it ([`Session::current_database`]): after each statement, one that failed or was
 //! cancelled included, the engine says which database the global `db` is on
 //! ([`Evaluated::database`]). With a `db` that is not a database it stays where it was. A
-//! rollback does not take it back, as it takes back no variable.
+//! rollback does not take it back, as it takes back no variable. The sink hears of the new one
+//! ([`SinkMsg::Database`]) as soon as the statement may wait for a person: before a question, and
+//! once the script ended, before its rows.
 //!
 //! **Cancellation.** Every `execute` runs under a generation (1, 2, ...), and every server
 //! operation it makes carries the comment `dbtui:<tag>:<generation>` ([`op_comment`]), with
@@ -491,6 +493,8 @@ impl MongoSession {
         stop: &Interrupter,
         generation: u64,
     ) -> Result<Evaluated, DbError> {
+        // The database `out` knows that the statement is on.
+        let mut told = self.database.clone();
         let (engine, questions) = self.engine().await?;
         // One that a cancelled statement left unread: nobody waits for its answer.
         while questions.try_recv().is_ok() {}
@@ -508,11 +512,17 @@ impl MongoSession {
                     evaluated = &mut evaluated => break Some(evaluated),
                     () = &mut given_up => break None,
                     Some(question) = questions.recv() => {
+                        let ask = async {
+                            if let Some(database) = &question.database {
+                                out.moved_to(database, &mut told).await;
+                            }
+                            out.send(SinkMsg::Confirm(question)).await
+                        };
                         // A full sink must not keep a cancel (and the watchdog) waiting.
                         tokio::select! {
                             biased;
                             () = stop.interrupted(generation) => {}
-                            _ = out.send(SinkMsg::Confirm(question)) => {}
+                            _ = ask => {}
                         }
                     }
                 }
@@ -524,6 +534,8 @@ impl MongoSession {
                 if let Some(database) = &evaluated.database {
                     self.database.clone_from(database);
                 }
+                // Before the rows: with a page unread, the statement does not end.
+                out.moved_to(&self.database, &mut told).await;
                 Ok(evaluated)
             }
             None => {
@@ -1171,6 +1183,14 @@ impl Out {
         }
         self.open
     }
+
+    /// Says that the statement is on `database` now, unless that is the one already `told`.
+    async fn moved_to(&mut self, database: &str, told: &mut String) {
+        if database != told {
+            database.clone_into(told);
+            self.send(SinkMsg::Database(database.to_owned())).await;
+        }
+    }
 }
 
 /// Documents to send: those in memory, then the rest of a cursor.
@@ -1616,6 +1636,7 @@ mod tests {
                 SinkMsg::Log(t) => format!("log {t}"),
                 SinkMsg::Confirm(q) => format!("confirm {}", q.op),
                 SinkMsg::Wrote(kind) => format!("wrote {kind:?}"),
+                SinkMsg::Database(name) => format!("database {name}"),
             })
             .collect();
         assert_eq!(shape, ["columns 2", "rows 100", "more extra", "rows 50"]);

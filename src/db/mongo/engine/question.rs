@@ -27,7 +27,7 @@ use std::fmt::Display;
 use bson::{Bson, Document};
 use rquickjs::Ctx;
 
-use super::shell::{throw_error, Call};
+use super::shell::{current_db, throw_error, Call};
 use super::Shared;
 use crate::db::mongo::barrier::{bulk_item_is_destructive, OpClass, Verdict};
 use crate::db::mongo::convert::relaxed_json;
@@ -82,7 +82,7 @@ impl Shared {
                     }
                     text = part_of(&text);
                 }
-                self.ask(call, text, leaving)
+                self.ask(ctx, call, text, leaving)
             }
             Verdict::Refuse => Ok(false),
         };
@@ -97,12 +97,20 @@ impl Shared {
     }
 
     /// Waits for the answer to the question about `call`, which shows `detail`.
-    fn ask(&self, call: &Call<'_>, detail: String, leaving: Leaving) -> Result<bool, DbError> {
+    fn ask(
+        &self,
+        ctx: &Ctx<'_>,
+        call: &Call<'_>,
+        detail: String,
+        leaving: Leaving,
+    ) -> Result<bool, DbError> {
+        let database = current_db(ctx);
         let allowed = self.raced(async {
             let (mut question, answer) = OpQuestion::new(call.op.clone(), call.class, detail);
             question.leaves_tx = leaving.leaves_tx;
             question.saves_earlier = leaving.saves_earlier;
             question.capped = leaving.capped;
+            question.database = database;
             // A closed channel gives the question back, and dropping it is a no.
             drop(self.questions.send(question));
             Ok::<bool, DbError>(answer.await.unwrap_or(false))

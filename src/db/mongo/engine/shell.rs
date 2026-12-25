@@ -1557,9 +1557,13 @@ pub(super) fn point_db(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<()> {
 }
 
 /// The name of the database the global `db` is, `None` when it is anything else. It runs no
-/// code of the script (`current` in the prelude).
-pub(super) fn current_db(ctx: &Ctx<'_>) -> rquickjs::Result<Option<String>> {
-    shell_fn(ctx, "current")?.call(())
+/// code of the script (`current` in the prelude). `None` too when there is no room left to ask.
+pub(super) fn current_db(ctx: &Ctx<'_>) -> Option<String> {
+    let name = shell_fn(ctx, "current").and_then(|current| current.call(()));
+    name.unwrap_or_else(|_| {
+        drop(ctx.catch());
+        None
+    })
 }
 
 #[cfg(test)]

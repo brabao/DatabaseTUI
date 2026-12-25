@@ -7517,6 +7517,40 @@ fn n_on_a_postgres_database_opens_it_there() {
     assert!(t.screen().contains(" fake/app "), "{}", t.screen());
 }
 
+/// A choice waits for the statement that runs. A second one goes after it, also when it is of
+/// the database the tab still shows; with nothing waiting, that one sends nothing.
+#[test]
+fn the_last_mysql_database_chosen_while_a_statement_runs_wins() {
+    let host = "fake://the_last_mysql_database_chosen";
+    let gate = Arc::new(tokio::sync::Notify::new());
+    register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host)
+            .databases(&["app", "crm"])
+            .respond("select 1", FakeExec::Gated(gate.clone())),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    pick_fake_database(&mut t, 0);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the session", TIMEOUT, |a| {
+        a.tabs().active().session_database.as_deref() == Some("app")
+    });
+    pick_fake_database(&mut t, 0);
+    assert_eq!(t.app.tabs().active().use_pending, None);
+    pick_fake_database(&mut t, 1);
+    pick_fake_database(&mut t, 0);
+    assert_eq!(t.app.tabs().active().use_pending.as_deref(), Some("app"));
+    gate.notify_one();
+    t.pump_until("the end", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().use_pending.is_none()
+    });
+    t.pump_for(Duration::from_millis(100));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.session_database.as_deref(), Some("app"));
+    assert_eq!(tab.database.as_deref(), Some("app"));
+}
+
 #[test]
 fn n_on_a_mysql_schema_uses_it_as_database() {
     let host = "fake://n_on_a_mysql_schema_uses_it_as_database";

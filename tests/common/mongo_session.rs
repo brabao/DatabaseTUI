@@ -128,7 +128,7 @@ pub async fn run_deciding(
                     out.columns.extend(c.into_iter().map(|c| c.name))
                 }
                 SinkMsg::Rows(r) => out.rows.extend(r),
-                SinkMsg::Wrote(_) => {}
+                SinkMsg::Wrote(_) | SinkMsg::Database(_) => {}
                 SinkMsg::Confirm(q) => {
                     q.answer(decide(&q).await);
                     out.questions.push(q.detail);

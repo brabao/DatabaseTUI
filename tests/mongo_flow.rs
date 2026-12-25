@@ -19,7 +19,7 @@ use databasetui::config::settings::{Keymap, Settings};
 use databasetui::db::mongo::backend::CursorRequest;
 use databasetui::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
 use databasetui::db::types::{Product, ServerVersion, StatementKind, TxMode, TxState};
-use databasetui::db::worker::SessionEvent;
+use databasetui::db::worker::{SessionEvent, PAGE_SIZE};
 use databasetui::db::DbError;
 use databasetui::i18n::{self, tr, trf, Locale, Msg};
 use databasetui::output::RunStatus;
@@ -3410,6 +3410,146 @@ fn the_tab_follows_the_db_of_its_scripts() {
     let asked = server.cursor_requests();
     assert_eq!((asked.len(), &asked[0]), (2, &asked[1]));
     assert!(matches!(&asked[0], CursorRequest::Aggregate { db, .. } if db == "loja"));
+}
+
+/// `F6` on the tab's connection, then the database `name` of its list.
+fn choose_database(t: &mut TestApp, name: &str) {
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    let listed = |a: &App| match a.modal() {
+        Some(Modal::DatabasePicker {
+            items, selected, ..
+        }) => Some((items.clone()?, *selected)),
+        _ => None,
+    };
+    t.pump_until("the databases", TIMEOUT, |a| listed(a).is_some());
+    let (items, selected) = listed(&t.app).unwrap();
+    let want = items.iter().position(|db| db == name).unwrap();
+    for _ in want..selected {
+        t.plain(KeyCode::Up);
+    }
+    for _ in selected..want {
+        t.plain(KeyCode::Down);
+    }
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+}
+
+/// A tab on `test`, whose `c` has a document, and `docs` in `c` of `loja`.
+fn two_databases(name: &str, docs: usize) -> (TestApp, FakeDocsServer) {
+    let host = format!("fake://{name}");
+    let docs = (0..docs as i32).map(|i| doc! {"_id": i}).collect();
+    let server = register_fake_docs(
+        FakeDocs::new(&host)
+            .collection("test", "c", vec![doc! {"_id": 1}])
+            .collection("loja", "c", docs)
+            .hold_batch("loja", "held", 1),
+    );
+    (bound(&TOML.replace("fake://mongo-flow", &host)), server)
+}
+
+fn until_tab_on(t: &mut TestApp, name: &str) {
+    t.pump_until(&format!("the tab on {name}"), TIMEOUT, |a| {
+        a.tabs().active().database.as_deref() == Some(name)
+    });
+}
+
+/// The script has ended when its first page shows: the tab is already where it left `db`, and
+/// whoever chooses another database there writes to that one.
+#[test]
+fn a_database_chosen_with_pages_unread_is_the_one_written() {
+    for (i, script) in [
+        "(db = db.getSiblingDB('loja')).c.find()",
+        "{ db = db.getSiblingDB('loja'); db.c.find() }",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut t, server) = two_databases(&format!("mongo-flow-unread-{i}"), 1500);
+        choose_database(&mut t, "test");
+        t.type_str(script);
+        t.plain(KeyCode::F(5));
+        until_tab_on(&mut t, "loja");
+        t.pump_until("the first page", TIMEOUT, |a| {
+            TestApp::result_rows(a) == PAGE_SIZE
+        });
+        assert!(t.app.tabs().active().running.is_some(), "{script}");
+        assert!(t.screen().contains("/loja"), "{}", t.screen());
+        choose_database(&mut t, "test");
+        retype(&mut t, "db.c.deleteMany({})");
+        run_shown(&mut t);
+        until_tab_on(&mut t, "test");
+        let left = |db: &str| server.docs(db, "c").len();
+        assert_eq!((left("test"), left("loja")), (0, 1500), "{script}");
+    }
+}
+
+/// While a script runs nobody knows where it leaves `db`: a choice made meanwhile counts, even
+/// of the database that the tab still shows.
+#[test]
+fn a_database_chosen_while_a_script_runs_is_the_one_written() {
+    let (mut t, server) = two_databases("mongo-flow-choose-running", 3);
+    choose_database(&mut t, "test");
+    retype(
+        &mut t,
+        "(db = db.getSiblingDB('loja')).held.find().toArray()",
+    );
+    t.plain(KeyCode::F(5));
+    let asked = server.clone();
+    t.pump_until("the read that waits", TIMEOUT, |_| {
+        asked.batches_asked("loja.held") > 0
+    });
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("test"));
+    choose_database(&mut t, "test");
+    server.answer_batches();
+    t.pump_until("the choice", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        tab.running.is_none() && tab.use_pending.is_none()
+    });
+    until_tab_on(&mut t, "test");
+    retype(&mut t, "db.c.deleteMany({})");
+    run_shown(&mut t);
+    let left = |db: &str| server.docs(db, "c").len();
+    assert_eq!((left("test"), left("loja")), (0, 3));
+}
+
+/// Choosing the database that the session is on says, asks and undoes nothing.
+#[test]
+fn a_database_chosen_again_changes_nothing() {
+    let docs = FakeDocs::new("fake://mongo-flow-choose-again").replica_set();
+    let (mut t, server) = tx_app(docs.collection("test", "c", vec![]), "production = true\n");
+    choose_database(&mut t, "test");
+    retype(&mut t, "db.c.insertOne({_id: 1})");
+    run_to(&mut t, TxState::Open);
+    let session = t.app.tabs().active().session.as_ref().map(|s| s.id);
+    choose_database(&mut t, "test");
+    assert!(t.app.tabs().active().use_pending.is_some());
+    t.pump_until("the answer", TIMEOUT, |a| {
+        a.tabs().active().use_pending.is_none()
+    });
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.session.as_ref().map(|s| s.id), session);
+    assert_eq!(
+        (tab.tx, tab.database.as_deref()),
+        (TxState::Open, Some("test"))
+    );
+    assert_eq!(status(&t), None);
+    let ends = |op: &String| op.starts_with("commit") || op.starts_with("abort");
+    assert!(!server.ops().iter().any(ends), "{:?}", server.ops());
+}
+
+/// A question stops the script with `db` where it is then.
+#[test]
+fn a_question_finds_the_tab_on_the_db_of_the_script() {
+    let (mut t, server) = production("mongo-flow-ask-db");
+    let script = "{ db = db.getSiblingDB('loja'); db.c.drop(); db = db.getSiblingDB('fim') }";
+    run_until_asked(&mut t, script, "loja.c.drop()");
+    until_tab_on(&mut t, "loja");
+    wait(&mut t, 1000);
+    t.plain(KeyCode::Char('y'));
+    until_idle(&mut t);
+    until_tab_on(&mut t, "fim");
+    assert_eq!(left(&server), "abc");
 }
 
 /// Production asks nothing, as nothing runs.

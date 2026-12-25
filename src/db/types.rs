@@ -262,6 +262,10 @@ pub enum SinkMsg {
     /// log that say so, and not for one that is cancelled, whose error is
     /// [`DbError::CancelledAfterWrites`](super::DbError::CancelledAfterWrites).
     Wrote(StatementKind),
+    /// The statement is on another database than the last one told (MongoDB: a script
+    /// that assigns `db`). Sent before what makes the statement wait: a question, and
+    /// the columns and the rows, which nobody may read to the end.
+    Database(String),
 }
 
 /// A question of a running statement, which waits for the answer. The first
@@ -291,6 +295,9 @@ pub struct OpQuestion {
     /// where a new document may remove the oldest ones. Only with
     /// [`OpQuestion::leaves_tx`].
     pub capped: bool,
+    /// The session's current database while the operation waits, when it is known.
+    /// Not always the one that the operation is sent to.
+    pub database: Option<String>,
     /// Where the answer goes; `None` once given.
     answer: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
 }
@@ -313,6 +320,7 @@ impl OpQuestion {
             leaves_tx: false,
             saves_earlier: false,
             capped: false,
+            database: None,
             answer: Arc::new(Mutex::new(Some(tx))),
         };
         (question, rx)

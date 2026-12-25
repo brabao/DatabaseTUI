@@ -202,8 +202,10 @@ impl App {
     /// (PostgreSQL, whose sessions are bound to one database) or is made
     /// current in it (MySQL/MariaDB `USE`, after which the tab follows the
     /// session). The database the session is already in changes nothing
-    /// but the tab's label. A transaction in the way is asked about first
-    /// ([`AfterTx`]). Then runs the tab when the picker was opened by `F5`.
+    /// but the tab's label, but the session is told of it too where only it
+    /// knows where it is ([`App::tells_database`]). A transaction in the way
+    /// is asked about first ([`AfterTx`]). Then runs the tab when the picker
+    /// was opened by `F5`.
     pub(super) fn use_connection(&mut self, conn: &str, database: Option<String>) {
         let Some(cfg) = self.store.get(conn).cloned() else {
             return;
@@ -216,6 +218,7 @@ impl App {
         let session_there =
             tab.session.is_some() && database.is_some() && tab.session_database == database;
         let changes = !same_conn || (tab.database != database && !session_there);
+        let tells = same_conn && self.tells_database(&cfg, database.as_deref());
         let active = tab.id;
         if changes && self.tab_in_tx(active) {
             let then = if same_conn {
@@ -231,7 +234,7 @@ impl App {
             let tab = self.tabs.active_mut();
             tab.connection_id = Some(conn.to_string());
             tab.database = database;
-        } else if changes {
+        } else if changes || tells {
             self.switch_database(&cfg, database);
         } else if session_there {
             self.tabs.active_mut().database = database;
@@ -255,6 +258,21 @@ impl App {
         if let Some(kind) = self.run_after_pick.take() {
             self.run_active(super::exec::RunConsent::default(), kind);
         }
+    }
+
+    /// Whether the session of the active tab, on its connection `cfg`, has to
+    /// hear that `database` was chosen, even when the tab already shows that
+    /// name. A MongoDB script that runs may have moved the session, which is
+    /// known only once it stops: the session is always told, and does nothing
+    /// when it is there. A SQL session moves by a statement of its own, and a
+    /// `USE` would throw away the rows still unread: it is told only when it
+    /// has yet to answer an earlier choice of another database.
+    fn tells_database(&self, cfg: &ConnectionConfig, database: Option<&str>) -> bool {
+        let tab = self.tabs.active();
+        let waits_for_another = tab.use_pending.is_some() && tab.use_pending.as_deref() != database;
+        tab.session.is_some()
+            && database.is_some()
+            && (cfg.kind == DriverKind::Mongodb || waits_for_another)
     }
 
     /// Makes `database` the active tab's on its connection `cfg`.

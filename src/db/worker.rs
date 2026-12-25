@@ -57,6 +57,10 @@
 //!    ([`Session::sync_state`]), and a reported autocommit flag becomes the
 //!    tab's mode.
 //!
+//! A script of MongoDB that moved to another database says so as soon as it may
+//! wait for a person ([`SinkMsg::Database`]): `DatabaseChanged` then comes before
+//! its question or its `Columns`, and step 6 only says what changed after that.
+//!
 //! A `Failed` waits for step 6: it comes after the `TxState` and
 //! `DatabaseChanged` the failure caused, so whoever acts on it at once (the
 //! agent answers the model) already knows the transaction it left. A `Done`
@@ -708,7 +712,8 @@ pub enum SessionEvent {
         /// The panic message.
         message: String,
     },
-    /// The session's current database changed.
+    /// The session's current database changed: after a statement, or while a script of
+    /// MongoDB waits for a person (see the [module docs](self)).
     DatabaseChanged {
         /// The new current database.
         database: Option<String>,
@@ -2494,6 +2499,13 @@ impl Statement<'_> {
                 kind,
             }),
             SinkMsg::Rows(rows) => p.carry.extend(rows),
+            SinkMsg::Database(database) => {
+                let database = Some(database);
+                if database != known.database {
+                    known.database.clone_from(&database);
+                    self.out.emit(SessionEvent::DatabaseChanged { database });
+                }
+            }
             SinkMsg::Confirm(question) => {
                 self.out.emit(SessionEvent::ConfirmOp {
                     run_id: self.run_id,

@@ -502,6 +502,8 @@ fn write_stream(
             SinkMsg::Log(_) => {}
             // Nor does an export write.
             SinkMsg::Wrote(_) => {}
+            // Its session is of nobody else.
+            SinkMsg::Database(_) => {}
             // An export runs nothing that needs a yes: dropping the question is a no.
             SinkMsg::Confirm(question) => drop(question),
             SinkMsg::Rows(rows) => {
