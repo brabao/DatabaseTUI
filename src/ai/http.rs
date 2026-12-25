@@ -905,7 +905,7 @@ mod tests {
         .await;
         let models = crate::ai::ollama::fetch(&url).await.unwrap();
         assert_eq!(models, ["qwen3:4b", "old:latest"]);
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock().unwrap().clone();
         assert!(seen[0].starts_with("GET /api/tags "));
         assert!(seen[1].starts_with("POST /api/show ") && seen[1].contains("old:latest"));
 

@@ -21,7 +21,7 @@ macOS both folders are `~/Library/Application Support/databasetui` (config files
 side by side); on Windows they are `%APPDATA%\databasetui\config` and `\data`. `databasetui --help` prints
 the folders in use.
 
-The system keyring also holds the [AI agent's](../guides/ai-agent.md#set-the-api-key) API key, under the id `ai-provider:anthropic` (the `ANTHROPIC_API_KEY` environment variable wins over it). Conversations with the agent are not saved.
+The system keyring also holds the [AI agent's](../guides/ai-agent.md#set-the-api-key) API keys, one per provider, under ids such as `ai-provider:anthropic` (the provider's environment variable, such as `ANTHROPIC_API_KEY`, wins over it). Conversations with the agent are not saved.
 
 Set `DATABASETUI_HOME=<dir>` to use `<dir>/config` and `<dir>/data` instead.
 

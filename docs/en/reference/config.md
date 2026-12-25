@@ -120,7 +120,7 @@ from 0 to 255 (a palette index). The defaults below are the truecolor values of 
 ## `[ai]`
 
 The AI tab's provider and the limits of the agent (see the [AI agent guide](../guides/ai-agent.md)). The API key is never in the
-file: it comes from `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY`, or from the system keyring. A bad value shows a warning and
+file: it comes from the [provider's environment variable](../guides/ai-agent.md#set-the-api-key) or from the system keyring. A bad value shows a warning and
 keeps its default.
 
 | Key | Type | Default | Values | Meaning |
@@ -129,13 +129,14 @@ keeps its default.
 
 ## `[ai.providers.<name>]`
 
-One table per provider; `anthropic` and `openrouter` exist without being written. Any name works.
+One table per provider; `anthropic`, `openai`, `xai`, `openrouter` and `ollama` exist without being written. Any name works.
 
 | Key | Type | Default | Values | Meaning |
 |---|---|---|---|---|
-| `kind` | string | `"anthropic"` (`"openrouter"` in the `openrouter` entry) | `"anthropic"`, `"openrouter"` (`"openai-compatible"` is recognized but not supported yet) | Which service the entry talks to |
-| `model` | string | `"claude-opus-5-5"` (`"anthropic/claude-opus-5.5"` on OpenRouter) | a model id | The model |
-| `effort` | string | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | How much reasoning effort the model spends |
+| `kind` | string | the entry's own name in the five above, `"anthropic"` in others | `"anthropic"`, `"openai"`, `"xai"`, `"openrouter"`, `"ollama"` (`"openai-compatible"` is recognized but not supported yet) | Which service the entry talks to |
+| `model` | string | `"claude-opus-5-5"`; `"gpt-6.2-sol"` on OpenAI, `"grok-4.7"` on xAI, `"anthropic/claude-opus-5.5"` on OpenRouter, none on Ollama | a model id | The model. With none, the AI tab asks you to choose one |
+| `base_url` | string | `"http://localhost:11434"` | an `http://` or `https://` address | Where the Ollama server is. Only for `kind = "ollama"`: a key is never sent anywhere but to its provider |
+| `effort` | string | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | How much reasoning effort the model spends (`"max"` becomes `"xhigh"` on xAI) |
 
 ## `[ai.agent]`
 
@@ -222,6 +223,10 @@ effort = "medium"
 
 [ai.providers.openrouter]
 model = "x-ai/grok-4.7"
+
+[ai.providers.ollama]
+model = "qwen3"
+base_url = "http://localhost:11434"
 
 [ai.agent]
 max_rows = 100

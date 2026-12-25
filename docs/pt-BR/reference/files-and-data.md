@@ -21,7 +21,7 @@ macOS as duas pastas são `~/Library/Application Support/databasetui` (configura
 lado a lado); no Windows são `%APPDATA%\databasetui\config` e `\data`. `databasetui --help`
 mostra as pastas em uso.
 
-O keyring do sistema também guarda a chave de API do [agente de IA](../guides/ai-agent.md#configurar-a-chave-de-api), com o id `ai-provider:anthropic` (a variável de ambiente `ANTHROPIC_API_KEY` vale mais do que ele). As conversas com o agente não são salvas.
+O keyring do sistema também guarda as chaves de API do [agente de IA](../guides/ai-agent.md#configurar-a-chave-de-api), uma por provedor, com ids como `ai-provider:anthropic` (a variável de ambiente do provedor, como `ANTHROPIC_API_KEY`, vale mais do que ele). As conversas com o agente não são salvas.
 
 Defina `DATABASETUI_HOME=<dir>` para usar `<dir>/config` e `<dir>/data`.
 
