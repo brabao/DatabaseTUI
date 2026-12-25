@@ -179,7 +179,7 @@ impl NavKeys {
                     };
                 }
                 let nav = match c {
-                    '1'..='9' | '0' if c != '0' || count.is_some() => {
+                    '0'..='9' if c != '0' || count.is_some() => {
                         let d = c as usize - '0' as usize;
                         let n = count.unwrap_or(0).saturating_mul(10).saturating_add(d);
                         self.count = Some(n.min(MAX_COUNT));

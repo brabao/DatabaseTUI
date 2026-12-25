@@ -306,7 +306,7 @@ impl Plan {
         let metric = self.metric()?;
         let own = metric.of(node)?;
         let total = sum(&self.roots, metric);
-        (total > 0.0).then(|| own / total)
+        (total > 0.0).then_some(own / total)
     }
 
     /// The node at `path` (indices from [`Plan::roots`] down).
