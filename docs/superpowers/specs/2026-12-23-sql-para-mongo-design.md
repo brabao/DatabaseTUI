@@ -314,7 +314,9 @@ Vai para a documentação, com exemplos:
   último antes da parte que termina o texto (`'a%z'`), não têm limite, termine o texto nela ou não (medido
   com 14 milhões de caracteres).
 - `'%a%b%'` é lento num texto de 100 KB ou mais com muitos `a` e nenhum `b` depois: de 1 a 30 segundos por
-  documento (medido).
+  documento (medido). `'%a%b%z'` também, num texto que termina em `z` e só não tem o `b`. E `'%a%z'` num
+  array em que um elemento termina em `z` e outro, longo, não: com `'%a%qual'` e `["qual", 100 mil letras
+  a]`, 38 segundos no 6.0 e 3 milissegundos no 8.0 (medido).
 - Os textos são ordenados e comparados byte a byte: `Z` vem antes de `a`, e `é` depois de `z`.
 - Um `NaN` não passa em `WHERE a < 5`; num `CASE`, entre dois campos e contra uma expressão (`a < 10 / 2`),
   é menor que qualquer número.
