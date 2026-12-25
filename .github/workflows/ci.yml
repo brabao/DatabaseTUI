@@ -118,6 +118,11 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The host ports of compose.yaml are in the range Linux picks outgoing
+      # connections' ports from: a download could hold one when its container
+      # starts ("address already in use").
+      - name: Keep the servers' ports free
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=33080,33084,33106,33114,54313,54318
       # Docker Hub refuses GitHub's runners now and then (429 Too Many
       # Requests): images come through Google's public Docker Hub mirror, and
       # from Docker Hub only when the mirror lacks one.
