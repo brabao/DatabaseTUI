@@ -589,13 +589,20 @@ impl<'s> Parser<'s> {
             return Ok(());
         };
         let quotes = "‘’‚‛“”„‟´′″«»‹›＇＂";
+        let operator = match c {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => Some("-"),
+            '≥' => Some(">="),
+            '≤' => Some("<="),
+            '≠' => Some("<>"),
+            _ => None,
+        };
         Err(match c {
+            c if operator.is_some() => {
+                let what = SqlErrorKind::Operator(c.to_string(), operator);
+                refusal_at(what, t.start + at)
+            }
             c if is_hidden(c) || quotes.contains(c) => {
                 self.refusal(|p| SqlErrorKind::OddCharacter(p, c), span(t))
-            }
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => {
-                let what = SqlErrorKind::Operator(c.to_string(), Some("-"));
-                refusal_at(what, t.start + at)
             }
             c => self.refusal(|p| SqlErrorKind::NameCharacter(p, c), span(t)),
         })

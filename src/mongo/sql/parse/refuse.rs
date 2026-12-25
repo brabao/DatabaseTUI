@@ -22,18 +22,10 @@ impl Parser<'_> {
             };
         };
         let refusal = self.refuse_token(t, wanted);
-        let Some((script, select_may_end)) = self.script() else {
-            return refusal;
-        };
-        // On a line that goes on with the `SELECT`, a part that is known not to
-        // be accepted says more: `WHERE\n  a::date = b`.
-        let is_vague = matches!(
-            refusal.what,
-            SqlErrorKind::Unexpected(..) | SqlErrorKind::Operator(..)
-        );
-        match select_may_end || is_vague {
-            true => script,
-            false => refusal,
+        // On a line that goes on with the `SELECT`, the token is what is wrong.
+        match self.script() {
+            Some((script, true)) => script,
+            _ => refusal,
         }
     }
 
@@ -174,7 +166,12 @@ impl Parser<'_> {
         if open > 0 || (!from && from_ahead) {
             return None;
         }
-        let may_end = before.last().is_some_and(|t| self.ends_a_value(*t));
+        let may_end = match before {
+            // `BY` is no reserved word: alone, it is a name.
+            [.., clause, by] if self.is_group_or_order_by(*clause, *by) => false,
+            [.., last] => self.ends_a_value(*last),
+            [] => false,
+        };
         let t = rest[0];
         let text = self.text(t);
         let is_sql = match t.kind {
@@ -201,6 +198,12 @@ impl Parser<'_> {
         };
         let script = self.refusal(SqlErrorKind::Script, line);
         Some((script, may_end))
+    }
+
+    /// Whether `clause` and `by` are the words of a `GROUP BY` or an `ORDER BY`.
+    fn is_group_or_order_by(&self, clause: Token, by: Token) -> bool {
+        let is = |t: Token, word: &str| self.text(t).eq_ignore_ascii_case(word);
+        is(by, "BY") && (is(clause, "GROUP") || is(clause, "ORDER"))
     }
 
     /// Whether a value, a name or a clause may end with `t`.

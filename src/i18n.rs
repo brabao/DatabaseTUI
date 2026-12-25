@@ -4634,8 +4634,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::WelcomeSaveFailed) => {
             "Não foi possível criar {path}: {msg}. A tela de boas-vindas volta no próximo início."
         }
-        (Locale::En, Msg::SqlScript) => "`{part}` is not part of the SELECT: end the SELECT with `;` before it.",
-        (Locale::PtBr, Msg::SqlScript) => "`{part}` não faz parte do SELECT: termine o SELECT com `;` antes.",
+        (Locale::En, Msg::SqlScript) => "`{part}` does not continue the SELECT: check the spelling or, if it is JavaScript, put `;` before it.",
+        (Locale::PtBr, Msg::SqlScript) => "`{part}` não continua o SELECT: confira a escrita ou, se for JavaScript, ponha `;` antes.",
         (Locale::En, Msg::SqlUnexpected) => "`{part}` is not expected here; what goes here is {wanted}.",
         (Locale::PtBr, Msg::SqlUnexpected) => "`{part}` não é esperado aqui; o que vai aqui é {wanted}.",
         (Locale::En, Msg::SqlUnfinished) => "The SELECT is not finished: {wanted} is missing.",

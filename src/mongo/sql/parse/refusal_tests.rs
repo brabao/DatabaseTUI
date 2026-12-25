@@ -291,6 +291,9 @@ fn conditions_and_values_that_are_refused() {
         ("SELECT ^preço€ FROM t", NameCharacter(s("preço€"), '€')),
         ("SELECT a.^b™ FROM t", NameCharacter(s("b™"), '™')),
         ("SELECT a ^– 1 FROM t", Operator(s("–"), Some("-"))),
+        ("SELECT a FROM t WHERE a ^≥ 5", Operator(s("≥"), Some(">="))),
+        ("SELECT a FROM t WHERE a^≤5", Operator(s("≤"), Some("<="))),
+        ("SELECT a FROM t WHERE a ^≠ 5", Operator(s("≠"), Some("<>"))),
         ("SELECT ObjectId(^'x') FROM t", ObjectId(s("'x'"))),
         ("SELECT UUID(^'x') FROM t", Uuid(s("'x'"))),
         (
@@ -477,11 +480,18 @@ fn javascript_after_a_select_says_to_end_it() {
         ("SELECT * FROM t ORDER\nBY (a) b", "b"),
         ("SELECT * FROM t WHERE\n(a = 1) b", "b"),
         ("SELECT a FROM t WHERE a = 1\nAND (b = 1) c", "c"),
+        // The line before does not end the `SELECT`, so this one goes on with it.
+        ("SELECT * FROM t WHERE\n  a = 1 b", "b"),
+        ("SELECT * FROM t ORDER BY a,\n  b c", "c"),
+        ("SELECT * FROM t GROUP BY\n  a b", "b"),
+        ("SELECT * FROM\n  t x y", "y"),
+        ("SELECT * FROM t JOIN u ON\n  t.a = u.a c", "c"),
     ] {
-        let SqlErrorKind::Unexpected(part, _) = refused(text).what else {
-            panic!("{text}: {:?}", refused(text));
+        let e = refused(text);
+        let SqlErrorKind::Unexpected(part, _) = e.what else {
+            panic!("{text}: {e:?}");
         };
-        assert_eq!(part, what);
+        assert_eq!((part.as_str(), e.at), (what, text.rfind(what).unwrap()));
     }
     // The `(` of a function may be on another line, inside what is still open.
     for text in [
