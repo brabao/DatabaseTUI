@@ -7,11 +7,12 @@ Ligue um túnel SSH no formulário da conexão para alcançar um banco que só u
 
 ![Abrindo um túnel SSH por um bastion](../../media/ssh-tunnel.gif)
 
-Ligue **Túnel SSH** no formulário da conexão (PostgreSQL, MySQL e MariaDB; SQLite é um
-arquivo local) para alcançar um banco que só um bastion enxerga. O databasetui abre a conexão
+Ligue **Túnel SSH** no formulário da conexão (PostgreSQL, MySQL, MariaDB e MongoDB; SQLite
+é um arquivo local) para alcançar um banco que só um bastion enxerga. O databasetui abre a conexão
 SSH sozinho, em segundo plano (não precisa do binário `ssh`, exceto para um
 `ProxyCommand`), e o driver do banco fala com um socket Unix privado que o túnel encaminha
-para o host e a porta do banco do formulário. O túnel é compartilhado por todas as abas e
+para o host e a porta do banco do formulário. No MongoDB é uma porta do `127.0.0.1` no lugar
+do socket, com usuário e senha aleatórios só dela. O túnel é compartilhado por todas as abas e
 sessões da mesma conexão salva e fecha cerca de um minuto depois do último uso.
 
 No `connections.toml` o túnel é uma subtabela da conexão:

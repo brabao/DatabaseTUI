@@ -800,7 +800,7 @@ Fica para depois (limites aceitos, sem etapa marcada):
   `Client::shutdown()`, nenhum em 400. O app já termina com `shutdown_timeout(500ms)`, e o CLI não
   mostrou nenhum em 750 execuções.
 
-## Etapa 5 — SQL→Mongo: em andamento
+## Etapa 5 — SQL→Mongo: concluída
 
 Spec próprio: `../specs/2026-12-23-sql-para-mongo-design.md`. Plano `2026-12-23-mongodb-etapa-5.md`
 (10 tarefas), com a revisão independente e a varredura de conflitos já aplicadas aos dois textos.
@@ -817,7 +817,8 @@ Spec próprio: `../specs/2026-12-23-sql-para-mongo-design.md`. Plano `2026-12-23
 | 8. autocomplete | concluída | `4a0409a`, `1ea59bb`, `b6b74e8`, `11def39`, `bf0945e`, `cfe5e10`, `047ebf9` |
 | 9. servidor real | concluída | `70d1f05`, `605ee5a`, `982f5f6`, `9ff4607`, `08a516b` |
 | 10. documentação e verificação final | concluída | `e81fede`, `df6bc0f`, `e89be05`, `b0a8728`, `657518e` |
-| Correções da revisão final | concluída | `0a4656a`, `ddd112f`, `f0c4d02`, `249275c`, `d90f819` e o commit deste texto |
+| Correções da revisão final | concluída | `0a4656a`, `ddd112f`, `f0c4d02`, `249275c`, `d90f819`, `4e273af` |
+| Observações menores e merge da main (0.18.0) | concluída | `c71ddeb`, `3228476`, `3903b3a`, `3d3959d`, `78d7a6a`, `e78df7c`, `c7f03b8` (merge), `db78b08`, `3a1ed77`, `57a75c7`, `0ae64fe`, `fee6e99` |
 
 Verificado em servidor real (`DBTUI_IT=1 scripts/it.sh`, com os três do MongoDB, e uma vez com todos os
 serviços, PostgreSQL, MySQL, MariaDB e SSH incluídos; tudo verde):
@@ -959,7 +960,12 @@ Limites / fica para depois:
 - a pergunta ao servidor sobre onde a sessão do agente está não tem limite de tempo quando a rede para; o
   F9 a interrompe;
 - com linhas, um `ObjectId` escrito como texto e um apelido no `WHERE` continuam sem aviso num `OR` ou num
-  `CASE`: a (37) é só das datas e dos nomes entre aspas duplas;
+  `CASE`: a (37) é só das datas e dos nomes entre aspas duplas. O mesmo vale para `campo <> '65a1…'` com um
+  `ObjectId` escrito como texto, também numa parte de um `AND`: as linhas incluem o documento que a pessoa
+  queria tirar;
+- no MySQL e no MariaDB, quando o servidor recusa o `USE` de um database recém-escolhido, um statement que já
+  esperava atrás dele roda no database antigo, o que o cabeçalho ainda mostra (raro, anterior a este
+  trabalho; `src/db/worker.rs`, `serve`: o statement que espera devia falhar com o erro do `USE`);
 - o autocomplete fica em "precisa de login" quando a falha da conexão dele sem senha chega depois que a
   aba já conectou, e nenhum `F5` o tira de lá; recarregar com `Ctrl+Space` conserta (raro, anterior à
   etapa). É isto que o teste `missing_password_prompts_then_runs` (`tests/app_flow.rs`) mostra em cerca de

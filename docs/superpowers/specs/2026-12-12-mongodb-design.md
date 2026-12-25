@@ -1270,3 +1270,8 @@ Resolvido no plano da etapa 4 (`docs/superpowers/plans/2026-12-22-mongodb-etapa-
 transação de uma aba abre, falha e expira (§7.11), o que o explain aceita e como a resposta vira
 árvore (§7.12), o que o agente faz sem perguntar e o que ele fica sabendo das suas escritas (§7.8,
 §7.13), e o que o autocomplete oferece nos argumentos e quando ele lê uma amostra (§7.7).
+
+Resolvido no plano da etapa 5 (`docs/superpowers/plans/2026-12-23-mongodb-etapa-5.md`) e no spec próprio
+(`2026-12-23-sql-para-mongo-design.md`): quando um statement é SQL e onde ele termina, o que cada nome quer
+dizer, a ordem dos estágios, a lógica do `NULL`, o `JOIN`, o que é recusado e o que continua diferente do SQL,
+os avisos de uma resposta vazia e o comando que mostra o JavaScript gerado.
