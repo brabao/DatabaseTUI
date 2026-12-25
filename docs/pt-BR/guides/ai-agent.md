@@ -39,7 +39,7 @@ O cabeçalho mostra a conexão, o modelo e o modo; depois de cada resposta, uma 
 | `Ctrl+L` | Alternar entre o modo Leitura e o Livre |
 | `Space` | Expandir ou recolher a chamada selecionada |
 | `y` | Copiar o SQL da chamada selecionada |
-| `o` | Abrir o SQL da chamada selecionada num console novo da mesma conexão |
+| `o` | Abrir o SQL da chamada selecionada num console novo da mesma conexão, no database onde ela rodou |
 | `F9` | Cancelar a resposta em andamento e a consulta do agente em execução |
 | `F7` / `F8` | Commit / rollback da transação do agente (modo Livre, aba IA focada) |
 

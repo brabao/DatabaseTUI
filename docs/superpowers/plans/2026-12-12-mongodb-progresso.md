@@ -914,7 +914,11 @@ Avisos:
 - (37) o aviso de um nome entre aspas duplas ou de uma data como texto aparece também com linhas quando a
   comparação não é uma parte ligada por `AND` do `WHERE` (amplia a 15 e a 28), porque ali ela dá um número
   errado com linhas — custo: quem guarda datas como texto vê, num `OR` ou num `CASE`, um aviso com um "se"
-  que não vale para ele.
+  que não vale para ele;
+- (40) o `<>` e o `!=` com uma data como texto ou com um nome entre aspas duplas contam como um `NOT … =`, e o
+  aviso aparece também com linhas numa parte de um `AND` (corrige a 37), porque linhas encontradas não provam que
+  um "diferente" foi lido como a pessoa queria — custo: um aviso debaixo de uma resposta certa quando as datas
+  são guardadas como texto.
 
 O database da sessão e o agente:
 - (30) o database atual segue o `db` depois de cada statement, como o `mongosh` — custo: uma leitura do
@@ -927,6 +931,14 @@ O database da sessão e o agente:
 Autocomplete:
 - (33) nenhum snippet dentro de um `SELECT` no MongoDB, nem os da pessoa, porque um snippet não tem como
   dizer que serve ali, e a maioria seria recusada — custo: quem tem snippets de SQL não os vê.
+
+Fechamento da etapa:
+- (39) as cinco observações menores da última revisão e o resto da B-M1 (um database escolhido logo antes de
+  a conexão cair) são corrigidos junto com o merge da main, embora não impedissem a entrega, porque duas delas
+  davam um conselho falso e cada uma são poucas linhas — custo: um diff pequeno revisado com o merge, e não
+  sozinho;
+- (41) a main (0.17.0 e 0.18.0) entra no branch por um commit de merge antes do PR, porque sem isso ele não
+  poderia ser mesclado — custo: mais uma verificação completa.
 
 Limites / fica para depois:
 - (11) no lexer linha a linha das abas SQL, `${"a\` seguido de uma quebra de linha é colorido de outro
@@ -948,8 +960,10 @@ Limites / fica para depois:
   F9 a interrompe;
 - com linhas, um `ObjectId` escrito como texto e um apelido no `WHERE` continuam sem aviso num `OR` ou num
   `CASE`: a (37) é só das datas e dos nomes entre aspas duplas;
-- `missing_password_prompts_then_runs` (`tests/app_flow.rs`) estoura o tempo em cerca de 1 de cada 75
-  execuções, também antes destas correções;
+- o autocomplete fica em "precisa de login" quando a falha da conexão dele sem senha chega depois que a
+  aba já conectou, e nenhum `F5` o tira de lá; recarregar com `Ctrl+Space` conserta (raro, anterior à
+  etapa). É isto que o teste `missing_password_prompts_then_runs` (`tests/app_flow.rs`) mostra em cerca de
+  1 de cada 75 execuções, e não o limite de tempo dele: um limite maior não ajuda;
 - snippets para o MongoDB: aceitar "mongodb" em `dialects` e oferecer num `SELECT` só os da pessoa que o
   citam;
 - a pergunta de produção de um SQL rodado numa aba não diz a conexão nem o database;
