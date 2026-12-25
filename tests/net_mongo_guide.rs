@@ -279,12 +279,12 @@ async fn what_the_guide_says_is_so() {
             ),
             // Documents that add up to 0: only the count tells.
             (
-                "SELECT SUM(total - total) AS s FROM orders WHERE status <> '2026-01-01'",
+                "SELECT SUM(total - total) AS s FROM orders WHERE status > '2026-01-01'",
                 true,
             ),
             (
                 "SELECT COUNT(*) AS n, SUM(total - total) AS s FROM orders \
-                 WHERE status <> '2026-01-01'",
+                 WHERE status > '2026-01-01'",
                 false,
             ),
         ] {

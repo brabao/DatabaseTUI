@@ -152,6 +152,10 @@ async fn wrong_rows_have_a_note() {
                 ),
                 vec![Value::Text("Ana".into()), n(0)],
             ),
+            (
+                format!("SELECT COUNT(*) AS n FROM {c} WHERE total = 10 AND day <> '2026-05-01'"),
+                vec![n(3)],
+            ),
         ] {
             let out = run(&mut s, &sql).await.unwrap();
             assert_eq!(out.rows, [wrong], "{}: {sql}", t.name);
@@ -217,7 +221,7 @@ async fn an_aggregate_of_nothing_has_its_note() {
             assert_eq!(out.log, [note(&nothing)], "{}: {nothing}: {out:?}", t.name);
         }
         let some =
-            format!("SELECT SUM(total) AS s, MAX(total) AS m FROM {c} WHERE uf <> '2026-01-01'");
+            format!("SELECT SUM(total) AS s, MAX(total) AS m FROM {c} WHERE uf > '2026-01-01'");
         let out = run(&mut s, &some).await.unwrap();
         assert_eq!(
             out.rows,
@@ -237,7 +241,7 @@ async fn an_aggregate_of_nothing_has_its_note() {
             "CAST(COUNT(*) AS TEXT)",
             "CASE WHEN COUNT(*) > 0 THEN 'y' ELSE 'n' END",
         ] {
-            let sql = format!("SELECT {column} AS n FROM {c} WHERE uf <> '2026-01-01'");
+            let sql = format!("SELECT {column} AS n FROM {c} WHERE uf > '2026-01-01'");
             let out = run(&mut s, &sql).await;
             let out = out.unwrap_or_else(|e| panic!("{}: {sql}: {e}", t.name));
             assert!(out.log.is_empty(), "{}: {sql}: {out:?}", t.name);

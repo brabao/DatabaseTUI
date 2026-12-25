@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use crate::i18n::{trf, Msg};
 
-use super::ast::{Aggregate, CondKind, Expr, ExprKind, Item, JoinKind, Name, Node, Select};
+use super::ast::{
+    Aggregate, Comparison, CondKind, Expr, ExprKind, Item, JoinKind, Name, Node, Select,
+};
 use super::error::part;
 use super::expr::{kind, Kind};
 use super::literal::{self, DateFault};
@@ -75,7 +77,8 @@ pub(super) struct Notes {
 #[derive(Clone, Copy, PartialEq)]
 enum At {
     /// The `WHERE` or the `ON` of an inner `JOIN`, or a part of its `AND`: a row found proves
-    /// it true, so it was read as it was meant.
+    /// it true, so it was read as it was meant. Not so for a `<>`, which a value that was
+    /// misread makes true: it counts as [`At::Inside`].
     Proved,
     /// Anywhere else in a `WHERE` or an `ON`.
     Inside,
@@ -184,10 +187,8 @@ impl Found<'_> {
             },
             Node::Cond(c) => match &c.kind {
                 CondKind::And(_) => inside = at,
-                CondKind::Compare(a, _, b) => {
-                    self.quoted(b, a, at);
-                    self.compared(a, [b], at);
-                }
+                CondKind::Compare(a, Comparison::NotEqual, b) => self.both(a, b, inside),
+                CondKind::Compare(a, _, b) => self.both(a, b, at),
                 CondKind::Between { of, low, high } => self.compared(of, [low, high], at),
                 CondKind::In(of, list) => {
                     // A row found may be of a value that was read right.
@@ -234,6 +235,12 @@ impl Found<'_> {
         Node::Expr(column).any(&mut |node| {
             as_field(node).is_some_and(|(_, path)| self.names.inside(path).first() == Some(name))
         })
+    }
+
+    /// Looks at `a` and `b`, compared with each other.
+    fn both(&mut self, a: &Expr, b: &Expr, at: At) {
+        self.quoted(b, a, at);
+        self.compared(a, [b], at);
     }
 
     /// Looks at `a`, compared with each one of `others`.

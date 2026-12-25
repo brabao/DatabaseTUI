@@ -140,8 +140,8 @@ aviso abaixo da grade diz para escrever `DATE '…'`:
 SELECT _id FROM orders WHERE created_at >= '2026-01-01'
 ```
 
-Num `OR`, num `NOT` ou num `CASE`, no `ON` de um `LEFT JOIN` e num `HAVING`, podem vir linhas mesmo
-assim, e elas podem estar erradas. Ali o aviso aparece também com linhas:
+Com `<>`, num `OR`, num `NOT` ou num `CASE`, no `ON` de um `LEFT JOIN` e num `HAVING`,
+podem vir linhas mesmo assim, e elas podem estar erradas. Ali o aviso aparece também com linhas:
 
 ```sql
 SELECT CASE WHEN created_at >= '2026-01-01' THEN 'new' ELSE 'old' END AS age, COUNT(*) AS orders

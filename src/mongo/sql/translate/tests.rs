@@ -509,6 +509,21 @@ fn a_note_goes_with_rows_when_they_prove_nothing() {
         ),
         ("SELECT a FROM t WHERE NOT s = \"y\"".into(), quoted("y")),
         ("SELECT a FROM t WHERE s NOT IN (\"y\")".into(), quoted("y")),
+        // The rows found for "different" may be there because it was misread.
+        ("SELECT a FROM t WHERE s <> \"y\"".into(), quoted("y")),
+        (
+            "SELECT a FROM t WHERE a = 1 AND \"y\" != s".into(),
+            quoted("y"),
+        ),
+        (
+            format!("SELECT a FROM t WHERE a = 1 AND d <> {day}"),
+            date("d"),
+        ),
+        (format!("SELECT a FROM t WHERE {day} != d"), date("d")),
+        (
+            format!("SELECT a.k FROM a JOIN b ON a.x = b.x AND b.d <> {day}"),
+            date("b.d"),
+        ),
         (
             format!("SELECT a FROM t WHERE a = 1 AND (b = 2 OR d < {day})"),
             date("d"),

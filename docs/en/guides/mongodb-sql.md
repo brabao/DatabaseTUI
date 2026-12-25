@@ -140,8 +140,8 @@ note below the grid says to write `DATE '…'`:
 SELECT _id FROM orders WHERE created_at >= '2026-01-01'
 ```
 
-In an `OR`, a `NOT` or a `CASE`, in the `ON` of a `LEFT JOIN`, and in a `HAVING`, rows can come all
-the same, and they can be wrong. There the note shows with rows too:
+With `<>`, in an `OR`, a `NOT` or a `CASE`, in the `ON` of a `LEFT JOIN`, and in a
+`HAVING`, rows can come all the same, and they can be wrong. There the note shows with rows too:
 
 ```sql
 SELECT CASE WHEN created_at >= '2026-01-01' THEN 'new' ELSE 'old' END AS age, COUNT(*) AS orders

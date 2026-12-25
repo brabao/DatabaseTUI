@@ -1296,8 +1296,8 @@ SQL database, is `superpowers/specs/2026-12-23-sql-para-mongo-design.md`; the gu
   They go to the log after the rows, only when nothing was found: no rows, or the one row of an
   aggregate when every column whose value over nothing is known has that value. Those of
   `notes_with_rows` go with rows too: a date or a quoted name where a row found does not prove that
-  the comparison was read as meant (in an `OR`, a `CASE`, a `HAVING`…). The result panel draws them
-  below the grid.
+  the comparison was read as meant (a `<>`, or in an `OR`, a `CASE`, a `HAVING`…). The result panel
+  draws them below the grid.
 - **The generated JavaScript** (`app::show_js`). The action opens `commented_script` in a new tab
   of the same connection and database and runs nothing. It is in the palette only on a MongoDB
   tab.

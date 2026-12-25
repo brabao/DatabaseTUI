@@ -462,10 +462,13 @@ Vai para a documentação, com exemplos:
   documentos é `null`.
 - **Avisos com linhas:** um nome entre aspas duplas e uma data escrita como texto têm o aviso com linhas ou
   sem quando a comparação não é uma parte ligada por `AND` do `WHERE` ou do `ON` de um `JOIN` interno. Nessas
-  partes, uma linha encontrada prova que a comparação foi lida como a pessoa queria. Num `OR`, num `NOT`, num `IN` com
-  outros valores, num `CASE`, no `ON` de um `LEFT JOIN`, num `HAVING`, num `GROUP BY` e num `ORDER BY` ela não prova nada: as linhas
-  vêm, e podem estar erradas. O aviso diz "se", porque o campo pode mesmo guardar textos: quem guarda datas
-  como texto vê, num `CASE` ou num `OR`, um aviso que não vale para ele. O contrário seria um número errado em silêncio.
+  partes, uma linha encontrada prova que a comparação foi lida como a pessoa queria, menos num `<>` (ou `!=`): uma
+  data é sempre diferente de um texto, e as linhas vêm por isso mesmo. Por isso o `<>` conta como um `NOT … =`, e
+  tem o aviso com linhas também numa parte de um `AND`. Num `OR`, num `NOT`, num `IN` com outros valores, num
+  `CASE`, no `ON` de um `LEFT JOIN`, num `HAVING`, num `GROUP BY` e num `ORDER BY` a linha não prova
+  nada: elas vêm, e podem estar erradas. O aviso diz "se", porque o campo pode mesmo guardar textos: quem guarda
+  datas como texto vê, num `<>`, num `CASE` ou num `OR`, um aviso que não vale para ele. O contrário seria um número
+  errado em silêncio.
 - **Os outros avisos:** vão para o log depois das linhas, e só quando o `SELECT` não encontrou nada: com zero linhas,
   ou na linha única de um agregado sem `GROUP BY` quando cada coluna de `nothing` tem o valor de "nada
   encontrado" (`COUNT` e `SUM` 0, os outros `NULL`, e o que se calcula deles). Sem nenhuma coluna que diga, não
