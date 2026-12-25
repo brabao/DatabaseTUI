@@ -14,6 +14,7 @@ use databasetui::db::DbError;
 use databasetui::i18n::{tr, Msg};
 use databasetui::mongo::sql::{commented_script, translate};
 use databasetui::plan;
+use sqlx::Row;
 
 use common::mongo::{assert_no_transaction_left, long_life, seed, targets, Scratch, DB};
 use common::mongo_session::*;
@@ -472,6 +473,123 @@ async fn counts_of_nothing_are_zero() {
             let want = [vec![Cell::Number(1.0), Cell::Null]];
             assert_eq!(through(&mut s, &sql).await.1, want, "{}: {sql}", t.name);
         }
+    }
+}
+
+/// Whole numbers that a decimal of 64 bits does not hold come out with every digit, and are
+/// compared by all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_numbers_keep_every_digit() {
+    let max = 1_i64 << 53;
+    // As decimals, the ones of each row are the same.
+    let numbers = [
+        [max, max + 1],
+        [-max, -max - 1],
+        [i64::MAX - 1, i64::MAX],
+        [i64::MIN, i64::MIN + 1],
+    ];
+    let numbers: Vec<_> = numbers.into_iter().flatten().collect();
+    assert_ne!(max + 1, (max + 1) as f64 as i64);
+    let docs: Vec<_> = (0..)
+        .zip(&numbers)
+        .map(|(id, n)| doc! {"_id": id, "k": id / 2, "n": *n})
+        .collect();
+    let mut selects = vec![
+        "SELECT _id, n FROM t ORDER BY n".to_string(),
+        "SELECT _id, n FROM t ORDER BY n DESC".into(),
+        "SELECT MIN(n), MAX(n) FROM t".into(),
+        "SELECT k, MIN(n), MAX(n), MAX(n) - MIN(n) FROM t GROUP BY k ORDER BY k".into(),
+        "SELECT k, SUM(n) FROM t WHERE k < 2 GROUP BY k ORDER BY k".into(),
+        "SELECT k, SUM(n) FROM t WHERE k < 2 GROUP BY k HAVING SUM(n) > 18014398509481984 \
+         ORDER BY k"
+            .into(),
+        "SELECT SUM(n) FROM t WHERE n < 0 AND k < 2".into(),
+        "SELECT n, COUNT(*) FROM t GROUP BY n ORDER BY n".into(),
+        "SELECT COUNT(DISTINCT n) FROM t".into(),
+        "SELECT a._id AS a, b._id AS b FROM t a JOIN t b ON a.n = b.n ORDER BY a._id, b._id".into(),
+        "SELECT a._id AS a, b._id AS b FROM t a JOIN t b ON a.k = b.k AND a.n < b.n ORDER BY a._id"
+            .into(),
+        "SELECT _id, n - 1, n * 1, -n FROM t WHERE k < 2 ORDER BY _id".into(),
+        "SELECT _id, ABS(n), COALESCE(n, 0) FROM t WHERE k < 2 ORDER BY _id".into(),
+    ];
+    for n in &numbers {
+        for op in ["=", "<>", "<", "<=", ">", ">="] {
+            selects.push(format!("SELECT _id FROM t WHERE n {op} {n} ORDER BY _id"));
+            selects.push(format!(
+                "SELECT _id, CASE WHEN n {op} {n} THEN 1 ELSE 0 END, {n} FROM t ORDER BY _id"
+            ));
+        }
+        selects.push(format!(
+            "SELECT _id FROM t WHERE n IN (1, {n}) ORDER BY _id"
+        ));
+        selects.push(format!(
+            "SELECT _id FROM t WHERE n BETWEEN {n} AND {n} ORDER BY _id"
+        ));
+    }
+    let mut lite = sqlite(&docs).await;
+    for t in targets() {
+        let scratch = Scratch::new(&t, "whole_numbers");
+        let c = scratch.name();
+        seed(&t, DB, c, docs.clone()).await;
+        let mut s = open_with(&config(&t), Some(DB), &attended(), true).await;
+        for sql in &selects {
+            let on_mongo = sql.replace("FROM t", &format!("FROM {c}"));
+            let on_mongo = on_mongo.replace("JOIN t", &format!("JOIN {c}"));
+            let out = run(&mut s, &on_mongo).await;
+            let out = out.unwrap_or_else(|e| panic!("{}: {on_mongo}: {e}", t.name));
+            let whole = |row: &Vec<Value>| {
+                let value = |value: &Value| match value {
+                    Value::Int(n) => *n,
+                    other => panic!("{}: {sql}: {other:?}", t.name),
+                };
+                row.iter().map(value).collect::<Vec<i64>>()
+            };
+            let got: Vec<_> = out.rows.iter().map(whole).collect();
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql.clone())).fetch_all(&mut lite);
+            let rows = rows.await.unwrap();
+            let want = rows
+                .iter()
+                .map(|row| (0..row.len()).map(|i| row.get::<i64, _>(i)).collect());
+            let want: Vec<Vec<i64>> = want.collect();
+            assert_eq!(got, want, "{}: {sql}", t.name);
+        }
+    }
+}
+
+/// What §6 of the spec says of the databases where it is another way: a `NULL` is before every
+/// value, as in SQLite, and a text is as long as its characters.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_null_is_first_and_a_length_counts_characters() {
+    let docs = vec![
+        doc! {"_id": 1, "n": 5, "s": "ação"},
+        doc! {"_id": 2, "n": Bson::Null, "s": "a"},
+        doc! {"_id": 3, "s": ""},
+        doc! {"_id": 4, "n": -5},
+    ];
+    let mut lite = sqlite(&docs).await;
+    for t in targets() {
+        let scratch = Scratch::new(&t, "null_and_length");
+        let c = scratch.name();
+        seed(&t, DB, c, docs.clone()).await;
+        let mut s = open_with(&config(&t), Some(DB), &attended(), true).await;
+        let n = Cell::Number;
+        for (sql, first) in [
+            ("SELECT _id FROM t ORDER BY n, _id", [2.0, 3.0, 4.0, 1.0]),
+            (
+                "SELECT _id FROM t ORDER BY n DESC, _id",
+                [1.0, 4.0, 2.0, 3.0],
+            ),
+        ] {
+            let want: Vec<_> = first.map(|id| vec![n(id)]).to_vec();
+            let on_mongo = sql.replace("FROM t", &format!("FROM {c}"));
+            assert_eq!(through(&mut s, &on_mongo).await.1, want, "{}", t.name);
+            assert_eq!(on_sqlite(&mut lite, sql).await.1, want, "{sql}");
+        }
+        let sql = "SELECT LENGTH(s), LENGTH('ação') FROM t ORDER BY _id";
+        let on_mongo = sql.replace("FROM t", &format!("FROM {c}"));
+        let want = [n(4.0), n(1.0), n(0.0), Cell::Null].map(|of| vec![of, n(4.0)]);
+        assert_eq!(through(&mut s, &on_mongo).await.1, want, "{}", t.name);
+        assert_eq!(on_sqlite(&mut lite, sql).await.1, want);
     }
 }
 

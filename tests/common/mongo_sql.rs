@@ -158,6 +158,7 @@ pub async fn add_table(c: &mut SqliteConnection, table: &str, docs: &[Document])
             None | Some(Bson::Null) => "NULL".into(),
             Some(Bson::Boolean(b)) => boolean(*b).into(),
             Some(Bson::Int32(n)) => n.to_string(),
+            Some(Bson::Int64(n)) => n.to_string(),
             Some(Bson::Double(n)) => format!("{n:?}"),
             Some(Bson::String(text)) => format!("'{}'", text.replace('\'', "''")),
             Some(Bson::DateTime(date)) => blob(&shown(*date)),

@@ -325,10 +325,25 @@ impl Selects {
         format!("{{{}.{}}}", self.one_of(of), self.one_of(names))
     }
 
+    /// Numbers with two operators and no parentheses: which one is first is for the two to say.
+    fn sum(&mut self, of: &[&'static str]) -> String {
+        let [a, b, c] = [(); 3].map(|()| self.field(of, &NUMBERS));
+        match self.random.below(7) {
+            0 => format!("{a} + {b} * {c}"),
+            1 => format!("{a} * 2 - {b}"),
+            2 => format!("{a} - {b} + {c}"),
+            3 => format!("{a} - {b} / 2.0"),
+            4 => format!("-{a} + {b} * 3"),
+            5 => format!("{a} * {b} / 4.0 - {c}"),
+            _ => format!("{} % 7 * 2 + {b}", self.field(of, &["_id"])),
+        }
+    }
+
     /// A number, or `NULL`, of the collections `of`.
     fn number(&mut self, of: &[&'static str]) -> String {
         let field = self.field(of, &NUMBERS);
-        match self.random.below(12) {
+        match self.random.below(14) {
+            12 | 13 => self.sum(of),
             0 => format!("({field} + {})", self.field(of, &NUMBERS)),
             1 => format!("({field} - {} - 1)", self.field(of, &NUMBERS)),
             2 => format!("ABS({field})"),
@@ -442,12 +457,22 @@ impl Selects {
             return self.test(of);
         }
         self.conditions += 1;
-        let a = self.condition(of, depth - 1);
+        let a = self.part(of, depth - 1);
         if self.is(3) {
-            return format!("NOT ({a})");
+            return format!("NOT {a}");
         }
-        let b = self.condition(of, depth - 1);
-        format!("({a}) {} ({b})", self.one_of(&["AND", "OR"]))
+        let b = self.part(of, depth - 1);
+        format!("{a} {} {b}", self.one_of(&["AND", "OR"]))
+    }
+
+    /// A condition inside another one, in parentheses or not: without them it may end up in
+    /// other parts, the same ones for the two.
+    fn part(&mut self, of: &[&'static str], depth: usize) -> String {
+        let condition = self.condition(of, depth);
+        match self.is(3) {
+            true => format!("({condition})"),
+            false => condition,
+        }
     }
 
     /// Some of the collections `of`: one or all.
@@ -491,7 +516,7 @@ impl Selects {
             let mut parts = Vec::new();
             for _ in 0..*self.random.of(&[1, 1, 2, 3]) {
                 let of = self.some(&all);
-                parts.push(format!("({})", self.condition(&of, 2)));
+                parts.push(self.part(&of, 2));
             }
             let condition = self.bare_field(&parts.join(" AND "));
             from += &format!(" WHERE {condition}");
@@ -551,7 +576,7 @@ impl Selects {
         let key = (!keys.is_empty()).then(|| self.random.of(keys).clone());
         let (text, kind) = match (self.random.below(8), key) {
             (0, Some(key)) if key.kind == Kind::Number => {
-                (format!("({} + 1)", key.text), Kind::Number)
+                (format!("(({}) + 1)", key.text), Kind::Number)
             }
             (0, Some(key)) if key.kind == Kind::Text => {
                 (format!("LOWER({} || 'X')", key.text), Kind::Text)
@@ -606,9 +631,12 @@ impl Selects {
     }
 
     fn having(&mut self, keys: &[Value], columns: &Columns) -> String {
-        let mut parts = Vec::new();
-        for _ in 0..1 + self.random.below(2) {
+        let mut having = String::new();
+        for i in 0..1 + self.random.below(3) {
             self.conditions += 1;
+            if i > 0 {
+                having += self.one_of(&[" AND ", " OR ", " AND NOT ", " OR NOT "]);
+            }
             let number = self.number_of_group();
             let number = self.bare_field(&number);
             let op = self.one_of(&["=", "<>", "<", "<=", ">", ">="]);
@@ -630,10 +658,9 @@ impl Selects {
                 (3, _) => format!("{number} IS {not}NULL"),
                 _ => format!("{number} {op} {}", self.one_of(&["0", "1", "2.5", "10"])),
             };
-            parts.push(part);
+            having += &part;
         }
-        let word = self.one_of(&[" AND ", " OR "]);
-        parts.join(word)
+        having
     }
 
     /// Whether `text`, with the name of a column in it, is also the expression of a column

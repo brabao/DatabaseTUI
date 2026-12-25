@@ -412,6 +412,8 @@ Vai para a documentação, com exemplos:
   documento (medido). `'%a%b%z'` também, num texto que termina em `z` e só não tem o `b`. E `'%a%z'` num
   array em que um elemento termina em `z` e outro, longo, não: com `'%a%qual'` e `["qual", 100 mil letras
   a]`, 38 segundos no 6.0 e 3 milissegundos no 8.0 (medido).
+- Num `ORDER BY`, `NULL` vem antes de tudo na ordem crescente e depois de tudo no `DESC`, como no MySQL e no
+  SQLite, e ao contrário do PostgreSQL.
 - Os textos são ordenados e comparados byte a byte: `Z` vem antes de `a`, e `é` depois de `z`.
 - Um `NaN` não passa em `WHERE a < 5`; num `CASE`, entre dois campos, contra uma expressão (`a < 10 / 2`) e
   num `MIN` ou `MAX`, é menor que qualquer número.
@@ -437,6 +439,8 @@ Vai para a documentação, com exemplos:
 - `CAST(x AS TEXT)` escreve como o servidor: `5.0` vira `5`, e uma data vira `2026-01-31T00:00:00.000Z`.
 - `CONCAT(a, b)` é `NULL` quando uma das partes é, como `a || b`; em alguns bancos, o SQLite entre eles, ele
   pula o `NULL`: use `COALESCE(b, '')`.
+- `LENGTH` conta caracteres: `LENGTH('ação')` é 4, como no PostgreSQL e no SQLite. O do MySQL conta bytes, e
+  dá 6.
 - `LOWER` e `UPPER` só mudam letras sem acento.
 - Datas e horas sem fuso são UTC. Somar um número a um campo de data soma milissegundos: use `INTERVAL`.
 - `SELECT *, x AS s` troca o campo `s` do documento.
