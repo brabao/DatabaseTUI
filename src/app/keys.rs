@@ -19,6 +19,7 @@ use super::nav::{NavKeys, NavStep};
 use crate::config::keys::{KeySettings, KeySpec};
 use crate::config::settings::Keymap;
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::Language;
 
 pub use crate::editor::vim::LeaderKeys;
 
@@ -183,6 +184,9 @@ pub enum Action {
     ToggleTxMode,
     /// Read `snippets.toml` again (palette only).
     ReloadSnippets,
+    /// MongoDB tab: open in a new console the JavaScript that the `SELECT` under the cursor (or
+    /// the selection) becomes, without running it (palette only).
+    ShowJavaScript,
     /// Show, focus or hide the AI tab.
     ToggleAi,
     /// AI: send the question typed in the input line.
@@ -279,6 +283,7 @@ impl Action {
         Action::ToggleButtons,
         Action::ToggleTxMode,
         Action::ReloadSnippets,
+        Action::ShowJavaScript,
         Action::ToggleAi,
         Action::AiSend,
         Action::AiNewConversation,
@@ -296,8 +301,17 @@ impl Action {
         Action::ToggleButtons,
         Action::ToggleTxMode,
         Action::ReloadSnippets,
+        Action::ShowJavaScript,
         Action::AiSetKey,
     ];
+
+    /// Whether the palette lists the action on a tab whose language is `lang`.
+    pub fn is_for(self, lang: Language) -> bool {
+        match self {
+            Action::ShowJavaScript => lang == Language::MongoShell,
+            _ => true,
+        }
+    }
 
     /// Description in the help and the shortcuts reference
     /// (`docs/*/reference/shortcuts.md`), where related actions share one
@@ -392,6 +406,7 @@ impl Action {
             Action::ToggleButtons => Msg::KeyToggleButtons,
             Action::ToggleTxMode => Msg::KeyToggleTxMode,
             Action::ReloadSnippets => Msg::KeyReloadSnippets,
+            Action::ShowJavaScript => Msg::KeyShowJavaScript,
             Action::ToggleAi => Msg::KeyToggleAi,
             Action::AiSend => Msg::KeyAiSend,
             Action::AiNewConversation => Msg::KeyAiNewConversation,
@@ -482,6 +497,7 @@ impl Action {
             Action::ToggleButtons => "toggle_buttons",
             Action::ToggleTxMode => "toggle_tx_mode",
             Action::ReloadSnippets => "reload_snippets",
+            Action::ShowJavaScript => "show_javascript",
             Action::ToggleAi => "toggle_ai",
             Action::AiSend => "send",
             Action::AiNewConversation => "new_conversation",
@@ -2153,6 +2169,7 @@ mod tests {
             | Action::ToggleButtons
             | Action::ToggleTxMode
             | Action::ReloadSnippets
+            | Action::ShowJavaScript
             | Action::ToggleAi
             | Action::AiSend
             | Action::AiNewConversation

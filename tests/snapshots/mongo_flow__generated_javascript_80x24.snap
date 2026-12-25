@@ -1,0 +1,28 @@
+---
+source: tests/mongo_flow.rs
+expression: screen
+---
+╭ Arquivos ────────────╮ 📄  console-1● │ 📄  console-2●                          
+│  📄  a.sql            │╭ 🍃  mongo ────────────────────────────────────────────╮
+│                      ││ 1  // SELECT uf, COUNT(*) AS n                       │
+│                      ││ 2  // FROM c                                         │
+│                      ││ 3  // WHERE total > 10                               │
+│                      ││ 4  // GROUP BY uf                                    │
+│                      ││ 5  // ORDER BY n DESC                                │
+│                      ││ 6  db.c.aggregate([                                  │
+╰──────────────────────╯│ 7    {$match: {total: {$gt: 10}}},                   │
+╭ Bancos ──────────────╮│ 8    {$group: {_id: {k0: {$ifNull: ["$uf", null]}}, a│
+│▸ 🍃  mongo            ││ 9    {$sort: {a0: -1}},                              │
+│                      ││10    {$project: {_id: 0, uf: "$_id.k0", n: "$a0"}}   │
+│                      ││11  ])                                                │
+│                      │╰──────────────────────────────────────────────────────╯
+│                      │╭────────────────────────────────────────────── Result ╮
+│                      ││Sem resultado. Tecle F5 para executar.                │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╰──────────────────────╯╰──────────────────────────────────────────────────────╯
+ F12 / ? Ajuda   Ctrl+Q Sair   F5 / Ctrl+Enter Executar   F6 Escolher conexão  …

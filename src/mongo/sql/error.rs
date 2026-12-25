@@ -260,7 +260,7 @@ pub enum NameFault {
 const MAX_PART: usize = 40;
 
 /// `text` in one line, cut when it is long, to show in a message.
-pub(super) fn part(text: &str) -> String {
+pub(crate) fn part(text: &str) -> String {
     let mut out = String::new();
     let words = text.split_whitespace().take(MAX_PART);
     for (i, word) in words.enumerate() {

@@ -118,6 +118,7 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys]` | `toggle_buttons` | Mostrar/ocultar botões |
 | `[keys]` | `toggle_tx_mode` | Alternar autocommit/manual |
 | `[keys]` | `reload_snippets` | Recarregar snippets |
+| `[keys]` | `show_javascript` | Mostrar o JavaScript gerado |
 | `[keys]` | `toggle_ai` | IA: mostrar, focar, ocultar |
 | `[keys]` | `set_ai_key` | IA: configurar a chave de API |
 | `[keys.files]` | `open` | Abrir arquivo / expandir pasta |

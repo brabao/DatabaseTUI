@@ -34,6 +34,7 @@ pub(crate) mod parse;
 mod translate;
 pub(crate) mod words;
 
+pub(crate) use error::part;
 pub use error::{NameFault, SqlError, SqlErrorKind, Wanted};
 pub use notes::Note;
 pub use nothing::Nothing;
@@ -83,6 +84,51 @@ pub(crate) fn may_be_sql(text: &str) -> bool {
         .into_iter()
         .chain(STATEMENTS.iter().map(|(word, _)| *word));
     words.any(|word| first.eq_ignore_ascii_case(word))
+}
+
+/// The translation of the `SELECT` that `text` is, or `None` when it is a script. `text` is a
+/// statement, and may have the comments and the `;` around it that the AI agent sends. Any other
+/// statement of SQL is an error, and so is a `SELECT` that cannot be translated, with its
+/// position in `text`.
+pub fn read(text: &str) -> Result<Option<Translation>, SqlError> {
+    if !may_be_sql(text) {
+        return Ok(None);
+    }
+    // With more than one statement it is a script, which the engine refuses or not.
+    let range = match super::split_statements(text).as_slice() {
+        [one] => one.clone(),
+        _ => 0..text.len(),
+    };
+    let statement = &text[range.clone()];
+    let read = match kind(statement) {
+        Kind::Script => return Ok(None),
+        Kind::Select => translate(statement),
+        Kind::OtherSql(word) => Err(SqlError {
+            what: SqlErrorKind::OtherStatement(word),
+            // Only comments come before the word.
+            at: start_of_code(statement),
+        }),
+    };
+    read.map(Some).map_err(|e| SqlError {
+        at: range.start + e.at,
+        ..e
+    })
+}
+
+/// The script that shows `js`, the translation of `statement`: the SQL in `//` comments, and the
+/// JavaScript below them. No text of the SQL is out of the comments, so each of its lines ends
+/// where JavaScript ends one.
+pub fn commented_script(statement: &str, js: &str) -> String {
+    let mut out = String::new();
+    let sql = statement.replace("\r\n", "\n");
+    for line in sql.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        out.push_str(if line.is_empty() { "//" } else { "// " });
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(js);
+    out.push('\n');
+    out
 }
 
 /// Where the first word of `statement` starts, after the comments before it.
@@ -394,6 +440,36 @@ mod tests {
         // The word at `at`, which ends its line or not.
         assert!(opens_select("é; select 1", 4));
         assert!(opens_select("select\n= 1", 0), "only its line is read");
+    }
+
+    /// Whatever the SQL has, the script is one statement and starts where the JavaScript does.
+    #[test]
+    fn the_sql_of_a_script_is_all_in_comments() {
+        let shown = |sql: &str| commented_script(sql, "db.c.aggregate([])");
+        assert_eq!(
+            shown("SELECT a -- b\n\nFROM c"),
+            "// SELECT a -- b\n//\n// FROM c\ndb.c.aggregate([])\n"
+        );
+        for end in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
+            let script = shown(&format!("SELECT 'a{end}x() */ {end}{end}y(' FROM c"));
+            assert_eq!(
+                script,
+                "// SELECT 'a\n// x() */ \n//\n// y(' FROM c\ndb.c.aggregate([])\n"
+            );
+        }
+        for sql in [
+            "SELECT 'a\u{85}\u{b}\u{c}x()",
+            "/* SELECT",
+            "SELECT \\",
+            "`${x",
+        ] {
+            let script = shown(sql);
+            let statements = crate::mongo::split_statements(&script);
+            let [one] = statements.as_slice() else {
+                panic!("{script}: {statements:?}");
+            };
+            assert_eq!(&script[one.clone()], "db.c.aggregate([])");
+        }
     }
 
     /// Cut at the end of a line, a text gives every line the answer it has

@@ -4,11 +4,7 @@
 use crate::db::types::Value;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
-use crate::mongo::split_statements;
-use crate::mongo::sql::{
-    kind, may_be_sql, mistake, translate, Kind, Mistake, Note, Nothing, SqlError, SqlErrorKind,
-    Translation,
-};
+use crate::mongo::sql::{self, mistake, Mistake, Note, Nothing, Translation};
 
 /// A `SELECT`, ready to run.
 pub(super) struct Select {
@@ -22,46 +18,28 @@ pub(super) struct Select {
     nothing: Option<Vec<(usize, Nothing)>>,
 }
 
-/// The `SELECT` that `text` is, or `None` when it is a script. `text` is a statement, and may
-/// have the comments and the `;` around it that the AI agent sends. Any other statement of SQL
-/// is an error, and so is a `SELECT` that cannot be translated, with its position in `text`.
+/// The `SELECT` that `text` is, or `None` when it is a script, as [`sql::read`] reads it.
 pub(super) fn read(text: &str) -> Result<Option<Select>, DbError> {
-    if !may_be_sql(text) {
-        return Ok(None);
-    }
-    // With more than one statement it is a script, which the engine refuses or not.
-    let range = match split_statements(text).as_slice() {
-        [one] => one.clone(),
-        _ => 0..text.len(),
-    };
-    let statement = &text[range.clone()];
-    let error = |e: SqlError| DbError::Query {
+    let translation = sql::read(text).map_err(|e| DbError::Query {
         message: e.message(),
-        position: Some(range.start + e.at),
-    };
-    let translation = match kind(statement) {
-        Kind::Script => return Ok(None),
-        Kind::Select => translate(statement).map_err(error)?,
-        Kind::OtherSql(word) => {
-            let what = SqlErrorKind::OtherStatement(word);
-            // Only comments come before the word.
-            let at = crate::mongo::sql::start_of_code(statement);
-            return Err(error(SqlError { what, at }));
+        position: Some(e.at),
+    })?;
+    let select = translation.map(|translation| {
+        let Translation {
+            js,
+            columns,
+            notes,
+            single_row,
+            nothing,
+        } = translation;
+        Select {
+            js: alone(&js),
+            columns,
+            notes,
+            nothing: single_row.then_some(nothing),
         }
-    };
-    let Translation {
-        js,
-        columns,
-        notes,
-        single_row,
-        nothing,
-    } = translation;
-    Ok(Some(Select {
-        js: alone(&js),
-        columns,
-        notes,
-        nothing: single_row.then_some(nothing),
-    }))
+    });
+    Ok(select)
 }
 
 /// `js`, a translation, where a script cannot change what its names are: a variable called

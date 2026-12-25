@@ -9,7 +9,7 @@ use bson::doc;
 use databasetui::db::types::*;
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, Msg};
-use databasetui::mongo::sql::translate;
+use databasetui::mongo::sql::{commented_script, translate};
 use databasetui::plan;
 
 use common::mongo::{assert_no_transaction_left, long_life, seed, targets, Scratch, DB};
@@ -67,6 +67,30 @@ async fn a_select_answers_with_its_columns() {
         let failed = run(&mut s, &format!("SELECT LOWER(_id) + 1 FROM {c}")).await;
         let said = message(failed.unwrap_err());
         assert!(!said.starts_with(start_of(Msg::SqlNotRun)), "{said}");
+    }
+}
+
+/// The JavaScript that the TUI shows of a `SELECT` is a statement with the same rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_script_of_a_select_answers_as_the_select() {
+    for t in targets() {
+        let scratch = sales(&t, "select_script").await;
+        let c = scratch.name();
+        let mut s = open_with(&config(&t), Some(DB), &attended(), true).await;
+        for sql in [
+            format!("SELECT _id, uf -- the state\nFROM {c}\nWHERE uf LIKE 'S%'\nORDER BY _id"),
+            format!("SELECT COUNT(*) AS n, SUM(total) AS s FROM {c}"),
+            format!(
+                "SELECT a._id AS a, b._id AS b FROM {c} a JOIN {c} b ON b.uf = a.uf ORDER BY a, b"
+            ),
+        ] {
+            let script = commented_script(&sql, &translate(&sql).unwrap().js);
+            let of_select = run(&mut s, &sql).await.unwrap();
+            let of_script = run(&mut s, &script).await.unwrap();
+            assert!(!of_select.rows.is_empty(), "{}: {sql}", t.name);
+            assert_eq!(of_script.rows, of_select.rows, "{}: {script}", t.name);
+            assert_eq!(of_script.columns, of_select.columns, "{}", t.name);
+        }
     }
 }
 

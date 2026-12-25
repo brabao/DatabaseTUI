@@ -117,6 +117,7 @@ The names, by table (the list order decides between two of your keys):
 | `[keys]` | `toggle_buttons` | Show/hide buttons |
 | `[keys]` | `toggle_tx_mode` | Toggle autocommit/manual |
 | `[keys]` | `reload_snippets` | Reload snippets |
+| `[keys]` | `show_javascript` | Show generated JavaScript |
 | `[keys]` | `toggle_ai` | AI: show, focus, hide |
 | `[keys]` | `set_ai_key` | AI: set the API key |
 | `[keys.files]` | `open` | Open file / expand folder |

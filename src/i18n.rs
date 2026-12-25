@@ -1925,6 +1925,13 @@ pub enum Msg {
     CompletionConnNotice,
     /// Palette: read `snippets.toml` again.
     KeyReloadSnippets,
+    /// Palette, on a MongoDB tab: show the JavaScript that a `SELECT` becomes.
+    KeyShowJavaScript,
+    /// Status: [`Msg::KeyShowJavaScript`] was asked, by a key, on a tab that is not of MongoDB.
+    JavaScriptMongoOnly,
+    /// Status: [`Msg::KeyShowJavaScript`] was asked for the statement that starts with `{part}`,
+    /// which is not a `SELECT`.
+    AlreadyJavaScript,
     /// Status: `snippets.toml` was read again.
     SnippetsReloaded,
     /// Status: an action needs the active tab to have a connection.
@@ -4609,6 +4616,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CompletionConnNotice) => "metadados de {conn}: {msg}",
         (Locale::En, Msg::KeyReloadSnippets) => "Reload snippets",
         (Locale::PtBr, Msg::KeyReloadSnippets) => "Recarregar snippets",
+        (Locale::En, Msg::KeyShowJavaScript) => "Show generated JavaScript",
+        (Locale::PtBr, Msg::KeyShowJavaScript) => "Mostrar o JavaScript gerado",
+        (Locale::En, Msg::JavaScriptMongoOnly) => "Only a SELECT on a MongoDB connection has JavaScript to show",
+        (Locale::PtBr, Msg::JavaScriptMongoOnly) => "Só um SELECT numa conexão MongoDB tem JavaScript para mostrar",
+        (Locale::En, Msg::AlreadyJavaScript) => "`{part}` is already JavaScript, not a SELECT",
+        (Locale::PtBr, Msg::AlreadyJavaScript) => "`{part}` já é JavaScript, e não um SELECT",
         (Locale::En, Msg::SnippetsReloaded) => "snippets reloaded",
         (Locale::PtBr, Msg::SnippetsReloaded) => "snippets recarregados",
         (Locale::En, Msg::TabWithoutConnection) => "the tab has no connection",

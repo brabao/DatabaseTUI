@@ -27,6 +27,7 @@ use crate::db::worker::RunKind;
 use crate::export::job::{ExportRequest, ExportScope};
 use crate::export::{ExportOptions, Format};
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::Language;
 use crate::secrets::Secret;
 use crate::sql::safety::DestructiveReason;
 use crate::sql::Dialect;
@@ -1012,6 +1013,9 @@ pub struct PaletteState {
     pub selected: usize,
     /// Actions matching `query`, best first.
     pub matches: Vec<Action>,
+    /// The language of the tab it opened on: an action of another one is not
+    /// listed ([`Action::is_for`]).
+    lang: Language,
 }
 
 impl Default for PaletteState {
@@ -1021,12 +1025,18 @@ impl Default for PaletteState {
 }
 
 impl PaletteState {
-    /// An empty palette listing every action.
+    /// An empty palette on a tab with no connection.
     pub fn new() -> Self {
+        Self::on(Language::GENERIC)
+    }
+
+    /// An empty palette on a tab whose language is `lang`, listing every action for it.
+    pub fn on(lang: Language) -> Self {
         let mut p = PaletteState {
             query: String::new(),
             selected: 0,
             matches: Vec::new(),
+            lang,
         };
         p.refresh();
         p
@@ -1037,7 +1047,7 @@ impl PaletteState {
         let actions: Vec<Action> = Action::ALL
             .iter()
             .copied()
-            .filter(|a| *a != Action::CommandPalette)
+            .filter(|a| *a != Action::CommandPalette && a.is_for(self.lang))
             .collect();
         let titles: Vec<&str> = actions.iter().map(|a| tr(a.title())).collect();
         self.matches = crate::fuzzy::rank(&self.query, titles)

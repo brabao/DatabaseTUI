@@ -22,6 +22,7 @@ use crate::db::DbError;
 use crate::editor::{Buffer, Pos, RunMark};
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::{split_statements, Language};
+use crate::mongo::sql::{self, Mistake};
 use crate::output::{may_have_stayed, outcome_text, EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, GridState, GridVisual, ResultSet};
 use crate::result_text::{TextFlavor, TextView};
@@ -222,6 +223,21 @@ fn destructive_items(statements: &[String], dialect: Dialect) -> Vec<(String, De
         .iter()
         .filter_map(|s| destructive(s, dialect).map(|r| (statement_start(s, dialect), r)))
         .collect()
+}
+
+/// Why `script`, a statement of a MongoDB tab that is not one of SQL, has no JavaScript to show:
+/// it is JavaScript already, unless it was meant as SQL.
+fn no_generated_javascript(script: &str) -> String {
+    let code = &script[sql::start_of_code(script)..];
+    let already = trf(Msg::AlreadyJavaScript, &[("part", &sql::part(code))]);
+    if code.trim_end().eq_ignore_ascii_case("select") {
+        return trf(Msg::SqlSelectAlone, &[("error", &already)]);
+    }
+    match sql::mistake(script) {
+        Some(Mistake::NoBlank) => trf(Msg::SqlSelectSpace, &[("error", &already)]),
+        Some(Mistake::NotSelect(word)) => trf(Msg::SqlInsteadOfOther, &[("part", &word)]),
+        None => already,
+    }
 }
 
 impl App {
@@ -546,6 +562,55 @@ impl App {
             ..RunConsent::default()
         };
         self.run_active(consent, st.kind);
+    }
+
+    /// Opens a new console, on the connection and the database of the active tab, with the
+    /// JavaScript that its `SELECT` becomes, below the SQL in comments: of the statement that
+    /// [`App::execute`] would run, or of every one in the selection. It runs nothing. A
+    /// statement that is not a `SELECT`, or cannot be translated, opens nothing: the status bar
+    /// says why, as when it runs.
+    pub(super) fn show_javascript(&mut self) {
+        let lang = self.language_of(self.tabs.active().id);
+        if lang != Language::MongoShell {
+            self.set_status(tr(Msg::JavaScriptMongoOnly), MessageLevel::Info);
+            return;
+        }
+        let tab = self.tabs.active_mut();
+        let statements = match statements_to_run(tab, lang, InsideStatement::Largest, None) {
+            ToRun::Run(statements) => statements,
+            // The largest part is the statement: there is nothing to choose.
+            ToRun::Ask(_) => return,
+        };
+        if statements.is_empty() {
+            self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
+            return;
+        }
+        let mut scripts = Vec::new();
+        for (statement, offset) in &statements {
+            match sql::read(statement) {
+                Ok(Some(select)) => scripts.push(sql::commented_script(statement, &select.js)),
+                Ok(None) => {
+                    self.set_status(no_generated_javascript(statement), MessageLevel::Info);
+                    return;
+                }
+                Err(e) => {
+                    let buf = &self.tabs.active().buffer;
+                    let at = error_cursor(buf, statement, Some(*offset), Some(e.at), false);
+                    self.set_status(with_place(at, e.message()), MessageLevel::Error);
+                    return;
+                }
+            }
+        }
+        let tab = self.tabs.active();
+        let conn = tab.connection_id.clone();
+        let database = tab.database.clone();
+        self.tabs.open_console_with(&scripts.join("\n"));
+        let new = self.tabs.active_mut();
+        new.connection_id = conn;
+        new.database = database;
+        // It is there to be read, from its start.
+        new.buffer.set_cursor(Pos::default());
+        self.focus = Focus::Editor;
     }
 
     /// On a production connection (`cfg`), asks before running the
@@ -2068,6 +2133,11 @@ fn failure_status(tab: &EditorTab, index: usize, position: Option<usize>, msg: S
         };
         error_cursor(&tab.buffer, sql, Some(st.offset), Some(p), edited)
     });
+    with_place(at, msg)
+}
+
+/// `msg` with the line and column (1-based, the column in chars) of the error, when it is known.
+fn with_place(at: Option<Pos>, msg: String) -> String {
     match at {
         Some(at) => trf(
             Msg::ErrorAt,

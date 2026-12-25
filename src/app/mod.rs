@@ -1429,7 +1429,10 @@ impl App {
             | Action::DbDeleteConnection
             | Action::DbNewConsole
             | Action::DbReload => self.tree_command(a),
-            Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
+            Action::CommandPalette => {
+                let lang = self.language_of(self.tabs.active().id);
+                self.modal = Some(Modal::Palette(PaletteState::on(lang)));
+            }
             Action::Find => self.open_find(false),
             Action::Replace => self.open_find(true),
             Action::ToggleKeymap => self.toggle_keymap(),
@@ -1445,6 +1448,7 @@ impl App {
             }
             Action::ToggleTxMode => self.toggle_tx_mode(),
             Action::ReloadSnippets => self.reload_snippets(),
+            Action::ShowJavaScript => self.show_javascript(),
             Action::AiSend => self.ai_send(),
             Action::AiNewConversation => self.ai_new_conversation(),
             Action::AiToggleMode => self.ai_toggle_mode(),

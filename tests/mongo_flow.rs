@@ -15,7 +15,7 @@ use databasetui::app::layout::Focus;
 use databasetui::app::ssh::PromptReply;
 use databasetui::app::tx::AfterTx;
 use databasetui::app::{App, Control};
-use databasetui::config::settings::Keymap;
+use databasetui::config::settings::{Keymap, Settings};
 use databasetui::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
 use databasetui::db::types::{Product, ServerVersion, StatementKind, TxMode, TxState};
 use databasetui::db::worker::SessionEvent;
@@ -3242,4 +3242,261 @@ fn the_notes_of_a_select_show_below_its_grid() {
     until_idle(&mut t);
     let screen = t.screen();
     assert!(!screen.lines().any(|l| l.contains("│oi ")), "{screen}");
+}
+
+/// Shows the generated JavaScript, from the palette.
+fn show_javascript(t: &mut TestApp) {
+    palette(t, tr(Msg::KeyShowJavaScript));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+}
+
+/// Puts `text` in the active tab at once, as it is: nothing is typed for the person.
+fn paste(t: &mut TestApp, text: &str) {
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.send(AppEvent::Input(Event::Paste(text.into())));
+}
+
+/// `F5` on the active tab, whichever it is, until the run ends.
+fn run_shown(t: &mut TestApp) {
+    t.plain(KeyCode::F(5));
+    t.pump_until("the end of the run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+}
+
+/// Whether `server` was asked only for the names of what it has, as every tab does.
+fn only_listed(server: &FakeDocsServer) -> bool {
+    server.ops().iter().all(|op| op.starts_with("list"))
+}
+
+/// Nothing opened, ran or changed: only the status bar said `said`.
+fn only_said(t: &TestApp, said: &str) {
+    assert_eq!(status(t).as_deref(), Some(said));
+    assert_eq!(t.app.tabs().len(), 1, "{said}");
+    assert_eq!(t.app.tabs().active().running, None, "{said}");
+}
+
+/// The palette has the command on a MongoDB tab only; a key for it says so on another one.
+#[test]
+fn only_a_mongo_tab_shows_generated_javascript() {
+    let listed = |t: &mut TestApp| {
+        t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        t.type_str(tr(Msg::KeyShowJavaScript));
+        let Some(Modal::Palette(p)) = t.app.modal() else {
+            panic!("{:?}", t.app.modal());
+        };
+        let listed = p.matches.first() == Some(&Action::ShowJavaScript);
+        t.plain(KeyCode::Esc);
+        listed
+    };
+    assert!(listed(&mut app()));
+    let keys = |s: &mut Settings| {
+        let table: toml::Table = "[keys]\nshow_javascript = \"Ctrl+J\"".parse().unwrap();
+        s.keys = databasetui::config::keys::KeySettings::from_value(&table["keys"]);
+    };
+    // With no connection, and on SQLite.
+    let mut t = TestApp::with_settings(keys);
+    assert!(!listed(&mut t));
+    t.type_str("SELECT 1");
+    for connected in [false, true] {
+        if connected {
+            t.pick_connection();
+            assert!(!listed(&mut t));
+        }
+        t.key(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        only_said(&t, tr(Msg::JavaScriptMongoOnly));
+    }
+    let (_, server) = app_answering("mongo-flow-js-key", vec![]);
+    let toml = TOML.replace("mongo-flow", "mongo-flow-js-key");
+    let mut t = TestApp::with_toml_and_settings(&toml, keys);
+    bind(&mut t);
+    t.type_str("SELECT a FROM c");
+    t.key(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert!(server.cursor_requests().is_empty());
+}
+
+/// The JavaScript opens in a tab of its own, below the SQL in comments, on the connection and
+/// the database of the `SELECT`. Nothing runs, and running it asks the server for the same.
+#[test]
+fn the_generated_javascript_opens_in_a_new_tab() {
+    let found = || vec![doc! {"a": "x", "b": 2}, doc! {"a": "y", "b": 3}];
+    let host = "fake://mongo-flow-js";
+    let server = register_fake_docs(FakeDocs::new(host).answer_aggregate("loja", "c", found()));
+    let mut t = bound(&TOML.replace("fake://mongo-flow", host));
+    run(&mut t, "use loja");
+    t.pump_until("the database", TIMEOUT, |a| {
+        a.tabs().active().database.as_deref() == Some("loja") && a.output().entries.len() == 1
+    });
+    let sql = "SELECT a, b -- the total\nFROM c\nWHERE b > 1 AND a LIKE '%x%'";
+    paste(&mut t, &format!("db.c.drop();\n{sql};\ndb.c.drop()"));
+    t.plain(KeyCode::Up);
+    let before = t.app.tabs().active().buffer.text();
+    show_javascript(&mut t);
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().iter().next().unwrap().buffer.text(), before);
+    let js = databasetui::mongo::sql::translate(sql).unwrap().js;
+    let want =
+        format!("// SELECT a, b -- the total\n// FROM c\n// WHERE b > 1 AND a LIKE '%x%'\n{js}\n");
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.buffer.text(), want);
+    assert_eq!(
+        (tab.connection_id.as_deref(), tab.database.as_deref()),
+        (Some("m"), Some("loja"))
+    );
+    assert!(tab.session.is_none() && tab.running.is_none());
+    assert!(tab.run_marks.is_none() && tab.results.is_empty());
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(t.app.output().entries.len(), 1);
+    assert!(server.cursor_requests().is_empty());
+    // It is there in the next session, as any console.
+    let mut t = t.restart(|_| {});
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.buffer.text(), want);
+    assert_eq!(tab.database.as_deref(), Some("loja"));
+    // The two texts, each from its tab.
+    let mut rows = Vec::new();
+    for _ in 0..2 {
+        run_shown(&mut t);
+        let rs = TestApp::result(&t.app).unwrap();
+        rows.push(rs.rows().to_vec());
+        t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    }
+    assert_eq!((rows[0].len(), &rows[0]), (2, &rows[1]));
+    let asked = server.cursor_requests();
+    assert_eq!((asked.len(), &asked[0]), (2, &asked[1]));
+    assert!(!server.ops().iter().any(|op| op.starts_with("drop")));
+}
+
+/// Production asks nothing, as nothing runs.
+#[test]
+fn production_shows_the_generated_javascript_too() {
+    let (mut t, server) = production("mongo-flow-js-production");
+    t.type_str("SELECT a FROM c");
+    show_javascript(&mut t);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert!(only_listed(&server), "{:?}", server.ops());
+}
+
+/// What is not a `SELECT` says what it is, and what is SQL never reads as JavaScript.
+#[test]
+fn what_is_not_a_select_has_no_javascript_to_show() {
+    app_language();
+    let (mut t, server) = app_answering("mongo-flow-js-already", vec![]);
+    let already = |part: &str| trf(Msg::AlreadyJavaScript, &[("part", &part)]);
+    show_javascript(&mut t);
+    only_said(&t, tr(Msg::NoStatement));
+    for (script, said) in [
+        ("db.c.find()", already("db.c.find()")),
+        (
+            "/* a */ db.c.find(\n  {a: 1})",
+            already("db.c.find( {a: 1})"),
+        ),
+        ("use loja", already("use loja")),
+        (
+            "SELECT(a) FROM c",
+            trf(
+                Msg::SqlSelectSpace,
+                &[("error", &already("SELECT(a) FROM c"))],
+            ),
+        ),
+        (
+            "select",
+            trf(Msg::SqlSelectAlone, &[("error", &already("select"))]),
+        ),
+        (
+            "TRUNCATE c",
+            trf(Msg::SqlInsteadOfOther, &[("part", &"TRUNCATE")]),
+        ),
+    ] {
+        paste(&mut t, script);
+        show_javascript(&mut t);
+        only_said(&t, &said);
+    }
+    assert!(only_listed(&server), "{:?}", server.ops());
+}
+
+/// An error of the translation is the one of running it, place included.
+#[test]
+fn an_error_shows_as_when_the_select_runs() {
+    for (i, script) in [
+        "print('ação')\n\nSELECT 'é', a\nFROM c WHERE COUNT(*) > 1",
+        "/* é */ SELECT a FROM c WHERE b = NULL",
+        "SELECT a\nFROM c\nWHERE",
+        "-- é\nINSERT INTO c (a) VALUES (1)",
+        "WITH x AS (SELECT 1) SELECT a FROM x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut t, _) = app_answering(&format!("mongo-flow-js-error-{i}"), vec![]);
+        paste(&mut t, script);
+        show_javascript(&mut t);
+        let said = status(&t).expect("the error");
+        only_said(&t, &said);
+        run_shown(&mut t);
+        assert_eq!(status(&t).as_deref(), Some(&*said), "{script}");
+        let place = tr(Msg::ErrorAt).split_once('{').unwrap().0;
+        assert!(said.starts_with(place), "{said}");
+    }
+}
+
+/// With a selection, every `SELECT` of it, in order; another statement there stops it all.
+#[test]
+fn every_select_of_the_selection_is_shown() {
+    let (mut t, server) = app_answering("mongo-flow-js-selection", vec![]);
+    paste(&mut t, "SELECT a FROM c;\n\n-- b\nSELECT b\nFROM c");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    show_javascript(&mut t);
+    let js = |sql| databasetui::mongo::sql::translate(sql).unwrap().js;
+    let text = t.app.tabs().active().buffer.text();
+    let want = format!(
+        "// SELECT a FROM c\n{}\n\n// SELECT b\n// FROM c\n{}\n",
+        js("SELECT a FROM c"),
+        js("SELECT b\nFROM c")
+    );
+    assert_eq!(text, want);
+    // Each one is a statement.
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    run_shown(&mut t);
+    assert_eq!(server.cursor_requests().len(), 2, "{:?}", status(&t));
+
+    let (mut t, _) = app_answering("mongo-flow-js-selection-mixed", vec![]);
+    paste(&mut t, "SELECT a FROM c;\nuse loja\nSELECT b FROM c");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    show_javascript(&mut t);
+    only_said(&t, &trf(Msg::AlreadyJavaScript, &[("part", &"use loja")]));
+}
+
+/// What ends a line in JavaScript ends the comment there, so nothing of the SQL is code.
+#[test]
+fn no_line_break_of_the_sql_leaves_the_comment() {
+    let (mut t, server) = app_answering("mongo-flow-js-breaks", vec![]);
+    let sql = ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"]
+        .map(|end| format!("a <> 'x{end}db.c.drop() //'"))
+        .join(" AND ");
+    paste(&mut t, &format!("SELECT a FROM c WHERE {sql}"));
+    show_javascript(&mut t);
+    assert_eq!(t.app.tabs().len(), 2, "{:?}", status(&t));
+    let text = t.app.tabs().active().buffer.text();
+    assert_eq!(text.matches("// db.c.drop() //'").count(), 5, "{text}");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    run_shown(&mut t);
+    assert_eq!(server.cursor_requests().len(), 1, "{:?}", status(&t));
+    let ops = server.ops();
+    assert!(!ops.iter().any(|op| op.starts_with("drop")), "{ops:?}");
+}
+
+#[test]
+fn generated_javascript_snapshot() {
+    app_language();
+    let (mut t, _) = app_answering("mongo-flow-js-snapshot", vec![]);
+    paste(
+        &mut t,
+        "SELECT uf, COUNT(*) AS n\nFROM c\nWHERE total > 10\nGROUP BY uf\nORDER BY n DESC",
+    );
+    show_javascript(&mut t);
+    let screen = without_timing(&t.screen_sized(80, 24));
+    insta::assert_snapshot!("generated_javascript_80x24", screen);
 }
