@@ -716,6 +716,38 @@ async fn a_function_of_texts_says_to_cast() {
     }
 }
 
+/// A `SELECT` in a transaction that failed is not sent: the code of an earlier cursor is not its.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_code_of_an_earlier_error_gives_no_hint() {
+    let host = "fake://select-old-code";
+    let boom = DbError::Query {
+        message: "boom".into(),
+        position: None,
+    };
+    let docs = FakeDocs::new(host).replica_set();
+    let docs = docs.fail_aggregate("test", "c", boom);
+    register_fake_docs(docs.cursor_error_code(16702));
+    for before in ["SELECT LENGTH(n) FROM c", "db.c.aggregate([])"] {
+        let tab = As {
+            attended: true,
+            ..As::default()
+        };
+        let mut s = open_as(host, tab).await;
+        s.set_tx_mode(TxMode::Manual).await.unwrap();
+        let (message, _) = error(run(&mut s, before).await.1);
+        assert!(message.starts_with("boom"), "{message}");
+        let insert = "db.d.insertOne({_id: 50})";
+        assert!(run(&mut s, insert).await.1.is_ok());
+        let (message, _) = error(run(&mut s, insert).await.1);
+        assert!(message.contains("E11000"), "{message}");
+        assert_eq!(s.tx_state(), TxState::Failed);
+        let (message, _) = error(run(&mut s, "SELECT s FROM c").await.1);
+        assert!(message.contains("E11000"), "{message}");
+        let hint = tr(Msg::SqlOnlyTexts);
+        assert!(!message.contains(hint), "after {before}: {message}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn explain_a_select_is_the_plan_of_its_aggregate() {
     let host = "fake://select-explain";

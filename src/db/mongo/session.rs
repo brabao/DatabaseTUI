@@ -412,11 +412,13 @@ impl MongoSession {
             Some(names) => Columns::Known(names),
             None => Columns::OfDocs("_id"),
         };
+        // The code of an earlier cursor says nothing of this one, which may never reach the server.
+        self.backend.take_cursor_error_code();
         let sent = match self.open(cursor, stop, generation).await {
             Ok(docs) => send_docs(out, docs, columns, stop, generation).await,
             Err(e) => Err(e),
         };
-        let sent = sent.map_err(|e| select::failed(e, self.backend.cursor_error_code()))?;
+        let sent = sent.map_err(|e| select::failed(e, self.backend.take_cursor_error_code()))?;
         for line in select.notes(sent.rows, sent.first.as_deref()) {
             out.send(SinkMsg::Log(line)).await;
         }

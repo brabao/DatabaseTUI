@@ -194,7 +194,7 @@ pub struct FakeDocs {
     oversample: bool,
     /// What `explain` answers.
     explained: Document,
-    /// The server's code of every cursor's error.
+    /// The server's code of the error of every cursor that does not open.
     cursor_error_code: Option<i32>,
 }
 
@@ -529,7 +529,7 @@ impl FakeDocs {
         self
     }
 
-    /// Makes the server's code of every cursor's error `code`.
+    /// Makes `code` the server's code of the error of every cursor that does not open.
     pub fn cursor_error_code(mut self, code: i32) -> Self {
         self.cursor_error_code = Some(code);
         self
@@ -751,6 +751,7 @@ pub fn fake_docs_backend(host: &str) -> Option<Arc<dyn MongoBackend>> {
         state,
         tx: Arc::default(),
         support: OnceLock::new(),
+        cursor_error_code: Mutex::new(None),
     }))
 }
 
@@ -1103,6 +1104,8 @@ struct FakeDocsBackend {
     state: Arc<DocsState>,
     tx: Arc<Mutex<TxSlot>>,
     support: OnceLock<TxSupport>,
+    /// The code of the last cursor that did not open.
+    cursor_error_code: Mutex<Option<i32>>,
 }
 
 impl FakeDocsBackend {
@@ -1373,11 +1376,15 @@ impl MongoBackend for FakeDocsBackend {
         tx: bool,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError> {
-        in_tx(&self.tx, tx, self.cursor(req, tx, comment)).await
+        let opened = in_tx(&self.tx, tx, self.cursor(req, tx, comment)).await;
+        if opened.is_err() {
+            *lock(&self.cursor_error_code) = self.state.spec.cursor_error_code;
+        }
+        opened
     }
 
-    fn cursor_error_code(&self) -> Option<i32> {
-        self.state.spec.cursor_error_code
+    fn take_cursor_error_code(&self) -> Option<i32> {
+        lock(&self.cursor_error_code).take()
     }
 
     async fn explain(

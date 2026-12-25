@@ -333,9 +333,10 @@ pub trait MongoBackend: Send + Sync {
         tx: bool,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError>;
-    /// The server's code of the error that the last cursor opened or read with, when it is the
-    /// server's and has one: the [`DbError`] has only its text.
-    fn cursor_error_code(&self) -> Option<i32> {
+    /// The server's code of the last error of a cursor, opened or read, when it is the server's
+    /// and has one: the [`DbError`] has only its text. It is given once: who wants the one of its
+    /// own cursor takes, before, what an earlier one left.
+    fn take_cursor_error_code(&self) -> Option<i32> {
         None
     }
     /// The server's plan for the cursor of `req`, which is not opened: the reply of `explain`,

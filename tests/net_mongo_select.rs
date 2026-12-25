@@ -348,6 +348,19 @@ async fn a_function_of_texts_says_to_cast() {
                 .unwrap_err(),
         );
         assert!(!said.contains(tr(Msg::SqlOnlyTexts)), "{said}");
+        // Nor has one that is not sent, whatever failed before.
+        if in_tx {
+            let lengths = format!("db.{c}.aggregate([{{$project: {{x: {{$strLenCP: '$n'}}}}}}])");
+            run(&mut tab, &lengths).await.unwrap_err();
+            let insert = format!("db.{c}.insertOne({{_id: 50}})");
+            run(&mut tab, &insert).await.unwrap();
+            run(&mut tab, &insert).await.unwrap_err();
+            let sql = format!("SELECT s FROM {c}");
+            let said = message(run(&mut tab, &sql).await.unwrap_err());
+            assert!(said.contains("E11000"), "{said}");
+            assert!(!said.contains(tr(Msg::SqlOnlyTexts)), "{said}");
+            tab.rollback().await.unwrap();
+        }
     }
 }
 

@@ -211,7 +211,7 @@ pub(crate) struct DriverBackend {
     begun: AtomicU64,
     /// The last check of the open transaction.
     check: std::sync::Mutex<Option<Check>>,
-    /// The code of the last cursor's error ([`MongoBackend::cursor_error_code`]).
+    /// The code of the last cursor's error ([`MongoBackend::take_cursor_error_code`]).
     cursor_code: CursorCode,
     /// What the server's `hello` said of transactions, once asked.
     tx_support: OnceCell<TxSupport>,
@@ -1285,7 +1285,6 @@ impl MongoBackend for DriverBackend {
         tx: bool,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError> {
-        self.cursor_code.0.store(0, Ordering::Relaxed);
         if tx {
             let ns = match req {
                 CursorRequest::Find { db, coll, .. } => Some(ns_of(db, coll)),
@@ -1342,8 +1341,8 @@ impl MongoBackend for DriverBackend {
         }))
     }
 
-    fn cursor_error_code(&self) -> Option<i32> {
-        Some(self.cursor_code.0.load(Ordering::Relaxed)).filter(|code| *code != 0)
+    fn take_cursor_error_code(&self) -> Option<i32> {
+        Some(self.cursor_code.0.swap(0, Ordering::Relaxed)).filter(|code| *code != 0)
     }
 
     async fn explain(
