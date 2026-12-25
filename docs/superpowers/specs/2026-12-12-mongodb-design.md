@@ -177,7 +177,7 @@ flowchart LR
 | 2c | 1 | CLI e MCP somente leitura, guia en/pt-BR, README | CLI e MCP |
 | 3 | 1 | escrita na TUI, confirmação em produção, `--write` no CLI, escrita no MCP, transação nas escritas do CLI e do MCP em replica set | escrever |
 | 4 | 2–3 | transações em replica set, explain → árvore de plano, agente de IA, autocomplete dentro de filtros e pipelines | — |
-| 5 | 1–2 | SQL→Mongo | — |
+| 5 | 1–2 | SQL→Mongo (§8, e o spec próprio `2026-12-23-sql-para-mongo-design.md`) | um `SELECT` roda |
 
 Cada PR passa sozinho no CI, atualiza o `CHANGELOG.md` em `[Unreleased]` e, a partir da
 2a, os testes de integração do Mongo (§10).
@@ -1046,14 +1046,12 @@ primeiro uso não muda.
 ## 8. Etapa 5: SQL→Mongo
 
 O desenho detalhado está em `2026-12-23-sql-para-mongo-design.md`, que vale onde os dois diferem.
-
-Igual ao DataGrip: só `SELECT` com `JOIN` (vira `$lookup`), `WHERE` (`$match`),
-`GROUP BY`/`HAVING` (`$group` e `$match`), `ORDER BY`, `LIMIT` e `OFFSET`. A tradução
-gera o script JS do pipeline, e um comando "Mostrar o JS gerado" abre o script numa
-aba nova. Reaproveita o lexer, a divisão de statements e o autocomplete de SQL, com o
-catálogo do Mongo. Uma aba numa conexão MongoDB escolhe a linguagem pela primeira
-palavra do statement (`SELECT`/`WITH` → SQL). O desenho detalhado fica para um spec
-próprio quando a etapa chegar.
+Em resumo: só `SELECT`, com `JOIN` (vira `$lookup`), `WHERE` (`$match`), `GROUP BY`/`HAVING`
+(`$group` e `$match`), `ORDER BY`, `LIMIT` e `OFFSET`. A tradução gera o texto de um `aggregate`,
+que roda pelo caminho de um digitado, e o comando "Mostrar o JavaScript gerado" o abre numa aba
+nova. O realce, a divisão de statements e o autocomplete são os do SQL, com as coleções e os campos
+do MongoDB. Um statement é SQL pela sua primeira palavra; `WITH` é reconhecido e recusado com uma
+mensagem.
 
 ## 9. Mudanças no núcleo (resumo)
 

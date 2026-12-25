@@ -816,7 +816,130 @@ Spec próprio: `../specs/2026-12-23-sql-para-mongo-design.md`. Plano `2026-12-23
 | 7. mostrar o JavaScript gerado | concluída | `d463d2d`, `199054a`, `da4c129`, `8dba7b2`, `e425454`, `401e5b1`, `4c5c8b9` |
 | 8. autocomplete | concluída | `4a0409a`, `1ea59bb`, `b6b74e8`, `11def39`, `bf0945e`, `cfe5e10`, `047ebf9` |
 | 9. servidor real | concluída | `70d1f05`, `605ee5a`, `982f5f6`, `9ff4607`, `08a516b` |
-| 10. documentação e verificação final | pendente | |
+| 10. documentação e verificação final | concluída | `e81fede`, `df6bc0f`, `e89be05`, `b0a8728`, `657518e` |
+
+Verificado em servidor real (`DBTUI_IT=1 scripts/it.sh`, com os três do MongoDB, e uma vez com todos os
+serviços, PostgreSQL, MySQL, MariaDB e SSH incluídos; tudo verde):
+- os mesmos `SELECT`s no SQLite e no MongoDB, escritos à mão e sorteados, com `NULL`, campos ausentes,
+  grupos e `JOIN`: as respostas são iguais, fora o que §6 do spec lista; os exemplos do guia mostraram
+  que `LOWER`, `UPPER` e `SUBSTRING` aceitam um número ou uma data, e §6 foi corrigido;
+- cada função da lista, sobre um valor, um `NULL` e um campo ausente;
+- o índice é usado no `WHERE`, no `ORDER BY` com `LIMIT` e no `JOIN`; um `SELECT` lê dentro de uma
+  transação;
+- cada exemplo do guia roda e responde o que o texto diz (`tests/net_mongo_guide.rs`);
+- 20 `SELECT`s com o JavaScript copiado para o `mongosh` 2.8.3 (6.0) e 2.14.4 (8.0): os mesmos
+  documentos (conferência feita uma vez, fora do repositório).
+
+Decisões do controlador na etapa 5, com o motivo e o custo se erradas (as do spec estão em §9 dele, e
+as do plano, no próprio plano). O número é o da decisão no registro da execução.
+
+Como o trabalho foi dividido:
+- (1) a leitura do `SELECT` foi um commit antes da tradução, para ser revisada sozinha — custo: um
+  atributo por uma tarefa;
+- (2) o lugar do `$sort` é decidido em `translate` desde a primeira coleção, para o `JOIN` não reordenar
+  estágios — custo: nenhum;
+- (3) as listas de `Dialect::Mongodb` começaram mínimas e ficaram exatas no autocomplete, com um teste
+  contra o tradutor — custo: nenhum;
+- (4) quem pergunta se um statement é SQL dá sempre a primeira linha inteira, para a resposta não mudar
+  com o cursor — custo: nenhum;
+- (5) nenhum texto cru chega ao JavaScript: só os construtores de `js` — custo: nenhum;
+- (9) a cópia do lexer de antes do SQL guardou os scripts sem SQL até o fim e virou um snapshot — custo:
+  o snapshot só vê os textos da lista dele; o resto é a leitura por partes, feita com o lexer atual;
+- os testes que comparam com o SQLite têm um arquivo por assunto, pelo limite de 1.000 linhas — custo:
+  nenhum.
+
+SQL no meio do JavaScript:
+- (6) um `--` seguido de um espaço, ou no fim da linha, onde um statement pode começar, é um comentário,
+  porque quem escreve SQL põe `-- nota` acima do `SELECT`; ele termina o statement anterior e não chega ao
+  motor — custo: `x = 5\n-- x` não decrementa mais;
+- (10) uma linha que começa com três traços ou mais também é, como separador — custo: nenhum, nunca foi
+  JavaScript válido;
+- (7) um `select` sozinho continua um nome do JavaScript (a primeira decisão, que era o contrário, foi
+  retirada), e o erro do motor ganha uma dica — custo: nenhum;
+- (8) um template com a etiqueta `select` é lido como SQL — custo: esse JavaScript raro falha;
+- (12) `INSERT`, `DELETE` e `EXPLAIN` sozinhos numa linha são nomes do JavaScript — custo: o erro do motor
+  em vez da dica de SQL;
+- (13) um `//` termina em U+2028 e U+2029, como no JavaScript, porque o que aparece como comentário não
+  pode rodar — custo: nenhum.
+
+O que o tradutor aceita:
+- (14) `OFFSET n LIMIT m` também, porque o PostgreSQL aceita as duas ordens — custo: nenhum;
+- (16) uma parte de um caminho só com dígitos é recusada, porque seria a posição de um array num lugar e
+  um campo em outro — custo: um campo chamado "0" pede JavaScript;
+- (17) 16 níveis, e não 32, e `+` e `-` numa lista só, pelos 100 níveis do motor e pela pilha — custo: uma
+  consulta mais funda é recusada, com uma mensagem;
+- (18) uma data é calculada sem a biblioteca de datas, porque `DATE '9999-12-31'` é um "sem fim" comum e
+  ela para um dia antes — custo: nenhum;
+- (35) `SUBSTR` é outro nome de `SUBSTRING`, porque os três bancos SQL o têm — custo: nenhum;
+- (34) `CONCAT` com um `NULL` é `NULL`, como no MySQL e como `||`, para as duas formas terem uma regra só —
+  custo: quem vem do PostgreSQL precisa de `COALESCE` (está no guia).
+
+Nomes:
+- (19) uma coluna com o nome da expressão perde os qualificadores e troca os outros pontos por `_`, porque
+  recusar `SUM(p.total)` recusaria consultas de todo dia — custo: o título difere um pouco do texto;
+- (22) num `GROUP BY`, um nome é o campo quando as colunas podem ser calculadas dele, e senão é a coluna;
+  dois que se excluem são recusados, porque não há esquema para perguntar — custo: uma recusa que `t.x`
+  resolve;
+- (23) num `ORDER BY`, a expressão de uma coluna é a coluna, em todo nível, como no SQLite — custo: nenhum
+  conhecido;
+- (24) um nome dentro de uma expressão do `GROUP BY` é um campo, como no PostgreSQL — custo: um texto raro
+  ordena por nada;
+- (25) com `JOIN`, um nome sozinho é um erro, menos o de uma coluna no `GROUP BY` ou no `ORDER BY`, porque
+  adivinhar mudaria os grupos — custo: mais rígido do que sem `JOIN`; a mensagem mostra o que escrever.
+
+O JavaScript gerado:
+- (20) `LIKE 'a%z'` testa o fim primeiro, numa condição só dele: de segundos a milissegundos em textos
+  longos, e nenhuma falha — custo: um texto gerado mais longo;
+- (21) `[\s\S]` em vez da opção `s`, que o `mongosh` tira — custo: um padrão menos legível;
+- (26) uma expressão que pode falhar e cita uma coleção anterior vai num `$let`, porque o servidor a
+  calcula antes da guarda — custo: essa condição não usa índice, e depende do otimizador do 6.0 e do 8.0
+  (há testes);
+- (29) uma coleção com o nome de um método do `db` do `mongosh` é escrita com `getCollection`, por uma
+  lista fixa (2.8.3 e 2.14.4) — custo: um nome novo falha lá com um erro, nunca com outra resposta;
+- o valor de um `WHEN` com mais de 24 níveis de JavaScript é calculado antes, pelo limite do motor — custo:
+  um erro nele falha a consulta mesmo quando um ramo anterior vale.
+
+Avisos:
+- (15) um nome entre aspas duplas comparado com um campo ganha um aviso quando nada é achado, pelo hábito
+  do MySQL; não quando o outro lado é um valor escrito — custo: uma linha a mais quando era mesmo o campo;
+- (27) os avisos ficam abaixo da grade na TUI, porque a grade nunca mostra o log e uma grade vazia não diz
+  por quê — custo: um elemento a mais no painel;
+- (28) com uma linha só de agregados, o aviso aparece só quando uma coluna prova que nada foi achado,
+  porque um aviso à toa faz duvidar de um número certo — custo: `COALESCE(MAX(b), 7)` de nada fica sem
+  explicação.
+
+O database da sessão e o agente:
+- (30) o database atual segue o `db` depois de cada statement, como o `mongosh` — custo: uma leitura do
+  motor por statement; muda o comportamento de quem atribui `db`;
+- (31) o prompt e as respostas do agente dizem o database da sessão dele, e escolher outro na aba também a
+  leva, porque um modelo com o `db` errado propõe escritas em outro lugar — custo: algumas linhas;
+- (32) um sim vale só para o database que o diálogo disse; se a sessão está em outro, nada roda e a
+  pergunta volta, porque o diálogo é a última proteção — custo: uma segunda pergunta em casos raros.
+
+Autocomplete:
+- (33) nenhum snippet dentro de um `SELECT` no MongoDB, nem os da pessoa, porque um snippet não tem como
+  dizer que serve ali, e a maioria seria recusada — custo: quem tem snippets de SQL não os vê.
+
+Limites / fica para depois:
+- (11) no lexer linha a linha das abas SQL, `${"a\` seguido de uma quebra de linha é colorido de outro
+  jeito que no texto inteiro (anterior à etapa);
+- `braced_parameter_end` é quadrático com muitos `${` sem fim (20 mil levam 1 s), também nas abas SQL
+  (anterior à etapa);
+- `ISODate("9999-12-31")` digitado em JavaScript falha, pelo limite da biblioteca de datas (de uma etapa
+  anterior); num `SELECT` funciona;
+- `ssh_completion_lease_ends_with_its_tab` (`tests/completion_flow.rs`) estourou o tempo uma vez, numa
+  execução inteira com a máquina ocupada, e passou 10 de 10 depois;
+- o tipo de uma coluna de um `SELECT` cujo primeiro valor vem depois de 100 documentos é "null" no JSON do
+  CLI e do MCP;
+- `if (1) {} const db = …getSiblingDB('x')` numa linha só cria um `db` que esconde o global: o `SELECT` lê o
+  `x`, a sessão diz o nome antigo e o `use` não muda nada (raro, anterior à etapa);
+- snippets para o MongoDB: aceitar "mongodb" em `dialects` e oferecer num `SELECT` só os da pessoa que o
+  citam;
+- a pergunta de produção de um SQL rodado numa aba não diz a conexão nem o database;
+- no MongoDB, `db.getSiblingDB('loja').c.drop()` do agente mostra o database da sessão no título e
+  `loja.c.drop()` como a operação (a operação está certa);
+- um commit que o servidor nunca responde faz as chamadas do agente atrás dele esperarem sem limite; o F9
+  para cada uma.
 
 ## Fork do driver
 

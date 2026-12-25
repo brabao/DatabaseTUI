@@ -13,9 +13,9 @@ section numbers below refer to it.
 | `editor` | Rope buffer, cursor, selection, undo/redo with undo groups, the standard keymap (`editor::keymap`) and mouse (`editor::mouse`), the vim keymap (`editor::vim`, its mouse in `editor::vim::mouse`), the highlighted view (and its `EditorGeometry`, which turns a screen cell into a buffer position), the per-line token cache (`editor::tokens::TokenCache`), find/replace (`editor::search`, regex-based; `editor::find`, the find bar state), `.editorconfig` rules (`editor::editorconfig`), buffer marks, the live snippet session (`editor::snippet`) and the state of the completion list (`editor::completion`) |
 | `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette, the Output search, the tree filters, the grid search and autocomplete; `fuzzy::Matcher` reuses its buffers and reports the matched positions |
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
-| `lang` | The language of a connection (`Language::Sql(Dialect)` or `Language::MongoShell`, picked with `Language::for_kind`): the single entry point for the text functions that depend on it (`tokenize`, `tokenize_from`, `split_statements`, `statement_at`, `classify`) and the neutral `TokenKind` and `LexState` the editor highlights with. For SQL it delegates to `sql`, for MongoDB to `mongo` |
-| `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the SQL-only features (formatter input, `EXPLAIN`, parameters, the subquery under the cursor, production rules; callers get the dialect with `Language::sql_dialect()`), the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
-| `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let`/`class` rewrite (`mongo::split`), the statement starts an editor tab keeps across edits (`mongo::starts`), the shell commands `use`, `show` and `it` (`mongo::shell`), the method lists of the shell's objects and its global functions, one source for the "not a method" error and autocomplete (`mongo::methods`), the stages and `$` operators (`mongo::operators`), the context and the candidates of autocomplete (`mongo::complete`) and the connection URI (`mongo::uri`: a pasted URI into form fields, the string the driver parses, without credentials or TLS options, and the masked drawing of a URI or of its options). See [MongoDB (stage 2a)](#mongodb-stage-2a), [MongoDB (stage 2b)](#mongodb-stage-2b) and [MongoDB (stage 4)](#mongodb-stage-4) |
+| `lang` | The language of a connection (`Language::Sql(Dialect)` or `Language::MongoShell`, picked with `Language::for_kind`): the single entry point for the text functions that depend on it (`tokenize`, `tokenize_from`, `split_statements`, `statement_at`, `classify`) and the neutral `TokenKind` and `LexState` the editor highlights with. For SQL it delegates to `sql`, for MongoDB to `mongo`, whose lexer reads a `SELECT` with the one of `sql` |
+| `sql` | Tolerant lexer (highlighting, per dialect; `Dialect::Mongodb` is only for the `SELECT`s in a MongoDB script), statement splitting, "statement under the cursor", classification, the SQL-only features (formatter input, `EXPLAIN`, parameters, the subquery under the cursor, production rules; callers get the dialect with `Language::sql_dialect()`), the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
+| `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let`/`class` rewrite (`mongo::split`), the statement starts an editor tab keeps across edits (`mongo::starts`), the shell commands `use`, `show` and `it` (`mongo::shell`), the method lists of the shell's objects and its global functions, one source for the "not a method" error and autocomplete (`mongo::methods`), the stages and `$` operators (`mongo::operators`), the context and the candidates of autocomplete (`mongo::complete`) and the connection URI (`mongo::uri`: a pasted URI into form fields, the string the driver parses, without credentials or TLS options, and the masked drawing of a URI or of its options), and `SELECT` as an `aggregate` (`mongo::sql`). See [MongoDB (stage 2a)](#mongodb-stage-2a), [MongoDB (stage 2b)](#mongodb-stage-2b), [MongoDB (stage 4)](#mongodb-stage-4) and [MongoDB (stage 5)](#mongodb-stage-5) |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`), the log of what a statement wrote (`db::journal`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `structure` for the fields inferred from sampled documents and the conversion of indexes, `backend` for the server operations the shell needs, `writes` for the ones that change the server, their options and their counts, `tx` for which operations run in a transaction, `outcome` for what is known of a write once it was answered, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
 | `headless` | The core of the command line and the MCP server, without UI: errors and exit codes (`CliError`, `ErrorCode`), the access rules (`headless::access`), connection targets and `--url` (`headless::target`), passwords (`headless::password`), and running statements (`headless::run`) and MongoDB scripts (`headless::script`). Its front ends are `cli` (the `databasetui` commands) and `mcp` (the MCP server); see [MongoDB (stage 2c)](#mongodb-stage-2c) and [MongoDB (stage 3)](#mongodb-stage-3) |
 | `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history), `ai::fates` (what became of the agent's writes on MongoDB) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, `app::ai::mongo` for a MongoDB one, the key and notice) |
@@ -1252,3 +1252,60 @@ agent, and fields in autocomplete.
   A declined question is not an error for the app: it keeps a transaction that earlier
   statements opened, with what this one wrote in it. One that the declined statement itself
   opened was already undone by the session (`TxControl::settle_statement`).
+
+## MongoDB (stage 5)
+
+Stage 5 runs a `SELECT` on a MongoDB connection. Its design, with what stays different from a
+SQL database, is `superpowers/specs/2026-12-23-sql-para-mongo-design.md`; the guide is
+`en/guides/mongodb-sql.md`.
+
+- **One way in.** `MongoSession::execute` and `explain` ask `mongo::sql::read` what a statement
+  is. A `SELECT` becomes the text of an `aggregate` of the shell (`Translation::js`), and that
+  text goes to the engine as a typed one does. So the operation classes, read-only, production,
+  transactions, cancel, the row limit and explain are the ones that already existed, and the
+  editor, the command line, MCP and the AI agent have SQL with nothing of their own. The history
+  keeps what the person wrote.
+- **SQL among JavaScript** (`mongo::lexer`). A statement that starts with `SELECT` or `WITH` and a
+  blank is read by the SQL lexer with `Dialect::Mongodb`, up to a `;`, a blank line or the end.
+  `LexState` carries where the next token stands in its statement (`place`) and the state of an
+  open `SELECT` (`select`), so the editor highlights line by line. The splitter follows the
+  tokens: highlighting and boundaries come from one decision (`opens_select`), which always gets
+  the whole first line. A `--` with a blank after it, where a statement may start, is a comment
+  in both languages and belongs to no statement. `script_tests.rs` holds, with a snapshot, that
+  scripts with no SQL read as they did before.
+- **`Dialect::Mongodb`** is never the dialect of a connection: `Language::sql_dialect` still has
+  none for MongoDB, which is what keeps the formatter and the query parameters away. It is only
+  how the text of a `SELECT` in a script is read and completed.
+- **The translation** (`mongo::sql`), pure. `parse` makes a tree (`ast`) or an `SqlError` with the
+  part and its position; `translate` has the stages and their order, chosen so that the server
+  can use its indexes; `cond` the conditions, `expr` the values, `group` the aggregates, `join`
+  the `$lookup`s, `names` what a name means. What cannot be translated with the same meaning is
+  refused, never approximated. `js` is the only place that writes a name or a value of the person
+  as JavaScript, and no variant of its tree holds raw text.
+- **The logic of `NULL`** (`cond`). The server's `$not` takes "neither true nor false" for true. So
+  a `NOT` is never written: it goes down to the comparisons, and each one has a form for when it
+  is true and another for when it is false.
+- **Running it** (`db::mongo::session::select`). The text runs in a function whose parameters are
+  the shell's own `ObjectId`, `ISODate`, `NumberLong`, `UUID` and `Date`, so a variable of a script
+  with one of these names changes nothing; only `db` is the session's. When the `SELECT` says its
+  columns, the result has them in that order from the start, and a missing field is `NULL`. An
+  error of the engine on this text is ours, and has no position.
+- **Notes** (`Translation::notes`, `nothing`). They explain an empty answer: a text compared with a
+  field that may be a date or an `ObjectId`, a name between double quotes where a text was meant.
+  They go to the log after the rows, only when nothing was found: no rows, or the one row of an
+  aggregate when every column whose value over nothing is known has that value. The result panel
+  draws them below the grid.
+- **The generated JavaScript** (`app::show_js`). The action opens `commented_script` in a new tab
+  of the same connection and database and runs nothing. It is in the palette only on a MongoDB
+  tab.
+- **Completion** (`sql::complete`, with `candidates/mongodb.rs` and `context/mongodb.rs`).
+  `mongo::sql::select_at` finds the `SELECT` of the cursor, and the SQL completion does the rest
+  with paths of fields, collections with dots and the samples of stage 4, under the same rules.
+  The functions and the reserved words are the lists of the translator (`mongo::sql::words`), and
+  a test holds the keywords to it in both directions.
+- **The database of the session.** After each statement the session tells the app which database
+  `db` points to, whoever changed it. The AI agent's session follows the database chosen in its
+  tab, and an approved statement runs only in the database that the question named.
+- **Tests.** `tests/net_mongo_sql*.rs` and `tests/net_mongo_select_random.rs` compare the answers
+  with SQLite's for the same data, with written and random queries. `tests/docs_mongo_sql.rs`
+  translates every example of the guide, and `tests/net_mongo_guide.rs` runs them on real servers.
