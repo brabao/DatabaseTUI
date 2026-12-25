@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-25
+
 ### Added
 
 - The AI tab runs on [OpenRouter](https://openrouter.ai) too, with a key of its own
