@@ -19,10 +19,11 @@ use crate::i18n::{tr, Msg};
 use crate::lang::Language;
 use crate::metadata::{Catalog, LoadState, MetaKey};
 use crate::mongo::complete::{self as mongo_complete, Context as MongoContext, Want};
+use crate::mongo::sql::select_at;
 use crate::snippets::SnippetStore;
 use crate::sql::complete::{
-    analyze, complete, replace_range, Clause, Completion, Context, ContextKind, Insertion,
-    MetaStatus, Request, Source,
+    analyze, complete, path_end, replace_range, sampled_collections, Clause, Completion, Context,
+    ContextKind, Insertion, ItemKind, MetaStatus, Request, Source,
 };
 use crate::sql::{statement_at, tokenize, Dialect, TokenKind};
 use crate::ui::statusbar::MessageLevel;
@@ -61,7 +62,8 @@ pub(in crate::app) struct KeyWatch {
 
 /// What the cursor's statement says, per language.
 enum Analysis {
-    /// SQL, in the tab's dialect.
+    /// SQL, in the tab's dialect; [`Dialect::Mongodb`] in a `SELECT` of a
+    /// MongoDB tab.
     Sql { context: Context, dialect: Dialect },
     /// The MongoDB shell (its offsets count from the cursor's statement).
     Mongo(MongoContext),
@@ -75,6 +77,9 @@ struct Analyzed {
     enter: Range<usize>,
     /// What `Tab` replaces (through the rest of the name).
     tab: Range<usize>,
+    /// What `Tab` replaces with a field: in a `SELECT` of a MongoDB tab,
+    /// through the rest of the path; elsewhere the same as `tab`.
+    tab_field: Range<usize>,
     /// The cursor.
     cursor: usize,
 }
@@ -95,14 +100,33 @@ impl Analyzed {
             if matches!(context.want, Want::Argument { .. }))
     }
 
-    /// The (database, collection) of the MongoDB shell whose fields the
-    /// cursor asks for, on a tab whose `db` is `database`.
-    fn sampled<'a>(&'a self, database: &'a str) -> Option<(&'a str, &'a str)> {
-        let Analysis::Mongo(context) = &self.analysis else {
-            return None;
-        };
-        let coll = context.collection()?;
-        Some((coll.database.as_deref().unwrap_or(database), &coll.name))
+    /// Whether fields that load may join what the list shows, or be the
+    /// first to show: in the arguments of a call of the MongoDB shell, and
+    /// where a `SELECT` of a MongoDB tab names one.
+    fn waits_for_fields(&self) -> bool {
+        self.in_arguments()
+            || matches!(&self.analysis, Analysis::Sql { context, dialect: Dialect::Mongodb }
+                if !sampled_collections(context).is_empty())
+    }
+
+    /// Each (database, collection) of a MongoDB tab whose fields the cursor
+    /// asks for, when the tab's `db` is `database`.
+    fn sampled<'a>(&'a self, database: &'a str) -> Vec<(&'a str, &'a str)> {
+        match &self.analysis {
+            Analysis::Mongo(context) => {
+                let coll = context.collection().into_iter();
+                coll.map(|c| (c.database.as_deref().unwrap_or(database), c.name.as_str()))
+                    .collect()
+            }
+            Analysis::Sql {
+                context,
+                dialect: Dialect::Mongodb,
+            } => {
+                let names = sampled_collections(context).into_iter();
+                names.map(|name| (database, name)).collect()
+            }
+            Analysis::Sql { .. } => Vec::new(),
+        }
     }
 
     /// The name typed before the cursor.
@@ -152,6 +176,15 @@ fn severity(s: MetaStatus) -> u8 {
         MetaStatus::Loading => 1,
         MetaStatus::Failed => 2,
         MetaStatus::NeedsLogin => 3,
+    }
+}
+
+/// The one of `a` and `b` that says more is missing.
+fn worst(a: MetaStatus, b: MetaStatus) -> MetaStatus {
+    if severity(b) > severity(a) {
+        b
+    } else {
+        a
     }
 }
 
@@ -222,8 +255,12 @@ fn named_database(ctx: &MongoContext, cat: &Catalog) -> Vec<String> {
 }
 
 /// The schemas `ctx` names (as qualifier, or of the tables in scope) that
-/// `cat` lists and that did not load.
-fn named_schemas(ctx: &Context, cat: &Catalog) -> Vec<String> {
+/// `cat` lists and that did not load. A `SELECT` of a MongoDB tab names
+/// none: `app.logs` is a collection, and `app` no database.
+fn named_schemas(ctx: &Context, cat: &Catalog, dialect: Dialect) -> Vec<String> {
+    if dialect == Dialect::Mongodb {
+        return Vec::new();
+    }
     let mut names: Vec<&str> = Vec::new();
     match &ctx.kind {
         ContextKind::TableName {
@@ -697,7 +734,9 @@ impl App {
     /// when the statement may be cut where the buffer's segment ends. In
     /// the MongoDB shell the cache gives the whole buffer, and
     /// [`mongo_complete::analyze`] reads it from the cursor's statement,
-    /// found by the tab's [`StatementStarts`](crate::mongo::StatementStarts).
+    /// found by the tab's [`StatementStarts`](crate::mongo::StatementStarts);
+    /// a statement that is a `SELECT` is analyzed as SQL, to its end (see
+    /// [`select_at`]).
     fn analyze_at(&mut self, tab_id: u64) -> Option<Analyzed> {
         let lang = self.language_of(tab_id);
         let tab = self.tabs.get_mut(tab_id)?;
@@ -720,27 +759,33 @@ impl App {
         let cut = cut_at - start;
         // The context, the byte of `text` its ranges count from, and those
         // ranges (`Enter`'s, `Tab`'s) from there.
-        let (analysis, base, enter, tab_range) = match lang {
-            Language::Sql(dialect) => {
-                let stmt = statement_range(&text, cut, dialect);
-                let context = analyze(&text[stmt.clone()], cut - stmt.start, dialect);
-                let enter = replace_range(&context, false);
-                let tab_range = replace_range(&context, true);
-                (
-                    Analysis::Sql { context, dialect },
-                    stmt.start,
-                    enter,
-                    tab_range,
-                )
-            }
+        let sql = |stmt: Range<usize>, dialect| {
+            let statement = &text[stmt.clone()];
+            let context = analyze(statement, cut - stmt.start, dialect);
+            let enter = replace_range(&context, false);
+            let tab_range = replace_range(&context, true);
+            let field_end = match dialect {
+                Dialect::Mongodb => path_end(statement, tab_range.end),
+                _ => tab_range.end,
+            };
+            let analysis = Analysis::Sql { context, dialect };
+            (analysis, stmt.start, enter, tab_range, field_end)
+        };
+        let (analysis, base, enter, tab_range, field_end) = match lang {
+            Language::Sql(dialect) => sql(statement_range(&text, cut, dialect), dialect),
             Language::MongoShell => {
                 // Only from the cursor's statement (decision 24): its
                 // offsets count from `from`.
                 let from = tab.mongo_starts.window_start(&text, cut);
-                let context = mongo_complete::analyze(&text[from..], cut - from);
-                let enter = mongo_complete::replace_range(&context, false);
-                let tab_range = mongo_complete::replace_range(&context, true);
-                (Analysis::Mongo(context), from, enter, tab_range)
+                if let Some(select) = select_at(&text[from..], cut - from) {
+                    sql(from + select.start..from + select.end, Dialect::Mongodb)
+                } else {
+                    let context = mongo_complete::analyze(&text[from..], cut - from);
+                    let enter = mongo_complete::replace_range(&context, false);
+                    let tab_range = mongo_complete::replace_range(&context, true);
+                    let end = tab_range.end;
+                    (Analysis::Mongo(context), from, enter, tab_range, end)
+                }
             }
         };
         // Bytes from `base` → chars of the buffer: the same before the
@@ -759,6 +804,7 @@ impl App {
         let range = |r: Range<usize>| to_char(r.start, false)..to_char(r.end, true);
         Some(Analyzed {
             enter: range(enter),
+            tab_field: range(tab_range.start..field_end),
             tab: range(tab_range),
             analysis,
             cursor,
@@ -769,8 +815,8 @@ impl App {
     /// for with `Ctrl+Space`), with the state of the metadata behind it:
     /// the worst of the schemas it needs and, for a SQL context that needs
     /// names, of the search path they come from. The fields of the MongoDB
-    /// collection the statement names are asked for as `trigger` says, once
-    /// (see [`App::ensure_fields`]).
+    /// collections the cursor needs are asked for as `trigger` says, once
+    /// each (see [`App::ensure_fields`]).
     fn compute_completion(
         &mut self,
         tab_id: u64,
@@ -780,16 +826,18 @@ impl App {
         let analyzed = self.analyze_at(tab_id)?;
         let catalog = self.completion_catalog(tab_id);
         let database = path_database(catalog.as_ref());
-        let sampled = analyzed.sampled(database);
-        let mut unsampled = None;
-        if let (Some(sample), Some((key, _))) = (sampled, &catalog) {
-            self.ensure_fields(tab_id, key, sample, trigger);
-            unsampled = self.unsampled_status(tab_id, key, sample);
+        let mut unsampled = MetaStatus::Ready;
+        if let Some((key, _)) = &catalog {
+            for sample in analyzed.sampled(database) {
+                self.ensure_fields(tab_id, key, sample, trigger);
+                let status = self.unsampled_status(tab_id, key, sample);
+                unsampled = worst(unsampled, status.unwrap_or(MetaStatus::Ready));
+            }
         }
         let view = catalog
             .as_ref()
             .map(|(key, path)| Catalog::new(&self.cache, key, path.as_deref()));
-        let (completion, schemas) = match &analyzed.analysis {
+        let (mut completion, schemas) = match &analyzed.analysis {
             Analysis::Sql { context, dialect } => {
                 let mut completion = complete(&Request {
                     context,
@@ -805,31 +853,28 @@ impl App {
                 );
                 if let (Some((key, _)), true) = (&catalog, names) {
                     let path = path_status(self.completion_search_path_state(key));
-                    if severity(path) > severity(completion.status) {
-                        completion.status = path;
-                    }
+                    completion.status = worst(completion.status, path);
                 }
                 let schemas = view
                     .as_ref()
-                    .map_or_else(Vec::new, |c| named_schemas(context, c));
+                    .map_or_else(Vec::new, |c| named_schemas(context, c, *dialect));
                 (completion, schemas)
             }
             Analysis::Mongo(context) => {
-                let mut completion = mongo_complete::complete(&mongo_complete::Request {
+                let completion = mongo_complete::complete(&mongo_complete::Request {
                     context,
                     catalog: view.as_ref(),
                     database,
                     manual,
                 });
-                if let Some(status) = unsampled {
-                    completion.status = status;
-                }
                 let schemas = view
                     .as_ref()
                     .map_or_else(Vec::new, |c| named_database(context, c));
                 (completion, schemas)
             }
         };
+        // A collection never sampled counts as loaded as far as its list.
+        completion.status = worst(completion.status, unsampled);
         Some(Computed {
             completion,
             schemas,
@@ -916,8 +961,8 @@ impl App {
     /// (`typed`: the best item is selected again, and the list closes once
     /// the cursor went back past where the name started or, unless asked
     /// for, nothing is left), or once metadata arrived (an item the user
-    /// moved to stays selected, else the best one is; in the arguments of a
-    /// call of the MongoDB shell the selected item always stays; an empty
+    /// moved to stays selected, else the best one is; where the fields of a
+    /// MongoDB collection fit the selected item always stays; an empty
     /// list asked for keeps its "no suggestions").
     pub(in crate::app) fn refresh_list(&mut self, typed: bool) {
         let tab_id = self.tabs.active().id;
@@ -939,7 +984,7 @@ impl App {
         if gone_back || (!manual && (!fits || c.completion.items.is_empty())) {
             self.close_list(tab_id);
             // The fields still loading may have what was typed.
-            if typed && !gone_back && c.analyzed.in_arguments() {
+            if typed && !gone_back && c.analyzed.waits_for_fields() {
                 self.await_metadata(tab_id, &c);
             }
             return;
@@ -961,8 +1006,8 @@ impl App {
             list.selected = 0;
             list.moved = false;
             list.scroll = 0;
-        } else if c.analyzed.in_arguments() {
-            // The fields join the operators already on the screen.
+        } else if c.analyzed.waits_for_fields() {
+            // The fields join the operators or words already on the screen.
             list.hold_selection();
         }
         list.replace_items(c.completion.items, c.completion.status);
@@ -998,7 +1043,11 @@ impl App {
         let whole = tab
             || matches!(&a.analysis, Analysis::Mongo(context)
                 if mongo_complete::brings_quotes(context, &item.insertion));
-        let range = if whole { a.tab } else { a.enter };
+        let range = match (whole, item.kind) {
+            (true, ItemKind::Column) => a.tab_field,
+            (true, _) => a.tab,
+            (false, _) => a.enter,
+        };
         match item.insertion {
             Insertion::Text { text, cursor } => {
                 let vim = self.keymap == Keymap::Vim;
@@ -1025,7 +1074,8 @@ impl App {
     /// prefix, where the list offers snippets, the snippet expands; `false`
     /// otherwise (the `Tab` indents).
     fn expand_typed_snippet(&mut self, tab_id: u64) -> bool {
-        // MongoDB has no snippets: its `Tab` analyzes nothing.
+        // MongoDB has no snippets, nor has a `SELECT` there: its `Tab`
+        // analyzes nothing.
         if self.sql_dialect_of(tab_id).is_none() {
             return false;
         }
@@ -1040,6 +1090,7 @@ impl App {
             enter,
             tab,
             cursor,
+            ..
         }) = self.analyze_at(tab_id)
         else {
             return false;

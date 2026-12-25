@@ -13,10 +13,14 @@
 //! other collections, and `names` what each name is; `js` is what writes the JavaScript,
 //! `notes` what to say when there are no rows, and `nothing` how to know it of an aggregate.
 
-use crate::lang::token::TokenKind;
-use crate::sql::{self, Dialect};
+use std::ops::Range;
 
-use super::lexer::{dash_comment_len, is_blank, is_ident_part, is_ident_start, slash_comment_len};
+use crate::lang::token::{Token, TokenKind};
+use crate::sql::{self, tokenize_statement, Dialect, OpenStatement};
+
+use super::lexer::{
+    dash_comment_len, is_blank, is_ident_part, is_ident_start, read_all, slash_comment_len,
+};
 
 pub(crate) mod ast;
 mod cond;
@@ -36,6 +40,7 @@ pub(crate) mod words;
 
 pub(crate) use error::part;
 pub use error::{NameFault, SqlError, SqlErrorKind, Wanted};
+pub(crate) use names::{is_field_name, is_field_path};
 pub use notes::Note;
 pub use nothing::Nothing;
 pub use translate::{translate, Translation};
@@ -140,6 +145,50 @@ pub(crate) fn start_of_code(statement: &str) -> usize {
 fn first_word(code: &str) -> &str {
     let end = code.find(|c| !is_ident_part(c)).unwrap_or(code.len());
     &code[..end]
+}
+
+/// The `SELECT` of the script `text` that the cursor at byte `cut` is in, up to its `;`, a blank
+/// line or the end of the text. `None` when that statement is not one: a script, or no statement.
+///
+/// The whole first line of a statement says what it is, also after the cursor, and nothing
+/// after the line of the cursor is read but the statement itself. A cursor after a `SELECT`,
+/// with no `;` nor blank line between them, goes on with it. A name just opened with a quote
+/// does not take the rest of the text up to the next quote.
+pub fn select_at(text: &str, cut: usize) -> Option<Range<usize>> {
+    let head = read_all(&text[..line_end(text, cut)]);
+    let mut selects = head.selects.iter().rev();
+    let select = selects.find(|s| head.tokens[s.start].start < cut)?;
+    if let Some(separator) = head.tokens.get(select.end).filter(|t| t.start < cut) {
+        let gap = &text[separator.start..cut];
+        if separator.kind != TokenKind::Whitespace || gap.matches('\n').count() > 1 {
+            return None;
+        }
+    }
+    let start = head.tokens[select.start].start;
+    let mut tokens = tokens_of_statement(text, start);
+    let opened = tokens.iter().any(|t| {
+        let is_name = t.kind == TokenKind::QuotedIdentifier && t.start < cut && cut <= t.end;
+        is_name && text[t.start..t.end].contains('\n')
+    });
+    if opened {
+        let rest = &text[cut..];
+        let name = rest.find(|c| !is_ident_part(c)).unwrap_or(rest.len());
+        tokens = tokens_of_statement(text, cut + name);
+    }
+    let end = tokens.last().map_or(cut, |t| t.end);
+    Some(start..end.max(cut))
+}
+
+/// The tokens of the statement of SQL that goes on at byte `from` of `text`, without what ends
+/// it.
+fn tokens_of_statement(text: &str, from: usize) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let open = OpenStatement::default();
+    let (_, open) = tokenize_statement(text, from, Dialect::Mongodb, open, &mut tokens);
+    if open.is_none() {
+        tokens.pop();
+    }
+    tokens
 }
 
 /// What the engine's error about the syntax of a script does not say, when the script is SQL
@@ -483,6 +532,61 @@ mod tests {
         assert_eq!(&text[..end], "a()\nselect = 1\n");
         assert!(!opens_select(&text[..end], 4));
         assert_eq!(line_end(text, text.len()), text.len());
+    }
+
+    /// The `SELECT` at the `|` of `text`.
+    fn select_of(text: &str) -> Option<String> {
+        let cut = text.find('|').unwrap();
+        let text = text.replacen('|', "", 1);
+        select_at(&text, cut).map(|r| text[r].to_string())
+    }
+
+    #[test]
+    fn the_select_of_the_cursor() {
+        for (text, select) in [
+            ("SELECT |", "SELECT "),
+            ("SELECT a| FROM b", "SELECT a FROM b"),
+            ("SEL|ECT a FROM b", "SELECT a FROM b"),
+            ("a()\nSELECT a|\nFROM b\n\ndb.c.find()", "SELECT a\nFROM b"),
+            ("a(); SELECT a FROM b|; c()", "SELECT a FROM b"),
+            ("SELECT 1;SELECT 2 |;SELECT 3", "SELECT 2 "),
+            ("SELECT a FROM b\n|", "SELECT a FROM b\n"),
+            ("SELECT a FROM b\n|\n\ndb.c", "SELECT a FROM b\n"),
+            ("SELECT a FROM b -- c\n|", "SELECT a FROM b -- c\n"),
+            (
+                "SELECT ';\n\n' AS a, | FROM b; c()",
+                "SELECT ';\n\n' AS a,  FROM b",
+            ),
+            // A name just opened takes no more than itself.
+            ("SELECT \"a| FROM b\n\nprint(\"x\")", "SELECT \"a FROM b"),
+            (
+                "SELECT \"a| FROM b\nWHERE \"c d\" = 1; e()",
+                "SELECT \"a FROM b\nWHERE \"c d\" = 1",
+            ),
+            ("SELECT é.| FROM é", "SELECT é. FROM é"),
+        ] {
+            assert_eq!(select_of(text).as_deref(), Some(select), "{text:?}");
+        }
+        for text in [
+            "",
+            "|SELECT a",
+            "SELECT a FROM b;|",
+            "SELECT a FROM b\n\n|",
+            "SELECT a FROM b\n  \n  |\n",
+            "SELECT|",
+            // The whole line says that it is a script.
+            "select |= 1",
+            "select |in o",
+            "select.|x",
+            "db.select.|",
+            "// SELECT |",
+            "f(`\nSELECT |`)",
+            "db.a.find({b: 'SELECT |'})",
+            "db.a.find()\n  .sort(|)\nSELECT 1",
+        ] {
+            let text = if text.is_empty() { "|" } else { text };
+            assert_eq!(select_of(text), None, "{text:?}");
+        }
     }
 
     #[test]

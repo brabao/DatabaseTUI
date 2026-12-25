@@ -18,6 +18,10 @@ use super::dialect::{self, quote_ident, quote_with};
 use super::joins::{join_clauses, on_conditions, JoinSuggestion};
 use super::{Clause, Context, ContextKind, Cte, DerivedColumn, ScopeTable, Source};
 
+mod mongodb;
+
+pub use mongodb::{path_end, sampled_collections};
+
 /// Most items a [`Completion`] keeps.
 pub const MAX_ITEMS: usize = 200;
 
@@ -197,6 +201,10 @@ pub struct Completion {
 ///   [`Request::manual`]);
 /// - [`ContextKind::InsertColumns`]: the columns of the target table.
 ///
+/// In a `SELECT` of a MongoDB script ([`Dialect::Mongodb`]) the collections take the place of
+/// the tables, whole paths of fields that of the columns, and there are no JOIN clauses,
+/// schemas nor snippets: only what its reader takes.
+///
 /// Inside an opened quote only names are offered. The candidates that
 /// fuzzy-match the prefix are ordered by band (JOIN → scope → search path
 /// tables → snippets → functions → keywords → the rest), then exact prefix
@@ -211,11 +219,13 @@ pub struct Completion {
 /// [`MAX_ITEMS`] are kept.
 pub fn complete(req: &Request) -> Completion {
     let ctx = req.context;
-    let status = req
-        .catalog
-        .map_or(MetaStatus::Ready, |cat| status(ctx, cat));
+    let mongodb = req.dialect == Dialect::Mongodb;
+    let status = req.catalog.map_or(MetaStatus::Ready, |cat| match mongodb {
+        true => mongodb::status(ctx, cat),
+        false => status(ctx, cat),
+    });
     let joins = match (req.catalog, &ctx.kind) {
-        _ if ctx.prefix.quote.is_some() => Vec::new(),
+        _ if mongodb || ctx.prefix.quote.is_some() => Vec::new(),
         (Some(cat), ContextKind::TableName { after_join, .. }) if *after_join => {
             join_clauses(ctx, cat, req.dialect)
         }
@@ -224,8 +234,15 @@ pub fn complete(req: &Request) -> Completion {
         }
         _ => Vec::new(),
     };
+    let fields = match mongodb {
+        true => mongodb::fields(ctx, req.catalog),
+        false => Vec::new(),
+    };
     let mut found = Found::new(&ctx.prefix.text);
-    gather(req, &joins, &mut found);
+    match mongodb {
+        true => mongodb::gather(req, &fields, &mut found),
+        false => gather(req, &joins, &mut found),
+    }
     let Found {
         mut matcher,
         folded,
@@ -260,6 +277,8 @@ pub fn complete(req: &Request) -> Completion {
 ///   ([`Prefix::quote`](super::Prefix::quote)), the name is between that
 ///   quote, doubled inside, still after its qualifier (`"Ped|` →
 ///   `"Pedido"`, `"i|` → `o."id"`): the replaced bytes start at the quote;
+/// - for [`Dialect::Mongodb`], a name is a path, and only the parts that need quotes have
+///   them (`endereco."rua nova"`); the first one has the quote the user opened;
 /// - functions are `name()` with the cursor between the parentheses;
 /// - keywords follow `case`: with [`KeywordCase::Preserve`], uppercase
 ///   unless the prefix starts with a lowercase letter;
@@ -297,6 +316,10 @@ pub fn render_insertion(item: &Item, ctx: &Context, d: Dialect, case: KeywordCas
         | ItemKind::Column
         | ItemKind::Alias => {
             let name = match (ctx.prefix.quote, &item.written) {
+                (open, _) if d == Dialect::Mongodb => {
+                    let after_dot = item.qualifier.is_some() || !ctx.prefix.qualifier.is_empty();
+                    Cow::Owned(mongodb::written(&item.label, item.kind, open, after_dot))
+                }
                 (Some(q), _) => Cow::Owned(quote_with(&item.label, q)),
                 (None, Some(w)) => Cow::Borrowed(w.as_str()),
                 (None, None) => quote_ident(&item.label, d),
@@ -1018,5 +1041,7 @@ fn item(c: Cand<'_>, req: &Request, matcher: &mut Matcher, folded: &str) -> Item
     item
 }
 
+#[cfg(test)]
+mod mongodb_tests;
 #[cfg(test)]
 mod tests;

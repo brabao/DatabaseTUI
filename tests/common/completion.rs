@@ -1,16 +1,19 @@
 //! Helpers of the completion tests: the open list, the keys that ask for it,
 //! and what the metadata cache and the fake servers saw.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::app::{TestApp, TIMEOUT};
 use crossterm::event::{KeyCode, KeyModifiers};
 use databasetui::app::App;
-use databasetui::db::testing::FakeServer;
+use databasetui::db::testing::{register_fake, FakeBehaviour, FakeServer};
+use databasetui::db::types::DriverKind;
 use databasetui::db::worker::MetadataRequest;
 use databasetui::editor::completion::CompletionState;
 use databasetui::metadata::{LoadState, MetaKey};
 use databasetui::output::RunStatus;
+use databasetui::sql::complete::MetaStatus;
 use databasetui::ui::modal::Modal;
 use tokio::sync::Notify;
 
@@ -183,4 +186,63 @@ pub fn type_slowly(t: &mut TestApp, text: &str) {
         t.plain(KeyCode::Char(c));
         t.app.poll_timers(later());
     }
+}
+
+/// The request that samples `test.<collection>`, as the tree sends it.
+pub fn sample(collection: &str) -> MetadataRequest {
+    MetadataRequest::Table {
+        schema: "test".into(),
+        table: collection.into(),
+    }
+}
+
+/// The samples of any collection that `server` was asked for.
+pub fn samples(server: &FakeServer) -> usize {
+    let requests = server.metadata_requests();
+    let is_sample = |r: &&MetadataRequest| matches!(r, MetadataRequest::Table { .. });
+    requests.iter().filter(is_sample).count()
+}
+
+/// A MongoDB server at `host` with `test.pedidos` (`_id`, `cliente`, `total`) and
+/// `test.clientes` (`_id`, `nome`).
+pub fn fields_behaviour(host: &str) -> FakeBehaviour {
+    let pedidos = [
+        ("_id", "objectId"),
+        ("cliente", "string"),
+        ("total", "double"),
+    ];
+    let clientes = [("_id", "objectId"), ("nome", "string")];
+    FakeBehaviour::new(host)
+        .databases(&["test"])
+        .schemas(&["test"])
+        .columns("test", "pedidos", &pedidos)
+        .columns("test", "clientes", &clientes)
+}
+
+/// [`mongo_tab`] on `behaviour`, registered at `host`, with its collections listed.
+pub fn fields_tab(host: &str, behaviour: FakeBehaviour) -> (TestApp, FakeServer) {
+    let server = register_fake(DriverKind::Mongodb, behaviour);
+    let mut t = mongo_tab(host, Some("test"));
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &mongo_key(), "test"));
+    (t, server)
+}
+
+/// [`fields_tab`] on a server whose metadata answers wait for the `Notify`, one per signal.
+pub fn held_fields_tab(host: &str) -> (TestApp, FakeServer, Arc<Notify>) {
+    let hold = Arc::new(Notify::new());
+    let behaviour = fields_behaviour(host).meta_hold(hold.clone());
+    let server = register_fake(DriverKind::Mongodb, behaviour);
+    let mut t = mongo_tab(host, Some("test"));
+    release_until(&mut t, &hold, |a| {
+        loaded(a, &mongo_key(), "test") && a.metadata().schemas(&mongo_key()).is_some()
+    });
+    (t, server, hold)
+}
+
+pub fn has(app: &App, label: &str) -> bool {
+    labels_of(app).iter().any(|l| l == label)
+}
+
+pub fn status(t: &TestApp) -> Option<MetaStatus> {
+    list(t).map(|l| l.status)
 }

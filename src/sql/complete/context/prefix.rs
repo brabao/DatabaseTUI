@@ -64,7 +64,10 @@ pub(super) fn locate(
                     idx.checked_sub(1)
                 }
                 TokenKind::QuotedIdentifier => {
-                    let closed = quoted_closed(text);
+                    // In a MongoDB script, where no name goes over lines, a quote
+                    // that ends on another line is the one that opens the next name.
+                    let closed =
+                        quoted_closed(text) && !(d == Dialect::Mongodb && text.contains('\n'));
                     if !closed {
                         let end = ident_end(src, cursor);
                         if end < t.end {

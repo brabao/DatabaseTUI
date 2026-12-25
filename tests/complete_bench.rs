@@ -7,7 +7,8 @@
 //! 10 000 lines with the cursor at the end, over a database of 10 000
 //! collections, measured as the app computes a list after one key: the
 //! tab's statement starts, warm, reused past an edit near the end, then the
-//! analysis of the cursor's statement and the list.
+//! analysis of the cursor's statement and the list. A `SELECT` in the middle of
+//! 20 000 lines has it too.
 //!
 //! Ignored by default; run it with
 //! `cargo test --release --test complete_bench -- --ignored --nocapture`.
@@ -19,6 +20,7 @@ use databasetui::db::types::{ColumnInfo, SchemaInfo, TableColumns, TableInfo, Ta
 use databasetui::db::worker::MetadataResponse;
 use databasetui::metadata::{Catalog, LoadState, MetaKey, MetadataCache};
 use databasetui::mongo::complete as mongo_complete;
+use databasetui::mongo::sql::select_at;
 use databasetui::mongo::StatementStarts;
 use databasetui::snippets::SnippetStore;
 use databasetui::sql::complete::{analyze, complete, KeywordCase, Request};
@@ -272,24 +274,55 @@ fn mongo_ten_thousand_lines_under_budget() {
     let path = vec!["test".to_string()];
     let cat = Catalog::new(&cache, &key, Some(&path));
     let script = "db.c00042.find({a: 1})\n".repeat(10_000);
+    // The app reads a statement as SQL when it is a `SELECT`, to its end.
+    let list_at = |starts: &mut StatementStarts, src: &str, cursor: usize| {
+        let from = starts.window_start(src, cursor);
+        let Some(select) = select_at(&src[from..], cursor - from) else {
+            let ctx = mongo_complete::analyze(&src[from..], cursor - from);
+            return mongo_complete::complete(&mongo_complete::Request {
+                context: &ctx,
+                catalog: Some(&cat),
+                database: "test",
+                manual: false,
+            });
+        };
+        let start = from + select.start;
+        let statement = &src[start..from + select.end];
+        complete(&Request {
+            context: &analyze(statement, cursor - start, Dialect::Mongodb),
+            catalog: Some(&cat),
+            snippets: &SnippetStore::builtin_only(),
+            dialect: Dialect::Mongodb,
+            keyword_case: KeywordCase::Preserve,
+            manual: false,
+        })
+    };
     let mut over = Vec::new();
-    for tail in ["db.", "db.c0004", "db.c00042.f", "db.c00042.find()."] {
+    for tail in [
+        "db.",
+        "db.c0004",
+        "db.c00042.f",
+        "db.c00042.find().",
+        "SELECT |",
+        "SELECT * FROM c0004",
+        "SELECT up| FROM c00042 c JOIN c00043 d ON c.a = d.b WHERE d.b = 1",
+    ] {
+        let (before, after) = tail.split_once('|').unwrap_or((tail, ""));
+        // The script goes on after a `SELECT`, which a blank line ends; the cursor of the rest
+        // is at the end.
+        let rest = match tail.starts_with("SELECT") {
+            true => format!("\n\n{script}"),
+            false => String::new(),
+        };
         // The tab's starts, warm from a list at the end of the script.
         let mut starts = StatementStarts::default();
         let start = Instant::now();
-        starts.window_start(&script, script.len());
+        starts.window_start(&format!("{script}{rest}"), script.len());
         eprintln!("mongo warm-up split: {:.3?}", start.elapsed());
         // One edit near the end, then the list, as the app computes it.
-        let src = format!("{script}{tail}");
+        let src = format!("{script}{before}{after}{rest}");
         let start = Instant::now();
-        let from = starts.window_start(&src, src.len());
-        let ctx = mongo_complete::analyze(&src[from..], src.len() - from);
-        let list = mongo_complete::complete(&mongo_complete::Request {
-            context: &ctx,
-            catalog: Some(&cat),
-            database: "test",
-            manual: false,
-        });
+        let list = list_at(&mut starts, &src, script.len() + before.len());
         let took = start.elapsed();
         eprintln!("mongo {tail:?}: {} items in {took:.3?}", list.items.len());
         assert!(!list.items.is_empty(), "{tail}");

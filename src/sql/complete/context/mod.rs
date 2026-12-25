@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+mod mongodb;
 mod prefix;
 
 use self::prefix::{ident_text, locate, tokenize_split, Located};
@@ -117,7 +118,8 @@ pub enum Clause {
 pub struct TableRef {
     /// The schema, when the name is qualified.
     pub schema: Option<String>,
-    /// The table name, without quotes.
+    /// The table name, without quotes. In [`Dialect::Mongodb`] it is the
+    /// whole name of the collection, with its dots, and there is no schema.
     pub name: String,
 }
 
@@ -185,7 +187,8 @@ pub struct Scope {
 /// Analyzes the statement `stmt` with the cursor at byte `cursor`.
 ///
 /// `stmt` is the statement under the cursor (see
-/// [`statement_at`](crate::sql::statement_at)). Never fails nor panics: an
+/// [`statement_at`](crate::sql::statement_at) and, for [`Dialect::Mongodb`],
+/// [`select_at`](crate::mongo::sql::select_at)). Never fails nor panics: an
 /// out-of-range cursor is clamped and malformed SQL yields a best-effort
 /// context. Runs in time linear in the number of tokens.
 pub fn analyze(stmt: &str, cursor: usize, dialect: Dialect) -> Context {
@@ -194,12 +197,18 @@ pub fn analyze(stmt: &str, cursor: usize, dialect: Dialect) -> Context {
         cursor -= 1;
     }
     let mut toks = tokenize(stmt, dialect);
+    if dialect == Dialect::Mongodb {
+        mongodb::unreserve(stmt, &mut toks);
+    }
     let located = match locate(stmt, &toks, cursor, dialect) {
         Ok(found) => found,
         Err(split) => {
             // An open quoted name would swallow the rest of the statement:
             // end it where the typed name ends and lex the rest on its own.
             toks = tokenize_split(stmt, split, dialect);
+            if dialect == Dialect::Mongodb {
+                mongodb::unreserve(stmt, &mut toks);
+            }
             locate(stmt, &toks, cursor, dialect).unwrap_or_else(|_| Located::nothing(cursor))
         }
     };
@@ -642,6 +651,7 @@ impl<'a> Analyzer<'a> {
                 TokenKind::Identifier | TokenKind::QuotedIdentifier => self.name_token(i),
                 TokenKind::Punct if text == "," => self.comma(),
                 TokenKind::Punct if text == "." => self.dot(i),
+                TokenKind::Number if self.dialect == Dialect::Mongodb => self.digits(i),
                 _ => self.record(i),
             }
         }
@@ -1039,10 +1049,17 @@ impl<'a> Analyzer<'a> {
         if dot {
             return None;
         }
-        let name = parts.pop()?;
-        let target = TableRef {
-            schema: parts.pop(),
-            name,
+        let target = if self.dialect == Dialect::Mongodb {
+            TableRef {
+                schema: None,
+                name: parts.join("."),
+            }
+        } else {
+            let name = parts.pop()?;
+            TableRef {
+                schema: parts.pop(),
+                name,
+            }
         };
         let l = &mut self.levels[lvl];
         let is_target = std::mem::take(&mut l.awaiting_insert_target);
@@ -1127,6 +1144,24 @@ impl<'a> Analyzer<'a> {
                 *dot = true;
             }
             return;
+        }
+        self.record(i);
+    }
+
+    /// A number of a [`Dialect::Mongodb`] statement: right after a name in a
+    /// table list, the `.2024` of `logs.2024` is a part of it.
+    fn digits(&mut self, i: usize) {
+        let digits = self.text(i);
+        let t = self.toks[i];
+        let adjacent = self.prev.is_some_and(|p| self.toks[p].end == t.start);
+        if let Mode::Tables(Tref::Name {
+            parts, dot: false, ..
+        }) = &mut self.levels[self.cur].mode
+        {
+            if let Some(digits) = digits.strip_prefix('.').filter(|_| adjacent) {
+                parts.push(digits.to_string());
+                return;
+            }
         }
         self.record(i);
     }
@@ -1573,7 +1608,11 @@ impl<'a> Analyzer<'a> {
             }),
             Mode::Expr(c) => self.expression(*c),
             Mode::Tables(Tref::Expect { join, .. }) => ContextKind::TableName {
-                schema: qualifier.last().cloned(),
+                schema: match self.dialect {
+                    // The qualifier is the start of the collection's name.
+                    Dialect::Mongodb => None,
+                    _ => qualifier.last().cloned(),
+                },
                 after_join: *join,
             },
             Mode::Tables(Tref::Name { dot: true, .. } | Tref::Alias { .. })

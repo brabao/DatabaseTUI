@@ -3,16 +3,31 @@
 //! offered by completion.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
-use crate::sql::{keywords as clauses, Dialect};
+use crate::mongo::sql::words as mongodb;
+use crate::sql::Dialect;
 
 mod words;
 
 use self::words::{
-    GENERIC_FUNCTIONS, GENERIC_KEYWORDS, MONGODB_FUNCTIONS, MONGODB_KEYWORDS, MYSQL_FUNCTIONS,
-    MYSQL_KEYWORDS, MYSQL_RESERVED, PG_FUNCTIONS, PG_KEYWORDS, PG_RESERVED, SQLITE_FUNCTIONS,
-    SQLITE_KEYWORDS, SQLITE_RESERVED,
+    GENERIC_FUNCTIONS, GENERIC_KEYWORDS, MONGODB_KEYWORDS, MYSQL_FUNCTIONS, MYSQL_KEYWORDS,
+    MYSQL_RESERVED, PG_FUNCTIONS, PG_KEYWORDS, PG_RESERVED, SQLITE_FUNCTIONS, SQLITE_KEYWORDS,
+    SQLITE_RESERVED,
 };
+
+/// The functions of the reader of a MongoDB tab's `SELECT`, in lowercase as the ones of the
+/// other dialects, but for the names that the shell writes in both cases (`ObjectId`).
+static MONGODB_FUNCTIONS: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
+    let offered = mongodb::FUNCTIONS.iter().map(|f| {
+        let name: &'static str = match f.name.bytes().any(|b| b.is_ascii_lowercase()) {
+            true => f.name,
+            false => f.name.to_ascii_lowercase().leak(),
+        };
+        (name, f.args)
+    });
+    offered.collect()
+});
 
 /// Longer than any reserved word.
 const MAX_RESERVED_LEN: usize = 32;
@@ -20,7 +35,7 @@ const MAX_RESERVED_LEN: usize = 32;
 /// Whether `word` is reserved in dialect `d`, without case: PostgreSQL's
 /// reserved key words, MySQL's (and MariaDB's) reserved words, SQLite's
 /// keywords; for [`Dialect::Generic`], those of PostgreSQL or MySQL; for
-/// [`Dialect::Mongodb`], the words that make the clauses of a statement. A
+/// [`Dialect::Mongodb`], those of the reader of its statements. A
 /// reserved word needs quotes to be read as a name.
 pub fn is_reserved(word: &str, d: Dialect) -> bool {
     // Not reserved: skip the allocation.
@@ -34,7 +49,7 @@ pub fn is_reserved(word: &str, d: Dialect) -> bool {
         Dialect::Mysql => found(MYSQL_RESERVED),
         Dialect::Sqlite => found(SQLITE_RESERVED),
         Dialect::Generic => found(PG_RESERVED) || found(MYSQL_RESERVED),
-        Dialect::Mongodb => clauses::is_reserved(&upper),
+        Dialect::Mongodb => mongodb::is_reserved(&upper),
     }
 }
 
@@ -60,7 +75,7 @@ pub fn functions(d: Dialect) -> &'static [(&'static str, &'static str)] {
         Dialect::Postgres => PG_FUNCTIONS,
         Dialect::Mysql => MYSQL_FUNCTIONS,
         Dialect::Sqlite => SQLITE_FUNCTIONS,
-        Dialect::Mongodb => MONGODB_FUNCTIONS,
+        Dialect::Mongodb => &MONGODB_FUNCTIONS,
     }
 }
 
@@ -83,6 +98,13 @@ pub fn needs_quotes(name: &str, d: Dialect) -> bool {
         Some(b) if b.is_ascii_digit() => true,
         _ => !name.bytes().all(plain) || is_reserved(name, d),
     }
+}
+
+/// Whether `name` needs quotes after a dot in a `SELECT` of a MongoDB script, where no word is
+/// reserved.
+pub(super) fn needs_quotes_after_dot(name: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    name.starts_with(|c: char| c.is_ascii_digit()) || name.is_empty() || !name.bytes().all(plain)
 }
 
 /// `name` as written in dialect `d`: unchanged when it needs no quotes (see
@@ -353,5 +375,109 @@ mod tests {
         assert!(functions(Dialect::Sqlite)
             .iter()
             .any(|(n, _)| *n == "strftime"));
+    }
+
+    /// A `SELECT` with each function, by its name.
+    fn call_of(name: &str) -> &'static str {
+        match name {
+            "count" => "count(*)",
+            "sum" => "sum(a)",
+            "avg" => "avg(a)",
+            "min" => "min(a)",
+            "max" => "max(a)",
+            "coalesce" => "coalesce(a, 1)",
+            "ifnull" => "ifnull(a, 1)",
+            "nullif" => "nullif(a, 1)",
+            "lower" => "lower(a)",
+            "upper" => "upper(a)",
+            "length" => "length(a)",
+            "trim" => "trim(a)",
+            "substring" => "substring(a, 1, 2)",
+            "concat" => "concat(a, 'x')",
+            "abs" => "abs(a)",
+            "round" => "round(a, 2)",
+            "ceil" => "ceil(a)",
+            "floor" => "floor(a)",
+            "year" => "year(a)",
+            "month" => "month(a)",
+            "day" => "day(a)",
+            "hour" => "hour(a)",
+            "extract" => "extract(YEAR FROM a)",
+            "date" => "date(a)",
+            "date_trunc" => "date_trunc('month', a)",
+            "now" => "now()",
+            "current_date" => "current_date()",
+            "current_timestamp" => "current_timestamp()",
+            "cast" => "cast(a AS INT)",
+            "ObjectId" => "ObjectId('65a000000000000000000001')",
+            "ISODate" => "ISODate('2024-01-02')",
+            "uuid" => "uuid('00112233-4455-6677-8899-aabbccddeeff')",
+            other => panic!("no example of {other}"),
+        }
+    }
+
+    #[test]
+    fn the_functions_of_mongodb_are_the_ones_it_translates() {
+        let offered = functions(Dialect::Mongodb);
+        for (name, _) in offered {
+            let sql = format!("SELECT {} AS x FROM c", call_of(name));
+            crate::mongo::sql::translate(&sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+        for f in crate::mongo::sql::words::FUNCTIONS {
+            let found = offered.iter().find(|(n, _)| n.eq_ignore_ascii_case(f.name));
+            assert_eq!(found.map(|(_, args)| *args), Some(f.args), "{}", f.name);
+        }
+        assert_eq!(offered.len(), crate::mongo::sql::words::FUNCTIONS.len());
+    }
+
+    /// Statements that use every word completion offers; every reserved word is offered, but
+    /// for the ones of what is refused.
+    #[test]
+    fn the_words_of_mongodb_are_the_ones_it_translates() {
+        let statements = [
+            "SELECT DISTINCT a AS b FROM c WHERE a IS NULL ORDER BY b ASC NULLS FIRST",
+            "SELECT a, COUNT(*) FROM c GROUP BY a HAVING COUNT(*) > 1 ORDER BY a DESC NULLS LAST",
+            "SELECT p.a FROM p JOIN q ON p.a = q.b LEFT JOIN r ON r.a = p.a LIMIT 1 OFFSET 2",
+            "SELECT p.a FROM p INNER JOIN q ON p.a = q.b LEFT OUTER JOIN r ON r.a = p.a",
+            "SELECT CASE WHEN a = TRUE THEN 1 ELSE 2 END AS x FROM c",
+            "SELECT a FROM c WHERE a IS NOT NULL AND NOT (a = FALSE) OR a IN (1, 2)",
+            "SELECT a FROM c WHERE a BETWEEN 1 AND 2 AND b LIKE 'x%' AND b ILIKE 'y%'",
+            "SELECT a FROM c WHERE a > NOW() - INTERVAL '7 days'",
+        ];
+        for sql in statements {
+            crate::mongo::sql::translate(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+        let uses = |word: &str| {
+            let sql = format!(" {} ", statements.join(" ").replace(['(', ')', ','], " "));
+            sql.contains(&format!(" {word} "))
+        };
+        let offered = keywords(Dialect::Mongodb);
+        for word in offered {
+            assert!(uses(word), "{word} is offered and no statement has it");
+        }
+        let refused = [
+            "ALL",
+            "CROSS",
+            "EXCEPT",
+            "FETCH",
+            "FOR",
+            "FULL",
+            "INTERSECT",
+            "NATURAL",
+            "RIGHT",
+            "UNION",
+            "USING",
+            "WITH",
+        ];
+        for word in crate::mongo::sql::words::RESERVED {
+            let is_offered = offered.iter().any(|w| w.split(' ').any(|w| w == *word));
+            assert_eq!(is_offered, !refused.contains(word), "{word}");
+            assert!(is_reserved(word, Dialect::Mongodb), "{word}");
+        }
+        for word in ["by", "into", "values", "delete", "key", "date", "exists"] {
+            assert!(!needs_quotes(word, Dialect::Mongodb), "{word}");
+            let sql = format!("SELECT {word} FROM c WHERE {word} = 1");
+            crate::mongo::sql::translate(&sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
     }
 }

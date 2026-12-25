@@ -1,0 +1,28 @@
+---
+source: tests/completion_select.rs
+expression: "t.screen_sized(80, 24)"
+---
+ 📄  console-1●                                                                  
+╭ 🍃  mongo/test ───────────────────────────────────────────────────────────────╮
+│1  SELECT ╭─────────────────────────────────────╮ente = c._id                 │
+│          │c _id               objectId · envios│                             │
+│          │c _id             objectId · clientes│                             │
+│          │a c                          clientes│                             │
+│          │a e                            envios│                             │
+│          │c endereco.cidade     string · envios│                             │
+│          │c endereco.rua nova   string · envios│                             │
+│          │c itens.sku           string · envios│                             │
+│          │c nome              string · clientes│                             │
+│          │f abs                        (number)│                             │
+│          ╰ 1/77 ───────────────────────────────╯                             │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭───────────────────────────────────────────────────────── Result │ Saída │ IA ╮
+│Nenhuma consulta executada.                                                   │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ F12 / ? Ajuda   Ctrl+Q Sair   F5 / Ctrl+Enter Executar   F6 Escolher conexão  …

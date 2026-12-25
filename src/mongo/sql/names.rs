@@ -523,6 +523,18 @@ fn is_position(name: &Name) -> bool {
     name.as_str().bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Whether `name` may be an alias, or what qualifies a field.
+pub(crate) fn is_field_name(name: &str) -> bool {
+    Name::new(name, 0).is_ok()
+}
+
+/// Whether a `SELECT` can name the field at `path`, with its parts as MongoDB has them: each
+/// one a name, and none a position.
+pub(crate) fn is_field_path(path: &str) -> bool {
+    let mut parts = path.split('.').map(|part| Name::new(part, 0));
+    parts.all(|part| part.is_ok_and(|name| !is_position(&name)))
+}
+
 /// The name of a collection, for a message.
 fn shown(name: &Name) -> String {
     in_message(std::slice::from_ref(name))
