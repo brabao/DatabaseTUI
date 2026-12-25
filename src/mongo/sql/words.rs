@@ -211,7 +211,7 @@ pub(super) const ELSEWHERE: &[(&str, &str)] = &[
     ("FILTER", "SUM(CASE WHEN a = 1 THEN b END)"),
     ("ISNULL", "IS NULL"),
     ("NOTNULL", "IS NOT NULL"),
-    ("<=>", "a = b OR a IS NULL AND b IS NULL"),
+    ("<=>", "(a = b OR a IS NULL AND b IS NULL)"),
     ("->", "a.b"),
     ("->>", "a.b"),
 ];

@@ -427,7 +427,7 @@ fn what_other_databases_have_says_what_to_write() {
         ),
         (
             "SELECT a FROM t WHERE a ^<=> b",
-            instead("<=>", "a = b OR a IS NULL AND b IS NULL"),
+            instead("<=>", "(a = b OR a IS NULL AND b IS NULL)"),
         ),
         ("SELECT a^->>'$.b' FROM t", instead("->>", "a.b")),
         (
@@ -483,7 +483,7 @@ fn each_suggestion_is_translated() {
             } else if other.starts_with("IS ") {
                 format!("SELECT * FROM t WHERE a {other}")
             } else if conditions.iter().any(|c| other.contains(c)) {
-                format!("SELECT * FROM t WHERE {other}")
+                format!("SELECT * FROM t WHERE x = 1 AND {other}")
             } else {
                 format!("SELECT {other} FROM t")
             });
