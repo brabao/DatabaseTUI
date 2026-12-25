@@ -48,6 +48,9 @@ pub struct CallItem {
     /// Whether [`CallItem::sql_or_name`] is SQL (it can be copied and
     /// opened in a console).
     pub is_sql: bool,
+    /// The database that its statement started in, or would have; `None` is
+    /// the connection's default.
+    pub database: Option<String>,
     /// How the call went.
     pub status: CallStatus,
     /// The result sent to the model, shown when expanded.
@@ -388,12 +391,20 @@ impl Conversation {
         self.items.push(Item::Call(CallItem {
             sql_or_name,
             is_sql,
+            database: None,
             status: CallStatus::Running,
             preview: String::new(),
             expanded: false,
         }));
         self.status = Status::RunningSql;
         self.items.len() - 1
+    }
+
+    /// The statement of the call at transcript index `i` runs in `database`.
+    pub fn locate_call(&mut self, i: usize, database: Option<String>) {
+        if let Some(Item::Call(c)) = self.items.get_mut(i) {
+            c.database = database;
+        }
     }
 
     /// Sets how the call at transcript index `i` went, and the answer

@@ -370,6 +370,7 @@ impl App {
             return;
         };
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            c.conv.locate_call(call.item, database.clone());
             c.confirm = Some(Confirm {
                 call,
                 kind: u.kind,

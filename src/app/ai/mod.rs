@@ -280,6 +280,9 @@ pub(super) struct AgentSession {
     /// A `Rollback` the app sent itself, for a transaction the server
     /// aborted ([`TxState::Failed`]): its `TxDone` says nothing more.
     discarding: bool,
+    /// The transcript item of the statement that started last: the calls after
+    /// it did not run, and would where it left the session.
+    last_run: Option<usize>,
     /// What only a session on a MongoDB connection keeps.
     mongo: Option<MongoTx>,
 }
@@ -328,6 +331,9 @@ pub(super) struct SqlRun {
     sql: String,
     /// What the user was asked to let it run, if they were.
     approved: Option<AiConfirmKind>,
+    /// The database it started in (for the history); until it starts, where
+    /// the session is.
+    database: Option<String>,
     /// When it was sent (for the history).
     at: Timestamp,
     /// Whether it returns rows (`Columns` came).
@@ -727,6 +733,7 @@ impl App {
             AgentEvent::Assistant(t) => conv.on_assistant(t),
             AgentEvent::ToolCall { call, reply } => {
                 let item = conv.on_call(&call);
+                self.ai_locate_call(tab_id, item);
                 self.ai_tool_call(tab_id, item, call, reply);
             }
             AgentEvent::ToolResults(outs) => conv.on_results(outs),
@@ -834,12 +841,22 @@ impl App {
         self.ai.convs.get_mut(&tab_id).map(|c| &mut c.conv)
     }
 
-    /// The selected call's SQL; otherwise says why there is none.
-    fn ai_selected_sql(&mut self) -> Option<String> {
+    /// Notes where the statement of the call at transcript index `item` of tab
+    /// `tab_id`'s conversation would run now.
+    fn ai_locate_call(&mut self, tab_id: u64, item: usize) {
+        let database = self.ai_database(tab_id);
+        if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            c.conv.locate_call(item, database);
+        }
+    }
+
+    /// The selected call's SQL and its database; otherwise says why there is
+    /// none.
+    fn ai_selected_sql(&mut self) -> Option<(String, Option<String>)> {
         let call = self
             .ai_conversation()
             .and_then(Conversation::selected_call)
-            .map(|c| (c.is_sql, c.sql_or_name.clone()));
+            .map(|c| (c.is_sql, (c.sql_or_name.clone(), c.database.clone())));
         match call {
             None => {
                 self.set_status(tr(Msg::AiNoCallSelected), MessageLevel::Warning);
@@ -853,7 +870,7 @@ impl App {
                 self.set_status(tr(not), MessageLevel::Warning);
                 None
             }
-            Some((true, sql)) => Some(sql),
+            Some((true, call)) => Some(call),
         }
     }
 
@@ -869,7 +886,7 @@ impl App {
     /// `y` on a selected call: copies its SQL.
     pub(super) fn ai_copy_sql(&mut self) {
         self.focus_ai();
-        if let Some(sql) = self.ai_selected_sql() {
+        if let Some((sql, _)) = self.ai_selected_sql() {
             if self.clipboard.copy(sql) == CopyResult::TooLargeForTerminal {
                 self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
             } else {
@@ -883,15 +900,14 @@ impl App {
     }
 
     /// `o` on a selected call: opens its SQL in a new console of the same
-    /// connection (and database), to run it with the full grid.
+    /// connection, in the database where it ran (or would have), to run it with
+    /// the full grid.
     pub(super) fn ai_open_in_console(&mut self) {
         self.focus_ai();
-        let Some(sql) = self.ai_selected_sql() else {
+        let Some((sql, database)) = self.ai_selected_sql() else {
             return;
         };
-        let tab = self.tabs.active();
-        let conn = tab.connection_id.clone();
-        let database = tab.database.clone();
+        let conn = self.tabs.active().connection_id.clone();
         self.tabs.open_console_with(&sql);
         let new = self.tabs.active_mut();
         new.connection_id = conn;

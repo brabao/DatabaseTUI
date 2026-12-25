@@ -165,6 +165,7 @@ impl App {
             writes: 0,
             implicit_commit: false,
             discarding: false,
+            last_run: None,
             mongo: (cfg.kind == DriverKind::Mongodb).then(MongoTx::default),
         });
         Some(handle)
@@ -189,7 +190,7 @@ impl App {
                 duration: duration.unwrap_or_default(),
                 error: None,
             };
-            let entry = self.ai_entry(conn_id, &s, &run, end);
+            let entry = self.ai_entry(conn_id, &run, end);
             self.record(entry);
         }
     }
@@ -226,7 +227,7 @@ impl App {
         if let Some((error, elapsed)) = &run.failed {
             // It was over: only the user's commit goes on.
             let end = self.ai_failure(run, error).end(*elapsed);
-            let entry = self.ai_entry(&c.connection_id, s, run, end);
+            let entry = self.ai_entry(&c.connection_id, run, end);
             self.record(entry);
             return;
         }
@@ -239,12 +240,12 @@ impl App {
             duration: p.elapsed(),
             error: None,
         };
-        let entry = self.ai_entry(&c.connection_id, s, run, end);
+        let entry = self.ai_entry(&c.connection_id, run, end);
         self.record(entry);
     }
 
     /// The history entry of a statement the agent ran.
-    fn ai_entry(&self, conn_id: &str, s: &AgentSession, run: &SqlRun, end: RunEnd) -> NewEntry {
+    fn ai_entry(&self, conn_id: &str, run: &SqlRun, end: RunEnd) -> NewEntry {
         let cfg = self.store.get(conn_id);
         let kind = match end.kind {
             StatementKind::Other => cfg.map_or(StatementKind::Other, |c| {
@@ -266,7 +267,7 @@ impl App {
             tab_key: None,
             stmt_offset: None,
             error_pos: None,
-            database: s.database.clone(),
+            database: run.database.clone(),
             source: RunSource::Agent,
         }
     }
@@ -350,7 +351,9 @@ impl App {
         };
         self.next_run += 1;
         let run_id = self.next_run;
+        let mut here = None;
         if let Some(s) = self.ai_session_mut(tab_id) {
+            here.clone_from(&s.database);
             let kind = approved.as_ref().map(|(kind, _)| *kind);
             s.implicit_commit = kind == Some(AiConfirmKind::ImplicitCommit);
         }
@@ -374,6 +377,7 @@ impl App {
             run_id,
             sql,
             approved,
+            database: here,
             at: Timestamp::now(),
             has_result: false,
             columns: Vec::new(),
@@ -426,8 +430,18 @@ impl App {
                 }
             }
             SessionEvent::DatabaseChanged { database } => {
-                if let Some(s) = self.ai_session_mut(tab_id) {
-                    s.database = database;
+                let Some(c) = self.ai.convs.get_mut(&tab_id) else {
+                    return Control::Continue;
+                };
+                let Some(s) = &mut c.session else {
+                    return Control::Continue;
+                };
+                s.database = database;
+                // The end of a statement may be known before where it left the
+                // session: calls that did not run came between the two.
+                let after = s.last_run.map_or(c.conv.items.len(), |i| i + 1);
+                for item in after..c.conv.items.len() {
+                    self.ai_locate_call(tab_id, item);
                 }
             }
             SessionEvent::ConnectFailed(e) => {
@@ -557,8 +571,8 @@ impl App {
             ev @ SessionEvent::ConfirmOp { .. } => self.ai_op_asked(tab_id, ev),
             // Kept for the end of the statement (`App::ai_mongo_event`).
             SessionEvent::Writes { .. } => {}
+            SessionEvent::Started { run_id, .. } => self.ai_started(tab_id, run_id),
             SessionEvent::Connecting { .. }
-            | SessionEvent::Started { .. }
             | SessionEvent::Plan { .. }
             | SessionEvent::Draining { .. } => {}
         }
@@ -567,6 +581,26 @@ impl App {
 
     pub(super) fn ai_session_mut(&mut self, tab_id: u64) -> Option<&mut AgentSession> {
         self.ai.convs.get_mut(&tab_id)?.session.as_mut()
+    }
+
+    /// Statement `run_id` of tab `tab_id`'s agent starts where its session is.
+    fn ai_started(&mut self, tab_id: u64, run_id: u64) {
+        let Some(c) = self.ai.convs.get_mut(&tab_id) else {
+            return;
+        };
+        let Some(s) = &mut c.session else {
+            return;
+        };
+        let Some(p) = &mut s.pending else {
+            return;
+        };
+        if let PendingKind::Sql(run) = &mut p.kind {
+            if run.run_id == run_id {
+                run.database.clone_from(&s.database);
+                s.last_run = Some(p.item);
+                c.conv.locate_call(p.item, s.database.clone());
+            }
+        }
     }
 
     /// The statement `run_id` the agent's session of tab `tab_id` runs,
@@ -619,7 +653,7 @@ impl App {
             // It had failed already, and only waited for the user's commit.
             if let Some((error, elapsed)) = run.failed.take() {
                 let failure = self.ai_failure(run, &error);
-                let entry = self.ai_entry(&conn_id, &s, run, failure.end(elapsed));
+                let entry = self.ai_entry(&conn_id, run, failure.end(elapsed));
                 self.record(entry);
                 return self.ai_reply_pending(tab_id, p, failure.answer);
             }
@@ -633,7 +667,7 @@ impl App {
                 duration: p.elapsed(),
                 error: Some(note.text(crate::i18n::locale())),
             };
-            let entry = self.ai_entry(&conn_id, &s, run, end);
+            let entry = self.ai_entry(&conn_id, run, end);
             self.record(entry);
         }
         self.ai_reply_pending(tab_id, p, Answer::failed(note));
@@ -848,10 +882,7 @@ impl App {
         let Some(c) = self.ai.convs.get(&tab_id) else {
             return;
         };
-        let Some(s) = &c.session else {
-            return;
-        };
-        let entry = self.ai_entry(&c.connection_id, s, run, end);
+        let entry = self.ai_entry(&c.connection_id, run, end);
         self.record(entry);
     }
 

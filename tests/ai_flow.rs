@@ -5178,3 +5178,90 @@ fn an_operation_runs_in_the_database_its_dialog_names() {
         assert!(drops[0].contains(at), "{how}: {drops:?}");
     }
 }
+
+// ---- `o` on a call ----
+
+/// `o` on the `up`-th call from the end: the database of the console it opens.
+fn console_of(t: &mut TestApp, up: usize) -> Option<String> {
+    focus_ai(t);
+    for _ in 0..up {
+        t.plain(KeyCode::Up);
+    }
+    let tabs = t.app.tabs().len();
+    t.plain(KeyCode::Char('o'));
+    assert_eq!(t.app.tabs().len(), tabs + 1);
+    t.app.tabs().active().database.clone()
+}
+
+/// The console has the database where the statement started, not the tab's: run again, it does
+/// the same.
+#[test]
+fn open_in_console_goes_where_the_call_ran() {
+    let clear = "db.c.deleteMany({})";
+    let script = queries(&["use loja", INSERT_2, clear]);
+    let (mut t, _fake, server) =
+        mongo_ai_app(two_databases("ai-mongo-console"), "", script, |_| {});
+    t.choose_database("test");
+    focus_ai(&mut t);
+    ask_free(&mut t);
+    until_done(&mut t);
+    t.plain(KeyCode::F(7));
+    t.pump_until("the commit", TIMEOUT, |a| {
+        status_is(a, tr(Msg::TxCommitted))
+    });
+    let agent = t.app.tabs().active().id;
+    assert_eq!(console_of(&mut t, 1).as_deref(), Some("loja"));
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| {
+        a.output().entries.iter().filter(|e| e.sql == clear).count() == 2
+    });
+    assert_eq!(ids(&server), [1]);
+    // The history says the same of both, and of the `use` where it started.
+    let entries = &t.app.output().entries;
+    let of = |sql: &str| {
+        let found = entries.iter().filter(|e| e.sql == sql);
+        found
+            .map(|e| e.database.clone().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of(clear), ["loja", "loja"]);
+    assert_eq!(of("use loja"), ["test"]);
+    // The call that moved the session started in the first one.
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().id, agent);
+    assert_eq!(console_of(&mut t, 2).as_deref(), Some("test"));
+}
+
+/// A call that did not run: where it would have, also when the statement before it said only
+/// later that it moved the session.
+#[test]
+fn open_in_console_goes_where_a_refused_call_would_run() {
+    let gate = Arc::new(Notify::new());
+    let mut both = call("c1", "run_sql", json!({ "sql": "use crm" }));
+    let commit = call("c2", "run_sql", json!({ "sql": "commit" }));
+    both.turn.calls.extend(commit.turn.calls);
+    let (mut t, fake, _server) = two_mysql_databases(
+        "ai-mysql-console",
+        |b| b.hold_state(gate.clone()),
+        vec![
+            FakeStep::Reply(both),
+            sql_call("c3", DROP),
+            FakeStep::Reply(text("feito")),
+        ],
+    );
+    ask(&mut t, "termine");
+    t.pump_until("the calls", TIMEOUT, |_| fake.requests().len() == 2);
+    gate.notify_one();
+    t.pump_until("the question", TIMEOUT, |a| dialog_names(a).is_some());
+    t.plain(KeyCode::Esc);
+    until_done(&mut t);
+    assert!(matches!(call_status(&t.app, 1), CallStatus::Refused(_)));
+    let agent = t.app.tabs().active().id;
+    for (up, database) in [(1, "crm"), (1, "crm"), (1, "app")] {
+        assert_eq!(console_of(&mut t, up).as_deref(), Some(database));
+        t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+        while t.app.tabs().active().id != agent {
+            t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+        }
+    }
+}
