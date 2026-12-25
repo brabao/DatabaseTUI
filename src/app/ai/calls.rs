@@ -365,7 +365,7 @@ impl Called {
             kind,
             since: self.since,
             item: self.item,
-            behind: false,
+            behind: 0,
         }
     }
 }

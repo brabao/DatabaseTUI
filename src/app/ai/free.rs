@@ -68,7 +68,7 @@ impl AgentSession {
     /// sent to it before.
     pub(super) fn before_call(&self) -> Option<Msg> {
         let p = self.pending.as_ref()?;
-        let waits = p.behind || matches!(&p.kind, PendingKind::Locate(_));
+        let waits = p.behind > 0 || matches!(&p.kind, PendingKind::Locate(_));
         waits.then_some(match self.connected {
             true => Msg::AiStatusWaitingTurn,
             false => Msg::AiStatusConnecting,
@@ -86,13 +86,14 @@ impl AgentSession {
     }
 
     /// It answered an [`AgentSession::end_tx`]: the time of the call behind it
-    /// starts, once there is no other.
+    /// starts, once no other was sent before that call.
     fn tx_answered(&mut self) {
         self.ending = self.ending.saturating_sub(1);
-        let behind = self.pending.as_mut().filter(|p| p.behind);
-        if let (0, Some(p)) = (self.ending, behind) {
-            p.behind = false;
-            p.since = Instant::now();
+        if let Some(p) = self.pending.as_mut().filter(|p| p.behind > 0) {
+            p.behind -= 1;
+            if p.behind == 0 {
+                p.since = Instant::now();
+            }
         }
     }
 

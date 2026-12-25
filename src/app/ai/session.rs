@@ -303,7 +303,7 @@ impl App {
             .get_mut(&tab_id)
             .and_then(|c| c.session.as_mut())
         {
-            p.behind = s.ending > 0;
+            p.behind = s.ending;
             s.pending = Some(p);
         }
     }
@@ -922,7 +922,7 @@ impl App {
             .filter_map(|c| c.session.as_ref())
             .filter_map(|s| Some((s.pending.as_ref()?, s.connected)))
             // It did not start.
-            .filter(|(p, _)| !p.behind)
+            .filter(|(p, _)| p.behind == 0)
             .filter_map(|(p, connected)| match &p.kind {
                 // It waits for the user, who takes the time it takes.
                 PendingKind::Sql(run) if run.question.is_some() => None,
@@ -954,7 +954,7 @@ impl App {
             let Some(s) = c.session.as_mut() else {
                 continue;
             };
-            let Some(p) = s.pending.as_mut().filter(|p| !p.behind) else {
+            let Some(p) = s.pending.as_mut().filter(|p| p.behind == 0) else {
                 continue;
             };
             let waited = match &p.kind {

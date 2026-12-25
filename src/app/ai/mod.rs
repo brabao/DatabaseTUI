@@ -332,9 +332,9 @@ pub(super) struct PendingCall {
     since: Instant,
     /// The call's transcript item.
     item: usize,
-    /// It was sent behind the end of a transaction that the session did not
-    /// answer yet: it did not start, and its time did not either.
-    behind: bool,
+    /// How many ends of a transaction were sent before it and are not answered
+    /// yet: while there is one it did not start, and its time did not either.
+    behind: usize,
 }
 
 /// What a [`PendingCall`] waits for.
