@@ -7,27 +7,31 @@
 //! boundaries never disagree.
 //!
 //! `parse` reads one of those statements into the tree of `ast`, or says with
-//! an [`SqlError`] which part of it is not accepted; `js` is what writes
-//! JavaScript from it.
+//! an [`SqlError`] which part of it is not accepted. [`translate`] makes an
+//! `aggregate` of the tree: `translate` has the stages and their order, `cond` the
+//! conditions, `expr` the values and `names` what each name is; `js` is what
+//! writes the JavaScript, and `notes` what to say when there are no rows.
 
 use crate::lang::token::TokenKind;
 use crate::sql::{self, Dialect};
 
 use super::lexer::{dash_comment_len, is_ident_part, is_ident_start, slash_comment_len};
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod ast;
+mod cond;
 mod error;
-#[cfg_attr(not(test), expect(dead_code))]
+mod expr;
 pub(crate) mod js;
-#[cfg_attr(not(test), expect(dead_code))]
 mod literal;
-#[cfg_attr(not(test), expect(dead_code))]
+mod names;
+mod notes;
 pub(crate) mod parse;
-#[cfg_attr(not(test), expect(dead_code))]
+mod translate;
 pub(crate) mod words;
 
 pub use error::{NameFault, SqlError, SqlErrorKind, Wanted};
+pub use notes::Note;
+pub use translate::{translate, Translation};
 
 /// What a statement of a MongoDB tab is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

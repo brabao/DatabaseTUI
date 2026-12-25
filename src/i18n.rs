@@ -2186,6 +2186,32 @@ pub enum Msg {
     SqlArguments,
     /// SELECT on MongoDB: more than `{n}` levels.
     SqlTooDeep,
+    /// SELECT on MongoDB: qualifier `{part}` where the collection is called `{name}`.
+    SqlQualifier,
+    /// SELECT on MongoDB: two columns are called `{part}`.
+    SqlDuplicateColumn,
+    /// SELECT on MongoDB: the text of column `{part}` cannot be its name.
+    SqlColumnName,
+    /// SELECT on MongoDB: `{part}` is a second `*`.
+    SqlSecondAll,
+    /// SELECT on MongoDB: value `{part}` in an `ORDER BY`.
+    SqlNoOrder,
+    /// SELECT on MongoDB: number `{part}` added to a date or subtracted from it.
+    SqlDateAndNumber,
+    /// SELECT on MongoDB: `{part}` is where a `SUBSTRING` starts.
+    SqlSubstringStart,
+    /// SELECT on MongoDB: `{part}` has no translation yet.
+    SqlNotYet,
+    /// Note about a SELECT on MongoDB with no rows: `{field}` is compared with a text
+    /// that looks like an ObjectId.
+    SqlTextForObjectId,
+    /// Note about a SELECT on MongoDB with no rows: `{field}` is compared with a text
+    /// that looks like a date.
+    SqlTextForDate,
+    /// Note about a SELECT on MongoDB with no rows: `{alias}` of a column in the WHERE.
+    SqlAliasInWhere,
+    /// Note about a SELECT on MongoDB with no rows: `{name}` between double quotes.
+    SqlQuotedName,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -4766,6 +4792,30 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlArguments) => "`{part}` não aceita esses argumentos: escreva `{part}{usage}`.",
         (Locale::En, Msg::SqlTooDeep) => "The expression has more than {n} levels, one inside another: make it simpler, or use JavaScript.",
         (Locale::PtBr, Msg::SqlTooDeep) => "A expressão tem mais de {n} níveis, um dentro do outro: simplifique, ou use JavaScript.",
+        (Locale::En, Msg::SqlQualifier) => "`{part}` is not what this SELECT calls the collection: use `{name}`.",
+        (Locale::PtBr, Msg::SqlQualifier) => "`{part}` não é como este SELECT chama a coleção: use `{name}`.",
+        (Locale::En, Msg::SqlDuplicateColumn) => "`{part}` is the name of two columns: give one of them another name with `AS`.",
+        (Locale::PtBr, Msg::SqlDuplicateColumn) => "`{part}` é o nome de duas colunas: dê outro nome a uma delas com `AS`.",
+        (Locale::En, Msg::SqlColumnName) => "`{part}` cannot be the name of a column, for its `.` or `$`: give it a name with `AS`.",
+        (Locale::PtBr, Msg::SqlColumnName) => "`{part}` não pode ser o nome de uma coluna, pelo `.` ou `$`: dê um nome com `AS`.",
+        (Locale::En, Msg::SqlSecondAll) => "`{part}` is not accepted: only one column may be a `*`. Name the others.",
+        (Locale::PtBr, Msg::SqlSecondAll) => "`{part}` não é aceito: só uma coluna pode ser um `*`. Diga as outras.",
+        (Locale::En, Msg::SqlNoOrder) => "`{part}` is not the position of a column of this SELECT: order by the name of a field.",
+        (Locale::PtBr, Msg::SqlNoOrder) => "`{part}` não é a posição de uma coluna deste SELECT: ordene pelo nome de um campo.",
+        (Locale::En, Msg::SqlDateAndNumber) => "`{part}` with a date would count milliseconds: use an interval, as in `INTERVAL '7 days'`.",
+        (Locale::PtBr, Msg::SqlDateAndNumber) => "`{part}` com uma data contaria milissegundos: use um intervalo, como `INTERVAL '7 days'`.",
+        (Locale::En, Msg::SqlSubstringStart) => "`{part}` is not accepted: the first character of a SUBSTRING is 1.",
+        (Locale::PtBr, Msg::SqlSubstringStart) => "`{part}` não é aceito: o primeiro caractere de um SUBSTRING é 1.",
+        (Locale::En, Msg::SqlNotYet) => "`{part}` is not translated yet: use JavaScript (`db.c.aggregate([…])`).",
+        (Locale::PtBr, Msg::SqlNotYet) => "`{part}` ainda não é traduzido: use JavaScript (`db.c.aggregate([…])`).",
+        (Locale::En, Msg::SqlTextForObjectId) => "`{field}` was compared with a text. If it is an ObjectId, write `ObjectId('…')`.",
+        (Locale::PtBr, Msg::SqlTextForObjectId) => "`{field}` foi comparado com um texto. Se é um ObjectId, escreva `ObjectId('…')`.",
+        (Locale::En, Msg::SqlTextForDate) => "`{field}` was compared with a text. If it is a date, write `DATE '…'` or `TIMESTAMP '…'`.",
+        (Locale::PtBr, Msg::SqlTextForDate) => "`{field}` foi comparado com um texto. Se é uma data, escreva `DATE '…'` ou `TIMESTAMP '…'`.",
+        (Locale::En, Msg::SqlAliasInWhere) => "`{alias}` in the WHERE is a field, not the column: repeat the expression there.",
+        (Locale::PtBr, Msg::SqlAliasInWhere) => "`{alias}` no WHERE é um campo, não a coluna: repita a expressão ali.",
+        (Locale::En, Msg::SqlQuotedName) => "`\"{name}\"`, between double quotes, is a field. For a text, write `'{name}'`.",
+        (Locale::PtBr, Msg::SqlQuotedName) => "`\"{name}\"`, entre aspas duplas, é um campo. Para um texto, escreva `'{name}'`.",
     }
 }
 

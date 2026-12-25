@@ -142,6 +142,22 @@ pub enum SqlErrorKind {
     Arguments(String, &'static str),
     /// Too many levels, one inside another.
     TooDeep,
+    /// A qualifier that is not the one of the collection, and the one that is.
+    Qualifier(String, String),
+    /// A name that two columns have.
+    DuplicateColumn(String),
+    /// A column with no alias and a text that cannot be a name.
+    ColumnName(String),
+    /// A second `*`.
+    SecondAll(String),
+    /// A value in an `ORDER BY` that is no position of a column.
+    NoOrder(String),
+    /// A number added to a date, or subtracted from it.
+    DateAndNumber(String),
+    /// A `SUBSTRING` that starts before the first character.
+    SubstringStart(String),
+    /// A part of a `SELECT` that is read and has no translation yet.
+    NotYet(String),
 }
 
 /// What was expected in a place of the `SELECT`.
@@ -299,6 +315,14 @@ impl SqlErrorKind {
             }
             Arguments(p, usage) => trf(Msg::SqlArguments, &[("usage", usage), ("part", p)]),
             TooDeep => trf(Msg::SqlTooDeep, &[("n", &super::ast::MAX_DEPTH)]),
+            Qualifier(p, name) => trf(Msg::SqlQualifier, &[("name", name), ("part", p)]),
+            DuplicateColumn(p) => with(Msg::SqlDuplicateColumn, p),
+            ColumnName(p) => with(Msg::SqlColumnName, p),
+            SecondAll(p) => with(Msg::SqlSecondAll, p),
+            NoOrder(p) => with(Msg::SqlNoOrder, p),
+            DateAndNumber(p) => with(Msg::SqlDateAndNumber, p),
+            SubstringStart(p) => with(Msg::SqlSubstringStart, p),
+            NotYet(p) => with(Msg::SqlNotYet, p),
         }
     }
 }
@@ -381,6 +405,14 @@ mod tests {
             Operator("==".into(), Some("=")),
             Arguments("SUBSTRING".into(), "(text, start, count)"),
             TooDeep,
+            Qualifier("pedidos".into(), "p".into()),
+            DuplicateColumn("nome".into()),
+            ColumnName("SUM(p.total)".into()),
+            SecondAll("p.*".into()),
+            NoOrder("'nome'".into()),
+            DateAndNumber("7".into()),
+            SubstringStart("0".into()),
+            NotYet("GROUP BY".into()),
         ];
         let wanted = [
             Wanted::Value,

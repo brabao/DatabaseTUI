@@ -115,7 +115,10 @@ mudam a divisão nem o realce.
   para decidir, e o erro diz isso.
 - Nomes diferenciam maiúsculas. Aspas servem para palavras reservadas, espaços e acentos. Um
   qualificador que só difere de um apelido nas maiúsculas é um erro que mostra o apelido: lido como um
-  campo, daria zero linhas sem explicação.
+  campo, daria zero linhas sem explicação. O nome da coleção como qualificador, quando ela tem um
+  apelido (`FROM pedidos p WHERE pedidos.a = 1`), é o mesmo erro.
+- Uma parte de um caminho só com dígitos é recusada em todo lugar: num `$match` ela seria a posição de
+  um array e, numa expressão, um campo. Um apelido de coluna pode ser só dígitos.
 - **Um nome nunca vira um operador.** Cada parte de um caminho, apelido ou qualificador, com aspas ou
   não, é recusada, com a posição, quando é vazia, começa com `$` ou contém `.` ou NUL. Medido:
   `WHERE "$expr" = 5` e `WHERE "$comment" = 'x'` trariam a coleção inteira.
@@ -127,7 +130,8 @@ mudam a divisão nem o realce.
 - Uma coluna ao lado de um `*` é sempre gravada, com `null` quando não há valor, e toma o lugar de um
   campo de mesmo nome que veio no `*`. Sem isso, a linha sem par de um `LEFT JOIN` mostraria o campo da
   outra coleção (medido).
-- Num `ORDER BY`, um nome que é apelido e campo é o apelido; num `GROUP BY`, é o campo. Num `WHERE`, um
+- Num `ORDER BY`, um nome que é de uma coluna e de um campo é a coluna, também dentro de uma expressão;
+  num `GROUP BY`, é o campo. Num `WHERE`, um
   apelido não existe, como em SQL: o nome é lido como campo, com um aviso (§5.4).
 
 ### 5.2 Ordem dos estágios
@@ -170,7 +174,10 @@ cada comparação é gerada em duas formas, "é verdadeira" e "é falsa", e o `N
 | `a LIKE 'x%'` | `{a: /^x/s}` | `{a: {$not: /^x/s, $ne: null}}` |
 
 O fim de um `LIKE` é `(?![\s\S])`, e não `$`, que aceitaria uma quebra de linha a mais (medido). O
-padrão é um texto escrito na consulta; `ESCAPE` é recusado, e `\%` e `\_` são os caracteres.
+padrão é um texto escrito na consulta; `ESCAPE` é recusado, e `\%`, `\_` e `\\` são os caracteres. Cada
+`%` no meio do padrão é `.*?`, e não `.*`: num texto longo, o servidor desiste de uma busca com passos
+demais e responde que não achou (medido: `/a.*b.*c/` não acha num texto de 40 mil letras, e
+`/a.*?b.*?c/` acha).
 
 `a = NULL` nunca é verdadeiro em SQL, e quem escreve isso quer `IS NULL`: é um erro que diz isso. Um
 `NULL` dentro de `IN` é tirado da lista; dentro de `NOT IN`, é o mesmo erro.
@@ -179,11 +186,13 @@ Uma comparação entre dois campos, ou com uma expressão, vira `$expr` com uma 
 null]}`, no valor de cada lado, e não nos campos dentro dele (`COALESCE(a, 0) > 1`). Sem ela, um campo
 ausente é menor que qualquer número (medido: `{$lt: ["$a", 5]}` traz os documentos sem `a`); com
 `$ne` no lugar de `$gt`, o ausente passa (medido). Um `BETWEEN` com expressões vira duas comparações, e
-um `IN`, um `OR` de igualdades, cada uma com a sua guarda. As partes de um `AND` que são de um campo com
+um `IN`, um `OR` de igualdades, cada uma com a sua guarda. A guarda não é escrita onde não muda a
+resposta: num valor que nunca é `NULL`, e numa igualdade em que um dos lados nunca é. Um valor que
+aparece mais de uma vez e não é só um campo fica num `$let`. As partes de um `AND` que são de um campo com
 um valor ficam fora do `$expr`, para usarem índice.
 
-Um `CASE WHEN` só tem a forma de expressão. Nela, `<`, `<=`, `>`, `>=` contra um valor conferem também o
-tipo, e `LIKE` confere que é um texto: sem isso, `CASE WHEN a > 5` valeria para um texto, que o `WHERE`
+Um `CASE WHEN` só tem a forma de expressão. Nela, e num `$expr`, `<`, `<=`, `>`, `>=` contra um lado de
+tipo conhecido (um valor escrito, `NOW()`, `LENGTH(b)`) conferem também o tipo do outro, e `LIKE` confere que é um texto: sem isso, `CASE WHEN a > 5` valeria para um texto, que o `WHERE`
 recusa, e um `LIKE` num número faria a consulta inteira falhar (medido).
 
 Condição só em `WHERE`, `HAVING`, `ON` e `CASE WHEN`. Como coluna (`SELECT a > 5`) é recusada, com a
@@ -195,7 +204,8 @@ sugestão de `CASE`, porque ali "não se sabe" precisaria virar `NULL`.
   `UUID('…')`. Uma data ou um ObjectId malformado é um erro do tradutor, com a posição.
 - **Um número é lido e escrito de novo, nunca copiado:** dígitos, com ponto e expoente opcionais. O lexer
   aceita mais que isso, e o JavaScript leria `010` como 8 e `5n` como outro tipo. Um inteiro acima de
-  2^53 vira `NumberLong("…")`; acima de 64 bits, é recusado. Um sinal repetido leva parênteses.
+  2^53 vira `NumberLong("…")`, e numa expressão já acima de 32 bits, senão a conta seria feita com
+  decimais e perderia os últimos dígitos (medido); acima de 64 bits, é recusado. Um sinal repetido leva parênteses.
 - `+ - * / %`, `||`, `CASE`, `data ± INTERVAL '7 days'` (ou `INTERVAL 7 DAY`; de segundo a ano), e as
   funções `COALESCE`, `IFNULL`, `NULLIF`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTRING`, `CONCAT`,
   `ABS`, `ROUND`, `CEIL`, `FLOOR`, `YEAR`, `MONTH`, `DAY`, `HOUR`, `EXTRACT(… FROM …)`, `DATE(x)`,
@@ -205,7 +215,10 @@ sugestão de `CASE`, porque ali "não se sabe" precisaria virar `NULL`.
   `DATE_TRUNC('week', x)` começa na segunda-feira; `TRIM` tira só espaços. Somar ou subtrair um número
   de uma data conhecida (`NOW() - 7`) é recusado, porque o servidor contaria milissegundos; a mensagem
   mostra o `INTERVAL`. `CAST` para `BOOLEAN` é recusado (todo texto seria verdadeiro), e para um tipo com
-  tamanho (`DECIMAL(10,2)`, `VARCHAR(20)`) também, em vez de ignorar o tamanho.
+  tamanho (`DECIMAL(10,2)`, `VARCHAR(20)`) também, em vez de ignorar o tamanho. Um `SUBSTRING` que
+  começa antes de 1 é recusado quando o começo está escrito, e um erro do servidor quando é calculado.
+- Uma soma é feita na ordem escrita, da esquerda para a direita, para o arredondamento ser o do SQL. Uma
+  com muitas subtrações vira um `$reduce`, que não é mais fundo com mais termos.
 - Uma função de um `NULL` dá `NULL`, também onde o servidor daria texto vazio (`$toLower`,
   `$substrCP`) ou erro (`$strLenCP`), medido.
 - Todo texto do SQL chega ao JavaScript por um só lugar, que escapa. Numa expressão, um
@@ -215,7 +228,9 @@ sugestão de `CASE`, porque ali "não se sabe" precisaria virar `NULL`.
 - **Avisos**, que só aparecem quando a resposta não tem linhas, ou é a linha única de um agregado sem
   `GROUP BY`: um texto de 24 dígitos hexadecimais comparado com `_id` ou com um campo terminado em `_id`
   ("use ObjectId('…')"); um texto em forma de data comparado com um campo ("se o campo é uma data, use
-  DATE '…'"); um apelido de coluna usado no `WHERE`. São os enganos mais comuns, e a resposta vazia não
+  DATE '…'"), ou com uma expressão que dá uma data; um apelido de coluna usado no `WHERE`; um nome entre
+  aspas duplas que é um lado inteiro de uma comparação ou um item de um `IN` (`uf = "SP"`: é um campo; para um
+  texto, use aspas simples). São os enganos mais comuns, e a resposta vazia não
   explica nada.
 
 ### 5.5 Agregados
@@ -248,11 +263,13 @@ esconderia um `_id` atrás do outro. `SELECT p.*, c.nome` abre um deles; dois `x
 
 ### 5.7 `ORDER BY`, `LIMIT`
 
-Por coluna, apelido, posição (`ORDER BY 2`) ou expressão, `ASC` ou `DESC`. `NULLS FIRST` e `NULLS LAST`
+Por coluna, apelido, posição (`ORDER BY 2`) ou expressão, `ASC` ou `DESC`. Um valor escrito que não é a
+posição de uma coluna (`ORDER BY 'nome'`, `ORDER BY 9`) é recusado, porque não ordenaria nada. `NULLS FIRST` e `NULLS LAST`
 só são aceitos quando pedem o que o servidor faz: `null` antes no crescente, depois no decrescente. Uma
 chave repetida (`ORDER BY a DESC, a`) vale na primeira vez. Com `DISTINCT`, só por colunas da
 lista. `LIMIT n`, `OFFSET m`, os dois em qualquer ordem, uma vez cada, e `LIMIT m, n`; `LIMIT 0` traz as
-colunas sem linhas (o `$limit` do servidor não aceita 0). Mais de uma chave de ordenação em que uma é um número inteiro
+colunas sem linhas, com `{$match: {_id: {$in: []}}}` (o `$limit` do servidor não aceita 0), que não lê
+nada. Mais de uma chave de ordenação em que uma é um número inteiro
 como nome é recusada: um objeto JavaScript mudaria a ordem delas (medido).
 
 ## 6. O que continua diferente do SQL
@@ -262,15 +279,25 @@ Vai para a documentação, com exemplos:
 - **Arrays.** No `WHERE`, um campo com um valor vale quando algum elemento vale: `tags = 'x'` é "contém
   `x`", e `a < 5` e `NOT (a < 5)` podem valer para o mesmo documento. Entre dois campos, numa função e
   num `CASE`, o array é comparado inteiro. Num `ON`, um campo dentro de um array de documentos junta por
-  qualquer elemento, menos quando algum elemento não tem o campo.
+  qualquer elemento, menos quando algum elemento não tem o campo. `tags <> 'x'` e `NOT IN` pedem que
+  nenhum elemento seja `'x'`; um `null` dentro do array conta como `NULL`; as duas pontas de um `BETWEEN`
+  podem valer por elementos diferentes; e um `ORDER BY` olha o menor elemento, ou o maior no `DESC`.
 - Valores de tipos diferentes não são iguais: `'10'` não é `10`, e um texto não é uma data. Um valor de
   outro tipo não passa em `a < 5` nem em `NOT (a < 5)`. Entre dois campos de tipos diferentes, `<` e `>`
   seguem a ordem de tipos do MongoDB.
+- `LIKE` só vale para textos: um número nunca passa num `LIKE`, e passa num `NOT LIKE`.
+- Os textos são ordenados e comparados byte a byte: `Z` vem antes de `a`, e `é` depois de `z`.
+- Um `NaN` não passa em `WHERE a < 5`; num `CASE`, num `$expr` entre campos e num `BETWEEN` com
+  expressões, é menor que qualquer número.
 - `19.9` não é igual a um `Decimal128` de 19.9: use `CAST(19.9 AS DECIMAL)`.
 - Uma função que recebe um valor do tipo errado faz a consulta falhar, e não só aquela linha.
 - `SUM` de nenhum número é 0, e ignora o que não é número.
 - `/` não arredonda; dividir por zero, também com `%`, é um erro do servidor. `ROUND(2.5)` é 2, o par mais
   próximo. `CAST(3.7 AS INT)` é 3.
+- Um inteiro que passa de 64 bits numa conta vira um decimal, e perde os últimos dígitos. Numa soma ou
+  num produto com parênteses, o servidor pode mudar a ordem das contas e, com ela, o último dígito.
+- Uma data menos outra, e o `CAST` de uma data para `BIGINT`, são milissegundos.
+- `CAST(x AS TEXT)` escreve como o servidor: `5.0` vira `5`, e uma data vira `2026-01-31T00:00:00.000Z`.
 - `LOWER` e `UPPER` só mudam letras sem acento.
 - Datas e horas sem fuso são UTC. Somar um número a um campo de data soma milissegundos: use `INTERVAL`.
 - `SELECT *, x AS s` troca o campo `s` do documento.

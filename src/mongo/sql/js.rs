@@ -49,8 +49,31 @@ pub(crate) enum Js {
     Array(Vec<Js>),
 }
 
+impl Js {
+    /// `{name: of}`, where `name` is an operator or a stage.
+    pub(crate) fn op(name: &'static str, of: Js) -> Js {
+        Js::Object(vec![(Key::Op(name), of)])
+    }
+
+    /// `{name: [of, …]}`.
+    pub(crate) fn ops(name: &'static str, of: Vec<Js>) -> Js {
+        Js::op(name, Js::Array(of))
+    }
+
+    /// How many objects and arrays it has, one inside another. The engine takes
+    /// 100 of them.
+    pub(crate) fn levels(&self) -> usize {
+        let inside = match self {
+            Js::Object(entries) => entries.iter().map(|(_, js)| js.levels()).max(),
+            Js::Array(items) => items.iter().map(Js::levels).max(),
+            _ => return 0,
+        };
+        1 + inside.unwrap_or(0)
+    }
+}
+
 /// A key of an object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     /// An operator, or another word that MongoDB gives a meaning to.
     Op(&'static str),

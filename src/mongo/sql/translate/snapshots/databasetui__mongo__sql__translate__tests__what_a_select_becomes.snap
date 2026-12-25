@@ -1,0 +1,198 @@
+---
+source: src/mongo/sql/translate/tests.rs
+expression: all
+---
+SELECT * FROM pedidos
+-- *
+db.pedidos.aggregate([])
+
+SELECT * FROM app.logs
+-- *
+db.getCollection("app.logs").aggregate([])
+
+SELECT * FROM "meus pedidos"
+-- *
+db.getCollection("meus pedidos").aggregate([])
+
+SELECT a, b.c AS d FROM t
+-- a | d
+db.t.aggregate([
+  {$project: {_id: 0, a: 1, d: "$b.c"}}
+])
+
+SELECT _id, a FROM t
+-- _id | a
+db.t.aggregate([
+  {$project: {_id: 1, a: 1}}
+])
+
+SELECT _id AS id FROM t
+-- id
+db.t.aggregate([
+  {$project: {_id: 0, id: "$_id"}}
+])
+
+SELECT p.a, p.b.c FROM t p
+-- a | c
+db.t.aggregate([
+  {$project: {_id: 0, a: 1, c: "$b.c"}}
+])
+
+SELECT *, a + 1 AS b FROM t
+-- *
+db.t.aggregate([
+  {$set: {b: {$ifNull: [{$add: ["$a", 1]}, null]}}}
+])
+
+SELECT p.*, LOWER(nome) AS nome, 0 AS zero FROM x p
+-- *
+db.x.aggregate([
+  {$set: {nome: {$ifNull: [{$cond: [{$gt: ["$nome", null]}, {$toLower: "$nome"}, null]}, null]}, zero: 0}}
+])
+
+SELECT 1, 0 AS zero, TRUE AS sim, 'x' AS x, '$x' AS y, NULL AS n FROM t
+-- 1 | zero | sim | x | y | n
+db.t.aggregate([
+  {$project: {_id: 0, "1": {$literal: 1}, zero: {$literal: 0}, sim: {$literal: true}, x: "x", y: {$literal: "$x"}, n: null}}
+])
+
+SELECT a AS "10", b AS "2" FROM t
+-- 10 | 2
+db.t.aggregate([
+  {$project: {_id: 0, "10": "$a", "2": "$b"}}
+])
+
+SELECT LOWER( nome ), a  +
+ 1 FROM t
+-- LOWER( nome ) | a + 1
+db.t.aggregate([
+  {$project: {_id: 0, "LOWER( nome )": {$cond: [{$gt: ["$nome", null]}, {$toLower: "$nome"}, null]}, "a + 1": {$add: ["$a", 1]}}}
+])
+
+SELECT CASE WHEN total > 100 THEN 'alto' ELSE 'baixo' END AS faixa FROM t
+-- faixa
+db.t.aggregate([
+  {$project: {_id: 0, faixa: {$cond: [{$and: [{$isNumber: "$total"}, {$gt: ["$total", 100]}]}, "alto", "baixo"]}}}
+])
+
+SELECT * FROM t WHERE uf = 'SP' AND total >= 100 ORDER BY criado_em DESC LIMIT 20
+-- *
+db.t.aggregate([
+  {$match: {uf: "SP", total: {$gte: 100}}},
+  {$sort: {criado_em: -1}},
+  {$limit: 20}
+])
+
+SELECT nome FROM t WHERE uf IN ('SP', 'RJ') AND nome LIKE 'A%' AND apagado IS NULL
+-- nome
+db.t.aggregate([
+  {$match: {uf: {$in: ["SP", "RJ"]}, nome: /^A/s, apagado: null}},
+  {$project: {_id: 0, nome: 1}}
+])
+
+SELECT * FROM t WHERE criado_em >= NOW() - INTERVAL '7 days'
+-- *
+db.t.aggregate([
+  {$match: {$expr: {$and: [{$eq: [{$type: "$criado_em"}, "date"]}, {$gte: ["$criado_em", {$dateSubtract: {startDate: "$$NOW", unit: "day", amount: 7}}]}]}}}
+])
+
+SELECT * FROM t WHERE pago_em > criado_em + INTERVAL '30 days' AND NOT cancelado = TRUE
+-- *
+db.t.aggregate([
+  {$match: {cancelado: {$nin: [true, null]}, $expr: {$let: {vars: {v0: {$dateAdd: {startDate: "$criado_em", unit: "day", amount: 30}}}, in: {$and: [{$eq: [{$type: "$pago_em"}, "date"]}, {$gt: ["$$v0", null]}, {$gt: ["$pago_em", "$$v0"]}]}}}}}
+])
+
+SELECT a FROM t ORDER BY b DESC, c.d
+-- a
+db.t.aggregate([
+  {$sort: {b: -1, "c.d": 1}},
+  {$project: {_id: 0, a: 1}}
+])
+
+SELECT a AS x FROM t ORDER BY x
+-- x
+db.t.aggregate([
+  {$sort: {a: 1}},
+  {$project: {_id: 0, x: "$a"}}
+])
+
+SELECT a, b FROM t ORDER BY 2 DESC, 1
+-- a | b
+db.t.aggregate([
+  {$sort: {b: -1, a: 1}},
+  {$project: {_id: 0, a: 1, b: 1}}
+])
+
+SELECT a AS b, b AS c FROM t ORDER BY b
+-- b | c
+db.t.aggregate([
+  {$sort: {a: 1}},
+  {$project: {_id: 0, b: "$a", c: "$b"}}
+])
+
+SELECT a FROM t ORDER BY a DESC, a, t.a
+-- a
+db.t.aggregate([
+  {$sort: {a: -1}},
+  {$project: {_id: 0, a: 1}}
+])
+
+SELECT k0, LOWER(nome) AS nome FROM t ORDER BY nome, k0
+-- k0 | nome
+db.t.aggregate([
+  {$replaceWith: {d: "$$ROOT", k0: {$cond: [{$gt: ["$nome", null]}, {$toLower: "$nome"}, null]}, k1: "$k0"}},
+  {$sort: {k0: 1, k1: 1}},
+  {$replaceWith: "$d"},
+  {$project: {_id: 0, k0: 1, nome: {$cond: [{$gt: ["$nome", null]}, {$toLower: "$nome"}, null]}}}
+])
+
+SELECT a FROM t ORDER BY a + b
+-- a
+db.t.aggregate([
+  {$replaceWith: {d: "$$ROOT", k0: {$add: ["$a", "$b"]}}},
+  {$sort: {k0: 1}},
+  {$replaceWith: "$d"},
+  {$project: {_id: 0, a: 1}}
+])
+
+SELECT a + b AS soma FROM t ORDER BY soma * 2, soma
+-- soma
+db.t.aggregate([
+  {$replaceWith: {d: "$$ROOT", k0: {$let: {vars: {v0: {$add: ["$a", "$b"]}}, in: {$multiply: ["$$v0", 2]}}}, k1: {$add: ["$a", "$b"]}}},
+  {$sort: {k0: 1, k1: 1}},
+  {$replaceWith: "$d"},
+  {$project: {_id: 0, soma: {$add: ["$a", "$b"]}}}
+])
+
+SELECT * FROM t LIMIT 0
+-- *
+db.t.aggregate([
+  {$match: {_id: {$in: []}}}
+])
+
+SELECT * FROM t OFFSET 20
+-- *
+db.t.aggregate([
+  {$skip: 20}
+])
+
+SELECT * FROM t OFFSET 0
+-- *
+db.t.aggregate([])
+
+SELECT * FROM t LIMIT 5, 10
+-- *
+db.t.aggregate([
+  {$skip: 5},
+  {$limit: 10}
+])
+
+SELECT a FROM t WHERE a = 1 ORDER BY a LIMIT 10 OFFSET 20
+-- a
+db.t.aggregate([
+  {$match: {a: 1}},
+  {$sort: {a: 1}},
+  {$skip: 20},
+  {$limit: 10},
+  {$project: {_id: 0, a: 1}}
+])

@@ -1,10 +1,12 @@
-//! What `src/mongo/sql/js.rs` writes of a person's text is that text again in the
-//! engine.
+//! What the translation of a `SELECT` writes is taken by the engine: a person's
+//! text is that text again, a pipeline is a read, and the deepest one fits.
 
 use super::test_support::engine;
 use super::*;
-use crate::mongo::sql::ast::Name;
+use crate::db::mongo::barrier::{class_of, Op, OpClass};
+use crate::mongo::sql::ast::{Name, MAX_DEPTH};
 use crate::mongo::sql::js::{regex_quote, Js, Key};
+use crate::mongo::sql::{translate, SqlErrorKind};
 
 /// The pieces of the random texts: what could end a literal, start code or mean
 /// something in a pattern.
@@ -177,5 +179,361 @@ async fn a_number_comes_back_the_same() {
             (Bson::Double(n), _) => assert_eq!(n, want),
             other => panic!("{other:?}"),
         }
+    }
+}
+
+/// The stages a translation may have (Global Constraints of the plan): all of them only
+/// read.
+const STAGES: &[&str] = &[
+    "$match",
+    "$replaceWith",
+    "$lookup",
+    "$unwind",
+    "$group",
+    "$facet",
+    "$set",
+    "$sort",
+    "$skip",
+    "$limit",
+    "$project",
+];
+
+/// The pipeline that the engine makes of the translation of `sql`, checked to be a read
+/// for the barrier and to have only [`STAGES`].
+async fn pipeline(e: &Engine, sql: &str, js: &str, generation: u64) -> Vec<bson::Document> {
+    let cursor = match e.eval(js, generation).await.result {
+        Ok(Final::Cursor(cursor)) => cursor,
+        Ok(_) => panic!("{sql}\n{js}\nnot a cursor"),
+        Err(err) => panic!("{sql}\n{js}\n{err}"),
+    };
+    let CursorSource::Unopened(CursorRequest::Aggregate { pipeline, .. }) = cursor.source else {
+        panic!("{sql}\n{js}\nnot an aggregate");
+    };
+    let class = class_of(Op::Aggregate(&pipeline));
+    assert_eq!(class, OpClass::Read, "{sql}\n{js}");
+    for stage in &pipeline {
+        let names: Vec<_> = stage.keys().map(String::as_str).collect();
+        assert!(
+            names.len() == 1 && STAGES.contains(&names[0]),
+            "{sql}\n{js}"
+        );
+    }
+    pipeline
+}
+
+/// Numbers that are the same in every run (xorshift).
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 16) % n as u64) as usize
+    }
+
+    fn of<'t>(&mut self, texts: &[&'t str]) -> &'t str {
+        texts[self.below(texts.len())]
+    }
+}
+
+/// Random texts of the language of the translation: `$` is a value and `?` a condition, to
+/// choose again.
+const VALUES: &[&str] = &[
+    "a",
+    "b.c",
+    "t.\"x y\"",
+    "\"x$\\\"",
+    "1",
+    "-2.5e3",
+    "9007199254740993",
+    "'$a'",
+    "'it''s'",
+    "''",
+    "NULL",
+    "TRUE",
+    "DATE '2026-01-31'",
+    "NOW()",
+    "ObjectId('64b7c0ffee64b7c0ffee64b7')",
+    "UUID('123e4567-e89b-12d3-a456-426614174000')",
+    "$ + $",
+    "$ - $ - $ + $",
+    "($) * ($)",
+    "($) / ($) % 2",
+    "-($)",
+    "($) || ($)",
+    "($) + INTERVAL '3 months'",
+    "CASE WHEN ? THEN $ WHEN ? THEN $ ELSE $ END",
+    "CASE WHEN ? THEN $ END",
+    "CASE $ WHEN $ THEN $ WHEN $ THEN $ END",
+    "COALESCE($, $)",
+    "NULLIF($, $)",
+    "LOWER($)",
+    "LENGTH($)",
+    "TRIM($)",
+    "SUBSTRING($, $)",
+    "SUBSTRING($, 1, $)",
+    "ROUND($, 2)",
+    "ABS($)",
+    "YEAR($)",
+    "EXTRACT(MINUTE FROM $)",
+    "DATE($)",
+    "DATE_TRUNC('week', $)",
+    "CAST($ AS INT)",
+    "CAST($ AS DATE)",
+];
+
+const CONDITIONS: &[&str] = &[
+    "$ = $",
+    "$ <> $",
+    "$ < $",
+    "5 >= $",
+    "$ BETWEEN $ AND $",
+    "$ NOT BETWEEN $ AND 9",
+    "$ IN ($, 1, NULL, $)",
+    "$ NOT IN ($, 'x')",
+    "$ IS NULL",
+    "$ IS NOT NULL",
+    "$ LIKE '%a/b\\%_*'",
+    "$ NOT ILIKE 'x%'",
+    "NOT (?)",
+    "(?) AND (?)",
+    "(?) OR (?) OR (?)",
+];
+
+/// `text` with something of [`VALUES`] and [`CONDITIONS`] in the place of its `$` and `?`,
+/// with at most `depth` levels of them. A name or a text has its `$` before a quote or a
+/// letter, which is no place.
+fn filled(text: &str, random: &mut Random, depth: usize) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let list = match c {
+            '$' if !chars.peek().is_some_and(|c| "a\\".contains(*c)) => VALUES,
+            '?' => CONDITIONS,
+            c => {
+                out.push(c);
+                continue;
+            }
+        };
+        let chosen = match (depth, c) {
+            (0, '$') => random.of(&VALUES[..16]),
+            (0, _) => "a = 1",
+            _ => random.of(list),
+        };
+        out.push_str(&filled(chosen, random, depth.saturating_sub(1)));
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_generated_is_a_read() {
+    let e = engine("fake://engine-sql-read", Policy::ReadOnly);
+    let random = &mut Random(0x2026_1225);
+    let mut accepted = 0;
+    for generation in 1..=3_000 {
+        let columns = [
+            "*",
+            "*, $ AS x",
+            "$ AS x",
+            "$ AS x, $ AS \"2\", _id, b",
+            "t.*",
+        ];
+        let filter = ["", " WHERE ?", " WHERE ? AND ? OR ?"];
+        let order = [
+            "",
+            " ORDER BY $",
+            " ORDER BY a DESC, $, b.c",
+            " ORDER BY x, x + 1",
+        ];
+        let page = [
+            "",
+            " LIMIT 0",
+            " LIMIT 5 OFFSET 7",
+            " OFFSET 9223372036854775807",
+        ];
+        let sql = format!(
+            "SELECT {} FROM {}{}{}{}",
+            random.of(&columns),
+            random.of(&["t", "app.logs AS t", "\"a'b\" t"]),
+            random.of(&filter),
+            random.of(&order),
+            random.of(&page),
+        );
+        let depth = random.below(4);
+        let sql = filled(&sql, random, depth);
+        let translated = match translate(&sql) {
+            Ok(translated) => translated,
+            Err(err) => {
+                use SqlErrorKind::{
+                    DateAndNumber, NoOrder, NullComparison, NullInNotIn, NullLimit,
+                };
+                let is_meant = matches!(
+                    err.what,
+                    DateAndNumber(_) | NoOrder(_) | NullComparison(_) | NullLimit(_) | NullInNotIn
+                );
+                assert!(is_meant, "{sql}\n{:?}", err.what);
+                continue;
+            }
+        };
+        accepted += 1;
+        let stages = pipeline(&e, &sql, &translated.js, generation).await;
+        let project = stages
+            .last()
+            .and_then(|stage| stage.get_document("$project").ok());
+        assert_eq!(project.is_some(), translated.columns.is_some(), "{sql}");
+        if let (Some(project), Some(columns)) = (project, translated.columns) {
+            for column in &columns {
+                assert!(project.contains_key(column), "{sql}\n{column}");
+            }
+        }
+    }
+    assert!(accepted > 1_500, "{accepted}");
+}
+
+/// What opens and closes a level of an expression, for every operator and function that
+/// needs a level of JavaScript or a guard.
+const LEVELS: &[(&str, &str)] = &[
+    ("- (", ")"),
+    ("(a - b) * (", ")"),
+    ("1 / (", ")"),
+    ("(", ") / b % c"),
+    ("c || (", ")"),
+    ("a - (", ")"),
+    ("(", ") - b + c - d"),
+    ("a - b - c - (", ")"),
+    ("a - (", ") - c + d - e - f - g - h - i"),
+    ("LOWER(", ")"),
+    ("LENGTH(", ")"),
+    ("SUBSTRING(", ", a, b)"),
+    ("SUBSTRING(", ", 2)"),
+    ("SUBSTRING(a, ", ")"),
+    ("TRIM(", ")"),
+    ("ROUND(", ", 2)"),
+    ("COALESCE(a, ", ")"),
+    ("NULLIF(", ", a)"),
+    ("NULLIF(a, ", ")"),
+    ("EXTRACT(YEAR FROM ", ")"),
+    ("DATE(", ")"),
+    ("DATE_TRUNC('week', ", ")"),
+    ("(", ") + INTERVAL '1 day'"),
+    ("CAST(", " AS DATE)"),
+    ("CASE WHEN a = 1 THEN ", " END"),
+    ("CASE WHEN a = 1 THEN b WHEN a = 2 THEN ", " END"),
+    ("CASE WHEN a = 1 THEN 1 ELSE ", " END"),
+    ("CASE WHEN ", " > b THEN 1 END"),
+    (
+        "CASE WHEN NOT (a = 1 AND LOWER(c) < ",
+        ") THEN 1 WHEN b = 1 THEN 2 END",
+    ),
+    ("CASE WHEN a BETWEEN b AND ", " THEN 1 END"),
+    ("CASE WHEN ", " NOT BETWEEN b AND c THEN 1 END"),
+    ("CASE WHEN a IN (1, b, ", ") THEN 1 END"),
+    ("CASE WHEN ", " NOT IN (a, 1) THEN 1 WHEN b = 1 THEN 2 END"),
+    ("CASE WHEN ", " IS NULL THEN 1 END"),
+    ("CASE WHEN ", " NOT LIKE 'x' THEN 1 END"),
+    ("CASE ", " WHEN a THEN 1 END"),
+    ("CASE ", " WHEN a THEN 1 WHEN b + 1 THEN 2 END"),
+    ("CASE a WHEN ", " THEN 1 WHEN 2 THEN 2 END"),
+    ("CASE a WHEN b THEN 1 WHEN c THEN ", " END"),
+];
+
+/// Where an expression is in a `SELECT`: each place has its own levels around it.
+const PLACES: &[(&str, &str)] = &[
+    ("SELECT ", " AS k FROM t"),
+    ("SELECT *, ", " AS k FROM t"),
+    ("SELECT * FROM t WHERE ", " <> b"),
+    (
+        "SELECT * FROM t WHERE a = 1 OR b < c AND NOT (a = 1 AND b IN (c, ",
+        "))",
+    ),
+    ("SELECT * FROM t ORDER BY ", ""),
+    ("SELECT ", " AS k FROM t ORDER BY k + 1, k"),
+    ("SELECT a + 1 AS a FROM t ORDER BY ", ""),
+];
+
+/// `a` in `place` with as many of `levels` around it, in turns, as the translation takes:
+/// with more, it is too deep. Nothing when they add a number to a date.
+fn deepest(place: (&str, &str), levels: &[(&str, &str)]) -> Option<String> {
+    for n in (0..=MAX_DEPTH + 1).rev() {
+        let around = (0..n).rev().map(|n| levels[n % levels.len()]);
+        let (open, mut close): (Vec<_>, Vec<_>) = around.unzip();
+        close.reverse();
+        let (open, close) = (open.concat(), close.concat());
+        let text = format!("{}{open}a{close}{}", place.0, place.1);
+        match translate(&text).map_err(|err| err.what) {
+            Ok(_) => return Some(text),
+            Err(SqlErrorKind::TooDeep) => {}
+            Err(SqlErrorKind::DateAndNumber(_)) => return None,
+            Err(err) => panic!("{text}\n{err:?}"),
+        }
+    }
+    panic!("{place:?}, {levels:?}");
+}
+
+/// The reading takes 16 levels of SQL, and the engine 100 of JavaScript: whatever the
+/// levels are, and whatever guards they need, the first ones fit in the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deepest_select_runs() {
+    let e = engine("fake://engine-sql-depth", Policy::ReadOnly);
+    let mut texts = Vec::new();
+    for &a in LEVELS {
+        texts.extend(PLACES.iter().map(|&place| (place, vec![a])));
+        texts.extend(LEVELS.iter().map(|&b| (PLACES[0], vec![a, b])));
+    }
+    let random = &mut Random(0x2026_1225);
+    for _ in 0..500 {
+        let levels = (0..16).map(|_| LEVELS[random.below(LEVELS.len())]);
+        let levels = levels.collect();
+        texts.push((PLACES[random.below(PLACES.len())], levels));
+    }
+    let mut generation = 0;
+    for (place, levels) in texts {
+        let Some(sql) = deepest(place, &levels) else {
+            continue;
+        };
+        generation += 1;
+        let js = translate(&sql).unwrap().js;
+        pipeline(&e, &sql, &js, generation).await;
+    }
+    assert!(generation > 1_500, "{generation}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_select_runs() {
+    let e = engine("fake://engine-sql-long", Policy::ReadOnly);
+    let long = |sign: &str, part: &str| vec![part; 5_000].join(sign);
+    for (generation, sql) in (1..).zip([
+        format!("SELECT {} AS k FROM t", long(" + ", "a")),
+        format!("SELECT {} AS k FROM t", long(" - ", "a")),
+        format!("SELECT {} AS k FROM t", long(" - b + ", "LOWER(a)")),
+        format!("SELECT {} AS k FROM t", long(" || ", "a")),
+        format!("SELECT * FROM t WHERE {}", long(" AND ", "a < b")),
+        format!("SELECT * FROM t WHERE NOT ({})", long(" OR ", "a = 1")),
+        format!("SELECT * FROM t WHERE a IN ({})", long(", ", "b + 1")),
+    ]) {
+        let js = translate(&sql).unwrap().js;
+        pipeline(&e, &sql[..60], &js, generation).await;
+    }
+}
+
+/// `ISODate` of the first and the last days that a text may have, in any zone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_date_comes_back_the_same() {
+    let e = engine("fake://engine-sql-date", Policy::ReadOnly);
+    for (generation, (text, millis)) in (1..).zip([
+        ("1970-01-01", 0),
+        ("1969-12-31 23:59:59.999", -1),
+        ("2026-01-31 10:30:15.25-03:00", 1_769_866_215_250_i64),
+        ("0001-01-01", -62_135_596_800_000),
+        ("0001-01-01 00:00:00+05:00", -62_135_614_800_000),
+        ("9999-12-30 20:00:00", 253_402_200_000_000),
+    ]) {
+        let sql = format!("SELECT TIMESTAMP '{text}' AS k FROM t");
+        let translated = translate(&sql).unwrap();
+        let stages = pipeline(&e, &sql, &translated.js, generation).await;
+        let project = stages[0].get_document("$project").unwrap();
+        let date = project.get_datetime("k").unwrap();
+        assert_eq!(date.timestamp_millis(), millis, "{text}");
     }
 }
