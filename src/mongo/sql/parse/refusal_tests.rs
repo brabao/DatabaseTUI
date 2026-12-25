@@ -1,0 +1,386 @@
+//! Tests of what the reading refuses: what it says, and where.
+
+use super::super::error::NameFault;
+use super::tests::refused;
+use super::*;
+
+/// Checks each text of `cases`, where `^` marks the position of the refusal.
+#[track_caller]
+fn check_refused(cases: Vec<(&str, SqlErrorKind)>) {
+    for (marked, what) in cases {
+        let at = marked.find('^').expect(marked);
+        let text = marked.replacen('^', "", 1);
+        assert_eq!(refused(&text), SqlError { what, at }, "{text}");
+    }
+}
+
+fn s(text: &str) -> String {
+    text.to_string()
+}
+
+#[test]
+fn what_a_select_does_not_have() {
+    use SqlErrorKind::*;
+    check_refused(vec![
+        ("^WITH x AS (SELECT 1) SELECT * FROM x", With),
+        (
+            "SELECT a FROM t ^UNION SELECT a FROM u",
+            SetOperation(s("UNION")),
+        ),
+        (
+            "SELECT a FROM t ^except SELECT a FROM u",
+            SetOperation(s("except")),
+        ),
+        ("SELECT a FROM (^SELECT 1) x", Subquery),
+        ("SELECT (^SELECT 1) FROM t", Subquery),
+        ("SELECT a FROM t WHERE a IN (^SELECT b FROM u)", Subquery),
+        ("SELECT a FROM t WHERE a > (^SELECT b FROM u)", Subquery),
+        ("SELECT a FROM t WHERE EXISTS (^SELECT b FROM u)", Subquery),
+        ("SELECT a FROM t JOIN (^SELECT 1) x ON a = b", Subquery),
+        ("SELECT a FROM t ^RIGHT JOIN u ON a = b", RightJoin),
+        ("SELECT a FROM t ^RIGHT OUTER JOIN u ON a = b", RightJoin),
+        (
+            "SELECT a FROM t ^FULL OUTER JOIN u ON a = b",
+            OtherJoin(s("FULL OUTER JOIN")),
+        ),
+        ("SELECT a FROM t ^CROSS JOIN u", OtherJoin(s("CROSS JOIN"))),
+        ("SELECT a FROM t^, u", CommaJoin),
+        ("SELECT a FROM t ^NATURAL JOIN u", JoinByName(s("NATURAL"))),
+        ("SELECT a FROM t JOIN u ^USING (a)", JoinByName(s("USING"))),
+        ("SELECT SUM(a) ^OVER (ORDER BY b) FROM t", Window),
+        ("SELECT RANK() ^OVER (ORDER BY b) FROM t", Window),
+        ("SELECT SUM(a) ^OVER w FROM t", Window),
+        ("SELECT 1^", NoFrom),
+        ("SELECT 1^;", NoFrom),
+        ("SELECT a ^WHERE a = 1", NoFrom),
+        ("SELECT a^[0] FROM t", ArrayIndex(s("[0]"))),
+        ("SELECT a.b^.0 FROM t", ArrayIndex(s(".0"))),
+        ("SELECT a FROM t WHERE a^[0].b = 1", ArrayIndex(s("[0]"))),
+        ("SELECT a^::date FROM t", CastOperator),
+        (
+            "SELECT CAST(a AS ^BOOLEAN) FROM t",
+            CastBoolean(s("BOOLEAN")),
+        ),
+        (
+            "SELECT CAST(a AS ^DECIMAL(10,2)) FROM t",
+            CastSize(s("DECIMAL(10,2)")),
+        ),
+        ("SELECT CAST(a AS ^money) FROM t", CastType(s("money"))),
+        ("SELECT DISTINCT ^* FROM t", DistinctAll(s("*"))),
+        ("SELECT DISTINCT a, ^p.* FROM t p", DistinctAll(s("p.*"))),
+        (
+            "SELECT ^SUM(DISTINCT a) FROM t",
+            DistinctAggregate(s("SUM(DISTINCT a)")),
+        ),
+        ("SELECT a FROM t ^FETCH FIRST 5 ROWS ONLY", Fetch),
+        ("SELECT a FROM t LIMIT 5 ^FOR UPDATE", Lock(s("FOR UPDATE"))),
+        (
+            "SELECT a FROM t ORDER BY a ^NULLS LAST",
+            NullsOrder(s("NULLS LAST")),
+        ),
+        (
+            "SELECT a FROM t ORDER BY a DESC ^NULLS FIRST",
+            NullsOrder(s("NULLS FIRST")),
+        ),
+        (
+            "SELECT a FROM t LIMIT 5 ^WHERE a = 1",
+            ClauseOrder(s("WHERE")),
+        ),
+        (
+            "SELECT a FROM t WHERE a = 1 ^JOIN u ON a = b",
+            ClauseOrder(s("JOIN")),
+        ),
+        ("SELECT ^SOUNDEX(a) FROM t", UnknownFunction(s("SOUNDEX"))),
+        ("SELECT ^LOWER() FROM t", Arguments(s("LOWER"), "(text)")),
+        ("SELECT ^SUM(a, b) FROM t", Arguments(s("SUM"), "(number)")),
+        (
+            "SELECT EXTRACT(^dow FROM a) FROM t",
+            Unit(s("dow"), words::EXTRACT_UNITS),
+        ),
+        (
+            "SELECT EXTRACT(^WEEK FROM a) FROM t",
+            Unit(s("WEEK"), words::EXTRACT_UNITS),
+        ),
+        (
+            "SELECT DATE_TRUNC(^'era', a) FROM t",
+            Unit(s("'era'"), words::TRUNC_UNITS),
+        ),
+    ]);
+}
+
+#[test]
+fn conditions_and_values_that_are_refused() {
+    use SqlErrorKind::*;
+    check_refused(vec![
+        (
+            "SELECT a FROM t WHERE ^a = NULL",
+            NullComparison(s("a = NULL")),
+        ),
+        (
+            "SELECT a FROM t WHERE ^NULL <> a",
+            NullComparison(s("NULL <> a")),
+        ),
+        (
+            "SELECT a FROM t WHERE ^a = (NULL)",
+            NullComparison(s("a = (NULL)")),
+        ),
+        (
+            "SELECT a FROM t WHERE ^a BETWEEN 1 AND NULL",
+            NullComparison(s("a BETWEEN 1 AND NULL")),
+        ),
+        (
+            "SELECT CASE a WHEN ^NULL THEN 1 END FROM t",
+            NullComparison(s("NULL")),
+        ),
+        ("SELECT a FROM t WHERE a NOT IN (1, ^NULL)", NullInNotIn),
+        (
+            "SELECT a FROM t WHERE NOT (b = 1 OR a IN (1, ^NULL))",
+            NullInNotIn,
+        ),
+        ("SELECT ^a > 5 FROM t", ConditionAsValue(s("a > 5"))),
+        (
+            "SELECT ^a = 1 OR b = 2 FROM t",
+            ConditionAsValue(s("a = 1 OR b = 2")),
+        ),
+        (
+            "SELECT a FROM t WHERE ^a = b = c",
+            ConditionAsValue(s("a = b")),
+        ),
+        ("SELECT a FROM t WHERE ^ativo", ValueAsCondition(s("ativo"))),
+        (
+            "SELECT a FROM t WHERE a = 1 AND ^ativo OR b = 2",
+            ValueAsCondition(s("ativo")),
+        ),
+        (
+            "SELECT a FROM t WHERE NOT ^ativo",
+            ValueAsCondition(s("ativo")),
+        ),
+        ("SELECT a FROM t WHERE a ^IS TRUE", IsTruth(s("IS TRUE"))),
+        (
+            "SELECT a FROM t WHERE a ^IS NOT false",
+            IsTruth(s("IS NOT false")),
+        ),
+        ("SELECT a FROM t WHERE a LIKE ^b", LikePattern(s("b"))),
+        ("SELECT a FROM t WHERE a LIKE 'x!%' ^ESCAPE '!'", Escape),
+        (
+            "SELECT a FROM t WHERE a ^REGEXP 'x'",
+            Unexpected(s("REGEXP"), Wanted::Comparison),
+        ),
+        (
+            "SELECT a FROM t WHERE a ^== 1",
+            Operator(s("=="), Some("=")),
+        ),
+        (
+            "SELECT a FROM t WHERE a = 1 ^&& b = 2",
+            Operator(s("&&"), Some("AND")),
+        ),
+        ("SELECT a FROM t WHERE a ^~ 'x'", Operator(s("~"), None)),
+        ("SELECT ^5n FROM t", Number(s("5n"))),
+        ("SELECT ^0x1F FROM t", Number(s("0x1F"))),
+        ("SELECT ^1_000 FROM t", Number(s("1_000"))),
+        ("SELECT ^1..a FROM t", Number(s("1..a"))),
+        ("SELECT ^1e999 FROM t", NumberSize(s("1e999"))),
+        (
+            "SELECT ^99999999999999999999 FROM t",
+            NumberSize(s("99999999999999999999")),
+        ),
+        (
+            "SELECT ^9223372036854775808 FROM t",
+            NumberSize(s("9223372036854775808")),
+        ),
+        (
+            "SELECT a FROM t LIMIT ^9223372036854775808",
+            NumberSize(s("9223372036854775808")),
+        ),
+        (
+            "SELECT a FROM t LIMIT ^1.5",
+            Unexpected(s("1.5"), Wanted::Count),
+        ),
+        (
+            "SELECT a FROM t LIMIT ^-1",
+            Unexpected(s("-"), Wanted::Count),
+        ),
+        ("SELECT DATE ^'2026-13-01' FROM t", Date(s("'2026-13-01'"))),
+        ("SELECT ISODate(^'x') FROM t", Date(s("'x'"))),
+        ("SELECT ObjectId(^'x') FROM t", ObjectId(s("'x'"))),
+        ("SELECT UUID(^'x') FROM t", Uuid(s("'x'"))),
+        (
+            "SELECT ^INTERVAL '1 day' FROM t",
+            Interval(s("INTERVAL '1 day'")),
+        ),
+        (
+            "SELECT a + ^INTERVAL -7 day FROM t",
+            Interval(s("INTERVAL -7")),
+        ),
+        (
+            "SELECT a + ^INTERVAL '-7 days' FROM t",
+            Interval(s("INTERVAL '-7 days'")),
+        ),
+        (
+            "SELECT 1 ^.5 FROM t",
+            Unexpected(s(".5"), Wanted::Either(",", "FROM")),
+        ),
+        (
+            "SELECT a FROM t ^OUTER JOIN u ON a = b",
+            Unexpected(s("OUTER"), Wanted::Clause),
+        ),
+        (
+            "SELECT a + ^INTERVAL '7 dias' FROM t",
+            Interval(s("INTERVAL '7 dias'")),
+        ),
+        ("SELECT ^'abc FROM t", UnclosedText(s("'abc FROM t"))),
+        ("SELECT ^\"abc FROM t", UnclosedName(s("\"abc FROM t"))),
+        ("SELECT a FROM t ^/* abc", UnclosedComment),
+        ("SELECT a ^/* FROM t", UnclosedComment),
+        ("SELECT ^‘pago’ FROM t", OddCharacter(s("‘pago’"), '‘')),
+        ("SELECT ^a\u{a0}FROM t", OddCharacter(s("a FROM"), '\u{a0}')),
+        ("SELECT ^order FROM t", ReservedName(s("order"))),
+        ("SELECT a AS ^order FROM t", ReservedName(s("order"))),
+        ("SELECT a FROM ^order", ReservedName(s("order"))),
+        ("SELECT ^FROM t", Unexpected(s("FROM"), Wanted::Value)),
+        ("SELECT a, ^FROM t", Unexpected(s("FROM"), Wanted::Value)),
+        (
+            "SELECT a ^1 FROM t",
+            Unexpected(s("1"), Wanted::Either(",", "FROM")),
+        ),
+    ]);
+}
+
+#[test]
+fn a_parameter_is_refused_by_its_name() {
+    for name in [":x", "?", "?1", "$1", "${x}", "@x"] {
+        for text in [
+            "SELECT ^ FROM t",
+            "SELECT a FROM t WHERE a =^",
+            "SELECT a FROM t LIMIT ^",
+        ] {
+            let at = text.find('^').unwrap();
+            let what = SqlErrorKind::Parameter(name.into());
+            let text = text.replace('^', name);
+            // The lexer reads `=@` and `=?` in two parts, and `=:` in one.
+            assert_eq!(refused(&text), SqlError { what, at }, "{text}");
+        }
+    }
+}
+
+/// A name of MongoDB's operators and variables is refused wherever a name goes.
+#[test]
+fn a_name_cannot_be_an_operator_a_variable_or_a_path() {
+    let names = [
+        ("\"$expr\"", "$expr", NameFault::Dollar),
+        ("`$comment`", "$comment", NameFault::Dollar),
+        ("\"$ROOT\"", "$ROOT", NameFault::Dollar),
+        ("\"$$ROOT\"", "$$ROOT", NameFault::Dollar),
+        ("$where", "$where", NameFault::Dollar),
+        ("\"a.b\"", "a.b", NameFault::Dot),
+        ("\"\"", "", NameFault::Empty),
+        ("\"a\0\"", "a\u{fffd}", NameFault::Nul),
+    ];
+    let places = [
+        "SELECT ^ FROM t",
+        "SELECT a AS ^ FROM t",
+        "SELECT ^.* FROM t",
+        "SELECT p.^ FROM t",
+        "SELECT p.^.b FROM t",
+        "SELECT a FROM t WHERE ^ = 1",
+        "SELECT a FROM t WHERE p.^ IS NULL",
+        "SELECT a FROM t GROUP BY ^",
+        "SELECT a FROM t HAVING MAX(^) > 1",
+        "SELECT a FROM t ORDER BY ^",
+        "SELECT a FROM t JOIN u ON ^ = u.a",
+        "SELECT a FROM t JOIN u ON t.a = u.^",
+        "SELECT a FROM t AS ^",
+    ];
+    for (written, shown, fault) in names {
+        for place in places {
+            let at = place.find('^').unwrap();
+            let what = SqlErrorKind::Name(shown.into(), fault);
+            let text = place.replace('^', written);
+            assert_eq!(refused(&text), SqlError { what, at }, "{text}");
+        }
+    }
+    // A collection may have dots, and none of the rest.
+    for (written, shown, fault) in names {
+        if fault != NameFault::Dot {
+            let text = format!("SELECT a FROM {written}");
+            let what = SqlErrorKind::Name(shown.into(), fault);
+            assert_eq!(refused(&text), SqlError { what, at: 14 }, "{text}");
+        }
+    }
+}
+
+#[test]
+fn the_end_comes_too_soon() {
+    for (text, wanted) in [
+        ("SELECT", Wanted::Value),
+        ("SELECT a FROM", Wanted::Collection),
+        ("SELECT a, ", Wanted::Value),
+        ("SELECT a AS", Wanted::Name),
+        ("SELECT a FROM t WHERE", Wanted::Value),
+        ("SELECT a FROM t WHERE a =", Wanted::Value),
+        ("SELECT a FROM t WHERE a IN", Wanted::Word("(")),
+        ("SELECT a FROM t WHERE a IN (1", Wanted::Either(",", ")")),
+        ("SELECT a FROM t WHERE (a = 1", Wanted::Word(")")),
+        ("SELECT a FROM t WHERE a NOT", Wanted::Either("IN", "LIKE")),
+        ("SELECT a FROM t GROUP", Wanted::Word("BY")),
+        ("SELECT a FROM t LIMIT", Wanted::Count),
+        ("SELECT a FROM t JOIN u", Wanted::Word("ON")),
+        ("SELECT CASE", Wanted::Value),
+        ("SELECT CASE a", Wanted::Word("WHEN")),
+        ("SELECT p.", Wanted::Name),
+    ] {
+        let what = SqlErrorKind::Unfinished(wanted);
+        let at = text.trim_end().len();
+        for text in [text.to_string(), format!("{text} -- end")] {
+            assert_eq!(
+                refused(&text),
+                SqlError {
+                    what: what.clone(),
+                    at
+                },
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn javascript_after_a_select_says_to_end_it() {
+    let select = "SELECT * FROM a";
+    for (before, line) in [
+        (select, "db.b.find()"),
+        (select, "ids"),
+        ("SELECT * FROM a x", "ids"),
+        ("SELECT * FROM a LIMIT 5", "const x = 1"),
+        ("SELECT * FROM a WHERE a = 1", "db.b.find()"),
+        ("SELECT * FROM a WHERE (a = 1)", "[1, 2].map(f)"),
+        ("SELECT * FROM a ORDER BY b", "var x"),
+        ("SELECT * FROM a ORDER BY b", "for (const x of y) z()"),
+        ("SELECT * FROM a ORDER BY CASE WHEN a = 1 THEN 1 END", "`x`"),
+        ("SELECT * FROM a ORDER BY b", "$x = 1"),
+        ("SELECT * FROM a -- all", "if (x) { y }"),
+        ("SELECT * FROM a -- all", "!function () {}()"),
+        ("SELECT 1", "db.b.find()"),
+    ] {
+        for (text, more) in [("", ""), ("  ", ""), ("", "\n  .from(1)")] {
+            let text = format!("{before}\n{text}{line}{more}");
+            let e = refused(&text);
+            assert_eq!(e.what, SqlErrorKind::Script(part(line)), "{text}");
+            assert_eq!(e.at, text.find(line).unwrap(), "{text}");
+        }
+    }
+    // A line that goes on with the `SELECT` says what is wrong in it.
+    for (text, what) in [
+        ("SELECT\n  a\n  b\nFROM t", "b"),
+        ("SELECT * FROM t WHERE (\n a = 1 b\n)", "b"),
+        ("SELECT * FROM t\nWHERE a = 1 b", "b"),
+        ("SELECT * FROM t\nLIMIT x", "x"),
+    ] {
+        let SqlErrorKind::Unexpected(part, _) = refused(text).what else {
+            panic!("{text}: {:?}", refused(text));
+        };
+        assert_eq!(part, what);
+    }
+    let cast = refused("SELECT * FROM t WHERE\n  a::date = b");
+    assert_eq!(cast.what, SqlErrorKind::CastOperator);
+}

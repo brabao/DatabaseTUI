@@ -1,0 +1,219 @@
+//! What to say of a token that does not fit where it is.
+
+use crate::lang::token::{Token, TokenKind};
+
+use super::super::error::{NameFault, SqlError, SqlErrorKind, Wanted};
+use super::super::{ast::Span, literal, words};
+use super::{is_word, span, Parser};
+
+/// The operators of a `SELECT`.
+const OPERATORS: &[&str] = &[
+    "=", "<>", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%", "||",
+];
+
+impl Parser<'_> {
+    /// The refusal of the next token, or of the end of the text, where `wanted`
+    /// goes.
+    pub(super) fn refuse(&self, wanted: Wanted) -> SqlError {
+        let Some(t) = self.peek() else {
+            let (what, at) = match self.open_comment {
+                Some(at) => (SqlErrorKind::UnclosedComment, at),
+                None => (SqlErrorKind::Unfinished(wanted), self.last_end()),
+            };
+            return SqlError { what, at };
+        };
+        let refusal = self.refuse_token(t, wanted);
+        let Some((script, select_may_end)) = self.script() else {
+            return refusal;
+        };
+        // On a line that goes on with the `SELECT`, a part that is known not to
+        // be accepted says more: `WHERE\n  a::date = b`.
+        let is_vague = matches!(
+            refusal.what,
+            SqlErrorKind::Unexpected(..) | SqlErrorKind::Operator(..)
+        );
+        match select_may_end || is_vague {
+            true => script,
+            false => refusal,
+        }
+    }
+
+    /// The refusal of `t`, the next token, by what it is.
+    fn refuse_token(&self, t: Token, wanted: Wanted) -> SqlError {
+        let text = self.text(t);
+        let to = |end: usize| Span { end, ..span(t) };
+        // The word glued to the token, as in `@x`.
+        let next = self.peek_at(1);
+        let glued = next.filter(|next| next.start == t.end && is_word(*next));
+        let before = self.pos.checked_sub(1).map(|i| self.tokens[i]);
+        let after_value = before.is_some_and(|t| self.ends_a_value(t));
+        let after_name = before.is_some_and(|t| t.kind != TokenKind::Number) && after_value;
+        let is_open = || literal::unquote(text).is_none();
+        let kind: fn(String) -> SqlErrorKind = match t.kind {
+            TokenKind::Parameter => SqlErrorKind::Parameter,
+            TokenKind::String if is_open() => SqlErrorKind::UnclosedText,
+            TokenKind::QuotedIdentifier if is_open() => SqlErrorKind::UnclosedName,
+            TokenKind::Number if text.starts_with('.') && after_name => SqlErrorKind::ArrayIndex,
+            TokenKind::Punct if text == "[" && after_value => {
+                let rest = &self.tokens[self.pos..];
+                let close = rest.iter().find(|t| self.text(**t) == "]");
+                let index = to(close.map_or(t.end, |close| close.end));
+                return self.refusal(SqlErrorKind::ArrayIndex, index);
+            }
+            TokenKind::Punct if self.subquery_at(0) => {
+                let (what, at) = (SqlErrorKind::Subquery, next.map_or(t.start, |n| n.start));
+                return SqlError { what, at };
+            }
+            TokenKind::Operator if text == "::" => |_| SqlErrorKind::CastOperator,
+            TokenKind::Operator => match glued {
+                // `=:x` starts with one operator for the lexer, `=:`.
+                Some(name) if text == "@" || text.ends_with(':') => {
+                    let (start, end) = (t.end - 1, name.end);
+                    return self.refusal(SqlErrorKind::Parameter, Span { start, end });
+                }
+                _ => return self.refuse_operator(t, wanted),
+            },
+            TokenKind::Unknown if text == "$" && glued.is_some() => {
+                let name = to(glued.map_or(t.end, |name| name.end));
+                return self.refusal(|p| SqlErrorKind::Name(p, NameFault::Dollar), name);
+            }
+            _ if is_word(t) => return self.refuse_word(t, wanted),
+            _ => return self.unexpected(t, wanted),
+        };
+        self.refusal(kind, span(t))
+    }
+
+    fn unexpected(&self, t: Token, wanted: Wanted) -> SqlError {
+        self.refusal(|p| SqlErrorKind::Unexpected(p, wanted), span(t))
+    }
+
+    fn refuse_operator(&self, t: Token, wanted: Wanted) -> SqlError {
+        let text = self.text(t);
+        if OPERATORS.contains(&text) {
+            return self.unexpected(t, wanted);
+        }
+        let instead = match text {
+            "==" => Some("="),
+            "&&" => Some("AND"),
+            "!" => Some("NOT"),
+            "=>" => Some(">="),
+            "=<" => Some("<="),
+            _ => None,
+        };
+        self.refusal(|p| SqlErrorKind::Operator(p, instead), span(t))
+    }
+
+    /// The refusal of the word `t`, the next token.
+    fn refuse_word(&self, t: Token, wanted: Wanted) -> SqlError {
+        if let Err(odd) = self.check_word(t) {
+            return odd;
+        }
+        let ends_select = wanted == Wanted::Clause;
+        let locks = ["UPDATE", "SHARE", "NO", "KEY"].iter();
+        let next = self.word_at(1);
+        let kind: fn(String) -> SqlErrorKind = match self.text(t).to_ascii_uppercase().as_str() {
+            "UNION" | "INTERSECT" | "EXCEPT" => SqlErrorKind::SetOperation,
+            "FETCH" if ends_select => |_| SqlErrorKind::Fetch,
+            "FOR" if locks.clone().any(|w| w.eq_ignore_ascii_case(next)) => {
+                let end = self.peek_at(1).map_or(t.end, |next| next.end);
+                return self.refusal(SqlErrorKind::Lock, Span { end, ..span(t) });
+            }
+            "FROM" | "JOIN" | "INNER" | "LEFT" | "WHERE" | "GROUP" | "HAVING" | "ORDER"
+            | "LIMIT" | "OFFSET"
+                if ends_select =>
+            {
+                SqlErrorKind::ClauseOrder
+            }
+            word if words::is_reserved(word) && self.is_meant_as_a_name(wanted) => {
+                SqlErrorKind::ReservedName
+            }
+            _ => return self.unexpected(t, wanted),
+        };
+        self.refusal(kind, span(t))
+    }
+
+    /// Whether the next token, a reserved word where `wanted` goes, seems to be
+    /// a name: a value or a name goes there, and what comes after it goes after
+    /// one.
+    fn is_meant_as_a_name(&self, wanted: Wanted) -> bool {
+        let after = ["FROM", "AS", "ASC", "DESC"].iter();
+        matches!(wanted, Wanted::Value | Wanted::Name | Wanted::Collection)
+            && match self.peek_at(1) {
+                None => true,
+                Some(t) if t.kind == TokenKind::Punct => matches!(self.text(t), "," | "." | ")"),
+                Some(t) if t.kind == TokenKind::Operator => self.text(t) != "*",
+                Some(_) => after
+                    .clone()
+                    .any(|w| w.eq_ignore_ascii_case(self.word_at(1))),
+            }
+    }
+
+    /// The refusal of the line of the next token when it does not start as SQL
+    /// does, and seems to be JavaScript after a `SELECT` with no `;`. With it,
+    /// whether the `SELECT` may have ended before that line.
+    fn script(&self) -> Option<(SqlError, bool)> {
+        let starts_line = |i: usize| {
+            let before = self.tokens[i - 1].end;
+            self.src[before..self.tokens[i].start].contains('\n')
+        };
+        let first = (1..=self.pos).rev().find(|&i| starts_line(i))?;
+        let (before, rest) = self.tokens.split_at(first);
+        // Inside parentheses or a `CASE`, the `SELECT` cannot have ended.
+        let (mut open, mut from, mut after_dot) = (0usize, false, false);
+        for &t in before {
+            match self.text(t).to_ascii_uppercase().as_str() {
+                "(" => open += 1,
+                ")" => open = open.saturating_sub(1),
+                "CASE" if !after_dot => open += 1,
+                "END" if !after_dot => open = open.saturating_sub(1),
+                "FROM" => from = true,
+                _ => {}
+            }
+            after_dot = self.text(t) == ".";
+        }
+        // Before the `FROM`, a line is a column with no `,` before it; `.from(x)`
+        // is a method.
+        let from_at = |i: usize| self.text(rest[i]).eq_ignore_ascii_case("FROM");
+        let is_method = |i: usize| i > 0 && self.text(rest[i - 1]) == ".";
+        let from_ahead = (0..rest.len()).any(|i| from_at(i) && !is_method(i));
+        if open > 0 || (!from && from_ahead) {
+            return None;
+        }
+        let t = rest[0];
+        let text = self.text(t);
+        let calls = rest.get(1).is_some_and(|t| self.text(*t) == "(");
+        let is_sql = match t.kind {
+            TokenKind::Punct => matches!(text, "," | ")"),
+            // `/` starts a regular expression, and `!` a negation.
+            TokenKind::Operator => !text.starts_with(['/', '!']),
+            TokenKind::Semicolon => true,
+            // `for (…)` is a loop.
+            _ if is_word(t) && text.eq_ignore_ascii_case("FOR") => !calls,
+            _ => is_word(t) && words::continues_a_select(text),
+        };
+        if is_sql {
+            return None;
+        }
+        let line_end = self.src[t.start..].find('\n');
+        let line = Span {
+            start: t.start,
+            end: line_end.map_or(self.src.len(), |end| t.start + end),
+        };
+        let script = self.refusal(SqlErrorKind::Script, line);
+        Some((script, before.last().is_some_and(|t| self.ends_a_value(*t))))
+    }
+
+    /// Whether a value, a name or a clause may end with `t`.
+    fn ends_a_value(&self, t: Token) -> bool {
+        let text = self.text(t);
+        let ends = ["NULL", "TRUE", "FALSE", "END"].iter();
+        match t.kind {
+            TokenKind::Punct => text == ")",
+            TokenKind::Operator => false,
+            _ if is_word(t) => {
+                !words::is_reserved(text) || ends.clone().any(|w| w.eq_ignore_ascii_case(text))
+            }
+            _ => true,
+        }
+    }
+}

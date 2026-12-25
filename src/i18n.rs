@@ -2054,6 +2054,126 @@ pub enum Msg {
     /// Status bar: `config.toml` could not be created after the welcome
     /// screen (`{path}`, `{msg}`).
     WelcomeSaveFailed,
+    /// SELECT on MongoDB: a line after it is not SQL (`{part}`).
+    SqlScript,
+    /// SELECT on MongoDB: `{part}` where `{wanted}` goes.
+    SqlUnexpected,
+    /// SELECT on MongoDB: the text ends before `{wanted}`.
+    SqlUnfinished,
+    /// SELECT on MongoDB: a column or a value, in a sentence.
+    SqlWantedValue,
+    /// SELECT on MongoDB: a comparison, in a sentence.
+    SqlWantedComparison,
+    /// SELECT on MongoDB: a name, in a sentence.
+    SqlWantedName,
+    /// SELECT on MongoDB: a collection, in a sentence.
+    SqlWantedCollection,
+    /// SELECT on MongoDB: a text, in a sentence.
+    SqlWantedText,
+    /// SELECT on MongoDB: a whole number, in a sentence.
+    SqlWantedCount,
+    /// SELECT on MongoDB: one of two words (`{a}`, `{b}`), in a sentence.
+    SqlWantedEither,
+    /// SELECT on MongoDB: another clause, in a sentence.
+    SqlWantedClause,
+    /// SELECT on MongoDB: clause `{part}` is out of order.
+    SqlClauseOrder,
+    /// SELECT on MongoDB: `{part}` is a reserved word used as a name.
+    SqlReservedName,
+    /// SELECT on MongoDB: an empty name.
+    SqlNameEmpty,
+    /// SELECT on MongoDB: name `{part}` starts with `$`.
+    SqlNameDollar,
+    /// SELECT on MongoDB: name `{part}` has a dot.
+    SqlNameDot,
+    /// SELECT on MongoDB: name `{part}` has the character NUL.
+    SqlNameNul,
+    /// SELECT on MongoDB: `{part}` has a character (`{code}`) that looks like one of SQL.
+    SqlOddCharacter,
+    /// SELECT on MongoDB: text `{part}` has no closing quote.
+    SqlUnclosedText,
+    /// SELECT on MongoDB: name `{part}` has no closing quote.
+    SqlUnclosedName,
+    /// SELECT on MongoDB: a comment that does not end.
+    SqlUnclosedComment,
+    /// SELECT on MongoDB: `{part}` is a placeholder.
+    SqlParameter,
+    /// SELECT on MongoDB: `WITH`.
+    SqlWith,
+    /// SELECT on MongoDB: `{part}` is `UNION` or another of its kind.
+    SqlSetOperation,
+    /// SELECT on MongoDB: a subquery.
+    SqlSubquery,
+    /// SELECT on MongoDB: a window function.
+    SqlWindow,
+    /// SELECT on MongoDB: no `FROM`.
+    SqlNoFrom,
+    /// SELECT on MongoDB: a `,` between collections.
+    SqlCommaJoin,
+    /// SELECT on MongoDB: `RIGHT JOIN`.
+    SqlRightJoin,
+    /// SELECT on MongoDB: `{part}` is `FULL JOIN` or `CROSS JOIN`.
+    SqlOtherJoin,
+    /// SELECT on MongoDB: `{part}` is `NATURAL` or `USING`.
+    SqlJoinByName,
+    /// SELECT on MongoDB: `{part}` is a position in an array.
+    SqlArrayIndex,
+    /// SELECT on MongoDB: the operator `::`.
+    SqlCastOperator,
+    /// SELECT on MongoDB: `CAST` to `{part}`, a boolean.
+    SqlCastBoolean,
+    /// SELECT on MongoDB: `CAST` to `{part}`, a type with a size.
+    SqlCastSize,
+    /// SELECT on MongoDB: `CAST` to `{part}`, not one of `{list}`.
+    SqlCastType,
+    /// SELECT on MongoDB: `{part}` compares with `NULL`.
+    SqlNullComparison,
+    /// SELECT on MongoDB: `NULL` in a `NOT IN`.
+    SqlNullInNotIn,
+    /// SELECT on MongoDB: condition `{part}` used as a value.
+    SqlConditionAsValue,
+    /// SELECT on MongoDB: value `{part}` used as a condition.
+    SqlValueAsCondition,
+    /// SELECT on MongoDB: `{part}` is `IS TRUE` or another of its kind.
+    SqlIsTruth,
+    /// SELECT on MongoDB: `{part}` in a `SELECT DISTINCT`.
+    SqlDistinctAll,
+    /// SELECT on MongoDB: aggregate `{part}` has a `DISTINCT`.
+    SqlDistinctAggregate,
+    /// SELECT on MongoDB: `{part}` is the pattern of a `LIKE` and not a text.
+    SqlLikePattern,
+    /// SELECT on MongoDB: `ESCAPE`.
+    SqlEscape,
+    /// SELECT on MongoDB: `{part}` is not a number.
+    SqlNumber,
+    /// SELECT on MongoDB: number `{part}` does not fit.
+    SqlNumberSize,
+    /// SELECT on MongoDB: `{part}` is not a date.
+    SqlDate,
+    /// SELECT on MongoDB: `{part}` is not an ObjectId.
+    SqlObjectId,
+    /// SELECT on MongoDB: `{part}` is not a UUID.
+    SqlUuid,
+    /// SELECT on MongoDB: `{part}` is not an interval, or is out of place.
+    SqlInterval,
+    /// SELECT on MongoDB: `{part}` is not one of the units of time in `{list}`.
+    SqlUnit,
+    /// SELECT on MongoDB: `{part}` is not what the server does.
+    SqlNullsOrder,
+    /// SELECT on MongoDB: `FETCH FIRST`.
+    SqlFetch,
+    /// SELECT on MongoDB: `{part}` is `FOR UPDATE` or another of its kind.
+    SqlLock,
+    /// SELECT on MongoDB: operator `{part}`, with nothing to use instead.
+    SqlOperator,
+    /// SELECT on MongoDB: operator `{part}`, with `{other}` to use instead.
+    SqlOperatorUse,
+    /// SELECT on MongoDB: `{part}` is not one of the functions in `{list}`.
+    SqlUnknownFunction,
+    /// SELECT on MongoDB: function `{part}` with other arguments than `{usage}`.
+    SqlArguments,
+    /// SELECT on MongoDB: more than `{n}` levels.
+    SqlTooDeep,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -4502,6 +4622,126 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::WelcomeSaveFailed) => {
             "Não foi possível criar {path}: {msg}. A tela de boas-vindas volta no próximo início."
         }
+        (Locale::En, Msg::SqlScript) => "`{part}` is not part of the SELECT: end the SELECT with `;` before it.",
+        (Locale::PtBr, Msg::SqlScript) => "`{part}` não faz parte do SELECT: termine o SELECT com `;` antes.",
+        (Locale::En, Msg::SqlUnexpected) => "`{part}` is not expected here; what goes here is {wanted}.",
+        (Locale::PtBr, Msg::SqlUnexpected) => "`{part}` não é esperado aqui; o que vai aqui é {wanted}.",
+        (Locale::En, Msg::SqlUnfinished) => "The SELECT is not finished: {wanted} is missing.",
+        (Locale::PtBr, Msg::SqlUnfinished) => "O SELECT não terminou: falta {wanted}.",
+        (Locale::En, Msg::SqlWantedValue) => "a column or a value",
+        (Locale::PtBr, Msg::SqlWantedValue) => "uma coluna ou um valor",
+        (Locale::En, Msg::SqlWantedComparison) => "a comparison, such as `= 1`",
+        (Locale::PtBr, Msg::SqlWantedComparison) => "uma comparação, como `= 1`",
+        (Locale::En, Msg::SqlWantedName) => "a name (between `\"` if it is not a plain word)",
+        (Locale::PtBr, Msg::SqlWantedName) => "um nome (entre `\"` se não é uma palavra simples)",
+        (Locale::En, Msg::SqlWantedCollection) => "a collection (between `\"` if it is not a plain word)",
+        (Locale::PtBr, Msg::SqlWantedCollection) => "uma coleção (entre `\"` se não é uma palavra simples)",
+        (Locale::En, Msg::SqlWantedText) => "a text between `'`",
+        (Locale::PtBr, Msg::SqlWantedText) => "um texto entre `'`",
+        (Locale::En, Msg::SqlWantedCount) => "a whole number",
+        (Locale::PtBr, Msg::SqlWantedCount) => "um número inteiro",
+        (Locale::En, Msg::SqlWantedEither) => "`{a}` or `{b}`",
+        (Locale::PtBr, Msg::SqlWantedEither) => "`{a}` ou `{b}`",
+        (Locale::En, Msg::SqlWantedClause) => "another clause, or `;` to end the SELECT",
+        (Locale::PtBr, Msg::SqlWantedClause) => "outra cláusula, ou `;` para terminar o SELECT",
+        (Locale::En, Msg::SqlClauseOrder) => "`{part}` is out of order: FROM, JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.",
+        (Locale::PtBr, Msg::SqlClauseOrder) => "`{part}` está fora de ordem: FROM, JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.",
+        (Locale::En, Msg::SqlReservedName) => "`{part}` is a word of SQL: to use it as a name, write \"{part}\", with the quotes.",
+        (Locale::PtBr, Msg::SqlReservedName) => "`{part}` é uma palavra do SQL: para usar como nome, escreva \"{part}\", com as aspas.",
+        (Locale::En, Msg::SqlNameEmpty) => "A name cannot be empty.",
+        (Locale::PtBr, Msg::SqlNameEmpty) => "Um nome não pode ser vazio.",
+        (Locale::En, Msg::SqlNameDollar) => "`{part}` cannot be a name: `$` starts an operator. Use another name after AS, or JavaScript.",
+        (Locale::PtBr, Msg::SqlNameDollar) => "`{part}` não pode ser um nome: `$` começa um operador. Use outro nome no AS, ou JavaScript.",
+        (Locale::En, Msg::SqlNameDot) => "`{part}` cannot be a name, with a dot: write a path as a.b, with no quotes, or use another name after AS.",
+        (Locale::PtBr, Msg::SqlNameDot) => "`{part}` não pode ser um nome, com ponto: escreva um caminho como a.b, sem aspas, ou outro nome no AS.",
+        (Locale::En, Msg::SqlNameNul) => "`{part}` cannot be a name: it has the character NUL.",
+        (Locale::PtBr, Msg::SqlNameNul) => "`{part}` não pode ser um nome: tem o caractere NUL.",
+        (Locale::En, Msg::SqlOddCharacter) => "`{part}` has the character {code}, not of SQL: use plain blanks, and `'` around a text.",
+        (Locale::PtBr, Msg::SqlOddCharacter) => "`{part}` tem o caractere {code}, que não é do SQL: use espaços comuns, e `'` em volta de um texto.",
+        (Locale::En, Msg::SqlUnclosedText) => "`{part}` starts a text that does not end: close it with `'`.",
+        (Locale::PtBr, Msg::SqlUnclosedText) => "`{part}` começa um texto que não termina: feche com `'`.",
+        (Locale::En, Msg::SqlUnclosedName) => "`{part}` starts a name that does not end: close it with the same quote.",
+        (Locale::PtBr, Msg::SqlUnclosedName) => "`{part}` começa um nome que não termina: feche com a mesma aspa.",
+        (Locale::En, Msg::SqlUnclosedComment) => "The comment does not end: close it with `*/`.",
+        (Locale::PtBr, Msg::SqlUnclosedComment) => "O comentário não termina: feche com `*/`.",
+        (Locale::En, Msg::SqlParameter) => "`{part}` is a parameter, which a MongoDB tab does not fill in: write the value.",
+        (Locale::PtBr, Msg::SqlParameter) => "`{part}` é um parâmetro, que uma aba do MongoDB não preenche: escreva o valor.",
+        (Locale::En, Msg::SqlWith) => "`WITH` is not accepted: write one SELECT, or JavaScript (`db.c.aggregate([…])`).",
+        (Locale::PtBr, Msg::SqlWith) => "`WITH` não é aceito: escreva um SELECT só, ou JavaScript (`db.c.aggregate([…])`).",
+        (Locale::En, Msg::SqlSetOperation) => "`{part}` is not accepted: run each SELECT, or use JavaScript (`db.c.aggregate([…])`).",
+        (Locale::PtBr, Msg::SqlSetOperation) => "`{part}` não é aceito: rode cada SELECT, ou use JavaScript (`db.c.aggregate([…])`).",
+        (Locale::En, Msg::SqlSubquery) => "A SELECT inside another is not accepted: use a JOIN, or JavaScript (`db.c.aggregate([…])`).",
+        (Locale::PtBr, Msg::SqlSubquery) => "Um SELECT dentro de outro não é aceito: use um JOIN, ou JavaScript (`db.c.aggregate([…])`).",
+        (Locale::En, Msg::SqlWindow) => "A window function (`OVER`) is not accepted: use GROUP BY, or `$setWindowFields` in JavaScript.",
+        (Locale::PtBr, Msg::SqlWindow) => "Uma função de janela (`OVER`) não é aceita: use GROUP BY, ou `$setWindowFields` em JavaScript.",
+        (Locale::En, Msg::SqlNoFrom) => "A SELECT needs a FROM with a collection; for a value alone, write it in JavaScript.",
+        (Locale::PtBr, Msg::SqlNoFrom) => "Um SELECT precisa de um FROM com uma coleção; para um valor só, escreva em JavaScript.",
+        (Locale::En, Msg::SqlCommaJoin) => "`,` between collections is not accepted: use `JOIN … ON a.x = b.y`.",
+        (Locale::PtBr, Msg::SqlCommaJoin) => "`,` entre coleções não é aceita: use `JOIN … ON a.x = b.y`.",
+        (Locale::En, Msg::SqlRightJoin) => "`RIGHT JOIN` is not accepted: swap the two collections and use `LEFT JOIN`.",
+        (Locale::PtBr, Msg::SqlRightJoin) => "`RIGHT JOIN` não é aceito: troque a ordem das duas coleções e use `LEFT JOIN`.",
+        (Locale::En, Msg::SqlOtherJoin) => "`{part}` is not accepted: use `JOIN` or `LEFT JOIN` with an `ON`, or JavaScript.",
+        (Locale::PtBr, Msg::SqlOtherJoin) => "`{part}` não é aceito: use `JOIN` ou `LEFT JOIN` com um `ON`, ou JavaScript.",
+        (Locale::En, Msg::SqlJoinByName) => "`{part}` is not accepted: say the fields that match, as in `ON a.x = b.x`.",
+        (Locale::PtBr, Msg::SqlJoinByName) => "`{part}` não é aceito: diga os campos que combinam, como em `ON a.x = b.x`.",
+        (Locale::En, Msg::SqlArrayIndex) => "`{part}`, a position in an array, is not accepted: use JavaScript (`$arrayElemAt`).",
+        (Locale::PtBr, Msg::SqlArrayIndex) => "`{part}`, uma posição num array, não é aceita: use JavaScript (`$arrayElemAt`).",
+        (Locale::En, Msg::SqlCastOperator) => "`::` is not accepted: use `CAST(value AS type)`.",
+        (Locale::PtBr, Msg::SqlCastOperator) => "`::` não é aceito: use `CAST(valor AS tipo)`.",
+        (Locale::En, Msg::SqlCastBoolean) => "`{part}` is not accepted in CAST, as any text would be true: use `CASE WHEN a = 'yes' THEN TRUE …`.",
+        (Locale::PtBr, Msg::SqlCastBoolean) => "`{part}` não é aceito no CAST, pois todo texto seria verdadeiro: use `CASE WHEN a = 'sim' THEN TRUE …`.",
+        (Locale::En, Msg::SqlCastSize) => "`{part}` is not accepted: use the type with no size, and `ROUND` or `SUBSTRING` for the size.",
+        (Locale::PtBr, Msg::SqlCastSize) => "`{part}` não é aceito: use o tipo sem tamanho, e `ROUND` ou `SUBSTRING` para o tamanho.",
+        (Locale::En, Msg::SqlCastType) => "`{part}` is not a type of CAST here: use {list}.",
+        (Locale::PtBr, Msg::SqlCastType) => "`{part}` não é um tipo do CAST aqui: use {list}.",
+        (Locale::En, Msg::SqlNullComparison) => "`{part}` is never true, as nothing equals NULL: use `IS NULL` or `IS NOT NULL`.",
+        (Locale::PtBr, Msg::SqlNullComparison) => "`{part}` nunca é verdadeiro, pois nada é igual a NULL: use `IS NULL` ou `IS NOT NULL`.",
+        (Locale::En, Msg::SqlNullInNotIn) => "`NULL` in the list makes NOT IN never true: take it out and add `AND … IS NOT NULL`.",
+        (Locale::PtBr, Msg::SqlNullInNotIn) => "`NULL` na lista faz o NOT IN nunca ser verdadeiro: tire-o e acrescente `AND … IS NOT NULL`.",
+        (Locale::En, Msg::SqlConditionAsValue) => "`{part}` is a condition, not a value: use `CASE WHEN … THEN TRUE ELSE FALSE END`.",
+        (Locale::PtBr, Msg::SqlConditionAsValue) => "`{part}` é uma condição, não um valor: use `CASE WHEN … THEN TRUE ELSE FALSE END`.",
+        (Locale::En, Msg::SqlValueAsCondition) => "`{part}` alone is not a condition: compare it, as in `{part} = TRUE`.",
+        (Locale::PtBr, Msg::SqlValueAsCondition) => "`{part}` sozinho não é uma condição: compare, como em `{part} = TRUE`.",
+        (Locale::En, Msg::SqlIsTruth) => "`{part}` is not accepted: use `= TRUE` or `= FALSE`, with `OR … IS NULL` to keep the empty ones.",
+        (Locale::PtBr, Msg::SqlIsTruth) => "`{part}` não é aceito: use `= TRUE` ou `= FALSE`, com `OR … IS NULL` para manter os vazios.",
+        (Locale::En, Msg::SqlDistinctAll) => "`{part}` is not accepted in a SELECT DISTINCT: name the columns.",
+        (Locale::PtBr, Msg::SqlDistinctAll) => "`{part}` não é aceito num SELECT DISTINCT: diga as colunas.",
+        (Locale::En, Msg::SqlDistinctAggregate) => "`{part}` is not accepted: only COUNT takes a DISTINCT.",
+        (Locale::PtBr, Msg::SqlDistinctAggregate) => "`{part}` não é aceito: só o COUNT aceita um DISTINCT.",
+        (Locale::En, Msg::SqlLikePattern) => "`{part}` is not accepted after LIKE: the pattern is a text written there, as in `LIKE 'a%'`.",
+        (Locale::PtBr, Msg::SqlLikePattern) => "`{part}` não é aceito depois do LIKE: o padrão é um texto escrito ali, como em `LIKE 'a%'`.",
+        (Locale::En, Msg::SqlEscape) => "`ESCAPE` is not accepted: in the pattern, `\\%` and `\\_` are the characters themselves.",
+        (Locale::PtBr, Msg::SqlEscape) => "`ESCAPE` não é aceito: no padrão, `\\%` e `\\_` são os próprios caracteres.",
+        (Locale::En, Msg::SqlNumber) => "`{part}` is not a number of SQL: use digits, with a dot and an exponent if needed (`1.5e3`).",
+        (Locale::PtBr, Msg::SqlNumber) => "`{part}` não é um número do SQL: use dígitos, com ponto e expoente se preciso (`1.5e3`).",
+        (Locale::En, Msg::SqlNumberSize) => "`{part}` does not fit in 64 bits: use `CAST('…' AS DECIMAL)`.",
+        (Locale::PtBr, Msg::SqlNumberSize) => "`{part}` não cabe em 64 bits: use `CAST('…' AS DECIMAL)`.",
+        (Locale::En, Msg::SqlDate) => "`{part}` is not a date here: write `DATE '2026-01-31'` or `TIMESTAMP '2026-01-31 10:30:00'`.",
+        (Locale::PtBr, Msg::SqlDate) => "`{part}` não é uma data aqui: escreva `DATE '2026-01-31'` ou `TIMESTAMP '2026-01-31 10:30:00'`.",
+        (Locale::En, Msg::SqlObjectId) => "`{part}` is not an ObjectId, which has 24 hexadecimal digits.",
+        (Locale::PtBr, Msg::SqlObjectId) => "`{part}` não é um ObjectId, que tem 24 dígitos hexadecimais.",
+        (Locale::En, Msg::SqlUuid) => "`{part}` is not a UUID, such as `'123e4567-e89b-12d3-a456-426614174000'`.",
+        (Locale::PtBr, Msg::SqlUuid) => "`{part}` não é um UUID, como `'123e4567-e89b-12d3-a456-426614174000'`.",
+        (Locale::En, Msg::SqlInterval) => "`{part}` is not accepted here: an interval goes after a date, as in `a - INTERVAL '7 days'`.",
+        (Locale::PtBr, Msg::SqlInterval) => "`{part}` não é aceito aqui: um intervalo vai depois de uma data, como em `a - INTERVAL '7 days'`.",
+        (Locale::En, Msg::SqlUnit) => "`{part}` is not accepted here: use {list}.",
+        (Locale::PtBr, Msg::SqlUnit) => "`{part}` não é aceito aqui: use {list}.",
+        (Locale::En, Msg::SqlNullsOrder) => "`{part}` is not accepted here: MongoDB puts NULL first when ascending, and last with DESC.",
+        (Locale::PtBr, Msg::SqlNullsOrder) => "`{part}` não é aceito aqui: o MongoDB põe NULL antes no crescente, e depois com DESC.",
+        (Locale::En, Msg::SqlFetch) => "`FETCH` is not accepted: use `LIMIT`.",
+        (Locale::PtBr, Msg::SqlFetch) => "`FETCH` não é aceito: use `LIMIT`.",
+        (Locale::En, Msg::SqlLock) => "`{part}` is not accepted: MongoDB does not lock what a SELECT reads. Take it out.",
+        (Locale::PtBr, Msg::SqlLock) => "`{part}` não é aceito: o MongoDB não trava o que um SELECT lê. Tire essa parte.",
+        (Locale::En, Msg::SqlOperator) => "`{part}` is not accepted; the operators are `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `||`.",
+        (Locale::PtBr, Msg::SqlOperator) => "`{part}` não é aceito; os operadores são `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `||`.",
+        (Locale::En, Msg::SqlOperatorUse) => "`{part}` is not accepted: use `{other}`.",
+        (Locale::PtBr, Msg::SqlOperatorUse) => "`{part}` não é aceito: use `{other}`.",
+        (Locale::En, Msg::SqlUnknownFunction) => "`{part}` is not a function of a SELECT on MongoDB. There are: {list}.",
+        (Locale::PtBr, Msg::SqlUnknownFunction) => "`{part}` não é uma função de um SELECT no MongoDB. Há: {list}.",
+        (Locale::En, Msg::SqlArguments) => "`{part}` does not take these arguments: write `{part}{usage}`.",
+        (Locale::PtBr, Msg::SqlArguments) => "`{part}` não aceita esses argumentos: escreva `{part}{usage}`.",
+        (Locale::En, Msg::SqlTooDeep) => "The expression has more than {n} levels, one inside another: make it simpler, or use JavaScript.",
+        (Locale::PtBr, Msg::SqlTooDeep) => "A expressão tem mais de {n} níveis, um dentro do outro: simplifique, ou use JavaScript.",
     }
 }
 

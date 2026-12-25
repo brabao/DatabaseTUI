@@ -4,6 +4,7 @@ mod bson_tests;
 mod bulk_tests;
 mod ddl_tests;
 mod shell_tests;
+mod sql_tests;
 pub(super) mod test_support;
 mod write_tests;
 

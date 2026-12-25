@@ -1,0 +1,443 @@
+//! What a `SELECT` of a MongoDB tab may not have, and what to write instead.
+//!
+//! Every refusal is a [`SqlErrorKind`] with its own message. The message says
+//! first the part that is not accepted, as the person wrote it, and then what
+//! to use.
+
+use std::fmt::Display;
+
+use crate::i18n::{tr, trf, Msg};
+
+use super::words;
+
+/// The part of a `SELECT` that cannot be translated, and where it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlError {
+    /// What is refused.
+    pub what: SqlErrorKind,
+    /// The byte of the statement where the part starts: always between two
+    /// characters, and at most the length of the statement.
+    pub at: usize,
+}
+
+impl SqlError {
+    /// The text for the person, in the language of the interface.
+    pub fn message(&self) -> String {
+        self.what.message()
+    }
+}
+
+/// What a `SELECT` was refused for. The `String` of a variant is the part that
+/// is not accepted, as the person wrote it, cut when it is long.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SqlErrorKind {
+    /// A line that is not SQL, after a `SELECT` with no `;`.
+    Script(String),
+    /// A part where another was expected.
+    Unexpected(String, Wanted),
+    /// The text ends where a part was expected.
+    Unfinished(Wanted),
+    /// A clause after the ones that come after it, or for the second time.
+    ClauseOrder(String),
+    /// A reserved word where a name goes.
+    ReservedName(String),
+    /// A text that cannot be a name.
+    Name(String, NameFault),
+    /// A word with a blank or a quote that is not one of SQL's (a no-break
+    /// space, `’`), as text pasted from a document has.
+    OddCharacter(String, char),
+    /// A text with no closing `'`.
+    UnclosedText(String),
+    /// A quoted name with no closing quote.
+    UnclosedName(String),
+    /// A comment with no `*/`.
+    UnclosedComment,
+    /// A placeholder for a value (`:x`, `?`).
+    Parameter(String),
+    /// `WITH`.
+    With,
+    /// `UNION`, `INTERSECT` or `EXCEPT`.
+    SetOperation(String),
+    /// A `SELECT` inside another.
+    Subquery,
+    /// A window function.
+    Window,
+    /// A `SELECT` with no `FROM`.
+    NoFrom,
+    /// A `,` between collections.
+    CommaJoin,
+    /// `RIGHT JOIN`.
+    RightJoin,
+    /// `FULL JOIN` or `CROSS JOIN`.
+    OtherJoin(String),
+    /// `NATURAL` or `USING`.
+    JoinByName(String),
+    /// The position of an element of an array.
+    ArrayIndex(String),
+    /// `a::type`.
+    CastOperator,
+    /// `CAST` to a boolean.
+    CastBoolean(String),
+    /// `CAST` to a type with a size.
+    CastSize(String),
+    /// `CAST` to a type that is not in the list.
+    CastType(String),
+    /// A comparison with a written `NULL`.
+    NullComparison(String),
+    /// A written `NULL` in a `NOT IN`.
+    NullInNotIn,
+    /// A condition where a value goes.
+    ConditionAsValue(String),
+    /// A value where a condition goes.
+    ValueAsCondition(String),
+    /// `IS TRUE`, `IS NOT FALSE` and the like.
+    IsTruth(String),
+    /// `SELECT DISTINCT *`.
+    DistinctAll(String),
+    /// `DISTINCT` in an aggregate that is not `COUNT`.
+    DistinctAggregate(String),
+    /// A `LIKE` with a pattern that is not a written text.
+    LikePattern(String),
+    /// `ESCAPE`.
+    Escape,
+    /// A number of a form that SQL does not have.
+    Number(String),
+    /// A number that does not fit in 64 bits.
+    NumberSize(String),
+    /// A text that is not a date.
+    Date(String),
+    /// A text that is not an `ObjectId`.
+    ObjectId(String),
+    /// A text that is not a UUID.
+    Uuid(String),
+    /// What is not an interval, or an interval out of a sum with a date.
+    Interval(String),
+    /// What is not a unit of time, with the ones that go there.
+    Unit(String, &'static str),
+    /// `NULLS FIRST` or `NULLS LAST` where the server does the opposite.
+    NullsOrder(String),
+    /// `FETCH FIRST`.
+    Fetch,
+    /// `FOR UPDATE` or `FOR SHARE`.
+    Lock(String),
+    /// An operator that is not accepted, with the one to use when there is one.
+    Operator(String, Option<&'static str>),
+    /// A function that is not in the list.
+    UnknownFunction(String),
+    /// A function with fewer or more arguments than it takes, and how it is
+    /// written.
+    Arguments(String, &'static str),
+    /// Too many levels, one inside another.
+    TooDeep,
+}
+
+/// What was expected in a place of the `SELECT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    /// A column, a value or an expression with them.
+    Value,
+    /// A comparison, after a value alone.
+    Comparison,
+    /// A name.
+    Name,
+    /// A collection.
+    Collection,
+    /// A text between `'`.
+    Text,
+    /// A whole number, from zero up.
+    Count,
+    /// This word or sign.
+    Word(&'static str),
+    /// One of these two.
+    Either(&'static str, &'static str),
+    /// Another clause, or the end.
+    Clause,
+}
+
+/// Why a text cannot be a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameFault {
+    /// It is empty.
+    Empty,
+    /// It starts with `$`, as MongoDB's operators do.
+    Dollar,
+    /// It has a dot, which separates the parts of a path.
+    Dot,
+    /// It has the character NUL.
+    Nul,
+}
+
+/// The longest part that a message shows, in characters.
+const MAX_PART: usize = 32;
+
+/// `text` in one line, cut when it is long, to show in a message.
+pub(super) fn part(text: &str) -> String {
+    let mut out = String::new();
+    let words = text.split_whitespace().take(MAX_PART);
+    for (i, word) in words.enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let shown = word.chars().take(MAX_PART + 1);
+        out.extend(shown.map(|c| if is_hidden(c) { '\u{fffd}' } else { c }));
+    }
+    if let Some((cut, _)) = out.char_indices().nth(MAX_PART) {
+        out.truncate(cut);
+        out.push('…');
+    }
+    out
+}
+
+/// Whether `c` shows nothing, or changes the order the text around it is shown
+/// in.
+pub(super) fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{ad}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{feff}'
+        )
+        || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}')
+}
+
+impl SqlErrorKind {
+    /// The refusal of `text` as a name.
+    pub(super) fn name(text: &str, fault: NameFault) -> SqlErrorKind {
+        SqlErrorKind::Name(part(text), fault)
+    }
+
+    /// The text for the person, in the language of the interface.
+    pub fn message(&self) -> String {
+        use SqlErrorKind::*;
+        let with = |msg: Msg, part: &dyn Display| trf(msg, &[("part", part)]);
+        match self {
+            Script(p) => with(Msg::SqlScript, p),
+            Unexpected(p, w) => trf(Msg::SqlUnexpected, &[("wanted", &w.text()), ("part", p)]),
+            Unfinished(w) => trf(Msg::SqlUnfinished, &[("wanted", &w.text())]),
+            ClauseOrder(p) => with(Msg::SqlClauseOrder, p),
+            ReservedName(p) => with(Msg::SqlReservedName, p),
+            Name(p, fault) => {
+                let msg = match fault {
+                    NameFault::Empty => Msg::SqlNameEmpty,
+                    NameFault::Dollar => Msg::SqlNameDollar,
+                    NameFault::Dot => Msg::SqlNameDot,
+                    NameFault::Nul => Msg::SqlNameNul,
+                };
+                with(msg, p)
+            }
+            OddCharacter(p, c) => {
+                let code = format!("U+{:04X}", u32::from(*c));
+                trf(Msg::SqlOddCharacter, &[("code", &code), ("part", p)])
+            }
+            UnclosedText(p) => with(Msg::SqlUnclosedText, p),
+            UnclosedName(p) => with(Msg::SqlUnclosedName, p),
+            UnclosedComment => tr(Msg::SqlUnclosedComment).into(),
+            Parameter(p) => with(Msg::SqlParameter, p),
+            With => tr(Msg::SqlWith).into(),
+            SetOperation(p) => with(Msg::SqlSetOperation, p),
+            Subquery => tr(Msg::SqlSubquery).into(),
+            Window => tr(Msg::SqlWindow).into(),
+            NoFrom => tr(Msg::SqlNoFrom).into(),
+            CommaJoin => tr(Msg::SqlCommaJoin).into(),
+            RightJoin => tr(Msg::SqlRightJoin).into(),
+            OtherJoin(p) => with(Msg::SqlOtherJoin, p),
+            JoinByName(p) => with(Msg::SqlJoinByName, p),
+            ArrayIndex(p) => with(Msg::SqlArrayIndex, p),
+            CastOperator => tr(Msg::SqlCastOperator).into(),
+            CastBoolean(p) => with(Msg::SqlCastBoolean, p),
+            CastSize(p) => with(Msg::SqlCastSize, p),
+            CastType(p) => trf(
+                Msg::SqlCastType,
+                &[("list", &words::TYPE_LIST), ("part", p)],
+            ),
+            NullComparison(p) => with(Msg::SqlNullComparison, p),
+            NullInNotIn => tr(Msg::SqlNullInNotIn).into(),
+            ConditionAsValue(p) => with(Msg::SqlConditionAsValue, p),
+            ValueAsCondition(p) => with(Msg::SqlValueAsCondition, p),
+            IsTruth(p) => with(Msg::SqlIsTruth, p),
+            DistinctAll(p) => with(Msg::SqlDistinctAll, p),
+            DistinctAggregate(p) => with(Msg::SqlDistinctAggregate, p),
+            LikePattern(p) => with(Msg::SqlLikePattern, p),
+            Escape => tr(Msg::SqlEscape).into(),
+            Number(p) => with(Msg::SqlNumber, p),
+            NumberSize(p) => with(Msg::SqlNumberSize, p),
+            Date(p) => with(Msg::SqlDate, p),
+            ObjectId(p) => with(Msg::SqlObjectId, p),
+            Uuid(p) => with(Msg::SqlUuid, p),
+            Interval(p) => with(Msg::SqlInterval, p),
+            Unit(p, list) => trf(Msg::SqlUnit, &[("list", list), ("part", p)]),
+            NullsOrder(p) => with(Msg::SqlNullsOrder, p),
+            Fetch => tr(Msg::SqlFetch).into(),
+            Lock(p) => with(Msg::SqlLock, p),
+            Operator(p, None) => with(Msg::SqlOperator, p),
+            Operator(p, Some(other)) => trf(Msg::SqlOperatorUse, &[("other", other), ("part", p)]),
+            UnknownFunction(p) => {
+                let names: Vec<_> = words::FUNCTIONS.iter().map(|f| f.name).collect();
+                trf(
+                    Msg::SqlUnknownFunction,
+                    &[("list", &names.join(", ")), ("part", p)],
+                )
+            }
+            Arguments(p, usage) => trf(Msg::SqlArguments, &[("usage", usage), ("part", p)]),
+            TooDeep => trf(Msg::SqlTooDeep, &[("n", &super::ast::MAX_DEPTH)]),
+        }
+    }
+}
+
+impl Wanted {
+    /// What was expected, to go in a sentence.
+    fn text(self) -> String {
+        match self {
+            Wanted::Value => tr(Msg::SqlWantedValue).into(),
+            Wanted::Comparison => tr(Msg::SqlWantedComparison).into(),
+            Wanted::Name => tr(Msg::SqlWantedName).into(),
+            Wanted::Collection => tr(Msg::SqlWantedCollection).into(),
+            Wanted::Text => tr(Msg::SqlWantedText).into(),
+            Wanted::Count => tr(Msg::SqlWantedCount).into(),
+            Wanted::Word(word) => format!("`{word}`"),
+            Wanted::Either(a, b) => trf(Msg::SqlWantedEither, &[("a", &a), ("b", &b)]),
+            Wanted::Clause => tr(Msg::SqlWantedClause).into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with_locale, Locale};
+
+    /// One of each kind, with parts as long as the usual ones.
+    fn every_kind() -> Vec<SqlErrorKind> {
+        use SqlErrorKind::*;
+        let p = || "cliente.nome".to_string();
+        let mut all = vec![
+            Script("db.b.find()".into()),
+            ClauseOrder("WHERE".into()),
+            ReservedName("order".into()),
+            OddCharacter("‘pago’".into(), '‘'),
+            UnclosedText("'abc".into()),
+            UnclosedName("\"abc".into()),
+            UnclosedComment,
+            Parameter(":status".into()),
+            With,
+            SetOperation("INTERSECT".into()),
+            Subquery,
+            Window,
+            NoFrom,
+            CommaJoin,
+            RightJoin,
+            OtherJoin("CROSS JOIN".into()),
+            JoinByName("NATURAL".into()),
+            ArrayIndex("[0]".into()),
+            CastOperator,
+            CastBoolean("BOOLEAN".into()),
+            CastSize("DECIMAL(10,2)".into()),
+            CastType("SMALLINT".into()),
+            NullComparison("cliente.nome = NULL".into()),
+            NullInNotIn,
+            ConditionAsValue("total > 5".into()),
+            ValueAsCondition(p()),
+            IsTruth("IS NOT FALSE".into()),
+            DistinctAll("p.*".into()),
+            DistinctAggregate("SUM(DISTINCT total)".into()),
+            LikePattern(p()),
+            Escape,
+            Number("1_000".into()),
+            NumberSize("99999999999999999999".into()),
+            Date("'2026-13-01'".into()),
+            ObjectId("'x'".into()),
+            Uuid("'x'".into()),
+            Interval("'7 dias'".into()),
+            Unit("dow".into(), words::EXTRACT_UNITS),
+            NullsOrder("NULLS FIRST".into()),
+            Fetch,
+            Lock("FOR UPDATE".into()),
+            Operator("~".into(), None),
+            Operator("==".into(), Some("=")),
+            Arguments("SUBSTRING".into(), "(text, start, count)"),
+            TooDeep,
+        ];
+        let wanted = [
+            Wanted::Value,
+            Wanted::Comparison,
+            Wanted::Name,
+            Wanted::Collection,
+            Wanted::Text,
+            Wanted::Count,
+            Wanted::Word("FROM"),
+            Wanted::Either(",", "FROM"),
+            Wanted::Clause,
+        ];
+        all.extend(wanted.map(Unfinished));
+        all.extend(wanted.map(|w| Unexpected(p(), w)));
+        for (text, fault) in [
+            ("", NameFault::Empty),
+            ("$comment", NameFault::Dollar),
+            ("a.b", NameFault::Dot),
+            ("a\0", NameFault::Nul),
+        ] {
+            all.push(SqlErrorKind::name(text, fault));
+        }
+        all
+    }
+
+    #[test]
+    fn every_message_fits_a_line_in_both_languages() {
+        for locale in [Locale::En, Locale::PtBr] {
+            with_locale(locale, || {
+                for kind in every_kind() {
+                    let said = kind.message();
+                    let width = crate::result::text_width(&said);
+                    assert!(width <= 110, "{width}: {said}");
+                    assert!(!said.contains(['{', '}', '\n']), "{said}");
+                }
+                // The one that shows a list is longer.
+                let said = SqlErrorKind::UnknownFunction("SOUNDEX".into()).message();
+                assert!(said.starts_with("`SOUNDEX`"), "{said}");
+                assert!(said.contains("COALESCE, IFNULL,"), "{said}");
+            });
+        }
+    }
+
+    #[test]
+    fn the_part_comes_first() {
+        for locale in [Locale::En, Locale::PtBr] {
+            with_locale(locale, || {
+                for kind in every_kind() {
+                    if matches!(kind, SqlErrorKind::Unfinished(_)) {
+                        continue;
+                    }
+                    let said = kind.message();
+                    let first = said.find('`').is_some_and(|at| at == 0);
+                    let no_part = matches!(
+                        kind,
+                        SqlErrorKind::NoFrom
+                            | SqlErrorKind::Subquery
+                            | SqlErrorKind::Window
+                            | SqlErrorKind::UnclosedComment
+                            | SqlErrorKind::TooDeep
+                            | SqlErrorKind::Name(_, NameFault::Empty)
+                    );
+                    assert!(first || no_part, "{said}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_part_is_one_short_line() {
+        assert_eq!(part("a  =\n\tNULL"), "a = NULL");
+        assert_eq!(part("a\0b\u{202e}c"), "a\u{fffd}b\u{fffd}c");
+        assert_eq!(part(""), "");
+        let long = part(&"é".repeat(1_000_000));
+        assert_eq!(long, format!("{}…", "é".repeat(MAX_PART)));
+        assert_eq!(part(&"ab ".repeat(1_000_000)).chars().count(), MAX_PART + 1);
+    }
+
+    /// What a person wrote is never read as a placeholder of the message.
+    #[test]
+    fn a_part_with_braces_is_shown_as_it_is() {
+        let kind = SqlErrorKind::Unexpected("{wanted}{part}".into(), Wanted::Name);
+        assert!(kind.message().contains("{wanted}{part}"));
+    }
+}

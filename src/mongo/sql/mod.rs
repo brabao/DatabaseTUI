@@ -5,11 +5,29 @@
 //! end of the text. The [lexer](super::lexer) decides that a statement is one
 //! with `opens_select` and the splitter follows it, so highlighting and
 //! boundaries never disagree.
+//!
+//! `parse` reads one of those statements into the tree of `ast`, or says with
+//! an [`SqlError`] which part of it is not accepted; `js` is what writes
+//! JavaScript from it.
 
 use crate::lang::token::TokenKind;
 use crate::sql::{self, Dialect};
 
 use super::lexer::{dash_comment_len, is_ident_part, is_ident_start, slash_comment_len};
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) mod ast;
+mod error;
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) mod js;
+#[cfg_attr(not(test), expect(dead_code))]
+mod literal;
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) mod parse;
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) mod words;
+
+pub use error::{NameFault, SqlError, SqlErrorKind, Wanted};
 
 /// What a statement of a MongoDB tab is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
