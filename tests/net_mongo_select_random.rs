@@ -274,7 +274,8 @@ struct Selects {
 
 impl Selects {
     fn one_of(&mut self, values: &[&'static str]) -> &'static str {
-        self.random.of(values)
+        // The type is said because Rust 1.94 does not find it.
+        self.random.of::<&'static str>(values)
     }
 
     fn is(&mut self, one_in: usize) -> bool {
