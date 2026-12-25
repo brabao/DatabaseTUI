@@ -1556,6 +1556,12 @@ pub(super) fn point_db(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<()> {
     globals.prop("db", Property::from(db))
 }
 
+/// The name of the database the global `db` is, `None` when it is anything else. It runs no
+/// code of the script (`current` in the prelude).
+pub(super) fn current_db(ctx: &Ctx<'_>) -> rquickjs::Result<Option<String>> {
+    shell_fn(ctx, "current")?.call(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

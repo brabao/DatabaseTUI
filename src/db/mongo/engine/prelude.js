@@ -45,6 +45,7 @@
   const NativeFinalizationRegistry = FinalizationRegistry;
   const registerFinalizer = FinalizationRegistry.prototype.register;
   const hasOwn = Object.prototype.hasOwnProperty;
+  const root = globalThis;
   // QuickJS-ng calls `Error.prepareStackTrace` and reads `Error.stackTraceLimit` (its
   // V8-style hooks) whenever it makes an error, the uncatchable one of a refusal included.
   // Fixed here, making an error runs no user code: the refusal itself runs none (what may
@@ -467,13 +468,23 @@
     return shellProxy(setPrototypeOf({}, databaseMethods), rec);
   }
 
-  // What the engine calls: the `db` of a database, for the start and for `use`; the name a
-  // statement that ends with `db` or a collection shows; the object of a new cursor; and
-  // the mark of a write's reply, which goes to the log and not to the grid when a statement
-  // ends with it.
+  // What the engine calls: the `db` of a database, for the start and for `use`; the database
+  // `db` is on after a statement; the name a statement that ends with `db` or a collection
+  // shows; the object of a new cursor; and the mark of a write's reply, which goes to the log
+  // and not to the grid when a statement ends with it.
   function name(v) {
     const rec = recordOf(v);
     return rec === undefined || rec.kind === "cursor" ? undefined : rec.label;
+  }
+  // The name of the database the global `db` is, after a statement. It is looked at as a
+  // property that holds a value, so no getter runs, and a proxy a script made is not in
+  // `shells`. A name no server takes (empty, or of 64 bytes or more) is none.
+  function current() {
+    const own = getOwnPropertyDescriptor(root, "db");
+    if (own === undefined || !apply(hasOwn, own, ["value"])) return undefined;
+    const rec = recordOf(own.value);
+    if (rec === undefined || rec.kind !== "database") return undefined;
+    return rec.db.length > 0 && rec.db.length < 64 ? rec.db : undefined;
   }
   function newCursor(id, find) {
     return find
@@ -488,7 +499,15 @@
     return apply(replyHas, replies, [v]);
   }
   defineProperty(host, "shell", {
-    value: freeze({ __proto__: null, database, name, cursor: newCursor, reply, isReply }),
+    value: freeze({
+      __proto__: null,
+      database,
+      current,
+      name,
+      cursor: newCursor,
+      reply,
+      isReply,
+    }),
     writable: false,
     enumerable: false,
     configurable: false,

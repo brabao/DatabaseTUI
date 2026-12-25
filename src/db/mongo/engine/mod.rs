@@ -83,7 +83,7 @@ use tokio::sync::{oneshot, watch};
 
 use self::convert::{construct, to_bson, ConvertError, Limits};
 use self::rejections::{Rejections, Unhandled};
-use self::shell::{is_reply, point_db, shell_name, Cursors};
+use self::shell::{current_db, is_reply, point_db, shell_name, Cursors};
 use crate::config::settings::MongoSettings;
 use crate::db::mongo::backend::{CursorRequest, DocStream, MongoBackend};
 use crate::db::mongo::barrier::Policy;
@@ -200,6 +200,9 @@ pub struct Evaluated {
     pub log: Vec<String>,
     /// The final value, or why the statement failed.
     pub result: Result<Final, DbError>,
+    /// The database the global `db` is on now, whatever the result; `None` when `db` is not a
+    /// database.
+    pub database: Option<String>,
 }
 
 /// The operation comment of generation `generation` (`dbtui:<tag>:<generation>`).
@@ -338,6 +341,7 @@ impl Engine {
         let lost = || Evaluated {
             log: Vec::new(),
             result: Err(engine_lost("the JavaScript engine stopped")),
+            database: None,
         };
         if sent.is_err() {
             return lost();
@@ -804,10 +808,7 @@ impl Worker {
                     let _ = reply.send(out);
                 }
                 Request::SetDatabase { db, reply } => {
-                    // Not under the last statement's generation, which a cancel may have
-                    // interrupted: only the engine's drop stops this.
-                    self.shared.generation.set(u64::MAX);
-                    self.shared.stops.set(0);
+                    self.own_code();
                     let out = self.context.with(|ctx| {
                         point_db(&ctx, &db)
                             .map_err(|e| self.error(&ctx, &Rewritten::unchanged(""), e))
@@ -842,7 +843,26 @@ impl Worker {
             None => result,
         };
         let log = std::mem::take(&mut *self.shared.log.borrow_mut()).into_lines();
-        Evaluated { log, result }
+        self.own_code();
+        let database = self.context.with(|ctx| {
+            current_db(&ctx).unwrap_or_else(|_| {
+                // No room left for it: the next statement asks again.
+                drop(ctx.catch());
+                None
+            })
+        });
+        Evaluated {
+            log,
+            result,
+            database,
+        }
+    }
+
+    /// What runs next is the engine's, not under the last statement's generation, which a cancel
+    /// may have interrupted: only the engine's drop stops it.
+    fn own_code(&self) {
+        self.shared.generation.set(u64::MAX);
+        self.shared.stops.set(0);
     }
 
     fn statement<'js>(&self, ctx: &Ctx<'js>, stmt: &Rewritten) -> Result<Final, DbError> {

@@ -12,6 +12,12 @@
 //! takes its rows, so the grid pages on demand; once the receiver is gone the session stops
 //! reading and drops the cursor, which closes it on the server (decision 16).
 //!
+//! **Current database.** `use`, [`Session::use_database`] and a script that assigns `db` all
+//! change it ([`Session::current_database`]): after each statement, one that failed or was
+//! cancelled included, the engine says which database the global `db` is on
+//! ([`Evaluated::database`]). With a `db` that is not a database it stays where it was. A
+//! rollback does not take it back, as it takes back no variable.
+//!
 //! **Cancellation.** Every `execute` runs under a generation (1, 2, ...), and every server
 //! operation it makes carries the comment `dbtui:<tag>:<generation>` ([`op_comment`]), with
 //! a random `<tag>` per session. A [`CancelHandle`] belongs to the generation current when it
@@ -178,7 +184,7 @@ pub struct MongoSession {
     tag: String,
     /// The connection's database: the only one listed when the user may not list them.
     home: String,
-    /// The database `db` points at.
+    /// The database `db` points at: the last one it did, when a script made it something else.
     database: String,
     /// The generation of the next (or running) `execute`.
     generation: u64,
@@ -364,7 +370,7 @@ impl MongoSession {
             return self.select(&select, out, stop, generation).await;
         }
         let evaluated = self.eval(sql, None, out, stop, generation).await?;
-        let Evaluated { log, result } = evaluated;
+        let Evaluated { log, result, .. } = evaluated;
         for line in log {
             out.send(SinkMsg::Log(line)).await;
         }
@@ -513,7 +519,13 @@ impl MongoSession {
             }
         };
         match reply {
-            Some(evaluated) => Ok(evaluated),
+            Some(evaluated) => {
+                // However it ended: the script may have moved `db` before it failed.
+                if let Some(database) = &evaluated.database {
+                    self.database.clone_from(database);
+                }
+                Ok(evaluated)
+            }
             None => {
                 self.lose_engine();
                 Err(DbError::Cancelled)
@@ -1276,6 +1288,9 @@ async fn send_values(out: &mut Out, values: &[Bson]) {
 
 #[cfg(test)]
 mod agent_tests;
+
+#[cfg(test)]
+mod database_tests;
 
 #[cfg(test)]
 mod explain_tests;

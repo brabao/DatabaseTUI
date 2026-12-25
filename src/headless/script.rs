@@ -361,6 +361,30 @@ mod tests {
         assert_eq!(o.rows, [vec![Value::Int(1), Value::Int(2)]]);
     }
 
+    /// What a script makes of `db` is the database of the rest of the script, and of no other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_a_script_that_changes_db_lists_that_database() {
+        let docs = FakeDocs::new("fake://run-db")
+            .collection("loja", "here", vec![])
+            .collection("outro", "there", vec![]);
+        register_fake_docs(docs);
+        let first_cells = |o: QueryOutcome| -> Vec<Value> {
+            let rows = o.rows.into_iter();
+            rows.map(|mut row| row.swap_remove(0)).collect()
+        };
+        for (script, want) in [
+            ("db = db.getSiblingDB('outro'); show collections", "there"),
+            (
+                "db = db.getSiblingDB('outro'); use loja; show collections",
+                "here",
+            ),
+            ("show collections", "here"),
+        ] {
+            let o = mongo_run("fake://run-db", script, None).await.unwrap();
+            assert_eq!(first_cells(o), [Value::Text(want.into())], "{script}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn mongo_an_earlier_cursor_is_dropped() {
         let docs: Vec<Document> = (0..5000).map(|i| doc! {"_id": i}).collect();

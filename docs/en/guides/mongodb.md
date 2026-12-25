@@ -55,6 +55,8 @@ db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
 
 - **Shell commands:** `use <database>`, `show dbs` (or `show databases`), and `show
   collections` (or `show tables`).
+- **Current database:** `use shop` moves the tab to `shop`, and so does a script that runs
+  `db = db.getSiblingDB("shop")`.
 - **Output:** `print` and `printjson` write above the result, and in the text view.
 - **Promises:** an error in an `async` function nobody waits for ends the script too. A
   `catch` counts only when it is attached in the statement that made the promise.

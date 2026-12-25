@@ -16,6 +16,7 @@ use databasetui::app::ssh::PromptReply;
 use databasetui::app::tx::AfterTx;
 use databasetui::app::{App, Control};
 use databasetui::config::settings::{Keymap, Settings};
+use databasetui::db::mongo::backend::CursorRequest;
 use databasetui::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
 use databasetui::db::types::{Product, ServerVersion, StatementKind, TxMode, TxState};
 use databasetui::db::worker::SessionEvent;
@@ -3367,6 +3368,48 @@ fn the_generated_javascript_opens_in_a_new_tab() {
     let asked = server.cursor_requests();
     assert_eq!((asked.len(), &asked[0]), (2, &asked[1]));
     assert!(!server.ops().iter().any(|op| op.starts_with("drop")));
+}
+
+/// A script that points `db` elsewhere moves its tab, as `use` does: the header, the tab of the
+/// generated JavaScript and what each of the two reads agree.
+#[test]
+fn the_tab_follows_the_db_of_its_scripts() {
+    let host = "fake://mongo-flow-js-db";
+    let found = |of: &str| vec![doc! {"a": of}];
+    let docs = FakeDocs::new(host).answer_aggregate("loja", "c", found("loja"));
+    let server = register_fake_docs(docs.answer_aggregate("test", "c", found("test")));
+    let mut t = bound(&TOML.replace("fake://mongo-flow", host));
+    let at = |t: &mut TestApp, place: &str| t.screen().lines().any(|line| line.contains(place));
+    run(&mut t, "db = db.getSiblingDB('loja')");
+    t.pump_until("the database", TIMEOUT, |a| {
+        a.tabs().active().database.as_deref() == Some("loja")
+    });
+    assert!(at(&mut t, "/loja"), "{}", t.screen());
+    // One that fails after it, or puts something else there, leaves the tab where `db` was.
+    retype(&mut t, "db = db.getSiblingDB('test'), nothing.here");
+    run_shown(&mut t);
+    t.pump_until("the database after the error", TIMEOUT, |a| {
+        a.tabs().active().database.as_deref() == Some("test")
+    });
+    assert!(!at(&mut t, "/loja"), "{}", t.screen());
+    retype(&mut t, "db = db.getSiblingDB('loja')");
+    run_shown(&mut t);
+    retype(&mut t, "db = 5");
+    run_shown(&mut t);
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("loja"));
+    retype(&mut t, "use loja");
+    run_shown(&mut t);
+    // The `SELECT` in its tab, then its JavaScript in the new one.
+    retype(&mut t, "SELECT a FROM c");
+    run_shown(&mut t);
+    show_javascript(&mut t);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("loja"));
+    run_shown(&mut t);
+    let asked = server.cursor_requests();
+    assert_eq!((asked.len(), &asked[0]), (2, &asked[1]));
+    assert!(matches!(&asked[0], CursorRequest::Aggregate { db, .. } if db == "loja"));
 }
 
 /// Production asks nothing, as nothing runs.
