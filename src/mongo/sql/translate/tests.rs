@@ -542,6 +542,15 @@ fn a_note_goes_with_rows_when_they_prove_nothing() {
             quoted("y"),
         ),
         (
+            "SELECT COUNT(NULLIF(s, \"paid\")) AS n FROM t".into(),
+            quoted("paid"),
+        ),
+        (format!("SELECT NULLIF(d, {day}) AS n FROM t"), date("d")),
+        (
+            format!("SELECT a FROM t WHERE NULLIF(d, {day}) IS NULL"),
+            date("d"),
+        ),
+        (
             format!("SELECT {case} AS f, COUNT(*) FROM t GROUP BY 1"),
             date("d"),
         ),

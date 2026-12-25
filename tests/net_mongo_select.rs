@@ -156,6 +156,10 @@ async fn wrong_rows_have_a_note() {
                 format!("SELECT COUNT(*) AS n FROM {c} WHERE total = 10 AND day <> '2026-05-01'"),
                 vec![n(3)],
             ),
+            (
+                format!("SELECT COUNT(NULLIF(status, \"paid\")) AS n FROM {c}"),
+                vec![n(3)],
+            ),
         ] {
             let out = run(&mut s, &sql).await.unwrap();
             assert_eq!(out.rows, [wrong], "{}: {sql}", t.name);

@@ -465,7 +465,7 @@ Vai para a documentação, com exemplos:
   partes, uma linha encontrada prova que a comparação foi lida como a pessoa queria, menos num `<>` (ou `!=`): uma
   data é sempre diferente de um texto, e as linhas vêm por isso mesmo. Por isso o `<>` conta como um `NOT … =`, e
   tem o aviso com linhas também numa parte de um `AND`. Num `OR`, num `NOT`, num `IN` com outros valores, num
-  `CASE`, no `ON` de um `LEFT JOIN`, num `HAVING`, num `GROUP BY` e num `ORDER BY` a linha não prova
+  `CASE`, num `NULLIF`, no `ON` de um `LEFT JOIN`, num `HAVING`, num `GROUP BY` e num `ORDER BY` a linha não prova
   nada: elas vêm, e podem estar erradas. O aviso diz "se", porque o campo pode mesmo guardar textos: quem guarda
   datas como texto vê, num `<>`, num `CASE` ou num `OR`, um aviso que não vale para ele. O contrário seria um número
   errado em silêncio.

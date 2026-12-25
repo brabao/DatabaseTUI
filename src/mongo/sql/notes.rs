@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::i18n::{trf, Msg};
 
 use super::ast::{
-    Aggregate, Comparison, CondKind, Expr, ExprKind, Item, JoinKind, Name, Node, Select,
+    Aggregate, Comparison, CondKind, Expr, ExprKind, Function, Item, JoinKind, Name, Node, Select,
 };
 use super::error::part;
 use super::expr::{kind, Kind};
@@ -182,6 +182,11 @@ impl Found<'_> {
                 ExprKind::Field(path) if at != At::Elsewhere => self.look_at_field(e, path),
                 ExprKind::CaseOf { of, branches, .. } => {
                     self.compared(of, branches.iter().map(|(when, _)| when), at);
+                }
+                ExprKind::Call(Function::NullIf, args) => {
+                    if let [a, b] = args.as_slice() {
+                        self.both(a, b, at);
+                    }
                 }
                 _ => {}
             },
