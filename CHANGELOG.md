@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-25
+
 ### Added
 
 - The AI tab runs on the OpenAI and xAI APIs with your own key (`OPENAI_API_KEY`,
