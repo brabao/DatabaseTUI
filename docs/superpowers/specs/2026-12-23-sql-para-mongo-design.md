@@ -175,14 +175,21 @@ cada comparação é gerada em duas formas, "é verdadeira" e "é falsa", e o `N
 | `a IN (1, 2)` | `{a: {$in: [1, 2]}}` | `{a: {$nin: [1, 2, null]}}` |
 | `a BETWEEN 1 AND 5` | `{a: {$gte: 1, $lte: 5}}` | `{$or: [{a: {$lt: 1}}, {a: {$gt: 5}}]}` |
 | `a IS NULL` | `{a: null}` | `{a: {$ne: null}}` |
-| `a LIKE 'x%'` | `{a: /^x/s}` | `{a: {$not: /^x/s, $ne: null}}` |
+| `a LIKE 'x%'` | `{a: /^x/}` | `{a: {$not: /^x/, $ne: null}}` |
 
-O fim de um `LIKE` é `(?![\s\S])`, e não `$`, que aceitaria uma quebra de linha a mais (medido). O
-padrão é um texto escrito na consulta; `ESCAPE` é recusado, e `\%`, `\_` e `\\` são os caracteres. O
-servidor desiste de uma busca com mais de 200 mil passos e responde que não achou. Por isso um `%` antes
-da parte que termina o texto é `.*`, que acha o fim de uma vez (medido num texto de 14 milhões de
-caracteres), e qualquer outro no meio do padrão é `.*?`, que dá um passo por caractere até a parte
-seguinte.
+O fim de um `LIKE` é `(?![\s\S])`, e não `$`, que aceitaria uma quebra de linha a mais (medido). Um
+caractere qualquer é `[\s\S]`, e não `.` com a opção `s`, que o `mongosh` tira de um literal (medido): o
+JavaScript mostrado vale também lá. O padrão é um texto escrito na consulta; `ESCAPE` é recusado, e
+`\%`, `\_` e `\\` são os caracteres.
+
+O servidor desiste de uma busca com mais de 200 mil passos. Por isso um `%` no meio do padrão é
+`[\s\S]*?`, que dá um passo por caractere até a parte seguinte, menos o que vem antes da parte que
+termina o texto: esse é `[\s\S]*`, que acha o fim de uma vez. Num texto que não termina nessa parte ele
+voltaria caractere por caractere, então um padrão assim vira duas condições, o fim primeiro: `a LIKE
+'x%y'` é `{$and: [{a: /y(?![\s\S])/}, {a: /^x[\s\S]*y(?![\s\S])/}]}`, e sob `NOT` um `$or` das duas
+negações. Numa expressão são dois `$regexMatch` num `$and`, com o valor calculado e conferido uma vez.
+O servidor segue a ordem escrita (medido em 6.0 e 8.0): com o fim primeiro, um texto de 100 mil letras
+`a` responde a `'%a%qual'` em milissegundos, e não em meio minuto.
 
 `a = NULL` nunca é verdadeiro em SQL, e quem escreve isso quer `IS NULL`: é um erro que diz isso. Um
 `NULL` dentro de `IN` é tirado da lista; dentro de `NOT IN`, é o mesmo erro.
@@ -302,9 +309,12 @@ Vai para a documentação, com exemplos:
   seguem a ordem de tipos do MongoDB.
 - `LIKE` só vale para textos: um número nunca passa num `LIKE`, e passa num `NOT LIKE`.
 - Um `%` entre duas partes do padrão (`'a%b%'`) alcança até 200 mil caracteres (medido: 199.997, em 6.0 e
-  8.0). Com a parte seguinte mais longe que isso, o `LIKE` não acha o texto, e o `NOT LIKE` acha; num
-  `CASE` ou sobre uma função, a consulta falha. Um `%` no começo ou no fim, e o último antes da parte que
-  termina o texto (`'a%z'`), não têm limite.
+  8.0). Com a parte seguinte mais longe que isso, ou ausente num texto maior, o `LIKE` não acha o texto, e
+  o `NOT LIKE` acha; num `CASE` ou sobre uma função, a consulta falha. Um `%` no começo ou no fim, e o
+  último antes da parte que termina o texto (`'a%z'`), não têm limite, termine o texto nela ou não (medido
+  com 14 milhões de caracteres).
+- `'%a%b%'` é lento num texto de 100 KB ou mais com muitos `a` e nenhum `b` depois: de 1 a 30 segundos por
+  documento (medido).
 - Os textos são ordenados e comparados byte a byte: `Z` vem antes de `a`, e `é` depois de `z`.
 - Um `NaN` não passa em `WHERE a < 5`; num `CASE`, entre dois campos e contra uma expressão (`a < 10 / 2`),
   é menor que qualquer número.

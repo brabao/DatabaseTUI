@@ -68,7 +68,12 @@ fn a_field_with_a_value_is_a_test_of_the_field() {
         ),
         ("a IS NULL", "{a: null}", "{a: {$ne: null}}"),
         ("a IS NOT NULL", "{a: {$ne: null}}", "{a: null}"),
-        ("a LIKE 'x%'", "{a: /^x/s}", "{a: {$not: /^x/s, $ne: null}}"),
+        ("a LIKE 'x%'", "{a: /^x/}", "{a: {$not: /^x/, $ne: null}}"),
+        (
+            "a LIKE 'x%y'",
+            r"{$and: [{a: /y(?![\s\S])/}, {a: /^x[\s\S]*y(?![\s\S])/}]}",
+            r"{$or: [{a: {$not: /y(?![\s\S])/, $ne: null}}, {a: {$not: /^x[\s\S]*y(?![\s\S])/, $ne: null}}]}",
+        ),
         // The value first.
         ("5 < a", "{a: {$gt: 5}}", "{a: {$lte: 5}}"),
         ("5 >= a", "{a: {$lte: 5}}", "{a: {$gt: 5}}"),
@@ -181,79 +186,132 @@ fn a_null_in_a_list_is_equal_to_nothing() {
     );
 }
 
-#[test]
-fn a_like_is_a_pattern_of_the_whole_text() {
-    let cases = [
-        ("x", r"/^x(?![\s\S])/s"),
-        ("x%", "/^x/s"),
-        ("%x", r"/x(?![\s\S])/s"),
-        ("%x%", "/x/s"),
-        ("%%x%%", "/x/s"),
-        // Before a part that ends the text, the `%` takes all it can: it finds the end
-        // at once. The others take as little as they can.
-        ("x%y", r"/^x.*y(?![\s\S])/s"),
-        ("%x%y", r"/x.*y(?![\s\S])/s"),
-        ("x%%_y", r"/^x.*.y(?![\s\S])/s"),
-        ("x%y%", "/^x.*?y/s"),
-        ("x%y%z", r"/^x.*?y.*z(?![\s\S])/s"),
-        ("x%y%z%", "/^x.*?y.*?z/s"),
-        ("x_y", r"/^x.y(?![\s\S])/s"),
-        ("_", r"/^.(?![\s\S])/s"),
-        ("%_%", "/./s"),
-        ("%", "/^/s"),
-        ("", r"/^(?![\s\S])/s"),
-        (r"10\%", r"/^10%(?![\s\S])/s"),
-        (r"a\_b%", "/^a_b/s"),
-        (r"a\\%", r"/^a\\/s"),
-        (r"a\b%", r"/^a\\b/s"),
-        ("a.b*c%", r"/^a\.b\*c/s"),
-        ("(a|b)[c]{1}^$+?%", r"/^\(a\|b\)\[c\]\{1\}\^\$\+\?/s"),
-        ("a/b%", r"/^a\/b/s"),
-        ("ação%", "/^ação/s"),
-    ];
-    for (pattern, regex) in cases {
-        let c = format!("a LIKE '{pattern}'");
-        assert_eq!(query(&c, true), format!("{{a: {regex}}}"), "{c}");
-        assert_eq!(
-            query(&c, false),
-            format!("{{a: {{$not: {regex}, $ne: null}}}}"),
-            "{c}"
-        );
-        let c = format!("a ILIKE '{pattern}'");
-        assert_eq!(
-            query(&c, true),
-            format!("{{a: {}}}", regex.replace("/s", "/is")),
-            "{c}"
-        );
+/// The conditions of `LIKE 'pattern'` on a field: `$and` of the end and the whole, or the
+/// whole alone.
+fn check_like(pattern: &str, regexes: &[&str]) {
+    let written = |words: &str, truth: bool, flags: &str| {
+        let conditions = regexes.iter().map(|regex| match truth {
+            true => format!("{{a: {regex}{flags}}}"),
+            false => format!("{{a: {{$not: {regex}{flags}, $ne: null}}}}"),
+        });
+        let conditions = conditions.collect::<Vec<_>>().join(", ");
+        let op = if truth { "$and" } else { "$or" };
+        let want = match regexes.len() {
+            1 => conditions,
+            _ => format!("{{{op}: [{conditions}]}}"),
+        };
+        let c = format!("a {words} '{pattern}'");
+        assert_eq!(query(&c, truth), want, "{c}, {truth}");
+        let not = format!("a NOT {words} '{pattern}'");
+        assert_eq!(query(&not, !truth), want, "{not}, {}", !truth);
+    };
+    for truth in [true, false] {
+        written("LIKE", truth, "");
+        written("ILIKE", truth, "i");
     }
 }
 
-/// What the patterns take, read as the server does.
+#[test]
+fn a_like_is_a_pattern_of_the_whole_text() {
+    for (pattern, regex) in [
+        ("x", r"/^x(?![\s\S])/"),
+        ("x%", "/^x/"),
+        ("%x", r"/x(?![\s\S])/"),
+        ("%x%", "/x/"),
+        ("%%x%%", "/x/"),
+        // A `%` between two parts takes as little as it can.
+        ("x%y%", r"/^x[\s\S]*?y/"),
+        ("%x%y%", r"/x[\s\S]*?y/"),
+        ("x%y%z%", r"/^x[\s\S]*?y[\s\S]*?z/"),
+        ("x_y", r"/^x[\s\S]y(?![\s\S])/"),
+        ("_", r"/^[\s\S](?![\s\S])/"),
+        ("%_%", r"/[\s\S]/"),
+        ("%", "/^/"),
+        ("", r"/^(?![\s\S])/"),
+        (r"10\%", r"/^10%(?![\s\S])/"),
+        (r"a\_b%", "/^a_b/"),
+        (r"a\\%", r"/^a\\/"),
+        (r"a\b%", r"/^a\\b/"),
+        ("a.b*c%", r"/^a\.b\*c/"),
+        ("(a|b)[c]{1}^$+?%", r"/^\(a\|b\)\[c\]\{1\}\^\$\+\?/"),
+        ("a/b%", r"/^a\/b/"),
+        ("ação%", "/^ação/"),
+    ] {
+        check_like(pattern, &[regex]);
+    }
+}
+
+/// A pattern with a `%` in the middle that does not end in one looks at the end of the text
+/// first, which is cheap and leaves out most of the others. Before the last part the `%`
+/// takes all it can, as the text has that end.
+#[test]
+fn a_like_with_an_end_looks_at_it_first() {
+    for (pattern, end, whole) in [
+        ("x%y", r"/y(?![\s\S])/", r"/^x[\s\S]*y(?![\s\S])/"),
+        ("%x%y", r"/y(?![\s\S])/", r"/x[\s\S]*y(?![\s\S])/"),
+        (
+            "x%y%z",
+            r"/z(?![\s\S])/",
+            r"/^x[\s\S]*?y[\s\S]*z(?![\s\S])/",
+        ),
+        (
+            "x%%_y",
+            r"/[\s\S]y(?![\s\S])/",
+            r"/^x[\s\S]*[\s\S]y(?![\s\S])/",
+        ),
+        ("x%_", r"/[\s\S](?![\s\S])/", r"/^x[\s\S]*[\s\S](?![\s\S])/"),
+        (r"x%\%", r"/%(?![\s\S])/", r"/^x[\s\S]*%(?![\s\S])/"),
+        (r"\%%\_\\", r"/_\\(?![\s\S])/", r"/^%[\s\S]*_\\(?![\s\S])/"),
+        (
+            "<p>%</p>",
+            r"/<\/p>(?![\s\S])/",
+            r"/^<p>[\s\S]*<\/p>(?![\s\S])/",
+        ),
+        ("é%.é", r"/\.é(?![\s\S])/", r"/^é[\s\S]*\.é(?![\s\S])/"),
+    ] {
+        check_like(pattern, &[end, whole]);
+    }
+    // With other conditions, they are all in one list.
+    assert_eq!(
+        query("a LIKE 'x%y' AND b = 1", true),
+        r"{$and: [{a: /y(?![\s\S])/}, {a: /^x[\s\S]*y(?![\s\S])/}, {b: 1}]}"
+    );
+}
+
+/// What the patterns take, read as the server does. No flag says that `.` is a line break
+/// too, as the shell drops it.
 #[test]
 fn a_like_takes_what_it_should() {
     let cases: &[(&str, &[&str], &[&str])] = &[
         ("x", &["x"], &["x\n", "\nx", "xx", "X", ""]),
         ("x%", &["x", "x\n", "xy"], &["\nx", "yx"]),
         ("%x", &["x", "\nx"], &["x\n"]),
+        ("a%z", &["az", "a\nz", "azz"], &["a", "z", "az\n", "bz"]),
+        ("a%a", &["aa", "a\na"], &["a", ""]),
         ("a%b%c", &["abc", "a b\nb c c"], &["abcd", "acb"]),
         ("a%b%", &["ab", "a\nxbb"], &["ba", "xab"]),
+        ("a%_", &["ab", "a\n", "a\n🚀"], &["a", "ba"]),
         ("_", &["é", "\n", "🚀"], &["", "xx"]),
         ("%", &["", "\n"], &[]),
         ("", &[""], &["\n", "x"]),
         (r"%\%", &["10%"], &["10", r"10\"]),
     ];
     for (pattern, taken, left) in cases {
-        let Js::Regex { source, .. } = like(pattern, false) else {
-            panic!("{pattern}");
-        };
-        // The crate has no "not followed by": `\z` says the same.
-        let source = source.replace(r"(?![\s\S])", r"\z").replace(r"\/", "/");
-        let regex = regex::Regex::new(&format!("(?s){source}")).unwrap();
+        let js = query(&format!("a LIKE '{pattern}'"), true);
+        let regexes = js.split("{a: /").skip(1).map(|rest| {
+            let (source, _) = rest.rsplit_once('/').unwrap();
+            // The crate has no "not followed by": `\z` says the same.
+            let source = source.replace(r"(?![\s\S])", r"\z").replace(r"\/", "/");
+            regex::Regex::new(&source).unwrap()
+        });
+        let regexes: Vec<_> = regexes.collect();
+        assert!(!regexes.is_empty(), "{js}");
+        let takes = |text: &str| regexes.iter().all(|regex| regex.is_match(text));
         for text in *taken {
-            assert!(regex.is_match(text), "{pattern} of {text:?}");
+            assert!(takes(text), "{pattern} of {text:?}");
         }
         for text in *left {
-            assert!(!regex.is_match(text), "{pattern} of {text:?}");
+            assert!(!takes(text), "{pattern} of {text:?}");
         }
     }
 }
@@ -364,8 +422,19 @@ fn an_expression_checks_the_types() {
         // A text that is not one would end the query.
         (
             "a LIKE 'x%'",
-            r#"{$regexMatch: {input: {$cond: [{$eq: [{$type: "$a"}, "string"]}, "$a", null]}, regex: /^x/s}}"#,
-            r#"{$and: [{$gt: ["$a", null]}, {$not: {$regexMatch: {input: {$cond: [{$eq: [{$type: "$a"}, "string"]}, "$a", null]}, regex: /^x/s}}}]}"#,
+            r#"{$regexMatch: {input: {$cond: [{$eq: [{$type: "$a"}, "string"]}, "$a", null]}, regex: /^x/}}"#,
+            r#"{$and: [{$gt: ["$a", null]}, {$not: {$regexMatch: {input: {$cond: [{$eq: [{$type: "$a"}, "string"]}, "$a", null]}, regex: /^x/}}}]}"#,
+        ),
+        // The type once for the two patterns, and the value calculated once.
+        (
+            "a LIKE 'x%y'",
+            r#"{$and: [{$eq: [{$type: "$a"}, "string"]}, {$regexMatch: {input: "$a", regex: /y(?![\s\S])/}}, {$regexMatch: {input: "$a", regex: /^x[\s\S]*y(?![\s\S])/}}]}"#,
+            r#"{$and: [{$gt: ["$a", null]}, {$not: {$and: [{$eq: [{$type: "$a"}, "string"]}, {$regexMatch: {input: "$a", regex: /y(?![\s\S])/}}, {$regexMatch: {input: "$a", regex: /^x[\s\S]*y(?![\s\S])/}}]}}]}"#,
+        ),
+        (
+            "LOWER(a) ILIKE 'x%y'",
+            r#"{$let: {vars: {v0: {$cond: [{$gt: ["$a", null]}, {$toLower: "$a"}, null]}}, in: {$and: [{$regexMatch: {input: "$$v0", regex: /y(?![\s\S])/i}}, {$regexMatch: {input: "$$v0", regex: /^x[\s\S]*y(?![\s\S])/i}}]}}}"#,
+            r#"{$let: {vars: {v0: {$cond: [{$gt: ["$a", null]}, {$toLower: "$a"}, null]}}, in: {$and: [{$gt: ["$$v0", null]}, {$not: {$and: [{$regexMatch: {input: "$$v0", regex: /y(?![\s\S])/i}}, {$regexMatch: {input: "$$v0", regex: /^x[\s\S]*y(?![\s\S])/i}}]}}]}}}"#,
         ),
         (
             "a BETWEEN 1 AND 5",

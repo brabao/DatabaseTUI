@@ -27,7 +27,8 @@ pub(crate) enum Js {
     /// A text. In an expression of the server one that starts with `$` is a
     /// field: whoever puts it there wraps it in `$literal`.
     Str(String),
-    /// A regular expression in which `.` is any character.
+    /// A regular expression. There is no flag for `.` to be a line break too: the
+    /// shell drops it, and a person may take the text there.
     Regex {
         /// The pattern, with every character of a person's text through
         /// [`regex_quote`].
@@ -126,7 +127,7 @@ fn inline(js: &Js, f: &mut Formatter<'_>) -> fmt::Result {
             ignore_case,
         } => {
             regex(source, f)?;
-            f.write_str(if *ignore_case { "is" } else { "s" })
+            f.write_str(if *ignore_case { "i" } else { "" })
         }
         Js::Field(path) => {
             f.write_str("\"$")?;
@@ -418,20 +419,20 @@ mod tests {
     #[test]
     fn a_regex_is_one_literal_whatever_its_source_is() {
         for (source, want) in [
-            ("^x", "/^x/s"),
-            ("a/b", r"/a\/b/s"),
-            (r"a\/b", r"/a\/b/s"),
-            ("[/]", r"/[\/]/s"),
-            ("", "/(?:)/s"),
-            ("*/ f() /*", r"/(?:)*\/ f() \/*/s"),
-            ("[", r"/\[/s"),
-            ("[a]]b[c", r"/[a]]b\[c/s"),
-            ("a\\", r"/a\\/s"),
-            (r"\]", r"/\]/s"),
-            (r"[\]", r"/\[\]/s"),
-            ("a\nb\\\nc\0", r"/a\x0ab\x0ac\x00/s"),
-            ("\u{2028}\\\u{2029}", r"/\x{2028}\x{2029}/s"),
-            ("🚀", "/🚀/s"),
+            ("^x", "/^x/"),
+            ("a/b", r"/a\/b/"),
+            (r"a\/b", r"/a\/b/"),
+            ("[/]", r"/[\/]/"),
+            ("", "/(?:)/"),
+            ("*/ f() /*", r"/(?:)*\/ f() \/*/"),
+            ("[", r"/\[/"),
+            ("[a]]b[c", r"/[a]]b\[c/"),
+            ("a\\", r"/a\\/"),
+            (r"\]", r"/\]/"),
+            (r"[\]", r"/\[\]/"),
+            ("a\nb\\\nc\0", r"/a\x0ab\x0ac\x00/"),
+            ("\u{2028}\\\u{2029}", r"/\x{2028}\x{2029}/"),
+            ("🚀", "/🚀/"),
         ] {
             let written = regex_of(source);
             assert_eq!(written, want);
@@ -443,7 +444,7 @@ mod tests {
             source: "x".into(),
             ignore_case: true,
         };
-        assert_eq!(ignore_case.to_string(), "/x/is");
+        assert_eq!(ignore_case.to_string(), "/x/i");
         assert_eq!(regex_quote("a.b*[c]\\/"), r"a\.b\*\[c\]\\/");
     }
 

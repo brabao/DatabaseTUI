@@ -86,7 +86,7 @@ db.t.aggregate([
 SELECT nome FROM t WHERE uf IN ('SP', 'RJ') AND nome LIKE 'A%' AND apagado IS NULL
 -- nome
 db.t.aggregate([
-  {$match: {uf: {$in: ["SP", "RJ"]}, nome: /^A/s, apagado: null}},
+  {$match: {uf: {$in: ["SP", "RJ"]}, nome: /^A/, apagado: null}},
   {$project: {_id: 0, nome: 1}}
 ])
 

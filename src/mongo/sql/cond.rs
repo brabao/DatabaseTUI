@@ -131,15 +131,18 @@ pub(crate) fn filter(c: &Cond, truth: bool, names: &Names<'_>) -> Result<Js, Sql
             ignore_case,
         } => {
             if let Some(path) = field(of, names)? {
-                let regex = like(pattern, *ignore_case);
                 let not = |regex| vec![(Key::Op("$not"), regex), (Key::Op("$ne"), Js::Null)];
-                return Ok(on(
-                    path,
-                    match truth {
+                let tests = like(pattern, *ignore_case).into_iter().map(|regex| {
+                    let test = match truth {
                         true => regex,
                         false => Js::Object(not(regex)),
-                    },
-                ));
+                    };
+                    on(path.clone(), test)
+                });
+                return Ok(match truth {
+                    true => every(tests.collect()),
+                    false => any(tests.collect()),
+                });
             }
             return Ok(Js::op("$expr", boolean(c, truth, names)?));
         }
@@ -294,15 +297,25 @@ fn one_of(
     })
 }
 
-/// The pattern of a `LIKE`: `%` is any text and `_` any character.
+/// Any character. With `.` it would take a flag, which the shell drops.
+const ANY: &str = r"[\s\S]";
+
+/// The end of the text: `$` would take a line break after it.
+const END: &str = r"(?![\s\S])";
+
+/// The patterns that a text matches, all of them, when `LIKE 'pattern'` is true of it:
+/// `%` is any text and `_` any character.
 ///
 /// The server gives up a search of more than 200 thousand steps, and says that
-/// there is no match. So a `%` before the part that ends the text takes as much as
-/// it can, and finds the end at once; any other takes as little as it can, one
-/// step a character up to the next part.
-fn like(pattern: &str, ignore_case: bool) -> Js {
+/// there is no match or ends the query. So a `%` before the part that ends the text
+/// takes as much as it can, and finds the end at once; any other takes as little as
+/// it can, one step a character up to the next part. As the first of these is slow in
+/// a text that does not have that end, the end is a pattern of its own, before the
+/// whole one: it is looked for in no time.
+fn like(pattern: &str, ignore_case: bool) -> Vec<Js> {
     let mut source = String::new();
-    let mut last_any = None;
+    // Where the part after the last `%` in the middle starts.
+    let mut last_part = None;
     let (mut any_before, mut is_first) = (false, true);
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
@@ -314,15 +327,16 @@ fn like(pattern: &str, ignore_case: bool) -> Js {
         match (is_first, any_before) {
             (true, false) => source.push('^'),
             (false, true) => {
-                source.push_str(".*?");
-                last_any = Some(source.len() - 1);
+                source.push_str(ANY);
+                source.push_str("*?");
+                last_part = Some(source.len());
             }
             _ => {}
         }
         (any_before, is_first) = (false, false);
         let is_escaped = |next: &char| matches!(next, '%' | '_' | '\\');
         match c {
-            '_' => source.push('.'),
+            '_' => source.push_str(ANY),
             '\\' => {
                 let c = chars.next_if(is_escaped).unwrap_or(c);
                 source.push_str(&regex_quote(&c.to_string()));
@@ -333,17 +347,21 @@ fn like(pattern: &str, ignore_case: bool) -> Js {
     if is_first {
         source.push('^');
     }
+    let mut sources = Vec::new();
     if !any_before {
-        if let Some(lazy) = last_any {
-            source.remove(lazy);
+        source.push_str(END);
+        if let Some(start) = last_part {
+            sources.push(source[start..].to_string());
+            // The `?` of `*?`.
+            source.remove(start - 1);
         }
-        // `$` would take a line break after the end.
-        source.push_str(r"(?![\s\S])");
     }
-    Js::Regex {
+    sources.push(source);
+    let regex = |source| Js::Regex {
         source,
         ignore_case,
-    }
+    };
+    sources.into_iter().map(regex).collect()
 }
 
 // The form of an expression.
@@ -382,20 +400,28 @@ pub(crate) fn boolean(c: &Cond, truth: bool, names: &Names<'_>) -> Result<Js, Sq
         } => {
             let is_text = kind(of) == Some(Kind::Text);
             let guards = !truth && may_be_null(of);
-            let used = used_again(!is_text || guards);
-            let regex = like(pattern, *ignore_case);
+            let regexes = like(pattern, *ignore_case);
+            let used = used_again(!is_text || guards || regexes.len() > 1);
             Ok(bind(vec![(value(of, names)?, used)], names, |of| {
                 let of = &of[0];
                 // Of what is not a text it would be an error, and of `null` it is false.
-                let input = match is_text {
-                    true => of.clone(),
-                    false => {
-                        let is_text = Kind::Text.is_of(of.clone());
-                        Js::ops("$cond", vec![is_text, of.clone(), Js::Null])
+                let check = (!is_text).then(|| Kind::Text.is_of(of.clone()));
+                let matches = |input: Js, regex| {
+                    let body = vec![(Key::Op("input"), input), (Key::Op("regex"), regex)];
+                    Js::op("$regexMatch", Js::Object(body))
+                };
+                let matches = match (<[Js; 1]>::try_from(regexes), check) {
+                    (Ok([regex]), None) => matches(of.clone(), regex),
+                    (Ok([regex]), Some(check)) => {
+                        let input = Js::ops("$cond", vec![check, of.clone(), Js::Null]);
+                        matches(input, regex)
+                    }
+                    // `$and` stops at the first that is false.
+                    (Err(regexes), check) => {
+                        let all = regexes.into_iter().map(|regex| matches(of.clone(), regex));
+                        all_of(check.into_iter().chain(all).collect())
                     }
                 };
-                let body = vec![(Key::Op("input"), input), (Key::Op("regex"), regex)];
-                let matches = Js::op("$regexMatch", Js::Object(body));
                 if truth {
                     return matches;
                 }

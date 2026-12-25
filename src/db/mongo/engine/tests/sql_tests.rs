@@ -125,9 +125,9 @@ async fn a_text_a_key_and_a_pattern_come_back_the_same() {
             let Bson::RegularExpression(read) = read else {
                 panic!("{read:?}");
             };
-            assert_eq!(read.options.as_str(), "s");
+            assert_eq!(read.options.as_str(), "");
             // Read as the server does, it is that text and nothing more or less.
-            let pattern = format!(r"\A(?s:{})\z", read.pattern.as_str());
+            let pattern = format!(r"\A(?:{})\z", read.pattern.as_str());
             let pattern = regex::Regex::new(&pattern).unwrap();
             assert!(pattern.is_match(text), "{pattern} of {text:?}");
             assert!(!pattern.is_match(&format!("{text}x")), "{pattern}");
@@ -295,6 +295,7 @@ const CONDITIONS: &[&str] = &[
     "$ IS NULL",
     "$ IS NOT NULL",
     "$ LIKE '%a/b\\%_*'",
+    "$ LIKE 'a/%b\\%_*'",
     "$ NOT ILIKE 'x%'",
     "NOT (?)",
     "(?) AND (?)",
@@ -432,6 +433,8 @@ const LEVELS: &[(&str, &str)] = &[
     ("CASE WHEN ", " NOT IN (a, 1) THEN 1 WHEN b = 1 THEN 2 END"),
     ("CASE WHEN ", " IS NULL THEN 1 END"),
     ("CASE WHEN ", " NOT LIKE 'x' THEN 1 END"),
+    ("CASE WHEN ", " LIKE 'x%y' THEN 1 END"),
+    ("CASE WHEN ", " NOT LIKE 'x%y' THEN 1 END"),
     ("CASE ", " WHEN a THEN 1 END"),
     ("CASE ", " WHEN a THEN 1 WHEN b + 1 THEN 2 END"),
     ("CASE a WHEN ", " THEN 1 WHEN 2 THEN 2 END"),

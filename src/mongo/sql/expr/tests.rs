@@ -206,7 +206,7 @@ fn a_case_checks_the_types_of_its_conditions() {
         ),
         (
             "CASE WHEN a LIKE 'x%' THEN 1 ELSE 0 END",
-            r#"{$cond: [{$regexMatch: {input: {$cond: [{$eq: [{$type: "$a"}, "string"]}, "$a", null]}, regex: /^x/s}}, 1, 0]}"#,
+            r#"{$cond: [{$regexMatch: {input: {$cond: [{$eq: [{$type: "$a"}, "string"]}, "$a", null]}, regex: /^x/}}, 1, 0]}"#,
         ),
         (
             "CASE WHEN a = 1 THEN b WHEN a = 2 THEN c ELSE d END",

@@ -124,6 +124,8 @@ const QUERIES: &[&str] = &[
     "SELECT _id FROM t WHERE s LIKE 'a%o%0_'",
     "SELECT _id FROM t WHERE s LIKE '$%'",
     "SELECT _id FROM t WHERE s NOT LIKE 'x%'",
+    "SELECT _id FROM t WHERE s NOT LIKE 'a%o%0_'",
+    "SELECT _id FROM t WHERE LOWER(s) LIKE 'a%0_' OR UPPER(s) NOT LIKE 'A%0_'",
     "SELECT _id FROM t WHERE LOWER(s) LIKE 'x%' OR UPPER(s) NOT LIKE 'X%'",
     "SELECT _id FROM t WHERE a = b",
     "SELECT _id FROM t WHERE a <> b",
@@ -334,7 +336,9 @@ impl Conditions {
             }
             _ => {
                 let (of, _) = self.operand();
-                let patterns = ["x%", "%x", "x", "%1%", "_", "%", "", "%ç%o%", "$%", "1_"];
+                let patterns = [
+                    "x%", "%x", "x", "%1%", "_", "%", "", "%ç%o%", "$%", "1_", "x%y", "%a%0_",
+                ];
                 let pattern = self.0.of(&patterns);
                 // For SQLite a number is its text: here only a text is like a pattern.
                 let lite = format!(
@@ -765,6 +769,7 @@ async fn the_deepest_select_runs_on_the_server() {
         ("CASE WHEN a IN (1, b, ", ") THEN a WHEN b = 1 THEN a END"),
         ("CASE WHEN ", " NOT BETWEEN b AND c THEN a END"),
         ("CASE WHEN ", " NOT LIKE 'x' THEN a END"),
+        ("CASE WHEN ", " NOT LIKE 'x%y' THEN a END"),
         ("CASE ", " WHEN a THEN a WHEN b || a THEN a END"),
     ];
     for t in targets() {
@@ -836,6 +841,14 @@ async fn a_path_a_long_text_and_a_far_date() {
             ("s NOT LIKE 'lorem%fim'", &[1, 2, 3]),
             ("s ILIKE 'A%Z' AND s LIKE '%z'", &[1]),
             ("LOWER(s) LIKE 'lorem%fim'", &[4]),
+            // The texts that do not end in the last part would end the query, as the server
+            // gives up a long search.
+            ("LOWER(s) LIKE 'a%z'", &[1]),
+            ("LOWER(s) NOT LIKE 'a%z'", &[2, 3, 4]),
+            ("LOWER(s) LIKE '%x%qual'", &[]),
+            ("LOWER(s) NOT LIKE '%x%_z'", &[2, 4]),
+            ("CASE WHEN s LIKE 'a%z' THEN 1 ELSE 0 END = 0", &[2, 3, 4]),
+            ("CASE WHEN s NOT LIKE '%x%z' THEN 1 ELSE 0 END = 1", &[2, 4]),
             ("fim = DATE '9999-12-31'", &[3]),
             ("fim < TIMESTAMP '9999-12-31 23:59:59'", &[3, 4]),
             (
@@ -862,6 +875,42 @@ async fn a_path_a_long_text_and_a_far_date() {
         ] {
             let found = ids(&mut s, scratch.name(), condition).await;
             assert_eq!(found, want, "{}: {condition}", t.name);
+        }
+    }
+}
+
+/// A text with the first part of a pattern many times, and without the last one, is the
+/// slowest: with no look at the end first, one of these takes seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_like_that_finds_nothing_is_fast() {
+    let many = "a".repeat(100_000);
+    let line = "the quality of a day that we had at the sea and all that came after it was said.\n";
+    let docs = vec![
+        doc! {"_id": 1, "s": &many},
+        doc! {"_id": 2, "s": format!("{many}qual")},
+        doc! {"_id": 3, "s": line.repeat(1_250)},
+    ];
+    for t in targets() {
+        let scratch = Scratch::new(&t, "fast_like");
+        seed(&t, DB, scratch.name(), docs.clone()).await;
+        let mut s = open(&t).await;
+        for (condition, want) in [
+            ("s LIKE '%a%qual'", &[2][..]),
+            ("s NOT LIKE '%a%qual'", &[1, 3]),
+            ("s ILIKE '%A%QUAL'", &[2]),
+            ("LOWER(s) LIKE '%a%qual'", &[2]),
+            ("LOWER(s) NOT LIKE '%a%qual'", &[1, 3]),
+            ("CASE WHEN s LIKE '%a%qual' THEN 1 ELSE 0 END = 0", &[1, 3]),
+        ] {
+            let start = std::time::Instant::now();
+            let found = ids(&mut s, scratch.name(), condition).await;
+            let took = start.elapsed();
+            assert_eq!(found, want, "{}: {condition}", t.name);
+            assert!(
+                took.as_secs_f64() < 1.0,
+                "{}: {condition}: {took:?}",
+                t.name
+            );
         }
     }
 }
