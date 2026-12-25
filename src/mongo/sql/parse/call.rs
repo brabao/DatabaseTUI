@@ -79,6 +79,7 @@ impl Parser<'_> {
     fn call(&mut self, name: Token, function: &Builtin) -> Parsed<(ExprKind, usize)> {
         let (least, most) = match function.call {
             Call::Plain(_, least, most) => (least, most),
+            Call::Bare(_) => (0, 0),
             Call::Concat => (1, usize::MAX),
             Call::Count | Call::Aggregate(_) | Call::CastTo(_) | Call::Part(_) => (1, 1),
             Call::Cast => return self.cast(),
@@ -125,7 +126,7 @@ impl Parser<'_> {
             return Err(self.refusal(refused, span(name)));
         }
         let kind = match function.call {
-            Call::Plain(function, ..) => ExprKind::Call(function, args),
+            Call::Plain(function, ..) | Call::Bare(function) => ExprKind::Call(function, args),
             Call::Concat => ExprKind::Concat(args),
             _ => match args.pop().map(Box::new) {
                 None => return Err(self.refuse(Wanted::Value)),

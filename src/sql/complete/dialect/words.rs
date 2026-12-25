@@ -165,10 +165,11 @@ pub(super) const SQLITE_KEYWORDS: &[&str] = &[
 ];
 
 /// Completion keywords of the `SELECT` statements of a MongoDB script: the words that the
-/// reader takes besides the functions, and none of what it refuses.
+/// reader takes besides the functions, and none of what it refuses. The first `SELECT` is
+/// there before anything is offered, and a second one is refused.
 #[rustfmt::skip]
 pub(super) const MONGODB_KEYWORDS: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "GROUP BY", "ORDER BY", "HAVING", "LIMIT", "OFFSET", "DISTINCT",
+    "FROM", "WHERE", "GROUP BY", "ORDER BY", "HAVING", "LIMIT", "OFFSET", "DISTINCT",
     "AS", "ON", "JOIN", "INNER JOIN", "LEFT JOIN", "LEFT OUTER JOIN", "AND", "OR", "NOT", "IN",
     "BETWEEN", "LIKE", "ILIKE", "IS NULL", "IS NOT NULL", "NULL", "TRUE", "FALSE", "CASE", "WHEN",
     "THEN", "ELSE", "END", "ASC", "DESC", "NULLS FIRST", "NULLS LAST", "INTERVAL",

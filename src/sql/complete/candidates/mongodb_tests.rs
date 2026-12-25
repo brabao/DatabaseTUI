@@ -6,6 +6,7 @@ use crate::db::worker::MetadataResponse;
 use crate::metadata::{MetaKey, MetadataCache};
 use crate::mongo::sql::translate;
 use crate::sql::complete::analyze;
+use crate::sql::complete::dialect::needs_quotes;
 
 const MONGO: Dialect = Dialect::Mongodb;
 
@@ -227,6 +228,51 @@ fn the_fields_of_one_collection() {
     assert_eq!(columns("SELECT | FROM app.\"my-logs\""), ["a"]);
     assert_eq!(columns("SELECT | FROM \"app.logs\""), ["nivel"]);
     assert_eq!(columns("SELECT | FROM logs.2024 WHERE dia = 1"), ["dia"]);
+}
+
+/// Words that other databases read before the name of a table are names here, and so is every
+/// word the translator knows.
+#[test]
+fn a_collection_may_be_called_as_a_word() {
+    let known = crate::mongo::sql::words::every();
+    let known = known.into_iter().map(str::to_ascii_lowercase);
+    let more = [
+        "only",
+        "lateral",
+        "straight_join",
+        "Only",
+        "unnest",
+        "table",
+    ];
+    for name in known.chain(more.map(String::from)) {
+        let shop: Collections = &[(name.as_str(), &["campo"]), ("outra", &["a"])];
+        let first = name.get(..1).unwrap();
+        let taken =
+            |src: &str| accepted_on(shop, &format!("{src}{first}|"), ItemKind::Table, &name);
+        let alone = taken("SELECT * FROM ");
+        let joined = taken("SELECT * FROM outra o JOIN ");
+        let is_only = name.eq_ignore_ascii_case("only");
+        assert_eq!(
+            alone.ends_with('"'),
+            is_only || needs_quotes(&name, MONGO),
+            "{alone}"
+        );
+        let one = &alone["SELECT * FROM ".len()..];
+        // With an alias, or a condition after it, it is still one.
+        let sql = format!("SELECT z.campo FROM {one} z WHERE z.campo = 1");
+        for sql in [&alone, &sql, &format!("{joined} j ON j.a = o.a")] {
+            translate(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+        for src in [
+            format!("SELECT | FROM {one}"),
+            format!("SELECT z.| FROM {one} z"),
+            format!("SELECT * FROM {one} WHERE |"),
+            format!("{joined} j ON j.|"),
+        ] {
+            let c = run_on(shop, &src);
+            assert_eq!(of_kind(&c, ItemKind::Column), ["campo"], "{src}");
+        }
+    }
 }
 
 #[test]

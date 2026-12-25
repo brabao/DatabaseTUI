@@ -910,7 +910,8 @@ impl<'a> Analyzer<'a> {
     fn name_token(&mut self, i: usize) {
         let cur = self.cur;
         let bare = self.toks[i].kind == TokenKind::Identifier;
-        if bare && self.text(i).eq_ignore_ascii_case("STRAIGHT_JOIN") {
+        let mongodb = self.dialect == Dialect::Mongodb;
+        if bare && !mongodb && self.text(i).eq_ignore_ascii_case("STRAIGHT_JOIN") {
             let joins = match self.levels[cur].mode {
                 Mode::Tables(_) => true,
                 Mode::Expr(Clause::On) => self.prev.is_some_and(|p| self.ends_operand(p)),
@@ -973,16 +974,17 @@ impl<'a> Analyzer<'a> {
         let name = self.name(i);
         let excluded = self.is_prefix(i);
         let offset = self.toks[i].start;
-        let bare = self.toks[i].kind == TokenKind::Identifier;
+        // In a MongoDB script these words are names.
+        let word = self.toks[i].kind == TokenKind::Identifier && self.dialect != Dialect::Mongodb;
         let written = self.text(i);
         let Mode::Tables(tref) = &mut self.levels[cur].mode else {
             return;
         };
         let alias_of = match tref {
             Tref::Expect { lateral, .. } => {
-                if bare && name.eq_ignore_ascii_case("LATERAL") {
+                if word && name.eq_ignore_ascii_case("LATERAL") {
                     *lateral = true;
-                } else if !(bare && name.eq_ignore_ascii_case("ONLY")) {
+                } else if !(word && name.eq_ignore_ascii_case("ONLY")) {
                     *tref = Tref::Name {
                         parts: vec![name],
                         offset,

@@ -3,7 +3,7 @@
 
 use crate::lang::token::{Token, TokenKind};
 
-use super::super::ast::{Comparison, Cond, CondKind, Expr, ExprKind, Function, Term};
+use super::super::ast::{Comparison, Cond, CondKind, Expr, ExprKind, Term};
 use super::super::error::{SqlErrorKind, Wanted};
 use super::super::literal::{self, DateFault, NumberFault};
 use super::super::moment::Moment;
@@ -546,7 +546,12 @@ impl Parser<'_> {
         let is_text = |t: Token| t.kind == TokenKind::String;
         let before_text = self.peek_at(1).is_some_and(is_text);
         let is_path = self.sign_at(1, ".");
-        let kind = match self.word_at(0).to_ascii_uppercase().as_str() {
+        let word = self.word_at(0);
+        if let Some(function) = words::bare_function(word).filter(|_| !is_path) {
+            self.next();
+            return self.expr(ExprKind::Call(function, Vec::new()), 0, start);
+        }
+        let kind = match word.to_ascii_uppercase().as_str() {
             _ if t.kind == TokenKind::Number => self.number(t, false)?,
             _ if is_text(t) => {
                 let text = self.written()?;
@@ -555,8 +560,6 @@ impl Parser<'_> {
             "NULL" => ExprKind::Null,
             "TRUE" => ExprKind::Bool(true),
             "FALSE" => ExprKind::Bool(false),
-            "CURRENT_DATE" if !is_path => ExprKind::Call(Function::CurrentDate, Vec::new()),
-            "CURRENT_TIMESTAMP" if !is_path => ExprKind::Call(Function::Now, Vec::new()),
             word @ ("DATE" | "TIMESTAMP") if before_text => {
                 self.next();
                 let kind = self.written_date(match word {

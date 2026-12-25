@@ -113,6 +113,9 @@ pub(super) enum Call {
     Aggregate(fn(Box<Expr>) -> Aggregate),
     /// From the first number of arguments to the second.
     Plain(Function, usize, usize),
+    /// No arguments, and the `()` may be left out: a name written like this one
+    /// needs quotes.
+    Bare(Function),
     Concat,
     Cast,
     CastTo(Type),
@@ -171,12 +174,8 @@ pub(crate) const FUNCTIONS: &[Builtin] = &[
     builtin("DATE", "(date)", Call::CastTo(Type::Date)),
     builtin("DATE_TRUNC", "('month', date)", Call::DateTrunc),
     builtin("NOW", "()", Call::Plain(Function::Now, 0, 0)),
-    builtin(
-        "CURRENT_DATE",
-        "()",
-        Call::Plain(Function::CurrentDate, 0, 0),
-    ),
-    builtin("CURRENT_TIMESTAMP", "()", Call::Plain(Function::Now, 0, 0)),
+    builtin("CURRENT_DATE", "()", Call::Bare(Function::CurrentDate)),
+    builtin("CURRENT_TIMESTAMP", "()", Call::Bare(Function::Now)),
     builtin("CAST", "(value AS type)", Call::Cast),
     builtin("ObjectId", "('…')", Call::ObjectId),
     builtin("ISODate", "('…')", Call::Date),
@@ -186,6 +185,20 @@ pub(crate) const FUNCTIONS: &[Builtin] = &[
 /// The function called `name`, in any case.
 pub(super) fn function(name: &str) -> Option<&'static Builtin> {
     FUNCTIONS.iter().find(|f| f.name.eq_ignore_ascii_case(name))
+}
+
+/// The function that `word`, in any case, calls with no `()` after it.
+pub(super) fn bare_function(word: &str) -> Option<Function> {
+    match function(word)?.call {
+        Call::Bare(function) => Some(function),
+        _ => None,
+    }
+}
+
+/// Whether `word`, in any case, where a value starts is not the field called so,
+/// and needs quotes to be: a reserved word, or a function called with no `()`.
+pub(crate) fn is_no_field(word: &str) -> bool {
+    is_reserved(word) || bare_function(word).is_some()
 }
 
 /// The types of `CAST`, by every name they have.
@@ -235,4 +248,15 @@ pub(super) const TRUNC_UNITS: &str =
 pub(super) fn unit(name: &str) -> Option<Unit> {
     let found = UNITS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
     found.map(|&(_, u)| u)
+}
+
+/// Every word of this file, each once.
+#[cfg(test)]
+pub(crate) fn every() -> std::collections::BTreeSet<&'static str> {
+    let lists = [RESERVED, HINTS, STARTS_A_LINE].concat();
+    let functions = FUNCTIONS.iter().map(|f| f.name);
+    let types = TYPES.iter().map(|&(name, _)| name);
+    let units = UNITS.iter().map(|&(name, _)| name);
+    let all = lists.into_iter().chain(functions).chain(types).chain(units);
+    all.collect()
 }

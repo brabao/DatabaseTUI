@@ -81,7 +81,8 @@ pub fn functions(d: Dialect) -> &'static [(&'static str, &'static str)] {
 
 /// Whether `name` needs quotes in dialect `d` to be read back as itself:
 /// when it is empty, starts with a digit, is reserved in `d` (see
-/// [`is_reserved`]) or has a character outside `[a-z0-9_]`. Uppercase letters need quotes in
+/// [`is_reserved`]), is a function of [`Dialect::Mongodb`] called without
+/// parentheses (`current_date`) or has a character outside `[a-z0-9_]`. Uppercase letters need quotes in
 /// [`Dialect::Postgres`] and [`Dialect::Generic`] (which fold unquoted
 /// names), not in [`Dialect::Mysql`], [`Dialect::Sqlite`] nor
 /// [`Dialect::Mongodb`].
@@ -96,7 +97,9 @@ pub fn needs_quotes(name: &str, d: Dialect) -> bool {
     match name.as_bytes().first() {
         None => true,
         Some(b) if b.is_ascii_digit() => true,
-        _ => !name.bytes().all(plain) || is_reserved(name, d),
+        _ if !name.bytes().all(plain) => true,
+        _ if d == Dialect::Mongodb => mongodb::is_no_field(name),
+        _ => is_reserved(name, d),
     }
 }
 
@@ -310,7 +313,6 @@ mod tests {
         for d in ALL {
             let kw = keywords(d);
             for clause in [
-                "SELECT",
                 "FROM",
                 "WHERE",
                 "GROUP BY",
@@ -332,8 +334,10 @@ mod tests {
             ] {
                 assert!(kw.contains(&clause), "{clause} ({d:?})");
             }
-            // A MongoDB script only reads in SQL, one query at a time.
+            // A MongoDB script only reads in SQL, one query at a time, with none
+            // inside it: nothing takes a second `SELECT`.
             for clause in [
+                "SELECT",
                 "INSERT INTO",
                 "VALUES",
                 "UPDATE",
@@ -430,6 +434,55 @@ mod tests {
         assert_eq!(offered.len(), crate::mongo::sql::words::FUNCTIONS.len());
     }
 
+    /// A field, or a collection, called as any word the translator knows is read as that name
+    /// when it is written as completion writes it.
+    #[test]
+    fn no_name_is_read_as_a_word_of_the_translator() {
+        let of = |sql: &str| match crate::mongo::sql::translate(sql) {
+            Ok(t) => t.js,
+            Err(e) => panic!("{sql}: {e:?}"),
+        };
+        let mut quoted = Vec::new();
+        for word in crate::mongo::sql::words::every() {
+            for name in [word.to_ascii_lowercase(), word.to_string()] {
+                let written = quote_ident(&name, Dialect::Mongodb);
+                if written != name {
+                    quoted.push(name.clone());
+                }
+                let (after, written) = match needs_quotes_after_dot(&name) {
+                    true => (quote_with(&name, '"'), written),
+                    false => (name.clone(), written),
+                };
+                for (sql, at) in [
+                    ("SELECT # FROM c", &*written),
+                    ("SELECT # AS x FROM c", &*written),
+                    ("SELECT a, # FROM c", &*written),
+                    ("SELECT DISTINCT # FROM c", &*written),
+                    ("SELECT LOWER(#) AS x FROM c", &*written),
+                    ("SELECT #, COUNT(*) FROM c GROUP BY #", &*written),
+                    ("SELECT #.a FROM c", &*written),
+                    ("SELECT a FROM c WHERE # = 1 AND 1 < #", &*written),
+                    ("SELECT a FROM c WHERE # > '2024-01-02'", &*written),
+                    ("SELECT a FROM c ORDER BY # DESC, a", &*written),
+                    ("SELECT a FROM #", &*written),
+                    ("SELECT #.a FROM # JOIN d ON #.b = d.b", &*written),
+                    ("SELECT x.# FROM c x WHERE x.a.# = 1", &*after),
+                ] {
+                    let as_name = sql.replace('#', &format!("\"{name}\""));
+                    let sql = sql.replace('#', at);
+                    assert_eq!(of(&sql), of(&as_name), "{sql}");
+                }
+            }
+        }
+        // And no other has quotes.
+        let bare = ["CURRENT_DATE", "CURRENT_TIMESTAMP"];
+        for name in quoted {
+            let upper = name.to_ascii_uppercase();
+            let is_word = is_reserved(&name, Dialect::Mongodb) || bare.contains(&&*upper);
+            assert!(is_word, "{name}");
+        }
+    }
+
     /// Statements that use every word completion offers; every reserved word is offered, but
     /// for the ones of what is refused.
     #[test]
@@ -465,6 +518,8 @@ mod tests {
             "INTERSECT",
             "NATURAL",
             "RIGHT",
+            // Of a query inside another one: the first is there already.
+            "SELECT",
             "UNION",
             "USING",
             "WITH",

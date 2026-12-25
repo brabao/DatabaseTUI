@@ -281,11 +281,13 @@ fn collections<'s>(ctx: &'s Context, cat: &Catalog<'s>, f: &mut Found<'s>) {
 
 /// The name `label` of `kind` as a `SELECT` has to write it: each part between quotes only
 /// when it needs them, or the first one between the quote that is already `open`. The whole
-/// name of a collection fits between two quotes. `after_dot`: something goes before it, and
+/// name of a collection fits between two quotes, and `only` needs them: a name after it is
+/// refused (`FROM only o`). `after_dot`: something goes before it, and
 /// then no word is reserved.
 pub(super) fn written(label: &str, kind: ItemKind, open: Option<char>, after_dot: bool) -> String {
     let is_collection = matches!(kind, ItemKind::Table | ItemKind::View);
-    if is_collection && (open.is_some() || label.split('.').any(str::is_empty)) {
+    let is_only = !after_dot && label.eq_ignore_ascii_case("only");
+    if is_collection && (open.is_some() || is_only || label.split('.').any(str::is_empty)) {
         return quote_with(label, open.unwrap_or('"'));
     }
     let mut out = String::with_capacity(label.len() + 2);
