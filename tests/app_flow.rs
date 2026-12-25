@@ -5738,6 +5738,51 @@ fn a_lost_session_keeps_the_database_just_picked() {
     }
 }
 
+/// The `USE` may be what finds that the server closed the connection: the database is as much
+/// the one chosen as when the session ends without an answer to it.
+#[test]
+fn a_connection_lost_at_the_use_keeps_the_database() {
+    let refused = DbError::Query {
+        message: "no right".into(),
+        position: None,
+    };
+    let lost = DbError::ConnectionLost("gone".into());
+    // Any other error is an answer: the tab stays where it is.
+    for (i, (error, stays_in)) in [(refused, "app"), (lost, "other")].into_iter().enumerate() {
+        let host = format!("fake://lost_at_the_use_{i}");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let behaviour = FakeBehaviour::new(&host)
+            .databases(&["app", "other"])
+            .respond("select gated", FakeExec::Gated(gate.clone()))
+            .use_error(error);
+        let server = register_fake(DriverKind::Mysql, behaviour);
+        let mut t = TestApp::with_connections_toml(&fake_mysql_toml(&host));
+        pick_fake_database(&mut t, 0);
+        t.type_str("select gated");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the statement", TIMEOUT, |_| {
+            server.executed().iter().any(|s| s == "select gated")
+        });
+        pick_fake_database(&mut t, 1);
+        let tab = t.app.tabs().active();
+        assert_eq!(tab.use_pending().map(String::as_str), Some("other"));
+        gate.notify_one();
+        t.pump_until("the answers", TIMEOUT, |a| {
+            a.tabs().active().use_pending().is_none()
+        });
+        let tab = t.app.tabs().active();
+        assert_eq!(tab.database.as_deref(), Some(stays_in));
+        assert!(t.screen().contains(&format!(" my/{stays_in} ")));
+        // What the header shows is where the next statement runs.
+        t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        t.type_str("select 1");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+        let ran = server.executed_in().pop().expect("a statement");
+        assert_eq!(ran, (Some(stays_in.to_owned()), "select 1".to_owned()));
+    }
+}
+
 #[test]
 fn picker_closes_unused_home_metadata_worker() {
     let (mut t, server) = fake_pg_app("picker_closes_unused_home_metadata_worker", |b| {

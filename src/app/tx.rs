@@ -784,7 +784,9 @@ impl App {
     /// The `target` session of tab `tab_id` answered a transaction command:
     /// the action waiting for it goes on (success) or is given up (the
     /// status shows the error). A `UseDatabase` that worked names the tab's
-    /// database.
+    /// database; one that found the connection lost still waits, for the
+    /// [`SessionEvent::Disconnected`](crate::db::worker::SessionEvent::Disconnected)
+    /// that follows.
     pub(super) fn tx_done(
         &mut self,
         tab_id: u64,
@@ -796,6 +798,10 @@ impl App {
             let Some(tab) = self.tabs.get_mut(tab_id) else {
                 return Control::Continue;
             };
+            // The session is gone, and the event that says so finds the database chosen.
+            if matches!(result, Err(DbError::ConnectionLost(_))) {
+                return Control::Continue;
+            }
             let db = tab.uses_pending.pop_front();
             if result.is_ok() && db.is_some() {
                 tab.database = db.clone();

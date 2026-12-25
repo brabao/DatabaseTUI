@@ -294,6 +294,7 @@ pub struct FakeBehaviour {
     plans: HashMap<String, FakePlan>,
     release: Release,
     commit_error: Option<DbError>,
+    use_error: Option<DbError>,
     cancel_hold: Option<Arc<Notify>>,
     state_hold: Option<Arc<Notify>>,
     failed_state_reads: Range<usize>,
@@ -323,6 +324,7 @@ impl FakeBehaviour {
             plans: HashMap::new(),
             release: Release::CancelThenDrain,
             commit_error: None,
+            use_error: None,
             cancel_hold: None,
             state_hold: None,
             failed_state_reads: 0..0,
@@ -500,6 +502,12 @@ impl FakeBehaviour {
     /// Every commit fails with `error` (the transaction stays as it was).
     pub fn commit_error(mut self, error: DbError) -> Self {
         self.commit_error = Some(error);
+        self
+    }
+
+    /// Makes every `USE` of a session fail with `error`.
+    pub fn use_error(mut self, error: DbError) -> Self {
+        self.use_error = Some(error);
         self
     }
 
@@ -1056,6 +1064,9 @@ impl Session for FakeSession {
     }
 
     async fn use_database(&mut self, db: &str) -> Result<(), DbError> {
+        if let Some(e) = &self.behaviour.use_error {
+            return Err(e.clone());
+        }
         if !self.behaviour.databases.iter().any(|d| d == db) {
             return Err(DbError::Query {
                 message: format!("unknown database '{db}'"),
