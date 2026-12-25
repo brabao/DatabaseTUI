@@ -314,7 +314,7 @@ impl SqlErrorKind {
                     "DROP" => ("DROP TABLE", Msg::SqlInsteadOfDrop),
                     "ALTER" => ("ALTER TABLE", Msg::SqlInsteadOfAlter),
                     "TRUNCATE" => ("TRUNCATE TABLE", Msg::SqlInsteadOfTruncate),
-                    // `EXPLAIN`, the last one that `Kind::OtherSql` names.
+                    // `EXPLAIN`, the last one of `STATEMENTS`: a test goes through them.
                     _ => ("EXPLAIN", Msg::SqlInsteadOfExplain),
                 };
                 with(instead, &statement)
@@ -610,6 +610,23 @@ mod tests {
                 let said = SqlErrorKind::UnknownFunction("SOUNDEX".into()).message();
                 assert!(said.starts_with("`SOUNDEX`"), "{said}");
                 assert!(said.contains("COALESCE, IFNULL,"), "{said}");
+            });
+        }
+    }
+
+    /// Each statement that is recognised has a message of its own.
+    #[test]
+    fn other_statements_are_named() {
+        for locale in [Locale::En, Locale::PtBr] {
+            with_locale(locale, || {
+                let mut seen = Vec::new();
+                for (word, _) in super::super::STATEMENTS {
+                    let said = SqlErrorKind::OtherStatement(word).message();
+                    let name = said.split('`').nth(1).unwrap_or_default();
+                    assert_eq!(name.split(' ').next(), Some(*word), "{said}");
+                    assert!(!seen.contains(&said), "{said}");
+                    seen.push(said);
+                }
             });
         }
     }

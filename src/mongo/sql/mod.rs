@@ -112,6 +112,8 @@ pub(crate) fn mistake(script: &str) -> Option<Mistake> {
     const WORDS: &[&str] = &[
         "TRUNCATE", "CREATE", "ALTER", "DROP", "SHOW", "EXPLAIN", "INSERT", "GRANT", "REVOKE",
     ];
+    // `show users`, `show profile`, `show log` are commands of mongosh.
+    const SHOWN: &[&str] = &["TABLES", "COLUMNS", "INDEX", "INDEXES", "CREATE"];
     let code = skip_comments(script);
     let first = first_word(code);
     let after = &code[first.len()..];
@@ -120,7 +122,13 @@ pub(crate) fn mistake(script: &str) -> Option<Mistake> {
     }
     let word = WORDS.iter().find(|word| first.eq_ignore_ascii_case(word))?;
     let next = skip_blanks_in_line(after);
-    let named = is_separated(after) && next.starts_with(is_ident_start) && !is_operator_word(next);
+    let named = is_separated(after)
+        && match *word {
+            "SHOW" => SHOWN
+                .iter()
+                .any(|w| first_word(next).eq_ignore_ascii_case(w)),
+            _ => next.starts_with(is_ident_start) && !is_operator_word(next),
+        };
     named.then_some(Mistake::NotSelect(word))
 }
 
