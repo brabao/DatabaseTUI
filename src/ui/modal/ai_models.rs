@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::{cut, edit_text, ModalOutcome};
-use crate::i18n::{tr, trf, Msg};
+use crate::i18n::{tr, Msg};
 use crate::ui::theme::Theme;
 
 /// Width of the dialog.
@@ -42,16 +42,19 @@ pub struct ModelRow {
     pub current: bool,
     /// It is one of the models known to work well.
     pub recommended: bool,
+    /// Its provider has no key yet, as far as the app knows: a search
+    /// lists it after those that can answer now.
+    pub no_key: bool,
 }
 
-/// Where OpenRouter's catalog stands.
+/// Where the models asked for stand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogState {
     /// On its way.
     Loading,
     /// All there is is listed.
     Ready,
-    /// It did not come (why).
+    /// Something did not come (what and why).
     Failed(String),
 }
 
@@ -68,19 +71,38 @@ pub struct AiModelsState {
     pub(super) selected: usize,
     /// Where the catalog stands.
     catalog: CatalogState,
+    /// The provider entry in use, highlighted when the list opens if it
+    /// has no model yet.
+    provider: String,
+    /// The user moved or typed: the highlight is theirs.
+    touched: bool,
 }
 
 impl AiModelsState {
-    /// The list of `rows`, the one in use highlighted.
-    pub fn new(rows: Vec<ModelRow>, catalog: CatalogState) -> AiModelsState {
-        let selected = rows.iter().position(|r| r.current).unwrap_or(0);
-        AiModelsState {
+    /// The list of `rows`, the one in use (else the first of `provider`)
+    /// highlighted.
+    pub fn new(rows: Vec<ModelRow>, catalog: CatalogState, provider: String) -> AiModelsState {
+        let mut st = AiModelsState {
             query: String::new(),
             matches: (0..rows.len()).collect(),
             rows,
-            selected,
+            selected: 0,
             catalog,
-        }
+            provider,
+            touched: false,
+        };
+        st.highlight();
+        st
+    }
+
+    /// Highlights the model in use, else the first of the provider in use.
+    fn highlight(&mut self) {
+        let first = |test: &dyn Fn(&ModelRow) -> bool| {
+            self.matches.iter().position(|&i| test(&self.rows[i]))
+        };
+        self.selected = first(&|r| r.current)
+            .or_else(|| first(&|r| r.provider == self.provider))
+            .unwrap_or(0);
     }
 
     /// The catalog came (or failed): shows `rows`, keeping the search and
@@ -90,7 +112,9 @@ impl AiModelsState {
         self.rows = rows;
         self.catalog = catalog;
         self.search();
-        if let Some((provider, model)) = kept {
+        if !self.touched {
+            self.highlight();
+        } else if let Some((provider, model)) = kept {
             self.selected = self
                 .matches
                 .iter()
@@ -109,21 +133,33 @@ impl AiModelsState {
         self.matches.len()
     }
 
+    /// The user clicked or scrolled to match number `at`.
+    pub(super) fn select(&mut self, at: usize) {
+        self.selected = at;
+        self.touched = true;
+    }
+
     /// Recomputes the matches of the search; the best is highlighted.
     fn search(&mut self) {
         let labels = self.rows.iter().map(|r| r.label.as_str());
         self.matches = crate::fuzzy::rank(self.query.trim(), labels);
+        if !self.query.trim().is_empty() {
+            // Stable: the best matches stay first among their own.
+            self.matches.sort_by_key(|&i| self.rows[i].no_key);
+        }
         self.selected = 0;
     }
 
     /// Pasted text goes to the search.
     pub(super) fn paste(&mut self, text: &str) {
+        self.touched = true;
         self.query.extend(text.chars().filter(|c| !c.is_control()));
         self.search();
     }
 
     /// The dialog's keys (`Esc` is handled by every dialog).
     pub(super) fn handle_key(&mut self, key: &KeyEvent) -> ModalOutcome {
+        self.touched = true;
         let last = self.matches.len().saturating_sub(1);
         match key.code {
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
@@ -206,10 +242,7 @@ impl AiModelsState {
             CatalogState::Ready => Line::styled(cut(tr(Msg::AiModelsLegend), width), dim),
             CatalogState::Failed(why) => {
                 let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-                Line::styled(
-                    cut(&trf(Msg::AiModelsFailed, &[("msg", &why)]), width),
-                    Style::default().fg(t.warning),
-                )
+                Line::styled(cut(&why, width), Style::default().fg(t.warning))
             }
         });
         out
@@ -236,6 +269,7 @@ mod tests {
             price: "2 / 10".into(),
             current,
             recommended: false,
+            no_key: false,
         }
     }
 
@@ -251,11 +285,49 @@ mod tests {
         &st.chosen().unwrap().model
     }
 
+    /// The same model with and without a key: the one that answers now.
+    #[test]
+    fn a_search_prefers_the_providers_with_a_key() {
+        let direct = ModelRow {
+            no_key: true,
+            ..row("xAI · grok-4.7", false)
+        };
+        let mut st = AiModelsState::new(
+            vec![direct, row("x-ai/grok-4.7", false)],
+            CatalogState::Ready,
+            String::new(),
+        );
+        assert_eq!(chosen(&st), "xAI · grok-4.7");
+        st.paste("grok");
+        assert_eq!(chosen(&st), "x-ai/grok-4.7");
+        assert_eq!(st.len(), 2);
+    }
+
+    /// Ollama in use without a model yet: its first one, once it comes.
+    #[test]
+    fn the_first_model_of_the_provider_in_use_is_highlighted() {
+        let local = ModelRow {
+            provider: "ollama".into(),
+            ..row("qwen3:4b", false)
+        };
+        let open = || AiModelsState::new(rows(3), CatalogState::Loading, "ollama".into());
+        let all = || [rows(3), vec![local.clone()], rows(5)].concat();
+        let mut st = open();
+        assert_eq!(chosen(&st), "a/m00");
+        st.update(all(), CatalogState::Ready);
+        assert_eq!(chosen(&st), "qwen3:4b");
+        // Not under a user who already moved.
+        let mut st = open();
+        press(&mut st, KeyCode::Down);
+        st.update(all(), CatalogState::Ready);
+        assert_eq!(chosen(&st), "a/m01");
+    }
+
     #[test]
     fn the_model_in_use_is_highlighted_first() {
         let mut all = rows(30);
         all[20].current = true;
-        let st = AiModelsState::new(all, CatalogState::Ready);
+        let st = AiModelsState::new(all, CatalogState::Ready, String::new());
         assert_eq!(chosen(&st), "a/m20");
         // And it is on screen.
         let (first, shown, _) = st.window(15);
@@ -264,7 +336,7 @@ mod tests {
 
     #[test]
     fn keys_move_within_the_matches() {
-        let mut st = AiModelsState::new(rows(30), CatalogState::Ready);
+        let mut st = AiModelsState::new(rows(30), CatalogState::Ready, String::new());
         press(&mut st, KeyCode::Up);
         assert_eq!(chosen(&st), "a/m00");
         press(&mut st, KeyCode::PageDown);
@@ -284,7 +356,7 @@ mod tests {
 
     #[test]
     fn new_rows_keep_the_search_and_the_highlight() {
-        let mut st = AiModelsState::new(rows(3), CatalogState::Loading);
+        let mut st = AiModelsState::new(rows(3), CatalogState::Loading, String::new());
         st.paste("m0\n");
         press(&mut st, KeyCode::Down);
         assert_eq!(chosen(&st), "a/m01");
@@ -304,7 +376,7 @@ mod tests {
         all[29].label = "x".repeat(200);
         let why = CatalogState::Failed("a very long reason\nin two lines ".repeat(9));
         for (width, height) in [(72, 15), (30, 6), (20, 3)] {
-            let mut st = AiModelsState::new(all.clone(), why.clone());
+            let mut st = AiModelsState::new(all.clone(), why.clone(), String::new());
             for _ in 0..30 {
                 let lines = st.lines(&t, width, height);
                 assert!(

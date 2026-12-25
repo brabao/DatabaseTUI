@@ -54,8 +54,14 @@ pub fn system_prompt(cx: &PromptContext) -> String {
             p.push_str("The list of tables is not included here; call list_tables to see it.\n")
         }
     }
-    p.push_str("\n## Mode\n");
+    // Said as where it starts: some models (GPT-6.2 Sol) trust what the
+    // system prompt states over any later message.
+    p.push_str("\n## Mode\nThe conversation starts in this mode:\n");
     p.push_str(&mode_text(AgentMode::ReadOnly));
+    p.push_str(
+        "\nThe user can switch the mode at any time; a message then tells you the new one, \
+         which replaces this.",
+    );
     p.push_str(
         "\n\n## Working rules\n\
          - Investigate with small, aggregated queries (COUNT, MIN/MAX, GROUP BY) before \
@@ -98,6 +104,19 @@ pub fn mode_message(mode: AgentMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without it, GPT-6.2 Sol went on in Read-only mode whatever the later
+    /// messages said.
+    #[test]
+    fn the_mode_of_the_prompt_is_only_the_first() {
+        let p = system_prompt(&cx());
+        let mode = &p[p.find("## Mode").unwrap()..p.find("## Working rules").unwrap()];
+        assert!(
+            mode.contains("starts in this mode:\nRead-only mode"),
+            "{mode}"
+        );
+        assert!(mode.contains("replaces this"), "{mode}");
+    }
 
     fn cx() -> PromptContext {
         PromptContext {

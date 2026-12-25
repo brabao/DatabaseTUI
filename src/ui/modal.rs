@@ -21,7 +21,7 @@ use crate::app::keys::{
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::{AfterTx, TxTarget};
 use crate::config::connections::{display_order, sections, ConnectionConfig};
-use crate::config::settings::ProviderKind;
+use crate::config::settings::{ProviderKind, ProviderSettings};
 use crate::db::worker::RunKind;
 use crate::export::job::{ExportRequest, ExportScope};
 use crate::export::{ExportOptions, Format};
@@ -236,8 +236,8 @@ pub enum Modal {
     AiNotice {
         /// The editor tab whose question waits.
         conv_tab: u64,
-        /// The provider that asks.
-        provider: ProviderKind,
+        /// The provider asked.
+        cfg: Box<ProviderSettings>,
         /// The provider's label (who receives the data).
         provider_label: String,
     },
@@ -1168,7 +1168,7 @@ impl Modal {
             } if i < v.len() => *selected = i,
             Modal::Palette(p) if i < p.matches.len() => p.selected = i,
             Modal::RunPart(st) if i < st.items.len() => st.selected = i,
-            Modal::AiModels(st) if i < st.len() => st.selected = i,
+            Modal::AiModels(st) if i < st.len() => st.select(i),
             Modal::ConnectionForm(f) if f.docker_picker.is_some() && i < f.docker.list().len() => {
                 f.docker_picker = Some(i);
                 f.error = None;
@@ -1823,15 +1823,12 @@ impl ModalView<'_> {
                 (AI_KEY_WIDTH, rows.saturating_add(2))
             }
             Modal::AiNotice {
-                provider,
+                cfg,
                 provider_label,
                 ..
             } => {
                 let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
-                let rows = wrapped_rows(
-                    &ai_notice_lines(*provider, provider_label, self.theme),
-                    inner,
-                );
+                let rows = wrapped_rows(&ai_notice_lines(cfg, provider_label, self.theme), inner);
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
             Modal::SshHostKey { hop, .. } => (
@@ -2230,10 +2227,10 @@ impl Widget for ModalView<'_> {
                 usize::from(inner.width),
             ),
             Modal::AiNotice {
-                provider,
+                cfg,
                 provider_label,
                 ..
-            } => ai_notice_lines(*provider, provider_label, t),
+            } => ai_notice_lines(cfg, provider_label, t),
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
             Modal::ConfirmAnalyze {
                 items,
@@ -2514,7 +2511,10 @@ fn ai_key_head(provider: ProviderKind, from_env: bool, t: &Theme) -> Vec<Line<'s
     )];
     if from_env {
         out.push(Line::styled(
-            trf(Msg::AiKeyEnvWins, &[("var", &provider.key_var())]),
+            trf(
+                Msg::AiKeyEnvWins,
+                &[("var", &provider.key_var().unwrap_or_default())],
+            ),
             Style::default().fg(t.warning),
         ));
     }
@@ -2547,17 +2547,23 @@ fn ai_key_lines(
 }
 
 /// The lines of the [`Modal::AiNotice`].
-fn ai_notice_lines(kind: ProviderKind, provider: &str, t: &Theme) -> Vec<Line<'static>> {
+fn ai_notice_lines(cfg: &ProviderSettings, provider: &str, t: &Theme) -> Vec<Line<'static>> {
     let text = Style::default().fg(t.text);
     let mut out = vec![Line::styled(
         trf(Msg::AiNoticeBody, &[("provider", &provider)]),
         text,
     )];
-    // Someone else gets the data too.
-    if kind == ProviderKind::OpenRouter {
-        out.push(Line::default());
-        out.push(Line::styled(tr(Msg::AiNoticeRouter), text));
-    }
+    // Where else the data goes, or that it goes nowhere.
+    let url = [("url", &cfg.base_url as &dyn std::fmt::Display)];
+    let more = match cfg.kind {
+        ProviderKind::OpenRouter => tr(Msg::AiNoticeRouter).to_string(),
+        ProviderKind::Ollama if cfg.ollama_cloud() => tr(Msg::AiNoticeCloud).to_string(),
+        ProviderKind::Ollama if cfg.on_this_machine() => trf(Msg::AiNoticeLocal, &url),
+        ProviderKind::Ollama => trf(Msg::AiNoticeServer, &url),
+        ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::XAi => return out,
+    };
+    out.push(Line::default());
+    out.push(Line::styled(more, text));
     out
 }
 
@@ -5101,7 +5107,7 @@ mod tests {
         assert_eq!(
             summary(&Modal::AiNotice {
                 conv_tab: 1,
-                provider: ProviderKind::Anthropic,
+                cfg: Box::default(),
                 provider_label: "p".into()
             }),
             [(BtnConfirm, "Enter", false), (BtnCancel, "Esc", false)]

@@ -32,6 +32,9 @@ pub(super) struct AiEntry {
 impl AiEntry {
     /// `provider · model`, as the AI tab's header shows it.
     fn label(&self) -> String {
+        if self.cfg.model.is_empty() {
+            return self.cfg.kind.name().to_string();
+        }
         format!("{} · {}", self.cfg.kind.name(), self.cfg.model)
     }
 }
@@ -40,13 +43,33 @@ impl AiEntry {
 /// closes.
 #[derive(Debug, Default)]
 pub(super) enum ModelCatalog {
-    /// Not there: never asked, or the last try failed.
+    /// Never asked.
     #[default]
     Missing,
+    /// The last try failed (why); the next time the list opens tries again.
+    Failed(String),
     /// On its way.
     Loading,
     /// Here.
     Ready(Vec<ModelInfo>),
+}
+
+/// The models of an Ollama server, asked every time the list opens: they
+/// are installed and removed outside the app.
+#[derive(Debug, Default)]
+pub(super) struct LocalModels {
+    /// An answer is on its way.
+    loading: bool,
+    /// The models that can call tools, as last told.
+    models: Vec<String>,
+    /// Why the last answer did not come.
+    error: Option<ProviderError>,
+}
+
+/// Whether `a` and `b` name the same Ollama model: `x` is `x:latest`.
+fn same_local(a: &str, b: &str) -> bool {
+    let bare = |m: &str| m.strip_suffix(":latest").unwrap_or(m).to_string();
+    bare(a) == bare(b)
 }
 
 /// `n` with at most `decimals` decimal places.
@@ -154,8 +177,9 @@ impl App {
             .map(|(name, _)| name.clone())
     }
 
-    /// The list: the configured entries (Anthropic's first), then the
-    /// catalog. The model in use is there even if neither has it.
+    /// The list: the configured entries by service, each with the other
+    /// models it offers, then OpenRouter's catalog. The model in use is
+    /// there even if none has it.
     fn ai_model_rows(&self) -> Vec<ModelRow> {
         let current = self.ai_active_entry();
         let router = self.ai_router_entry();
@@ -168,35 +192,61 @@ impl App {
                 .as_ref()
                 .is_some_and(|e| e.name == name && e.cfg.model == model)
         };
-        let mut entries: Vec<AiEntry> = self
-            .ai
-            .settings
-            .providers
-            .iter()
-            .map(|(name, cfg)| AiEntry {
-                name: name.clone(),
-                cfg: cfg.clone(),
-            })
-            .collect();
-        if let Some(e) = &current {
-            if !entries.contains(e) {
-                entries.push(e.clone());
+        let mut entries: Vec<AiEntry> = Vec::new();
+        for (name, cfg) in &self.ai.settings.providers {
+            let mut models: Vec<&str> = Vec::new();
+            if !cfg.model.is_empty() {
+                models.push(&cfg.model);
             }
+            if let Some(e) = current.as_ref().filter(|e| e.name == *name) {
+                if !e.cfg.model.is_empty() && e.cfg.model != cfg.model {
+                    models.push(&e.cfg.model);
+                }
+            }
+            if name == cfg.kind.id() {
+                for m in cfg.kind.suggested_models() {
+                    if !models.contains(m) {
+                        models.push(m);
+                    }
+                }
+            }
+            for m in self.ai.local.get(name).iter().flat_map(|l| &l.models) {
+                if !models.iter().any(|have| same_local(have, m)) {
+                    models.push(m);
+                }
+            }
+            entries.extend(models.into_iter().map(|model| AiEntry {
+                name: name.clone(),
+                cfg: ProviderSettings {
+                    model: model.to_string(),
+                    ..cfg.clone()
+                },
+            }));
         }
-        entries.sort_by_key(|e| e.cfg.kind != ProviderKind::Anthropic);
+        // Stable: the entries of a service keep their order.
+        entries.sort_by_key(|e| ProviderKind::ALL.iter().position(|k| *k == e.cfg.kind));
         let configured = entries.into_iter().filter_map(|e| {
             let in_router = router.as_deref() == Some(e.name.as_str());
-            let known = catalog.iter().find(|m| m.id == e.cfg.model);
+            let kind = e.cfg.kind;
+            // OpenRouter lists the models of the direct keys too.
+            let id = match kind {
+                ProviderKind::OpenAi => format!("openai/{}", e.cfg.model),
+                ProviderKind::XAi => format!("x-ai/{}", e.cfg.model),
+                _ => e.cfg.model.clone(),
+            };
+            let known = catalog
+                .iter()
+                .find(|m| kind != ProviderKind::Ollama && m.id == id);
             if in_router && known.is_some() {
                 return None;
             }
-            let anthropic = e.cfg.kind == ProviderKind::Anthropic;
             Some(ModelRow {
                 current: is_current(&e.name, &e.cfg.model),
                 recommended: false,
+                no_key: !self.ai_has_key(kind),
                 label: if in_router {
                     e.cfg.model.clone()
-                } else if e.name == e.cfg.kind.id() {
+                } else if e.name == kind.id() {
                     e.label()
                 } else {
                     format!("{} · {}", e.name, e.cfg.model)
@@ -204,20 +254,27 @@ impl App {
                 context: known
                     .and_then(|m| m.context)
                     .map_or_else(String::new, tokens),
-                price: if anthropic {
-                    tr(Msg::AiModelsDirect).to_string()
-                } else {
-                    price(known.and_then(|m| m.price))
+                price: match kind {
+                    ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::XAi => {
+                        tr(Msg::AiModelsDirect).to_string()
+                    }
+                    ProviderKind::Ollama if e.cfg.ollama_cloud() => {
+                        tr(Msg::AiModelsCloud).to_string()
+                    }
+                    ProviderKind::Ollama => tr(Msg::AiModelsLocal).to_string(),
+                    ProviderKind::OpenRouter => price(known.and_then(|m| m.price)),
                 },
                 provider: e.name,
                 model: e.cfg.model,
             })
         });
+        let router_no_key = !self.ai_has_key(ProviderKind::OpenRouter);
         let listed = catalog.iter().map(|m| {
             let provider = router.clone().unwrap_or_default();
             ModelRow {
                 current: is_current(&provider, &m.id),
                 recommended: m.recommended(),
+                no_key: router_no_key,
                 label: m.id.clone(),
                 context: m.context.map_or_else(String::new, tokens),
                 price: price(m.price),
@@ -228,14 +285,58 @@ impl App {
         configured.chain(listed).collect()
     }
 
+    /// What the list's last line says of the models asked for.
+    fn ai_catalog_state(&self) -> CatalogState {
+        let failed = |provider: &str, msg: &str| {
+            trf(
+                Msg::AiModelsFailed,
+                &[("provider", &provider), ("msg", &msg)],
+            )
+        };
+        let mut said = Vec::new();
+        match &self.ai.catalog {
+            ModelCatalog::Loading => return CatalogState::Loading,
+            ModelCatalog::Failed(why) => said.push(failed(ProviderKind::OpenRouter.name(), why)),
+            ModelCatalog::Missing | ModelCatalog::Ready(_) => {}
+        }
+        let used = self.ai_active_entry();
+        for (name, cfg) in &self.ai.settings.providers {
+            let Some(local) = self.ai.local.get(name) else {
+                continue;
+            };
+            // Most people have no Ollama: only who uses it is told that it
+            // does not answer.
+            let uses = used.as_ref().is_some_and(|e| e.name == *name)
+                || *cfg != ProviderSettings::of(ProviderKind::Ollama);
+            match &local.error {
+                Some(e @ ProviderError::NotRunning(_)) if uses => said.push(e.localized()),
+                Some(ProviderError::NotRunning(_)) => {}
+                Some(e) => said.push(failed(name, &e.localized())),
+                None if !local.loading && local.models.is_empty() => {
+                    said.push(failed(cfg.kind.name(), tr(Msg::AiModelsNoneLocal)));
+                }
+                None => {}
+            }
+        }
+        if said.is_empty() {
+            CatalogState::Ready
+        } else {
+            CatalogState::Failed(said.join(" · "))
+        }
+    }
+
     /// "AI: choose the model": opens the list, asking OpenRouter for its
-    /// models when they are not here yet.
+    /// models when they are not here yet and the Ollama servers for theirs.
     pub(in crate::app) fn ai_choose_model(&mut self) {
         self.focus_ai();
         if self.modal.is_some() {
             return;
         }
-        if matches!(self.ai.catalog, ModelCatalog::Missing) && self.ai_router_entry().is_some() {
+        let ask = matches!(
+            self.ai.catalog,
+            ModelCatalog::Missing | ModelCatalog::Failed(_)
+        );
+        if ask && self.ai_router_entry().is_some() {
             self.ai.catalog = ModelCatalog::Loading;
             let factory = self.ai.factory.clone();
             let events = self.events.clone();
@@ -244,14 +345,28 @@ impl App {
                 let _ = events.send(AppEvent::AiModelsLoaded(models));
             });
         }
-        let state = if matches!(self.ai.catalog, ModelCatalog::Loading) {
-            CatalogState::Loading
-        } else {
-            CatalogState::Ready
-        };
+        for (name, cfg) in &self.ai.settings.providers {
+            if cfg.kind != ProviderKind::Ollama {
+                continue;
+            }
+            let local = self.ai.local.entry(name.clone()).or_default();
+            if std::mem::replace(&mut local.loading, true) {
+                continue;
+            }
+            local.error = None;
+            let (name, url) = (name.clone(), cfg.base_url.clone());
+            let factory = self.ai.factory.clone();
+            let events = self.events.clone();
+            self.rt.spawn(async move {
+                let models = factory.ollama_models(&url).await;
+                let _ = events.send(AppEvent::AiLocalModelsLoaded(name, models));
+            });
+        }
+        let used = self.ai_active_entry().map(|e| e.name);
         self.modal = Some(Modal::AiModels(AiModelsState::new(
             self.ai_model_rows(),
-            state,
+            self.ai_catalog_state(),
+            used.unwrap_or_default(),
         )));
     }
 
@@ -261,17 +376,35 @@ impl App {
         &mut self,
         models: Result<Vec<ModelInfo>, ProviderError>,
     ) {
-        let state = match models {
-            Ok(models) => {
-                self.ai.catalog = ModelCatalog::Ready(models);
-                CatalogState::Ready
-            }
-            Err(e) => {
-                self.ai.catalog = ModelCatalog::Missing;
-                CatalogState::Failed(e.localized())
-            }
+        self.ai.catalog = match models {
+            Ok(models) => ModelCatalog::Ready(models),
+            Err(e) => ModelCatalog::Failed(e.localized()),
         };
-        let rows = self.ai_model_rows();
+        self.ai_refresh_list();
+    }
+
+    /// The models of the Ollama server of `entry` came, or why they did not.
+    pub(in crate::app) fn on_ai_local_models_loaded(
+        &mut self,
+        entry: String,
+        models: Result<Vec<String>, ProviderError>,
+    ) {
+        let (models, error) = match models {
+            Ok(models) => (models, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let local = LocalModels {
+            loading: false,
+            models,
+            error,
+        };
+        self.ai.local.insert(entry, local);
+        self.ai_refresh_list();
+    }
+
+    /// Shows what came in the list, if it is still open.
+    fn ai_refresh_list(&mut self) {
+        let (rows, state) = (self.ai_model_rows(), self.ai_catalog_state());
         if let Some(Modal::AiModels(st)) = &mut self.modal {
             st.update(rows, state);
         }
@@ -339,6 +472,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_is_the_tag_of_a_bare_name() {
+        assert!(same_local("qwen3", "qwen3:latest"));
+        assert!(!same_local("qwen3", "qwen3:4b"));
+    }
 
     #[test]
     fn numbers_are_short() {

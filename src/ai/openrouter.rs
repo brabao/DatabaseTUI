@@ -5,7 +5,7 @@
 use futures_util::StreamExt;
 use serde_json::Value;
 
-use super::anthropic::http::{build_client, transport_error};
+use super::http::{build_client, transport_error, ClientOptions};
 use super::types::ProviderError;
 
 /// The models that can call tools, which the agent works through.
@@ -93,7 +93,7 @@ fn model(v: &Value) -> Option<ModelInfo> {
 
 /// Asks OpenRouter for its catalog.
 pub async fn fetch() -> Result<Vec<ModelInfo>, ProviderError> {
-    let client = tokio::task::spawn_blocking(|| build_client(true))
+    let client = tokio::task::spawn_blocking(|| build_client(ClientOptions::default()))
         .await
         .unwrap_or_else(|e| Err(e.to_string()))
         .map_err(ProviderError::Network)?;

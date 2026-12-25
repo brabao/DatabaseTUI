@@ -39,7 +39,7 @@ pub struct ConnectionConfig {
     #[serde(default, skip_serializing_if = "is_false")]
     pub ai_notice_accepted: bool,
     /// The other providers it was accepted for
-    /// ([`ProviderKind::id`]): each one gets the data, so each one asks.
+    /// ([`ProviderSettings::notice_id`]): each one gets the data, so each one asks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ai_notice_accepted_for: Vec<String>,
     /// Engine-specific parameters, flattened into the same TOML table.
@@ -48,22 +48,21 @@ pub struct ConnectionConfig {
 }
 
 impl ConnectionConfig {
-    /// Whether the AI agent's first-use notice was accepted for `kind`.
-    pub fn ai_notice_accepted_by(&self, kind: ProviderKind) -> bool {
-        match kind {
-            ProviderKind::Anthropic => self.ai_notice_accepted,
-            other => self.ai_notice_accepted_for.iter().any(|p| p == other.id()),
+    /// Whether the AI agent's first-use notice was accepted for `notice`
+    /// ([`ProviderSettings::notice_id`]).
+    pub fn ai_notice_accepted_by(&self, notice: &str) -> bool {
+        if notice == ProviderKind::Anthropic.id() {
+            return self.ai_notice_accepted;
         }
+        self.ai_notice_accepted_for.iter().any(|p| p == notice)
     }
 
-    /// Records that the notice was accepted for `kind`.
-    pub fn accept_ai_notice(&mut self, kind: ProviderKind) {
-        match kind {
-            ProviderKind::Anthropic => self.ai_notice_accepted = true,
-            other if !self.ai_notice_accepted_by(other) => {
-                self.ai_notice_accepted_for.push(other.id().to_string());
-            }
-            _ => {}
+    /// Records that the notice was accepted for `notice`.
+    pub fn accept_ai_notice(&mut self, notice: &str) {
+        if notice == ProviderKind::Anthropic.id() {
+            self.ai_notice_accepted = true;
+        } else if !self.ai_notice_accepted_by(notice) {
+            self.ai_notice_accepted_for.push(notice.to_string());
         }
     }
 

@@ -43,6 +43,8 @@ pub enum AiBlocker {
     },
     /// The system keyring is still being asked for the key.
     CheckingKey,
+    /// The Ollama entry names no model; `Enter` opens the list.
+    NoModel,
 }
 
 impl AiBlocker {
@@ -56,11 +58,12 @@ impl AiBlocker {
                 Msg::AiNoKey,
                 &[
                     ("provider", &provider.name()),
-                    ("var", &provider.key_var()),
+                    ("var", &provider.key_var().unwrap_or_default()),
                     ("key", key),
                 ],
             ),
             AiBlocker::CheckingKey => text(l, Msg::AiKeyChecking).to_string(),
+            AiBlocker::NoModel => text(l, Msg::AiNoModel).to_string(),
         }
     }
 }

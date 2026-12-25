@@ -30,7 +30,7 @@ mod models;
 mod session;
 
 use key::KeyLookup;
-use models::{AiEntry, ModelCatalog};
+use models::{AiEntry, LocalModels, ModelCatalog};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -94,6 +94,8 @@ pub(super) struct AiState {
     choice: Option<AiChoice>,
     /// OpenRouter's models.
     catalog: ModelCatalog,
+    /// The models of each `[ai.providers]` entry that is an Ollama server.
+    local: HashMap<String, LocalModels>,
     /// The provider made for the last question, with the entry name and
     /// settings it was made from; reused while they (and the factory and
     /// the key, whose setters clear it) stay the same.
@@ -373,9 +375,9 @@ impl AiState {
     /// The state at startup: no conversation, the real providers, the key
     /// from the environment.
     pub(super) fn new(settings: AiSettings) -> AiState {
-        let env_keys = [ProviderKind::Anthropic, ProviderKind::OpenRouter]
+        let env_keys = ProviderKind::ALL
             .into_iter()
-            .filter_map(|kind| Some((kind, usable_key(std::env::var(kind.key_var()).ok()?)?)))
+            .filter_map(|kind| Some((kind, usable_key(std::env::var(kind.key_var()?).ok()?)?)))
             .collect();
         AiState {
             convs: HashMap::new(),
@@ -392,6 +394,7 @@ impl AiState {
             settings,
             choice: None,
             catalog: ModelCatalog::default(),
+            local: HashMap::new(),
             provider: None,
         }
     }
@@ -508,6 +511,9 @@ impl App {
                 AiBlocker::CheckingKey
             });
         }
+        if entry.cfg.model.is_empty() {
+            return Some(AiBlocker::NoModel);
+        }
         None
     }
 
@@ -558,15 +564,19 @@ impl App {
         self.focus_ai();
         let question = self.ai.input.text.trim().to_string();
         if question.is_empty() {
-            // The panel says that Enter types the missing key.
-            if matches!(self.ai_blocker(), Some(AiBlocker::NoKey { .. })) {
-                self.ai_open_key_dialog(false);
+            // What the panel says that Enter does.
+            match self.ai_blocker() {
+                Some(AiBlocker::NoKey { .. }) => self.ai_open_key_dialog(false),
+                Some(AiBlocker::NoModel) => self.ai_choose_model(),
+                _ => {}
             }
             return;
         }
         match self.ai_blocker() {
             // No key: the keyring is asked (in a task), then the dialog.
             Some(AiBlocker::NoKey { .. } | AiBlocker::CheckingKey) => return self.ai_need_key(),
+            // The question waits in the input line.
+            Some(AiBlocker::NoModel) => return self.ai_choose_model(),
             Some(b) => {
                 self.set_status(b.message(crate::i18n::locale()), MessageLevel::Warning);
                 return;
@@ -592,10 +602,10 @@ impl App {
         let Some((used, provider)) = self.ai_provider() else {
             return;
         };
-        if self.ai_notice_pending() {
+        if self.ai_notice_pending(&used.cfg) {
             // The question stays in the input line while the notice is
             // open (and if it is declined).
-            self.ai_ask_notice(used.cfg.kind, provider.label());
+            self.ai_ask_notice(used.cfg, provider.label());
             return;
         }
         let cx = self.ai_prompt_context(tab_id);
