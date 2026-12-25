@@ -14,7 +14,7 @@
 use super::ast::{Comparison, Cond, CondKind, Expr, ExprKind, JoinKind, Name, Node, Select};
 use super::error::{part, SqlError, SqlErrorKind};
 use super::js::{Js, Key};
-use super::names::{dotted, variable, Names, Place};
+use super::names::{dotted, variable, Names, Place, Within};
 use super::{cond, group};
 
 /// The conditions that `c` is, joined by `AND`: only itself when it is no `AND`.
@@ -58,7 +58,7 @@ pub(super) fn stages(select: &Select, names: &Names<'_>) -> Result<Vec<Js>, SqlE
         // The collection of the first one is of index 1.
         let new = i + 1;
         let name = &join.source.name;
-        let names = names.with_first(new + 1);
+        let names = names.with_first(new + 1).within(Within::On);
         let Match {
             local,
             foreign,

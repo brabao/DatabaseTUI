@@ -6,8 +6,10 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use bson::{doc, Bson, Document};
-use databasetui::mongo::sql::{translate, SqlErrorKind};
+use databasetui::mongo::sql::translate;
 use sqlx::SqliteConnection;
 
 use common::mongo::{seed, targets, Scratch, DB};
@@ -216,6 +218,57 @@ async fn a_select_with_joins_answers_as_in_sqlite() {
 /// Random `SELECT`s with one `JOIN` or two.
 struct Joins(Random);
 
+/// A name of a column in the place of its expression.
+struct ByName {
+    name: String,
+    column: String,
+    /// Why it is refused, if it is.
+    refused: Option<Refused>,
+}
+
+/// Why the name of a column is refused, and what the message says to write.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Refused {
+    /// In a `HAVING`, where no column is seen: its expression.
+    InHaving,
+    /// In a `GROUP BY`, where it is a field of a column: that field.
+    IsField,
+    /// In a `GROUP BY`, where the column can be calculated from the other keys, and the name may
+    /// be a field: the field, of any collection.
+    MayBeField,
+}
+
+/// A `SELECT` with a `{0}`, a `{1}`… in the place of each name of a column.
+struct Groups {
+    sql: String,
+    names: Vec<ByName>,
+}
+
+impl Groups {
+    /// The statement with `texts` in the place of the names, and where each one is.
+    fn with(&self, texts: &[&str]) -> (String, Vec<usize>) {
+        let (mut sql, mut places) = (String::new(), Vec::new());
+        let mut rest = self.sql.as_str();
+        for (i, text) in texts.iter().enumerate() {
+            let (before, after) = rest.split_once(&format!("{{{i}}}")).unwrap();
+            sql += before;
+            places.push(sql.len());
+            sql += text;
+            rest = after;
+        }
+        (sql + rest, places)
+    }
+}
+
+/// The aliases that have the field `name` in `sql`: those of `a.name`.
+fn aliases_with<'a>(sql: &str, name: &str, all: &[&'a str]) -> Vec<&'a str> {
+    let has = |alias: &&&str| {
+        let field = regex::Regex::new(&format!(r"\b{alias}\.{name}\b")).unwrap();
+        field.is_match(sql)
+    };
+    all.iter().filter(has).copied().collect()
+}
+
 /// The alias of each collection.
 const ALIASES: [&str; 3] = ["a", "b", "c"];
 
@@ -343,15 +396,31 @@ impl Joins {
         }
     }
 
+    /// The names of `count` columns: half of them are the ones of fields or of a collection.
+    fn names(&mut self, count: usize) -> Vec<String> {
+        let mut names = Vec::new();
+        for i in 0..count {
+            let name = *self.0.of(&["k", "l", "n", "s", "v", "m", "b"]);
+            let is_new = !names.iter().any(|other| other == name);
+            names.push(match is_new && self.0.below(2) == 0 {
+                true => name.to_string(),
+                false => format!("c{i}"),
+            });
+        }
+        names
+    }
+
     /// Rows of values, in the order of all the documents or of the ones of `a`.
     fn rows(&mut self) -> String {
         let (from, all) = self.from();
         let is_of_first = self.0.below(3) == 0;
         let of = if is_of_first { &all[..1] } else { all };
         let count = 1 + self.0.below(3);
-        let columns: Vec<_> = (0..count)
-            .map(|i| format!("{} AS c{i}", self.value(of)))
-            .collect();
+        let names = self.names(count);
+        let columns = names
+            .iter()
+            .map(|name| format!("{} AS {name}", self.value(of)));
+        let columns: Vec<_> = columns.collect();
         let mut sql = format!("SELECT {} {from}", columns.join(", "));
         let direction = *self.0.of(&["", " DESC"]);
         if is_of_first {
@@ -359,7 +428,7 @@ impl Joins {
             sql += &format!(" ORDER BY a.n{direction}, a._id");
         } else if self.0.below(2) == 0 {
             let first = match self.0.below(3) {
-                0 => format!("c0{direction}, "),
+                0 => format!("{}{direction}, ", names[0]),
                 1 => format!("{}{direction}, ", self.number(all)),
                 _ => String::new(),
             };
@@ -372,8 +441,8 @@ impl Joins {
         sql
     }
 
-    /// Groups, and the same `SELECT` with no name of a column in its `GROUP BY`.
-    fn groups(&mut self) -> (String, String) {
+    /// Groups, some by the name of a column.
+    fn groups(&mut self) -> Groups {
         let (from, all) = self.from();
         let mut keys: Vec<String> = Vec::new();
         for _ in 0..self.0.below(4) {
@@ -401,32 +470,130 @@ impl Joins {
             });
         }
         let columns: Vec<_> = keys.iter().chain(&aggregates).cloned().collect();
-        let having = match self.0.below(3) {
+        let names = self.names(columns.len());
+        let named = columns.iter().zip(&names);
+        let named: Vec<_> = named
+            .map(|(sql, name)| format!("{sql} AS {name}"))
+            .collect();
+        let named = named.join(", ");
+        let mut by_name = Vec::new();
+        let mut by = Vec::new();
+        for (i, (key, name)) in keys.iter().zip(&names).enumerate() {
+            if self.0.below(2) == 0 {
+                by.push(key.clone());
+                continue;
+            }
+            let others = keys.iter().enumerate().filter(|(n, _)| *n != i);
+            let others: Vec<_> = others.map(|(_, key)| key.as_str()).collect();
+            let is_only_field = all.iter().any(|alias| *key == format!("{alias}.{name}"));
+            let refused = if is_only_field {
+                None
+            } else if !aliases_with(&named, name, all).is_empty() {
+                Some(Refused::IsField)
+            } else {
+                is_calculated(key, &others).then_some(Refused::MayBeField)
+            };
+            by.push(format!("{{{}}}", by_name.len()));
+            by_name.push(ByName {
+                name: name.clone(),
+                column: key.clone(),
+                refused,
+            });
+        }
+        let by = match by.is_empty() {
+            true => String::new(),
+            false => format!(" GROUP BY {}", by.join(", ")),
+        };
+        let having = match self.0.below(4) {
             0 => {
                 let aggregate = self.0.of(&aggregates);
                 format!(" HAVING {aggregate} > 1 OR {aggregate} IS NULL")
             }
+            1 => {
+                let i = self.0.below(columns.len());
+                let place = by_name.len();
+                by_name.push(ByName {
+                    name: names[i].clone(),
+                    column: columns[i].clone(),
+                    refused: Some(Refused::InHaving),
+                });
+                let aggregate = self.0.of(&aggregates);
+                format!(" HAVING {{{place}}} IS NOT NULL OR {aggregate} > 1")
+            }
             _ => String::new(),
         };
-        let named = columns.iter().enumerate();
-        let named: Vec<_> = named.map(|(i, sql)| format!("{sql} AS c{i}")).collect();
         // By all of them: two rows in any order are the same.
         let order: Vec<_> = (1..=columns.len()).rev().map(|n| n.to_string()).collect();
         let distinct = self.0.of(&["", "", "DISTINCT "]);
-        let sql = |by: Vec<String>| {
-            let by = match by.is_empty() {
-                true => String::new(),
-                false => format!(" GROUP BY {}", by.join(", ")),
-            };
-            let (named, order) = (named.join(", "), order.join(", "));
-            format!("SELECT {distinct}{named} {from}{by}{having} ORDER BY {order}")
+        let order = order.join(", ");
+        Groups {
+            sql: format!("SELECT {distinct}{named} {from}{by}{having} ORDER BY {order}"),
+            names: by_name,
+        }
+    }
+}
+
+/// Whether `key` is an expression of the `others`: with a number in the place of each of them,
+/// it has no field left.
+fn is_calculated(key: &str, others: &[&str]) -> bool {
+    let mut others = others.to_vec();
+    others.sort_by_key(|other| std::cmp::Reverse(other.len()));
+    let mut left = key.to_string();
+    for other in others {
+        // No name of a field is the start of another.
+        left = left.replace(other, "1");
+    }
+    aliases_with(&left, r"\w+", &ALIASES).is_empty()
+}
+
+/// `groups` as they are taken: each name that the rule refuses is refused, with the message
+/// that the rule says, and no other is. Then the name has the expression of its column.
+fn as_taken(groups: &Groups, refusals: &mut HashMap<Refused, usize>, what: &str) -> String {
+    let mut texts: Vec<&str> = groups.names.iter().map(|by| by.name.as_str()).collect();
+    let mut left: Vec<Option<Refused>> = groups.names.iter().map(|by| by.refused).collect();
+    let columns = groups.sql.split_once(" FROM ").unwrap().0;
+    loop {
+        let (sql, places) = groups.with(&texts);
+        let Err(err) = translate(&sql) else {
+            assert!(left.iter().all(Option::is_none), "{what}: {sql}\n{left:?}");
+            return sql;
         };
-        let names = |(i, key): (usize, &String)| match self.0.below(2) {
-            0 => format!("c{i}"),
-            _ => key.clone(),
+        let message = err.what.message();
+        let name = places.iter().position(|place| *place == err.at);
+        let refused = name.and_then(|i| Some((i, left[i].take()?)));
+        let Some((i, refused)) = refused else {
+            panic!("{what}: {sql}\n{} {message}", err.at);
         };
-        let by = keys.iter().enumerate().map(names).collect();
-        (sql(by), sql(keys.clone()))
+        *refusals.entry(refused).or_default() += 1;
+        let said = message.split('`').skip(1).step_by(2);
+        let said: Vec<&str> = said.skip(1).collect();
+        let ByName { name, column, .. } = &groups.names[i];
+        // A long one is cut, and one with an operator is in parentheses.
+        let is_column = |text: &&str| {
+            let whole = format!("({column})");
+            let start = text.trim_end_matches('…');
+            column.starts_with(start) || whole.starts_with(start)
+        };
+        let is_field_of = |text: &str, aliases: &[&str]| {
+            aliases
+                .iter()
+                .any(|alias| *text == format!("{alias}.{name}"))
+        };
+        let is_right = match refused {
+            Refused::InHaving => said.iter().any(is_column),
+            Refused::MayBeField => said.iter().all(|text| is_field_of(text, &ALIASES)),
+            Refused::IsField => {
+                let of_columns = aliases_with(columns, name, &ALIASES);
+                let is_field = said.iter().all(|text| is_field_of(text, &of_columns));
+                // Only in an aggregate it would not give the column.
+                is_field || said.iter().all(is_column)
+            }
+        };
+        assert!(
+            is_right && !said.is_empty(),
+            "{what}: {sql}\n{refused:?} {message}"
+        );
+        texts[i] = column;
     }
 }
 
@@ -439,31 +606,34 @@ async fn random_joins_are_the_ones_of_sqlite() {
         let collections = Collections::new(&t, "random_joins", &docs).await;
         let mut lite = on_lite(&docs).await;
         let mut joins = Joins(Random(seed_of_selects));
-        let (mut found, mut of_names) = (0, 0);
+        let (mut found, mut by_name, mut refusals) = (0, 0, HashMap::new());
         for n in 0..4_000 {
+            let what = format!("{}, seed {seed_of_selects:#x}, SELECT {n}", t.name);
             let (sql, other) = match n % 3 {
-                0 => joins.groups(),
+                0 => {
+                    let groups = joins.groups();
+                    let sql = as_taken(&groups, &mut refusals, &what);
+                    let of_columns: Vec<_> = groups.names.iter().map(|by| &*by.column).collect();
+                    let (other, _) = groups.with(&of_columns);
+                    by_name += usize::from(sql != other);
+                    (sql, other)
+                }
                 _ => {
                     let sql = joins.rows();
                     (sql.clone(), sql)
                 }
             };
-            let what = format!("{}, seed {seed_of_selects:#x}, SELECT {n}", t.name);
-            let mut on_mongo = collections.select(&sql);
-            // A name that may be a field of any of them.
-            if let Err(err) = translate(&on_mongo) {
-                let is_meant = matches!(err.what, SqlErrorKind::ColumnOrField(..));
-                assert!(is_meant && sql != other, "{what}: {sql}\n{}", err.message());
-                on_mongo = collections.select(&other);
-                of_names += 1;
-            }
+            let on_mongo = collections.select(&sql);
             let sqls = (on_mongo.as_str(), other.as_str());
             let rows = check_same(&mut mongo, &mut lite, sqls, &what).await;
             found += usize::from(rows > 1);
         }
         // One that finds nothing says little.
-        assert!(found > 2_000, "{found}");
-        assert!(of_names > 10, "{of_names}");
+        assert!(found > 1_500, "{found}");
+        assert!(by_name > 200, "{by_name}");
+        for refused in [Refused::InHaving, Refused::IsField, Refused::MayBeField] {
+            assert!(refusals.get(&refused) > Some(&20), "{refusals:?}");
+        }
     }
 }
 
@@ -682,6 +852,50 @@ async fn what_a_join_does_with_arrays() {
             };
             let pairs: Vec<_> = rows.iter().map(pair).collect();
             assert_eq!(pairs.join(" "), want, "{}: {on}", t.name);
+        }
+    }
+}
+
+/// §6 of the spec: what is calculated though SQL would not need it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_fails_in_a_row_that_has_no_pair() {
+    let docs = [
+        vec![
+            doc! {"_id": 1, "k": 1, "s": "ab"},
+            doc! {"_id": 2, "k": 9, "s": 5},
+        ],
+        vec![doc! {"_id": 1, "k": 1}],
+        Vec::new(),
+    ];
+    for t in targets() {
+        let collections = Collections::new(&t, "join_fails", &docs).await;
+        let mut s = open(&t).await;
+        let from = "SELECT a._id FROM t a JOIN u b ON a.k = b.k";
+        // The second document has no pair. In the `ON` nothing is calculated of it.
+        let rows = answer(
+            &mut s,
+            &collections.select(&format!("{from} AND LENGTH(a.s) = 2")),
+        )
+        .await;
+        check_rows(&rows.1, &[vec![Cell::Number(1.0)]], t.name);
+        for (rest, why) in [
+            (
+                "WHERE LENGTH(a.s) = 2",
+                "$strLenCP requires a string argument",
+            ),
+            // Constants, in a branch that is never reached.
+            (
+                "WHERE CASE WHEN 1 = 2 THEN 1 / 0 ELSE 1 END = 1",
+                "divide by zero",
+            ),
+            (
+                "AND CASE WHEN 1 = 2 THEN 1 / 0 ELSE 1 END = 1",
+                "divide by zero",
+            ),
+        ] {
+            let sql = collections.select(&format!("{from} {rest}"));
+            let err = run(&mut s, &translate(&sql).unwrap().js).await.unwrap_err();
+            assert!(err.to_string().contains(why), "{}: {sql}\n{err}", t.name);
         }
     }
 }

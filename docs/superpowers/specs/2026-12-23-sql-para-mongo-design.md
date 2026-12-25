@@ -112,8 +112,15 @@ mudam a divisão nem o realce.
   qualificador é a última parte do nome.
 - `cliente.endereco.cidade` é um caminho. Se a primeira parte é um apelido da consulta, ela é o
   qualificador; senão, é um campo. Com `JOIN`, todo campo precisa de qualificador: não há esquema
-  para decidir, e o erro mostra como escrever (`p.total`). Um nome sozinho só é aceito num `ORDER BY` ou num
-  `GROUP BY`, quando é o de uma coluna.
+  para decidir, e o erro mostra como escrever (`p.total`, `p.endereco.cidade`). Um nome sozinho só é aceito num
+  `ORDER BY` ou num `GROUP BY`, quando é o de uma coluna.
+- **O que uma mensagem dessas manda escrever é sempre aceito naquele lugar**, com aspas quando o nome precisa
+  delas (`"order".total`). O nome de uma coluna que não é só o campo leva à expressão dela: `HAVING total > 10`
+  a `SUM(p.total)`, `WHERE cliente = 'Ana'` a `c.nome`, e `n * 2`, com `a.k + 1 AS n`, a `(a.k + 1)`. Quando há
+  também um campo com esse nome, ela mostra os dois; quando a expressão é um agregado, num `WHERE` ou num `ON`,
+  ela diz para usar o `HAVING`. O nome de uma coleção leva a um campo dela: `COUNT(c)` a `c._id`. Depois de um
+  grupo só aparecem os campos que ele tem, ou um agregado (`MAX(p.total)`). Uma expressão com mais de 40
+  letras aparece cortada.
 - Duas coleções com o mesmo apelido são um erro; apelidos que só diferem nas maiúsculas são duas
   coleções. O apelido pode ser qualquer nome que serve de campo, também `_id`, `v0` ou só dígitos.
 - Nomes diferenciam maiúsculas. Aspas servem para palavras reservadas, espaços e acentos. Um
@@ -159,7 +166,8 @@ mudam a divisão nem o realce.
   existe: é um erro que sugere `t.x`, que é sempre o campo, ou repetir a expressão da coluna.
 - Com `JOIN`, o `x` de um `GROUP BY x` seria o campo de alguma das coleções, e não se sabe de qual. Ele é a
   coluna quando ela é esse campo (`c.uf … GROUP BY uf`), ou quando o SQL recusaria o campo. Quando uma
-  coluna usa o campo numa expressão (`LOWER(c.uf) AS uf … GROUP BY uf`), falta o qualificador; quando a coluna
+  coluna usa o campo numa expressão (`LOWER(c.uf) AS uf … GROUP BY uf`), falta o qualificador, e o erro mostra o
+  campo que ela usa (`c.uf`); quando a coluna
   pode ser calculada a partir das outras chaves, é o erro dos dois nomes. O mesmo nome num `HAVING` é sempre um
   erro.
 
@@ -398,7 +406,8 @@ Vai para a documentação, com exemplos:
   num `MIN` ou `MAX`, é menor que qualquer número.
 - `19.9` não é igual a um `Decimal128` de 19.9: use `CAST(19.9 AS DECIMAL)`.
 - Uma função que recebe um valor do tipo errado faz a consulta falhar, e não só aquela linha. Com `JOIN`,
-  também numa linha que não teria par: a parte do `WHERE` da primeira coleção é calculada antes.
+  também numa linha que não teria par: a parte do `WHERE` da primeira coleção é calculada antes. Uma conta só
+  de constantes que falha (`1 / 0`) faz a consulta falhar também num ramo de um `CASE` a que nunca se chega.
 - `SUM` de nenhum número é 0, e não `NULL`: `SUM(a) IS NULL` nunca vale, e `SUM(a) / COUNT(*)` de nenhuma
   linha é uma divisão por zero (`AVG(a)` dá `NULL`). `SUM` e `AVG` ignoram o que não é número, também `'10'`
   e `TRUE`.

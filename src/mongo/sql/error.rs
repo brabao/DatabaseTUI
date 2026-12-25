@@ -150,13 +150,27 @@ pub enum SqlErrorKind {
     TooDeep,
     /// A qualifier that is not the one of the collection, and the one that is.
     Qualifier(String, String),
-    /// The start of a path that is none of the collections of a `JOIN`, and the ones there
-    /// are.
-    NotACollection(String, String),
+    /// The start of a path that is none of the collections of a `JOIN`, the ones there are, and
+    /// how to write the path as a field.
+    NotACollection(String, String, String),
+    /// A collection in an `ON` before the one of its own `JOIN`.
+    LaterCollection(String),
+    /// The name of a collection where a field goes, and a field of it.
+    CollectionAsField(String, String),
     /// A field with no qualifier in a `SELECT` with a `JOIN`, and the same with one.
     NoQualifier(String, String),
     /// The same of a name between `"`, which may be meant as a text.
     QuotedNoQualifier(String, String),
+    /// A field with no qualifier in a `SELECT` with a `JOIN`, which the groups do not have
+    /// either, and how it may be there.
+    NoQualifierInGroup(String, String),
+    /// The name of a column where it is not seen, in a `SELECT` with a `JOIN`, and its
+    /// expression.
+    ColumnNotSeen(String, String),
+    /// The same of a name that is a field too, and the field with its qualifier.
+    ColumnNotSeenOrField(String, String, String),
+    /// The same in a `WHERE` or an `ON`, when the expression is an aggregate.
+    AggregateOrField(String, String, String),
     /// The qualifier of two collections.
     DuplicateAlias(String),
     /// An `ON` with no equality of a field of each side, and one for example.
@@ -358,11 +372,30 @@ impl SqlErrorKind {
             Arguments(p, usage) => trf(Msg::SqlArguments, &[("usage", usage), ("part", p)]),
             TooDeep => trf(Msg::SqlTooDeep, &[("n", &super::ast::MAX_DEPTH)]),
             Qualifier(p, name) => trf(Msg::SqlQualifier, &[("name", name), ("part", p)]),
-            NotACollection(p, list) => trf(Msg::SqlNotACollection, &[("list", list), ("part", p)]),
+            NotACollection(p, list, field) => trf(
+                Msg::SqlNotACollection,
+                &[("list", list), ("field", field), ("part", p)],
+            ),
+            LaterCollection(p) => with(Msg::SqlLaterCollection, p),
+            CollectionAsField(p, field) => {
+                trf(Msg::SqlCollectionAsField, &[("field", field), ("part", p)])
+            }
             NoQualifier(p, field) => trf(Msg::SqlNoQualifier, &[("field", field), ("part", p)]),
             QuotedNoQualifier(p, field) => {
                 trf(Msg::SqlQuotedNoQualifier, &[("field", field), ("part", p)])
             }
+            NoQualifierInGroup(p, field) => {
+                trf(Msg::SqlNoQualifierInGroup, &[("field", field), ("part", p)])
+            }
+            ColumnNotSeen(p, e) => trf(Msg::SqlColumnNotSeen, &[("expression", e), ("part", p)]),
+            ColumnNotSeenOrField(p, e, field) => trf(
+                Msg::SqlColumnNotSeenOrField,
+                &[("expression", e), ("field", field), ("part", p)],
+            ),
+            AggregateOrField(p, e, field) => trf(
+                Msg::SqlAggregateOrField,
+                &[("expression", e), ("field", field), ("part", p)],
+            ),
             DuplicateAlias(p) => with(Msg::SqlDuplicateAlias, p),
             NoJoinEquality(p, on) => trf(Msg::SqlNoJoinEquality, &[("on", on), ("part", p)]),
             AggregateInOn(p) => with(Msg::SqlAggregateInOn, p),
@@ -486,7 +519,13 @@ mod tests {
             AllWithGroup("p.*".into()),
             NoGroup("9".into()),
             DistinctOrder(p()),
-            NotACollection("cliente".into(), "p, c, regioes".into()),
+            NotACollection("cliente".into(), "p, c".into(), "p.cliente.nome".into()),
+            LaterCollection("regioes".into()),
+            CollectionAsField("clientes".into(), "MAX(clientes._id)".into()),
+            NoQualifierInGroup("total".into(), "MAX(p.total)".into()),
+            ColumnNotSeen("total".into(), "SUM(p.total)".into()),
+            ColumnNotSeenOrField("uf".into(), "LOWER(c.uf)".into(), "c.uf".into()),
+            AggregateOrField("total".into(), "SUM(p.total)".into(), "p.total".into()),
             NoQualifier("total".into(), "p.total`, `c.total".into()),
             QuotedNoQualifier("\"SP\"".into(), "p.\"SP\"`, `c.\"SP\"".into()),
             DuplicateAlias("p".into()),

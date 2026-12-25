@@ -445,13 +445,15 @@ fn an_alias_is_any_name() {
 #[test]
 fn what_a_select_with_joins_may_not_have() {
     use SqlErrorKind::{
-        AggregateInOn, ArrayIndex, ColumnInHaving, ColumnOrField, DistinctOrder, DuplicateAlias,
-        DuplicateColumn, NoJoinEquality, NoOrder, NoQualifier, NotACollection, NotGrouped,
-        Qualifier, QuotedNoQualifier, SecondAll,
+        AggregateInOn, ArrayIndex, CollectionAsField, ColumnNotSeen, ColumnOrField, DistinctOrder,
+        DuplicateAlias, DuplicateColumn, LaterCollection, NoJoinEquality, NoOrder, NoQualifier,
+        NotACollection, NotGrouped, Qualifier, QuotedNoQualifier, SecondAll,
     };
     let two = |what: fn(String, String) -> SqlErrorKind, a: &str, b: &str| what(a.into(), b.into());
+    let none_of = |name: &str, list: &str, field: &str| {
+        NotACollection(name.into(), list.into(), field.into())
+    };
     let on = "a.x = b.x";
-    let ab = "a, b";
     // `^` is where the refusal is, and `{on}` a good `ON`.
     for (sql, what) in [
         // A field with no collection, in every clause.
@@ -465,7 +467,7 @@ fn what_a_select_with_joins_may_not_have() {
         ),
         (
             "SELECT ^b FROM a JOIN b ON {on}",
-            two(NoQualifier, "b", "a.b`, `b.b"),
+            two(CollectionAsField, "b", "b._id"),
         ),
         (
             "SELECT * FROM a JOIN b ON a.x = ^x",
@@ -477,7 +479,7 @@ fn what_a_select_with_joins_may_not_have() {
         ),
         (
             "SELECT a.k AS n FROM a JOIN b ON {on} WHERE a.k = 1 AND ^n = 1",
-            two(NoQualifier, "n", "a.n`, `b.n"),
+            two(ColumnNotSeen, "n", "a.k"),
         ),
         (
             "SELECT a.k FROM a JOIN b ON {on} GROUP BY a.k, ^w",
@@ -486,11 +488,11 @@ fn what_a_select_with_joins_may_not_have() {
         // A column has the field in it, so that there is one.
         (
             "SELECT LOWER(a.uf) AS uf FROM a JOIN b ON {on} GROUP BY ^uf",
-            two(NoQualifier, "uf", "a.uf`, `b.uf"),
+            two(NoQualifier, "uf", "a.uf"),
         ),
         (
             "SELECT b.uf FROM a JOIN b ON {on} GROUP BY uf HAVING ^uf = 'SP'",
-            two(NoQualifier, "uf", "a.uf`, `b.uf"),
+            two(NoQualifier, "uf", "b.uf"),
         ),
         (
             "SELECT b.uf, SUM(a.k) AS n FROM a JOIN b ON {on} GROUP BY uf ORDER BY SUM(^k)",
@@ -510,7 +512,7 @@ fn what_a_select_with_joins_may_not_have() {
         ),
         (
             "SELECT * FROM a JOIN b ON {on} WHERE b.uf = ^\"SP\"",
-            two(QuotedNoQualifier, "\"SP\"", "a.\"SP\"`, `b.\"SP\""),
+            two(QuotedNoQualifier, "\"SP\"", "a.SP`, `b.SP"),
         ),
         // Of a column that may be a field too.
         (
@@ -527,33 +529,33 @@ fn what_a_select_with_joins_may_not_have() {
         ),
         (
             "SELECT b.uf, COUNT(*) AS n FROM a JOIN b ON {on} GROUP BY uf HAVING ^n > 1",
-            two(ColumnInHaving, "n", "a.n`, `b.n"),
+            two(ColumnNotSeen, "n", "COUNT(*)"),
         ),
         // What is before the first dot is not a collection.
         (
             "SELECT ^c.k FROM a JOIN b ON {on}",
-            two(NotACollection, "c", ab),
+            none_of("c", "a, b", "a.c.k"),
         ),
         (
             "SELECT a.k, ^c.* FROM a JOIN b ON {on}",
-            two(NotACollection, "c", ab),
+            none_of("c", "a, b", "a.*"),
         ),
         (
             "SELECT a.k FROM a JOIN b ON {on} WHERE ^e.uf = 'SP'",
-            two(NotACollection, "e", ab),
+            none_of("e", "a, b", "a.e.uf"),
         ),
         // Only the ones up to it are there for an `ON`.
         (
             "SELECT * FROM a JOIN b ON {on} AND ^c.x = 1 JOIN c ON c.x = b.x",
-            two(NotACollection, "c", ab),
+            LaterCollection("c".into()),
         ),
         (
             "SELECT * FROM a JOIN b ON ^c.x = b.x JOIN c ON c.x = b.x",
-            two(NotACollection, "c", ab),
+            LaterCollection("c".into()),
         ),
         (
             "SELECT LOWER(a.e) AS e FROM a JOIN b ON {on} ORDER BY ^e.uf",
-            two(NotACollection, "e", ab),
+            none_of("e", "a, b", "a.e.uf"),
         ),
         // The one that is meant is shown.
         (
@@ -578,7 +580,7 @@ fn what_a_select_with_joins_may_not_have() {
         ),
         (
             "SELECT ^t.k FROM t p JOIN t q ON p.x = q.x",
-            two(NotACollection, "t", "p, q"),
+            none_of("t", "p, q", "p.t.k"),
         ),
         // Aliases.
         (

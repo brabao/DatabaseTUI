@@ -8,6 +8,11 @@ use super::ast::{Expr, Name, Select, Source, Span};
 use super::error::{part, SqlError, SqlErrorKind};
 use super::js::Js;
 
+mod unqualified;
+
+use unqualified::written;
+pub(super) use unqualified::Within;
+
 /// The names that a part of a `SELECT` may use.
 #[derive(Clone)]
 pub(crate) struct Names<'t> {
@@ -16,6 +21,11 @@ pub(crate) struct Names<'t> {
     /// How many of them there are here: an `ON` has the ones up to its own.
     visible: usize,
     documents: Documents,
+    /// The part of the `SELECT` where they are.
+    within: Within,
+    /// The columns, also where nothing sees them, to say so of a field that does not say its
+    /// collection.
+    known: Rc<[(Name, &'t Expr)]>,
     /// The columns, which only an `ORDER BY` knows. One goes before a field of
     /// the same name.
     columns: Vec<Column>,
@@ -190,6 +200,8 @@ impl<'t> Names<'t> {
             collections: Rc::new(Collections { all, by_name }),
             visible,
             documents: Documents::ByName,
+            within: Within::Select,
+            known: Rc::default(),
             columns: Vec::new(),
             expressions: Rc::default(),
             unseen: None,
@@ -224,6 +236,22 @@ impl<'t> Names<'t> {
             ..self.clone()
         }
         .afresh()
+    }
+
+    /// The same names in another part of the `SELECT`.
+    pub(super) fn within(&self, within: Within) -> Names<'t> {
+        Names {
+            within,
+            ..self.clone()
+        }
+    }
+
+    /// The same names, where a message may tell of the `columns` of the `SELECT`.
+    pub(super) fn knowing(&self, columns: &[(Name, &'t Expr)]) -> Names<'t> {
+        Names {
+            known: columns.into(),
+            ..self.clone()
+        }
     }
 
     /// The same names, and `columns`.
@@ -318,9 +346,10 @@ impl<'t> Names<'t> {
         }
     }
 
-    /// The refusal of the name of a column at `span` in a `HAVING`.
-    pub(super) fn column_in_having(&self, span: Span) -> SqlError {
-        let field = self.qualified(span);
+    /// The refusal of the name of a column at `span` in a `HAVING`, which `path` starts with.
+    pub(super) fn column_in_having(&self, path: &[Name], span: Span) -> SqlError {
+        let first = std::slice::from_ref(&self.collections.all[0].name);
+        let field = part(&written(&[first, path].concat()));
         self.refusal(|name| SqlErrorKind::ColumnInHaving(name, field), span)
     }
 
@@ -366,49 +395,37 @@ impl<'t> Names<'t> {
         self.sources().iter().map(|source| &source.name)
     }
 
-    /// The name at `span` as a field of the collection, to show in a message: of each of
-    /// the first ones, when there are many.
-    pub(super) fn qualified(&self, span: Span) -> String {
-        const MOST: usize = 3;
-        let field = self.text(span);
-        let of = |source: &&Source| {
-            let name = source.name.as_str();
-            part(
-                &match name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                    true => format!("{name}.{field}"),
-                    false => format!("\"{}\".{field}", name.replace('"', "\"\"")),
-                },
-            )
-        };
-        let mut all: Vec<_> = self.sources().iter().take(MOST).map(of).collect();
-        if self.sources().len() > MOST {
-            all.push("…".into());
-        }
-        all.join("`, `")
-    }
-
     /// The refusal of `name` as a qualifier, unless it is one.
     pub(crate) fn check_qualifier(&self, name: &Name, at: usize) -> Result<(), SqlError> {
         match self.collection_called(name) {
             Some(_) => Ok(()),
             // As a path that starts with it.
-            None => Err(self.not_a_qualifier(&[name.clone(), name.clone()], at)),
+            None => {
+                let example = || format!("{}.*", shown(&self.collections.all[0].name));
+                Err(self.not_a_qualifier(&[name.clone(), name.clone()], example, at))
+            }
         }
     }
 
-    /// The refusal of the start of `path` as a qualifier.
-    fn not_a_qualifier(&self, path: &[Name], at: usize) -> SqlError {
+    /// The refusal of the start of `path` as a qualifier. The `example` is of what to write
+    /// when it is meant as something else.
+    fn not_a_qualifier(
+        &self,
+        path: &[Name],
+        example: impl FnOnce() -> String,
+        at: usize,
+    ) -> SqlError {
         let what = match self.wrong_qualifier(path) {
-            Some((written, name)) => SqlErrorKind::Qualifier(part(&written), part(name.as_str())),
+            Some((written, name)) => SqlErrorKind::Qualifier(part(&written), shown(name)),
             None => {
                 let written = part(path[0].as_str());
                 match self.sources() {
-                    [source] => SqlErrorKind::Qualifier(written, part(source.name.as_str())),
+                    [source] => SqlErrorKind::Qualifier(written, shown(&source.name)),
                     _ => {
                         // No message shows more of them.
-                        let names = self.qualifiers().map(Name::as_str).take(50);
-                        let names: Vec<_> = names.collect();
-                        SqlErrorKind::NotACollection(written, part(&names.join(", ")))
+                        let names: Vec<_> = self.qualifiers().map(shown).take(50).collect();
+                        let names = part(&names.join(", "));
+                        SqlErrorKind::NotACollection(written, names, example())
                     }
                 }
             }
@@ -416,21 +433,9 @@ impl<'t> Names<'t> {
         SqlError { what, at }
     }
 
-    /// The refusal of the field `path`, at `span`, that does not say its collection.
-    fn no_qualifier(&self, path: &[Name], span: Span) -> SqlError {
-        if path.len() > 1 {
-            return self.not_a_qualifier(path, span.start);
-        }
-        let what = match path[0].is_in_double_quotes() {
-            true => SqlErrorKind::QuotedNoQualifier,
-            false => SqlErrorKind::NoQualifier,
-        };
-        self.refusal(|name| what(name, self.qualified(span)), span)
-    }
-
     /// An equality that an `ON` of the collection of index `i` could have, as an example.
     pub(super) fn equality_of(&self, i: usize) -> String {
-        let name = |i: usize| self.collections.all[i].name.as_str();
+        let name = |i: usize| shown(&self.collections.all[i].name);
         format!("{}.x = {}.y", name(i), name(0))
     }
 
@@ -455,13 +460,17 @@ impl<'t> Names<'t> {
         let mut columns = self.columns.iter().filter(|_| !is_qualified);
         let (place, inside) = if let Some(column) = columns.find(|column| column.leads(path)) {
             (column.place.clone(), &path[1..])
+        } else if self.is_joined() && !is_qualified {
+            return Err(self.unqualified(path, span));
         } else if let Some(grouped) = &self.grouped {
             let place = match grouped.before.place(path, span)? {
                 Place::Field(path) => grouped.place_of_path(&path),
                 Place::Variable(..) => None,
             };
             return place.ok_or_else(|| match (&self.unseen, path) {
-                (Some(unseen), [name]) if unseen.contains(name) => self.column_in_having(span),
+                (Some(unseen), [name]) if unseen.contains(name) => {
+                    self.column_in_having(path, span)
+                }
                 (Some(_), [name]) if name.is_in_double_quotes() => {
                     self.refusal(SqlErrorKind::QuotedInHaving, span)
                 }
@@ -469,18 +478,15 @@ impl<'t> Names<'t> {
             });
         } else if let Some(i) = self.collection_of(path) {
             let document = self.document(i);
-            let nowhere = || self.not_a_qualifier(path, span.start);
+            let nowhere = || self.not_a_qualifier(path, String::new, span.start);
             (document.ok_or_else(nowhere)?, &path[1..])
-        } else if self.is_joined() {
-            return Err(self.no_qualifier(path, span));
         } else if self.wrong_qualifier(path).is_some() {
-            return Err(self.not_a_qualifier(path, span.start));
+            return Err(self.not_a_qualifier(path, String::new, span.start));
         } else {
             (Place::Field(Vec::new()), path)
         };
         // In a query `a.0` is the first element of an array too, and in an
         // expression only a field.
-        let is_position = |name: &Name| name.as_str().bytes().all(|b| b.is_ascii_digit());
         if inside.iter().any(is_position) {
             let what = SqlErrorKind::ArrayIndex(part(&dotted(path)));
             return Err(SqlError {
@@ -512,7 +518,17 @@ impl<'t> Names<'t> {
     }
 }
 
-/// `path` as a person writes it, and as MongoDB has it.
+/// Whether `name` is the position of an element of an array.
+fn is_position(name: &Name) -> bool {
+    name.as_str().bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The name of a collection, for a message.
+fn shown(name: &Name) -> String {
+    part(&written(std::slice::from_ref(name)))
+}
+
+/// `path` as MongoDB has it.
 pub(super) fn dotted(path: &[Name]) -> String {
     let names: Vec<_> = path.iter().map(Name::as_str).collect();
     names.join(".")

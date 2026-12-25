@@ -2229,6 +2229,20 @@ pub enum Msg {
     SqlDistinctOrder,
     /// SELECT on MongoDB: `{part}` starts a path and is none of the collections `{list}`.
     SqlNotACollection,
+    /// SELECT on MongoDB: collection `{part}`, in an `ON` before its own.
+    SqlLaterCollection,
+    /// SELECT on MongoDB: collection `{part}` where a field goes, as `{field}`.
+    SqlCollectionAsField,
+    /// SELECT on MongoDB: field `{part}` with no collection nor in the groups, and `{field}`,
+    /// which would be there.
+    SqlNoQualifierInGroup,
+    /// SELECT on MongoDB: the name `{part}` of a column where it is not seen, and its
+    /// `{expression}`.
+    SqlColumnNotSeen,
+    /// SELECT on MongoDB: the same when there is a `{field}` too.
+    SqlColumnNotSeenOrField,
+    /// SELECT on MongoDB: the same where the `{expression}`, an aggregate, may not be.
+    SqlAggregateOrField,
     /// SELECT on MongoDB: field `{part}` with no collection, and `{field}` with one.
     SqlNoQualifier,
     /// SELECT on MongoDB: the same of a `{part}` between double quotes.
@@ -4870,8 +4884,20 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlNoGroup) => "`{part}` não é a posição de uma coluna deste SELECT: agrupe por um campo ou uma expressão.",
         (Locale::En, Msg::SqlDistinctOrder) => "`{part}` is not a column of this SELECT DISTINCT: add it there, or order by one that is.",
         (Locale::PtBr, Msg::SqlDistinctOrder) => "`{part}` não é uma coluna deste SELECT DISTINCT: ponha lá, ou ordene por uma que seja.",
-        (Locale::En, Msg::SqlNotACollection) => "`{part}` is none of the collections ({list}): with a JOIN, a field starts with one of them.",
-        (Locale::PtBr, Msg::SqlNotACollection) => "`{part}` não é uma das coleções ({list}): com um JOIN, todo campo começa por uma delas.",
+        (Locale::En, Msg::SqlNotACollection) => "`{part}` is none of the collections ({list}). With a JOIN, a field is written as in `{field}`.",
+        (Locale::PtBr, Msg::SqlNotACollection) => "`{part}` não é uma das coleções ({list}). Com um JOIN, um campo se escreve como em `{field}`.",
+        (Locale::En, Msg::SqlLaterCollection) => "`{part}` is joined after this ON, which does not see it: use it in its own ON.",
+        (Locale::PtBr, Msg::SqlLaterCollection) => "`{part}` só entra depois deste ON, que não vê essa coleção: use-a no ON dela.",
+        (Locale::En, Msg::SqlCollectionAsField) => "`{part}` is a collection, not a field: write one of its fields, as in `{field}`.",
+        (Locale::PtBr, Msg::SqlCollectionAsField) => "`{part}` é uma coleção, não um campo: escreva um campo dela, como em `{field}`.",
+        (Locale::En, Msg::SqlNoQualifierInGroup) => "`{part}` has to say its collection and be in the GROUP BY or in an aggregate, as in `{field}`.",
+        (Locale::PtBr, Msg::SqlNoQualifierInGroup) => "`{part}` precisa dizer a coleção e estar no GROUP BY ou num agregado, como em `{field}`.",
+        (Locale::En, Msg::SqlColumnNotSeen) => "`{part}` is a column, which is not seen here: write its expression, `{expression}`.",
+        (Locale::PtBr, Msg::SqlColumnNotSeen) => "`{part}` é uma coluna, que não é vista aqui: escreva a expressão dela, `{expression}`.",
+        (Locale::En, Msg::SqlColumnNotSeenOrField) => "`{part}` is a column, not seen here: write its expression, `{expression}`, or the field, `{field}`.",
+        (Locale::PtBr, Msg::SqlColumnNotSeenOrField) => "`{part}` é uma coluna, não vista aqui: escreva a expressão dela, `{expression}`, ou o campo, `{field}`.",
+        (Locale::En, Msg::SqlAggregateOrField) => "`{part}` is `{expression}`, not accepted here: use a HAVING, or write the field, `{field}`.",
+        (Locale::PtBr, Msg::SqlAggregateOrField) => "`{part}` é `{expression}`, não aceito aqui: use um HAVING, ou escreva o campo, `{field}`.",
         (Locale::En, Msg::SqlNoQualifier) => "`{part}` does not say which collection it is of, and there is a JOIN: write `{field}`.",
         (Locale::PtBr, Msg::SqlNoQualifier) => "`{part}` não diz de qual coleção é, e há um JOIN: escreva `{field}`.",
         (Locale::En, Msg::SqlQuotedNoQualifier) => "`{part}` is a name. For a text, use single quotes: `'…'`; for a field, `{field}`.",

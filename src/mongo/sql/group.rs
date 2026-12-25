@@ -15,7 +15,7 @@ use super::ast::{Aggregate, Expr, ExprKind, Item, Name, Node, Select};
 use super::error::{part, SqlError, SqlErrorKind};
 use super::expr::{is_not_null, kind, may_be_null, value, written, Kind};
 use super::js::{Js, Key};
-use super::names::{Grouped, Names, Place, Texts};
+use super::names::{Grouped, Names, Place, Texts, Within};
 use super::translate::Columns;
 
 /// Where the value of `e` is, when the group before `names` calculated the whole of
@@ -48,6 +48,7 @@ pub(super) fn calculated(e: &Expr, names: &Names<'_>) -> Result<Option<Place>, S
 /// What a `$group` has for `aggregate`. The set of a `COUNT(DISTINCT a)` is counted
 /// in the [next stage](Group::stages).
 fn accumulator(aggregate: &Aggregate, names: &Names<'_>) -> Result<Js, SqlError> {
+    let names = &names.within(Within::Aggregate);
     let one = || Js::op("$sum", Js::Int(1));
     let number = |of: &Expr| {
         no_aggregate(Node::Expr(of), SqlErrorKind::NestedAggregate, names)?;
@@ -111,9 +112,10 @@ impl<'t> Group<'t> {
         }
     }
 
-    /// Groups by `e` too, unless there is a key that means the same.
-    fn add_key(&mut self, e: &Expr) -> Result<(), SqlError> {
-        let js = value(e, &self.before.afresh())?;
+    /// Groups by `e`, which is in the part `within` of the `SELECT`, too, unless there is a key
+    /// that means the same.
+    fn add_key(&mut self, e: &Expr, within: Within) -> Result<(), SqlError> {
+        let js = value(e, &self.before.within(within).afresh())?;
         let n = self.keys.len();
         let place = vec![Name::internal("_id", None), Name::internal("k", Some(n))];
         if self.places.insert(e, js.to_string(), place) {
@@ -221,7 +223,7 @@ pub(super) fn group_by<'t>(
     }
     let mut group = Group::new(names);
     for key in keys(select, columns, names)? {
-        group.add_key(key)?;
+        group.add_key(key, Within::GroupBy)?;
     }
     for node in after {
         group.add_aggregates(node)?;
@@ -237,7 +239,7 @@ pub(super) fn distinct<'t>(
 ) -> Result<(Vec<Js>, Names<'t>), SqlError> {
     let mut group = Group::new(names);
     for (_, column) in &columns.values {
-        group.add_key(column)?;
+        group.add_key(column, Within::Select)?;
     }
     let names = group.names(SqlErrorKind::DistinctOrder);
     Ok((group.stages(false), names))
@@ -284,12 +286,19 @@ fn keys<'e>(
             let at = by.span.start;
             return Err(SqlError { what, at });
         }
-        if name.is_none() {
+        let Some(name) = name else {
             keys.push(column);
-        } else if seen.insert(name) {
+            continue;
+        };
+        if seen.insert(name) {
             let i = keys.len();
             let text = value(column, &names.afresh())?.to_string();
-            doubtful.push(Doubtful { i, column, text });
+            doubtful.push(Doubtful {
+                i,
+                name,
+                column,
+                text,
+            });
             keys.push(by);
         }
     }
@@ -309,6 +318,7 @@ fn is_field(column: &Expr, name: &Name, names: &Names<'_>) -> bool {
 struct Doubtful<'e> {
     /// Its index among the keys.
     i: usize,
+    name: &'e Name,
     column: &'e Expr,
     /// The JavaScript of the column.
     text: String,
@@ -340,15 +350,15 @@ fn decide<'e>(
     let mut group = Group::new(names);
     let mut times: HashMap<&str, usize> = HashMap::new();
     for doubtful in &doubtful {
-        group.add_key(doubtful.column)?;
+        group.add_key(doubtful.column, Within::Select)?;
         *times.entry(&doubtful.text).or_default() += 1;
     }
     let mut certain = Group::new(names);
     let mut names_left = doubtful.iter().map(|doubtful| doubtful.i).peekable();
     for (i, key) in keys.iter().enumerate() {
         if names_left.next_if_eq(&i).is_none() {
-            certain.add_key(key)?;
-            group.add_key(key)?;
+            certain.add_key(key, Within::GroupBy)?;
+            group.add_key(key, Within::GroupBy)?;
         }
     }
     let places = Rc::new(group.places);
@@ -382,7 +392,7 @@ fn decide<'e>(
     };
     if let Some(name) = refused {
         let span = keys[name.i].span;
-        let field = names.qualified(span);
+        let field = names.qualified(name.name);
         let refused = |name| SqlErrorKind::ColumnOrField(name, field);
         return Err(SqlError {
             what: refused(part(names.text(span))),
@@ -404,7 +414,8 @@ pub(super) fn fields_of(columns: &Columns<'_>, names: &Names<'_>) -> HashSet<Nam
         Node::Expr(column).walk(&mut |node| {
             if let Node::Expr(e) = node {
                 if let ExprKind::Field(path) = &e.kind {
-                    if names.place(path, e.span).is_ok() {
+                    let is_whole = !names.is_joined() || names.is_qualified(path);
+                    if is_whole && names.place(path, e.span).is_ok() {
                         fields.extend(names.inside(path).first().cloned());
                     }
                 }

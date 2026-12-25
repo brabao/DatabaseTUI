@@ -10,7 +10,7 @@ use super::ast::{Cond, Expr, ExprKind, Item, JoinKind, Name, Node, Order, Select
 use super::error::{part, SqlError, SqlErrorKind};
 use super::expr::{is_a_choice, may_be_null, paths_read, value, written};
 use super::js::{collection, Js, Key};
-use super::names::{Column, Names, Place, Texts};
+use super::names::{Column, Names, Place, Texts, Within};
 use super::notes::{self, Note};
 use super::{cond, group, join, literal, parse};
 
@@ -41,6 +41,7 @@ pub fn translate(statement: &str) -> Result<Translation, SqlError> {
     let select = parse::parse(statement)?;
     let documents = Names::new(statement, &select)?;
     let columns = Columns::of(&select, &documents)?;
+    let documents = documents.knowing(&columns.values);
     let mut stages = Stages::default();
     if let Some(filter) = &select.filter {
         let refusal = SqlErrorKind::AggregateInWhere;
@@ -58,6 +59,7 @@ pub fn translate(statement: &str) -> Result<Translation, SqlError> {
             (rest, documents.clone(), &mut stages.filter),
         ] {
             if !parts.is_empty() {
+                let names = names.within(Within::Where);
                 to.push(Js::op("$match", cond::filter_all(&parts, &names)?));
             }
         }
@@ -74,7 +76,10 @@ pub fn translate(statement: &str) -> Result<Translation, SqlError> {
         columns.stage(&names.afresh())?;
     }
     if let Some(having) = &select.having {
-        no_column(having, &columns, &documents)?;
+        if !documents.is_joined() {
+            // With a `JOIN` no name alone is a field.
+            no_column(having, &columns, &documents)?;
+        }
         let unseen = columns.values.iter().map(|(name, _)| name.clone());
         let filter = cond::filter(having, true, &names.in_having(unseen.collect()))?;
         stages.having.push(Js::op("$match", filter));
@@ -441,12 +446,14 @@ fn no_column(having: &Cond, columns: &Columns<'_>, names: &Names<'_>) -> Result<
             let column = columns.named(&path[0]);
             let column = column.filter(|_| !names.is_qualified(path) && !fields.contains(&path[0]));
             let is_in = |column| path.len() == 1 || is_another_field(column, &path[0], names);
-            found = column.filter(|column| is_in(column)).map(|_| e.span);
+            found = column
+                .filter(|column| is_in(column))
+                .map(|_| (path, e.span));
         }
         found.is_none() && !matches!(e.kind, ExprKind::Aggregate(_))
     });
     match found {
-        Some(span) => Err(names.column_in_having(span)),
+        Some((path, span)) => Err(names.column_in_having(path, span)),
         None => Ok(()),
     }
 }
