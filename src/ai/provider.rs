@@ -6,10 +6,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::anthropic::AnthropicProvider;
+use super::http::HttpProvider;
+use super::ollama;
 use super::openrouter::{self, ModelInfo};
 use super::types::{Delta, ProviderError, Reply, ToolSpec, Turn};
-use crate::config::settings::{ProviderKind, ProviderSettings};
+use crate::config::settings::ProviderSettings;
 use crate::secrets::Secret;
 
 /// What is sent to the model: nothing secret lives here.
@@ -49,6 +50,12 @@ pub trait ProviderFactory: Send + Sync {
     async fn openrouter_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         Ok(Vec::new())
     }
+
+    /// The models of the Ollama server at `base_url` that can run the
+    /// agent. The default is for scripted factories: none.
+    async fn ollama_models(&self, _base_url: &str) -> Result<Vec<String>, ProviderError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The factory used by the app: builds the real HTTP providers.
@@ -61,21 +68,20 @@ impl ProviderFactory for DefaultProviders {
         openrouter::fetch().await
     }
 
+    async fn ollama_models(&self, base_url: &str) -> Result<Vec<String>, ProviderError> {
+        ollama::fetch(base_url).await
+    }
+
     fn make(&self, _name: &str, cfg: &ProviderSettings, key: Secret) -> Arc<dyn Provider> {
-        match cfg.kind {
-            // OpenRouter speaks the Messages API too.
-            ProviderKind::Anthropic | ProviderKind::OpenRouter => {
-                let provider = AnthropicProvider::new(cfg.clone(), key);
-                // Only the recording binary of scripts/demos.sh reads the
-                // variable: release builds never redirect the API.
-                #[cfg(feature = "demo")]
-                let provider = match demo_base_url(std::env::var(DEMO_AI_URL_VAR).ok()) {
-                    Some(url) => provider.with_base_url(&url),
-                    None => provider,
-                };
-                Arc::new(provider)
-            }
-        }
+        let provider = HttpProvider::new(cfg.clone(), key);
+        // Only the recording binary of scripts/demos.sh reads the
+        // variable: release builds never redirect the API.
+        #[cfg(feature = "demo")]
+        let provider = match demo_base_url(std::env::var(DEMO_AI_URL_VAR).ok()) {
+            Some(url) => provider.with_base_url(&url),
+            None => provider,
+        };
+        Arc::new(provider)
     }
 }
 

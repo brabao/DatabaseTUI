@@ -103,6 +103,9 @@ pub enum AppEvent {
     AiKeyNotSaved(crate::secrets::SecretError),
     /// OpenRouter's model list arrived, or why it did not.
     AiModelsLoaded(Result<Vec<crate::ai::openrouter::ModelInfo>, crate::ai::types::ProviderError>),
+    /// The models of the `[ai.providers]` entry (an Ollama server) arrived,
+    /// or why they did not.
+    AiLocalModelsLoaded(String, Result<Vec<String>, crate::ai::types::ProviderError>),
     /// A background update check installed a new release, or found one it
     /// did not install.
     Update(crate::update::Outcome),

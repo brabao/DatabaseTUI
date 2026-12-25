@@ -10,9 +10,13 @@ pub mod agent;
 pub mod anthropic;
 pub mod conversation;
 pub mod guard;
+pub mod http;
+pub mod ollama;
 pub mod openrouter;
 pub mod prompt;
 pub mod provider;
+pub mod responses;
+pub mod sse;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tools;

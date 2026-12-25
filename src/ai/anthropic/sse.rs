@@ -1,21 +1,16 @@
-//! Incremental reader of the Anthropic streaming (SSE) reply.
-//!
-//! Bytes are buffered (not strings) so a chunk may end inside a multibyte
-//! character. Each event's `data:` JSON carries a `type` field, which is what
-//! drives the reader; the `event:` line is not needed.
+//! Incremental reader of the Anthropic streaming reply.
 
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
+use crate::ai::sse::SseFrames;
 use crate::ai::types::{AssistantTurn, Delta, ProviderError, Reply, StopReason, ToolCall, Usage};
 
 /// Rebuilds a [`Reply`] from the bytes of a streaming response.
 pub struct SseReader {
-    /// Bytes of the line in progress (and any complete lines not yet handled).
-    buf: Vec<u8>,
-    /// `data:` lines of the event in progress.
-    data: Vec<String>,
+    /// The events of the stream.
+    frames: SseFrames,
     /// The content blocks rebuilt so far (the future `raw`).
     blocks: Vec<Value>,
     /// Accumulated `input_json_delta` text per block index.
@@ -35,8 +30,7 @@ impl SseReader {
     /// An empty reader.
     pub fn new() -> Self {
         SseReader {
-            buf: Vec::new(),
-            data: Vec::new(),
+            frames: SseFrames::default(),
             blocks: Vec::new(),
             tool_json: HashMap::new(),
             stop: None,
@@ -47,15 +41,9 @@ impl SseReader {
 
     /// Feeds bytes (split anywhere) and returns the fragments they completed.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, ProviderError> {
-        self.buf.extend_from_slice(bytes);
         let mut deltas = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.line(&line, &mut deltas)?;
+        for ev in self.frames.push(bytes)? {
+            self.event(&ev, &mut deltas)?;
         }
         Ok(deltas)
     }
@@ -92,42 +80,12 @@ impl SseReader {
         })
     }
 
-    /// Handles one line (without its terminator).
-    fn line(&mut self, line: &[u8], deltas: &mut Vec<Delta>) -> Result<(), ProviderError> {
-        if line.is_empty() {
-            if self.data.is_empty() {
-                return Ok(());
-            }
-            let payload = self.data.join("\n");
-            self.data.clear();
-            return self.event(&payload, deltas);
-        }
-        if line[0] == b':' {
-            return Ok(());
-        }
-        let (field, value) = match line.iter().position(|&b| b == b':') {
-            Some(i) => {
-                let v = &line[i + 1..];
-                (&line[..i], v.strip_prefix(b" ").unwrap_or(v))
-            }
-            None => (line, &line[line.len()..]),
-        };
-        if field == b"data" {
-            let v = std::str::from_utf8(value)
-                .map_err(|_| ProviderError::Protocol("invalid UTF-8 in stream".into()))?;
-            self.data.push(v.to_string());
-        }
-        Ok(())
-    }
-
-    /// Handles one complete event's JSON payload.
-    fn event(&mut self, payload: &str, deltas: &mut Vec<Delta>) -> Result<(), ProviderError> {
-        let ev: Value = serde_json::from_str(payload)
-            .map_err(|e| ProviderError::Protocol(format!("invalid event JSON: {e}")))?;
+    /// Handles one event.
+    fn event(&mut self, ev: &Value, deltas: &mut Vec<Delta>) -> Result<(), ProviderError> {
         match ev["type"].as_str().unwrap_or_default() {
             "message_start" => self.read_usage(&ev["message"]["usage"]),
             "content_block_start" => {
-                let i = index(&ev)?;
+                let i = index(ev)?;
                 if i != self.blocks.len() {
                     return Err(ProviderError::Protocol("unexpected block index".into()));
                 }
@@ -139,9 +97,9 @@ impl SseReader {
                 }
                 self.blocks.push(block.clone());
             }
-            "content_block_delta" => self.block_delta(&ev, deltas)?,
+            "content_block_delta" => self.block_delta(ev, deltas)?,
             "content_block_stop" => {
-                let i = index(&ev)?;
+                let i = index(ev)?;
                 if let Some(json_text) = self.tool_json.remove(&i) {
                     let input = if json_text.trim().is_empty() {
                         json!({})
@@ -160,7 +118,8 @@ impl SseReader {
                     self.stop = Some(match s {
                         "end_turn" => StopReason::EndTurn,
                         "tool_use" => StopReason::ToolUse,
-                        "max_tokens" => StopReason::MaxTokens,
+                        // The second: no room left in the model's context.
+                        "max_tokens" | "model_context_window_exceeded" => StopReason::MaxTokens,
                         "refusal" => StopReason::Refusal,
                         other => StopReason::Other(other.to_string()),
                     });

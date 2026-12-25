@@ -699,6 +699,9 @@ impl App {
             AppEvent::Agent(id, ev) => self.on_agent(id, ev),
             AppEvent::AiKeyLoaded(kind, found) => self.on_ai_key_loaded(kind, found),
             AppEvent::AiModelsLoaded(models) => self.on_ai_models_loaded(models),
+            AppEvent::AiLocalModelsLoaded(entry, models) => {
+                self.on_ai_local_models_loaded(entry, models);
+            }
             AppEvent::AiKeyNotSaved(e) => self.on_ai_key_not_saved(&e),
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;

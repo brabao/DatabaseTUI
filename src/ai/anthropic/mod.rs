@@ -1,9 +1,8 @@
-//! The Anthropic Messages API adapter: request body construction and the
-//! streaming (SSE) reply reader, and the HTTP transport. OpenRouter serves
-//! the same API for every company's models; what differs there is decided
-//! by [`ProviderSettings::kind`].
+//! The Anthropic Messages API: request body construction and the streaming
+//! reply reader. OpenRouter serves the same API for every company's models
+//! and Ollama for the local ones; what differs there is decided by
+//! [`ProviderSettings::kind`].
 
-pub mod http;
 pub mod sse;
 
 use serde_json::{json, Value};
@@ -12,15 +11,14 @@ use super::provider::ChatRequest;
 use super::types::Turn;
 use crate::config::settings::{ProviderKind, ProviderSettings};
 
-pub use http::AnthropicProvider;
 pub use sse::SseReader;
 
 /// The most a reply may take, on the Anthropic API.
 const MAX_TOKENS: u32 = 64_000;
-/// The same on OpenRouter, which sets aside the cost of the longest reply
+/// The same elsewhere: OpenRouter sets aside the cost of the longest reply
 /// allowed and refuses the request (402) when the credit left does not
-/// cover it.
-const MAX_TOKENS_OPENROUTER: u32 = 16_000;
+/// cover it; a local model that goes on and on is stopped sooner.
+const MAX_TOKENS_OTHERS: u32 = 16_000;
 
 /// Builds the JSON body of a streaming `POST /v1/messages` request.
 ///
@@ -42,7 +40,7 @@ pub fn request_body(req: &ChatRequest, cfg: &ProviderSettings) -> Value {
         .collect();
     let max_tokens = match cfg.kind {
         ProviderKind::Anthropic => MAX_TOKENS,
-        ProviderKind::OpenRouter => MAX_TOKENS_OPENROUTER,
+        _ => MAX_TOKENS_OTHERS,
     };
     let mut body = json!({
         "model": cfg.model,

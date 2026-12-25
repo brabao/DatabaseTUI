@@ -9,14 +9,14 @@ expression: "t.screen_sized(80, 24)"
 │ │ >                                                                        │ │
 │ │                                                 contexto     entra / sai │ │
 │ │ ●  Anthropic · claude-opus-5-5                             chave própria │ │
-│ │    anthropic/claude-opus-5.5                                           — │ │
-╰─│  ★ openai/gpt-6.2-sol                                 1M          5 / 30 │ │
-╭ │  ★ x-ai/grok-4.7                                      1M          2 / 10 │ │
-│▸│    acme/free                                         32k          grátis │ │
-│ │    acme/small                                       262k     0.075 / 0.3 │ │
-│ │                                                                          │ │
-│ │                                                                          │─╯
-│ │                                                                          │ ╮
+│ │    OpenAI · gpt-6.2-sol                               1M   chave própria │ │
+╰─│    OpenAI · gpt-6-luna                                     chave própria │ │
+╭ │    xAI · grok-4.7                                     1M   chave própria │ │
+│▸│    anthropic/claude-opus-5.5                                           — │ │
+│ │  ★ openai/gpt-6.2-sol                                 1M          5 / 30 │ │
+│ │  ★ x-ai/grok-4.7                                      1M          2 / 10 │ │
+│ │    acme/free                                         32k          grátis │─╯
+│ │    acme/small                                       262k     0.075 / 0.3 │ ╮
 │ │                                                                          │a│
 │ │                                                                          │ │
 │ │                                                                          │ │

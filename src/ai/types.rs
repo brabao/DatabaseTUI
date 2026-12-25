@@ -138,6 +138,8 @@ pub enum ProviderError {
     Overloaded,
     /// The request was rejected, with the API's message.
     BadRequest(String),
+    /// Nothing answers at the Ollama server's address (given).
+    NotRunning(String),
     /// A connection or transport failure.
     Network(String),
     /// A reply that could not be understood, or a cut stream.
@@ -153,6 +155,7 @@ impl ProviderError {
             ProviderError::RateLimited => tr(Msg::AiErrorRateLimited).to_string(),
             ProviderError::Overloaded => tr(Msg::AiErrorOverloaded).to_string(),
             ProviderError::BadRequest(m) => trf(Msg::AiErrorBadRequest, &[("msg", m)]),
+            ProviderError::NotRunning(url) => trf(Msg::AiErrorNotRunning, &[("url", url)]),
             ProviderError::Network(m) => trf(Msg::AiErrorNetwork, &[("msg", m)]),
             ProviderError::Protocol(m) => trf(Msg::AiErrorProtocol, &[("msg", m)]),
         }
@@ -199,6 +202,9 @@ mod tests {
         assert!(ProviderError::Protocol("cut".into())
             .localized()
             .contains("cut"));
+        assert!(ProviderError::NotRunning("http://box".into())
+            .localized()
+            .contains("http://box"));
         assert!(!ProviderError::Auth.localized().is_empty());
         assert!(!ProviderError::NoCredit.localized().is_empty());
         assert!(!ProviderError::RateLimited.localized().is_empty());

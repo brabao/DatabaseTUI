@@ -511,13 +511,31 @@ pub enum Msg {
     AiNoticeBody,
     /// What the notice adds for OpenRouter.
     AiNoticeRouter,
+    /// What the notice adds for a model of this machine; arg `url`.
+    AiNoticeLocal,
+    /// What the notice adds for an Ollama server elsewhere; arg `url`.
+    AiNoticeServer,
+    /// What the notice adds for one of Ollama's cloud models.
+    AiNoticeCloud,
+    /// The AI tab uses Ollama and no model was chosen.
+    AiNoModel,
+    /// The key dialog was asked for a provider that takes none; arg `provider`.
+    AiKeyNotNeeded,
+    /// Price column: the model runs on the user's own machine or server.
+    AiModelsLocal,
+    /// Price column: the model is paid by an Ollama account.
+    AiModelsCloud,
+    /// An Ollama server has no model that can call tools.
+    AiModelsNoneLocal,
+    /// Nothing answers at the Ollama server's address; arg `url`.
+    AiErrorNotRunning,
     /// Title of the model list.
     AiModelsTitle,
     /// Keys of the model list.
     AiModelsHint,
     /// The model list is on its way.
     AiModelsLoading,
-    /// The model list could not be read; arg `msg`.
+    /// A model list could not be read; args `provider`, `msg`.
     AiModelsFailed,
     /// Below the model list: what its marks and prices are.
     AiModelsLegend,
@@ -2303,14 +2321,46 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiNoticeRouter) => {
             "O OpenRouter os repassa à empresa que roda o modelo escolhido, agora ou depois; as opções de privacidade ficam na sua conta do OpenRouter."
         }
+        (Locale::En, Msg::AiNoticeLocal) => {
+            "The model runs on this computer ({url}): nothing leaves it."
+        }
+        (Locale::PtBr, Msg::AiNoticeLocal) => {
+            "O modelo roda neste computador ({url}): nada sai dele."
+        }
+        (Locale::En, Msg::AiNoticeServer) => "They go to the Ollama server at {url}.",
+        (Locale::PtBr, Msg::AiNoticeServer) => "Eles vão para o servidor Ollama em {url}.",
+        (Locale::En, Msg::AiNoticeCloud) => {
+            "This is a cloud model: your Ollama server passes them on to Ollama's own servers, which run it."
+        }
+        (Locale::PtBr, Msg::AiNoticeCloud) => {
+            "Este é um modelo na nuvem: o seu servidor Ollama os repassa aos servidores da própria Ollama, que o rodam."
+        }
+        (Locale::En, Msg::AiNoModel) => {
+            "No Ollama model chosen: press Enter to choose one of those installed"
+        }
+        (Locale::PtBr, Msg::AiNoModel) => {
+            "Nenhum modelo do Ollama escolhido: tecle Enter para escolher um dos instalados"
+        }
+        (Locale::En, Msg::AiKeyNotNeeded) => "{provider} takes no API key",
+        (Locale::PtBr, Msg::AiKeyNotNeeded) => "{provider} não usa chave de API",
+        (Locale::En, Msg::AiModelsLocal) => "local",
+        (Locale::PtBr, Msg::AiModelsLocal) => "local",
+        (Locale::En, Msg::AiModelsCloud) => "Ollama account",
+        (Locale::PtBr, Msg::AiModelsCloud) => "conta Ollama",
+        (Locale::En, Msg::AiModelsNoneLocal) => "no installed model can call tools",
+        (Locale::PtBr, Msg::AiModelsNoneLocal) => "nenhum modelo instalado usa ferramentas",
+        (Locale::En, Msg::AiErrorNotRunning) => "Ollama does not answer at {url}: is it running?",
+        (Locale::PtBr, Msg::AiErrorNotRunning) => {
+            "O Ollama não responde em {url}: ele está rodando?"
+        }
         (Locale::En, Msg::AiModelsTitle) => "AI model",
         (Locale::PtBr, Msg::AiModelsTitle) => "Modelo da IA",
         (Locale::En, Msg::AiModelsHint) => "Type to search · Enter choose · Esc cancel",
         (Locale::PtBr, Msg::AiModelsHint) => "Digite para buscar · Enter escolher · Esc cancelar",
         (Locale::En, Msg::AiModelsLoading) => "Loading the OpenRouter models…",
         (Locale::PtBr, Msg::AiModelsLoading) => "Carregando os modelos do OpenRouter…",
-        (Locale::En, Msg::AiModelsFailed) => "OpenRouter: {msg}",
-        (Locale::PtBr, Msg::AiModelsFailed) => "OpenRouter: {msg}",
+        (Locale::En, Msg::AiModelsFailed) => "{provider}: {msg}",
+        (Locale::PtBr, Msg::AiModelsFailed) => "{provider}: {msg}",
         (Locale::En, Msg::AiModelsLegend) => "● in use · ★ recommended · US$ per million tokens",
         (Locale::PtBr, Msg::AiModelsLegend) => "● em uso · ★ recomendado · US$ por milhão de tokens",
         (Locale::En, Msg::AiModelsContext) => "context",
@@ -2343,8 +2393,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiEmpty) => "Pergunte ao agente sobre este banco; Enter envia",
         (Locale::En, Msg::AiRefused) => "The model declined to answer",
         (Locale::PtBr, Msg::AiRefused) => "O modelo se recusou a responder",
-        (Locale::En, Msg::AiMaxTokens) => "The answer hit the output limit and was cut",
-        (Locale::PtBr, Msg::AiMaxTokens) => "A resposta chegou ao limite de saída e foi cortada",
+        (Locale::En, Msg::AiMaxTokens) => "The answer hit the size limit and was cut",
+        (Locale::PtBr, Msg::AiMaxTokens) => "A resposta chegou ao limite de tamanho e foi cortada",
         (Locale::En, Msg::AiStepLimit) => {
             "Step limit reached ([ai.agent] max_steps); ask again to go on"
         }

@@ -1,6 +1,7 @@
-//! Flows of the AI tab's model list: choosing among the Anthropic API and
-//! OpenRouter's models, each with its own key and its own notice. The
-//! providers and the catalog are scripted; no test talks to a real API.
+//! Flows of the AI tab's model list: choosing among the services with a key
+//! of their own, OpenRouter's models and the local ones of Ollama, each
+//! with its own notice. The providers and the lists are scripted; no test
+//! talks to a real API.
 
 mod common;
 
@@ -51,6 +52,8 @@ impl Provider for Echo {
 struct Factory {
     made: Mutex<Vec<(String, String, String)>>,
     catalogs: Mutex<VecDeque<Result<Vec<ModelInfo>, ProviderError>>>,
+    /// What an Ollama server answers (absent: nobody does).
+    installed: Mutex<Option<Vec<String>>>,
 }
 
 #[async_trait]
@@ -67,6 +70,11 @@ impl ProviderFactory for Factory {
     async fn openrouter_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         let next = self.catalogs.lock().unwrap().pop_front();
         next.unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    async fn ollama_models(&self, base_url: &str) -> Result<Vec<String>, ProviderError> {
+        let installed = self.installed.lock().unwrap().clone();
+        installed.ok_or_else(|| ProviderError::NotRunning(base_url.to_string()))
     }
 }
 
@@ -105,7 +113,13 @@ fn use_factory(
     });
     t.app.set_provider_factory(f.clone());
     t.app.set_ai_env_key(Some("anthropic-key".into()));
-    t.app.set_ai_env_key_for(ProviderKind::OpenRouter, None);
+    for kind in [
+        ProviderKind::OpenAi,
+        ProviderKind::XAi,
+        ProviderKind::OpenRouter,
+    ] {
+        t.app.set_ai_env_key_for(kind, None);
+    }
     f
 }
 
@@ -222,7 +236,7 @@ fn typing_searches_and_a_late_catalog_keeps_the_search() {
 #[test]
 fn openrouter_asks_for_its_own_key_and_notice() {
     let (mut t, f) = models_app(vec![Ok(catalog())]);
-    choose(&mut t, "grok");
+    choose(&mut t, "x-ai/grok");
     // No OpenRouter key anywhere: its dialog opens.
     t.pump_until("the key dialog", TIMEOUT, |a| {
         is_key(a, ProviderKind::OpenRouter)
@@ -233,20 +247,17 @@ fn openrouter_asks_for_its_own_key_and_notice() {
     t.plain(KeyCode::Enter);
     t.pump_until("the key in the keyring", TIMEOUT, {
         let keyring = t.keyring.clone();
-        move |_| keyring_password(&keyring, ProviderKind::OpenRouter.key_id()).is_some()
+        move |_| keyring_password(&keyring, &ProviderKind::OpenRouter.key_id()).is_some()
     });
     assert_eq!(
-        keyring_password(&t.keyring, ProviderKind::Anthropic.key_id()),
+        keyring_password(&t.keyring, &ProviderKind::Anthropic.key_id()),
         None
     );
     // The connection accepted Anthropic only: OpenRouter asks too.
     ask(&mut t, "hi");
     assert!(matches!(
         t.app.modal(),
-        Some(Modal::AiNotice {
-            provider: ProviderKind::OpenRouter,
-            ..
-        })
+        Some(Modal::AiNotice { cfg, .. }) if cfg.kind == ProviderKind::OpenRouter
     ));
     t.plain(KeyCode::Enter);
     t.pump_until("the answer", TIMEOUT, answered);
@@ -271,12 +282,12 @@ fn a_typed_question_is_not_sent_by_choosing_a_model() {
     let (mut t, f) = models_app(vec![Ok(catalog())]);
     t.keyring
         .set(
-            ProviderKind::OpenRouter.key_id(),
+            &ProviderKind::OpenRouter.key_id(),
             &Secret::new("stored".into()),
         )
         .unwrap();
     t.type_str("half a quest");
-    choose(&mut t, "grok");
+    choose(&mut t, "x-ai/grok");
     t.pump_for(std::time::Duration::from_millis(200));
     // The keyring had the key: nothing is asked and nothing is sent.
     assert!(t.app.modal().is_none(), "{}", t.screen());
@@ -290,7 +301,7 @@ fn the_environment_key_of_openrouter_is_used() {
     let (mut t, f) = models_app(vec![Ok(catalog())]);
     t.app
         .set_ai_env_key_for(ProviderKind::OpenRouter, Some(" from-env ".into()));
-    choose(&mut t, "grok");
+    choose(&mut t, "x-ai/grok");
     assert!(t.app.modal().is_none(), "{}", t.screen());
     ask(&mut t, "hi");
     t.plain(KeyCode::Enter); // the notice
@@ -309,7 +320,7 @@ fn the_choice_survives_a_restart_and_anthropic_can_come_back() {
     let (mut t, _f) = models_app(vec![Ok(catalog())]);
     t.app
         .set_ai_env_key_for(ProviderKind::OpenRouter, Some("k".into()));
-    choose(&mut t, "grok");
+    choose(&mut t, "x-ai/grok");
     t.app.autosave_now();
     let path = t.tmp.path().join("data/session.toml");
     t.pump_until("session written", TIMEOUT, |_| {
@@ -373,7 +384,7 @@ fn another_model_starts_over_only_the_active_tab() {
     focus_ai(&mut t);
     ask(&mut t, "second");
     t.pump_until("the answer", TIMEOUT, answered);
-    choose(&mut t, "grok");
+    choose(&mut t, "x-ai/grok");
     assert!(t.app.ai_conversation().is_none());
     assert_eq!(
         t.app.status_message().map(|(m, _)| m.to_string()),
@@ -417,4 +428,146 @@ fn model_list_80x24() {
     let (mut t, _f) = models_app(vec![Ok(catalog())]);
     open_list_with(&mut t, GROK);
     insta::assert_snapshot!(t.screen_sized(80, 24));
+}
+
+/// An app whose `[ai]` provider is Ollama, with `cfg` as its entry.
+fn ollama_app(cfg: ProviderSettings) -> (TestApp, Arc<Factory>) {
+    let mut t = TestApp::with_settings(|s| {
+        s.ai.provider = "ollama".into();
+        s.ai.providers.insert("ollama".into(), cfg);
+    });
+    let f = use_factory(&mut t, vec![Ok(catalog())]);
+    t.pick_connection();
+    focus_ai(&mut t);
+    (t, f)
+}
+
+#[test]
+fn openai_and_xai_ask_for_their_own_key() {
+    for (query, kind, label) in [
+        ("OpenAI · luna", ProviderKind::OpenAi, "OpenAI · gpt-6-luna"),
+        ("xAI · grok", ProviderKind::XAi, "xAI · grok-4.7"),
+    ] {
+        let (mut t, f) = models_app(vec![Ok(catalog())]);
+        choose(&mut t, query);
+        t.pump_until("the key dialog", TIMEOUT, |a| is_key(a, kind));
+        t.type_str("direct-key");
+        t.plain(KeyCode::Enter);
+        ask(&mut t, "hi");
+        assert!(
+            matches!(t.app.modal(), Some(Modal::AiNotice { cfg, .. }) if cfg.kind == kind),
+            "{}",
+            t.screen()
+        );
+        t.plain(KeyCode::Enter);
+        t.pump_until("the answer", TIMEOUT, answered);
+        assert!(shows_answer_of(&mut t, label), "{}", t.screen());
+        assert_eq!(
+            (f.last().0.as_str(), f.last().2.as_str()),
+            (kind.id(), "direct-key")
+        );
+    }
+}
+
+/// Who has only the OpenRouter key finds its models first.
+#[test]
+fn a_search_picks_the_provider_that_has_a_key() {
+    let (mut t, f) = models_app(vec![Ok(catalog())]);
+    t.app
+        .set_ai_env_key_for(ProviderKind::OpenRouter, Some("k".into()));
+    choose(&mut t, "grok");
+    assert!(t.app.modal().is_none(), "{}", t.screen());
+    ask(&mut t, "hi");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the answer", TIMEOUT, answered);
+    assert_eq!(f.last().0, "openrouter");
+}
+
+#[test]
+fn a_local_model_needs_no_key_and_has_its_notice() {
+    let (mut t, f) = models_app(vec![Ok(catalog())]);
+    *f.installed.lock().unwrap() = Some(vec!["qwen3:4b".into(), "gpt-oss:120b-cloud".into()]);
+    open_list_with(&mut t, "Ollama · qwen3:4b");
+    let screen = t.screen();
+    let line = |id: &str| screen.lines().find(|l| l.contains(id)).unwrap().to_string();
+    assert!(line("qwen3:4b").contains(tr(Msg::AiModelsLocal)));
+    assert!(line("120b-cloud").contains(tr(Msg::AiModelsCloud)));
+    t.type_str("qwen3");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{}", t.screen());
+    ask(&mut t, "hi");
+    let screen = t.screen();
+    assert!(screen.contains("http://localhost:11434"), "{screen}");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the answer", TIMEOUT, answered);
+    assert!(shows_answer_of(&mut t, "Ollama · qwen3:4b"));
+    assert_eq!(
+        f.last(),
+        ("ollama".into(), "qwen3:4b".into(), String::new())
+    );
+    // There is no key to set.
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyAiSetKey));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{}", t.screen());
+
+    // A cloud model sends the data elsewhere: it is asked about again.
+    choose(&mut t, "gpt-oss");
+    ask(&mut t, "hi");
+    assert!(
+        matches!(t.app.modal(), Some(Modal::AiNotice { cfg, .. }) if cfg.ollama_cloud()),
+        "{}",
+        t.screen()
+    );
+}
+
+#[test]
+fn only_who_uses_ollama_is_told_that_it_is_not_running() {
+    let (mut t, _f) = models_app(vec![Ok(catalog())]);
+    open_list_with(&mut t, GROK);
+    assert!(!t.screen().contains("11434"), "{}", t.screen());
+
+    let (mut t, _f) = ollama_app(ProviderSettings::of(ProviderKind::Ollama));
+    open_list_with(&mut t, "http://localhost:11434");
+}
+
+/// `provider = "ollama"` without a model: the tab says so, and `Enter`
+/// opens the list with those installed.
+#[test]
+fn ollama_without_a_model_offers_the_installed_ones() {
+    let (mut t, f) = ollama_app(ProviderSettings::of(ProviderKind::Ollama));
+    *f.installed.lock().unwrap() = Some(vec!["qwen3:4b".into()]);
+    let first_words = &tr(Msg::AiNoModel)[..20];
+    assert!(t.screen().contains(first_words), "{}", t.screen());
+    ask(&mut t, "my question");
+    assert!(is_list(&t.app));
+    t.pump_for(std::time::Duration::from_millis(100));
+    t.type_str("qwen");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    assert!(t.screen().contains("my question"), "{}", t.screen());
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter); // the notice
+    t.pump_until("the answer", TIMEOUT, answered);
+    assert_eq!(f.last().1, "qwen3:4b");
+}
+
+#[test]
+fn another_ollama_server_is_named_in_the_notice() {
+    let (mut t, _f) = ollama_app(ProviderSettings {
+        model: "qwen3".into(),
+        base_url: "http://box.lan:11434".into(),
+        ..ProviderSettings::of(ProviderKind::Ollama)
+    });
+    ask(&mut t, "hi");
+    assert!(
+        t.screen().contains("http://box.lan:11434"),
+        "{}",
+        t.screen()
+    );
+    t.plain(KeyCode::Enter);
+    t.pump_until("the answer", TIMEOUT, answered);
+    t.pump_for(std::time::Duration::from_millis(200));
+    let saved = std::fs::read_to_string(t.tmp.path().join("config/connections.toml")).unwrap();
+    assert!(saved.contains("\"ollama http://box.lan:11434\""), "{saved}");
 }

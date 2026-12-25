@@ -1,13 +1,16 @@
-//! HTTP transport of the Anthropic adapter: one streaming `POST /v1/messages`
-//! per [`Provider::send`], retried on transient failures before any of the
-//! reply body has been read.
+//! HTTP transport of every provider: one streaming `POST` per
+//! [`Provider::send`], retried on transient failures before any of the
+//! reply body has been read. The service decides the format (the
+//! [`anthropic`](super::anthropic) or the [`responses`](super::responses)
+//! one), how the key goes and what an error means.
 //!
 //! The key goes only where the request goes: redirects are never followed
 //! (one would carry the key and the body to another host), and with
-//! the production endpoint the client speaks HTTPS only. A reply that
-//! stops coming for `READ_TIMEOUT` (120 s) fails.
+//! a service's own endpoint the client speaks HTTPS only. A reply that
+//! stops coming for `READ_TIMEOUT` (120 s; more for a local model) fails.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,19 +20,69 @@ use reqwest::{Client, Response, StatusCode};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::OnceCell;
 
-use super::{request_body, SseReader};
-use crate::ai::provider::{ChatRequest, Provider};
-use crate::ai::types::{Delta, ProviderError, Reply};
+use super::anthropic::{self, SseReader};
+use super::provider::{ChatRequest, Provider};
+use super::responses::{self, ResponsesReader};
+use super::types::{Delta, ProviderError, Reply};
 use crate::config::settings::{ProviderKind, ProviderSettings};
 use crate::secrets::Secret;
 
-/// The production endpoint of `kind`.
-fn default_base_url(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::Anthropic => "https://api.anthropic.com",
-        ProviderKind::OpenRouter => "https://openrouter.ai/api",
+/// The API format a service speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// Anthropic's `POST /v1/messages`.
+    Messages,
+    /// OpenAI's `POST /v1/responses`.
+    Responses,
+}
+
+impl Format {
+    fn of(kind: ProviderKind) -> Format {
+        match kind {
+            ProviderKind::Anthropic | ProviderKind::OpenRouter | ProviderKind::Ollama => {
+                Format::Messages
+            }
+            ProviderKind::OpenAi | ProviderKind::XAi => Format::Responses,
+        }
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Format::Messages => "/v1/messages",
+            Format::Responses => "/v1/responses",
+        }
     }
 }
+
+/// The reader of a streaming reply.
+enum Reader {
+    Messages(SseReader),
+    Responses(ResponsesReader),
+}
+
+impl Reader {
+    fn of(format: Format) -> Reader {
+        match format {
+            Format::Messages => Reader::Messages(SseReader::new()),
+            Format::Responses => Reader::Responses(ResponsesReader::default()),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, ProviderError> {
+        match self {
+            Reader::Messages(r) => r.push(bytes),
+            Reader::Responses(r) => r.push(bytes),
+        }
+    }
+
+    fn finish(self) -> Result<Reply, ProviderError> {
+        match self {
+            Reader::Messages(r) => r.finish(),
+            Reader::Responses(r) => r.finish(),
+        }
+    }
+}
+
 /// `anthropic-version` header.
 const API_VERSION: &str = "2026-10-21";
 /// `anthropic-beta` header.
@@ -40,6 +93,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// part of the body): the stream sends a `ping` far more often, so a
 /// silent connection is a dead one.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// The same for a local model: it is loaded and reads the whole question
+/// before its first byte, which takes minutes on a machine without a GPU.
+const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(600);
 /// Retries after the first attempt, for transient failures.
 const MAX_RETRIES: usize = 2;
 /// Upper bound honoured for a `retry-after` header.
@@ -48,9 +104,23 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// each one after.
 const RETRY_UNIT: Duration = Duration::from_secs(1);
 
-/// The Anthropic Messages API, at Anthropic or OpenRouter, over HTTPS
-/// (rustls with the ring provider).
-pub struct AnthropicProvider {
+/// Why an attempt failed.
+enum Failure {
+    /// As the user is told, and how long the service asked to wait.
+    Error(ProviderError, Option<Duration>),
+    /// OpenAI does not give this organization the reasoning's summary.
+    NoSummary,
+}
+
+impl From<ProviderError> for Failure {
+    fn from(e: ProviderError) -> Failure {
+        Failure::Error(e, None)
+    }
+}
+
+/// One service's API, over HTTPS (rustls with the ring provider); plain
+/// HTTP only to an Ollama server.
+pub struct HttpProvider {
     cfg: ProviderSettings,
     key: Secret,
     base_url: String,
@@ -58,21 +128,25 @@ pub struct AnthropicProvider {
     /// block, so never in `new`, which the UI thread calls); `Err` holds
     /// why it could not be built, reported by every `send`.
     client: OnceCell<Result<Client, String>>,
+    /// Whether to ask for the reasoning's summary (see
+    /// [`Failure::NoSummary`]).
+    summary: AtomicBool,
     /// [`RETRY_UNIT`], shorter in tests, which run on the real clock: a
     /// paused one jumps to the client's timeouts while a local server is
     /// still answering.
     retry_unit: Duration,
 }
 
-impl AnthropicProvider {
+impl HttpProvider {
     /// Makes a provider for `cfg`, authenticating with `key` (blanks
     /// around it are dropped: a pasted key often ends in a line break).
     pub fn new(cfg: ProviderSettings, key: Secret) -> Self {
-        AnthropicProvider {
-            base_url: default_base_url(cfg.kind).to_string(),
+        HttpProvider {
+            base_url: cfg.base_url.clone(),
             cfg,
             key: Secret::new(key.expose().trim().to_owned()),
             client: OnceCell::new(),
+            summary: AtomicBool::new(true),
             retry_unit: RETRY_UNIT,
         }
     }
@@ -81,8 +155,8 @@ impl AnthropicProvider {
     async fn client(&self) -> Result<&Client, ProviderError> {
         self.client
             .get_or_init(|| async {
-                let https_only = self.https_only();
-                tokio::task::spawn_blocking(move || build_client(https_only))
+                let options = self.client_options();
+                tokio::task::spawn_blocking(move || build_client(options))
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
             })
@@ -91,9 +165,30 @@ impl AnthropicProvider {
             .map_err(|e| ProviderError::Network(e.clone()))
     }
 
-    /// Whether the client only speaks HTTPS: with the production endpoint.
-    fn https_only(&self) -> bool {
-        self.base_url == default_base_url(self.cfg.kind)
+    fn client_options(&self) -> ClientOptions {
+        if self.cfg.kind == ProviderKind::Ollama {
+            return ClientOptions {
+                https_only: false,
+                direct: self.cfg.on_this_machine(),
+                read_timeout: LOCAL_READ_TIMEOUT,
+            };
+        }
+        ClientOptions {
+            // Always, but for the local server of a test.
+            https_only: self.base_url == self.cfg.kind.default_base_url(),
+            ..ClientOptions::default()
+        }
+    }
+
+    /// The request's body, in the service's format.
+    fn body(&self, req: &ChatRequest) -> String {
+        match Format::of(self.cfg.kind) {
+            Format::Messages => anthropic::request_body(req, &self.cfg),
+            Format::Responses => {
+                responses::request_body(req, &self.cfg, self.summary.load(Ordering::Relaxed))
+            }
+        }
+        .to_string()
     }
 
     /// Points the provider at another server (tests use a local one).
@@ -103,48 +198,61 @@ impl AnthropicProvider {
     }
 
     /// One attempt up to the response head; non-2xx become errors.
-    async fn attempt(
-        &self,
-        client: &Client,
-        body: &str,
-    ) -> Result<Response, (ProviderError, Option<Duration>)> {
+    async fn attempt(&self, client: &Client, body: String) -> Result<Response, Failure> {
+        let kind = self.cfg.kind;
         // The one place the key leaves its wrapper. A key that cannot be a
         // header value (a line break inside) is no key the API takes.
         let secret = |text: &str| {
-            let mut v = HeaderValue::from_str(text).map_err(|_| (ProviderError::Auth, None))?;
+            let mut v = HeaderValue::from_str(text).map_err(|_| ProviderError::Auth)?;
             v.set_sensitive(true);
-            Ok::<_, (ProviderError, Option<Duration>)>(v)
+            Ok::<_, ProviderError>(v)
         };
-        let req = client.post(format!("{}/v1/messages", self.base_url));
-        let req = match self.cfg.kind {
+        let format = Format::of(kind);
+        let mut req = client.post(format!("{}{}", self.base_url, format.path()));
+        req = match kind {
             ProviderKind::Anthropic => req
                 .header("x-api-key", secret(self.key.expose())?)
                 .header("anthropic-beta", API_BETA),
-            ProviderKind::OpenRouter => {
+            ProviderKind::OpenAi | ProviderKind::XAi | ProviderKind::OpenRouter => {
                 let bearer = Secret::new(format!("Bearer {}", self.key.expose()));
                 req.header("authorization", secret(bearer.expose())?)
             }
+            ProviderKind::Ollama => req,
         };
+        if format == Format::Messages {
+            req = req.header("anthropic-version", API_VERSION);
+        }
         let resp = req
-            .header("anthropic-version", API_VERSION)
             .header("content-type", "application/json")
-            .body(body.to_owned())
+            .body(body)
             .send()
             .await
-            .map_err(|e| (transport_error(&e), None))?;
+            .map_err(|e| {
+                if kind == ProviderKind::Ollama && e.is_connect() {
+                    ProviderError::NotRunning(self.base_url.clone())
+                } else {
+                    transport_error(&e)
+                }
+            })?;
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
         }
         let retry_after = parse_retry_after(&resp);
         let text = resp.text().await.unwrap_or_default();
-        Err((classify(self.cfg.kind, status, &text), retry_after))
+        if kind == ProviderKind::OpenAi
+            && status == StatusCode::BAD_REQUEST
+            && text.contains("reasoning.summary")
+        {
+            return Err(Failure::NoSummary);
+        }
+        Err(Failure::Error(classify(kind, status, &text), retry_after))
     }
 }
 
-impl fmt::Debug for AnthropicProvider {
+impl fmt::Debug for HttpProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AnthropicProvider")
+        f.debug_struct("HttpProvider")
             .field("model", &self.cfg.model)
             .field("base_url", &self.base_url)
             .field("key", &"***")
@@ -153,7 +261,7 @@ impl fmt::Debug for AnthropicProvider {
 }
 
 #[async_trait]
-impl Provider for AnthropicProvider {
+impl Provider for HttpProvider {
     fn label(&self) -> String {
         format!("{} · {}", self.cfg.kind.name(), self.cfg.model)
     }
@@ -164,12 +272,19 @@ impl Provider for AnthropicProvider {
         deltas: &UnboundedSender<Delta>,
     ) -> Result<Reply, ProviderError> {
         let client = self.client().await?;
-        let body = request_body(req, &self.cfg).to_string();
+        let mut body = self.body(req);
         let mut retries = 0;
         let resp = loop {
-            match self.attempt(client, &body).await {
+            match self.attempt(client, body.clone()).await {
                 Ok(resp) => break resp,
-                Err((err, retry_after)) => {
+                // Once: without it the answer is the same.
+                Err(Failure::NoSummary) if self.summary.swap(false, Ordering::Relaxed) => {
+                    body = self.body(req);
+                }
+                Err(Failure::NoSummary) => {
+                    return Err(ProviderError::BadRequest("reasoning.summary".into()));
+                }
+                Err(Failure::Error(err, retry_after)) => {
                     let transient = matches!(
                         err,
                         ProviderError::RateLimited
@@ -186,7 +301,7 @@ impl Provider for AnthropicProvider {
             }
         };
         // From here on the body is being consumed: no more retries.
-        let mut reader = SseReader::new();
+        let mut reader = Reader::of(Format::of(self.cfg.kind));
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| transport_error(&e))?;
@@ -199,24 +314,47 @@ impl Provider for AnthropicProvider {
     }
 }
 
-/// Builds the HTTP client: rustls, ring, the system's root certificates;
-/// no redirects, [`READ_TIMEOUT`], and HTTPS only when `https_only`.
-pub(in crate::ai) fn build_client(https_only: bool) -> Result<Client, String> {
+/// How a client talks.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ClientOptions {
+    /// Refuse plain HTTP.
+    pub(super) https_only: bool,
+    /// Ignore the environment's proxy (`HTTP_PROXY`).
+    pub(super) direct: bool,
+    /// How long a read may wait for bytes.
+    pub(super) read_timeout: Duration,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        ClientOptions {
+            https_only: true,
+            direct: false,
+            read_timeout: READ_TIMEOUT,
+        }
+    }
+}
+
+/// Builds the HTTP client: rustls, ring, the system's root certificates
+/// and no redirects.
+pub(super) fn build_client(options: ClientOptions) -> Result<Client, String> {
     let tls = crate::net::tls_config()?;
-    Client::builder()
+    let mut builder = Client::builder()
         .use_preconfigured_tls(tls)
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
+        .read_timeout(options.read_timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(https_only)
-        .build()
-        .map_err(|e| describe(&e))
+        .https_only(options.https_only);
+    if options.direct {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| describe(&e))
 }
 
 /// A transport error: [`ProviderError::Network`] (retried before the reply
 /// is read), except a request that could not even be built (a bad URL, a
 /// plain `http://` one where only HTTPS goes), which no retry mends.
-pub(in crate::ai) fn transport_error(e: &reqwest::Error) -> ProviderError {
+pub(super) fn transport_error(e: &reqwest::Error) -> ProviderError {
     if e.is_builder() {
         ProviderError::Protocol(describe(e))
     } else {
@@ -255,11 +393,15 @@ fn parse_retry_after(resp: &Response) -> Option<Duration> {
 /// The most of a model host's own error text shown, in characters.
 const DETAIL_CHARS: usize = 200;
 
-/// The message of an error body. OpenRouter's own may only say that the
-/// company running the model failed; what that company said then follows.
+/// The message of an error body: `error.message`, or `error` itself (some
+/// of xAI's). OpenRouter's may only say that the company running the model
+/// failed; what that company said then follows.
 fn error_message(body: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let message = v["error"]["message"].as_str()?.to_string();
+    let message = v["error"]["message"]
+        .as_str()
+        .or_else(|| v["error"].as_str())?
+        .to_string();
     let raw = [&v["metadata"]["raw"], &v["error"]["metadata"]["raw"]]
         .into_iter()
         .find_map(|r| r.as_str());
@@ -276,17 +418,28 @@ fn error_message(body: &str) -> Option<String> {
 
 /// Maps an error status and body of `kind`'s API to a [`ProviderError`].
 fn classify(kind: ProviderKind, status: StatusCode, body: &str) -> ProviderError {
-    match status.as_u16() {
-        401 => ProviderError::Auth,
-        // On OpenRouter, a rule of the account or a moderation refusal,
-        // which the message tells.
-        403 if kind != ProviderKind::OpenRouter => ProviderError::Auth,
-        402 => ProviderError::NoCredit,
+    use ProviderKind::{Anthropic, Ollama, OpenAi, XAi};
+    // Of xAI's errors only the text tells them apart.
+    let says = |what: &str| body.to_lowercase().contains(what);
+    let told = || ProviderError::BadRequest(error_message(body).unwrap_or(status.to_string()));
+    match (status.as_u16(), kind) {
         // Never followed (see the module docs).
-        300..=399 => ProviderError::Protocol(format!("unexpected redirect ({status})")),
-        429 => ProviderError::RateLimited,
-        500..=599 => ProviderError::Overloaded,
-        _ => ProviderError::BadRequest(error_message(body).unwrap_or_else(|| status.to_string())),
+        (300..=399, _) => ProviderError::Protocol(format!("unexpected redirect ({status})")),
+        // It takes no key and has no one else's load: what it says is what
+        // went wrong (a model that does not fit in memory, a cloud model
+        // without an account).
+        (_, Ollama) => told(),
+        (400, XAi) if says("api key") => ProviderError::Auth,
+        (403 | 429, XAi) if says("credit") || says("spending limit") => ProviderError::NoCredit,
+        // Not a rate limit: waiting brings no credit.
+        (429, OpenAi) if says("insufficient_quota") => ProviderError::NoCredit,
+        (401, _) | (403, Anthropic) => ProviderError::Auth,
+        // Elsewhere, a rule of the account or a moderation refusal, which
+        // the message tells.
+        (402, _) => ProviderError::NoCredit,
+        (429, _) => ProviderError::RateLimited,
+        (500..=599, _) => ProviderError::Overloaded,
+        _ => told(),
     }
 }
 
@@ -299,7 +452,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::mpsc::unbounded_channel;
 
-    const TEXT_SSE: &str = include_str!("fixtures/text.sse");
+    const TEXT_SSE: &str = include_str!("anthropic/fixtures/text.sse");
     /// How late a busy machine's server answers, in real time.
     const LATE: Duration = Duration::from_millis(50);
 
@@ -319,7 +472,7 @@ mod tests {
     }
 
     /// Serves `script` one connection each; returns the base URL and the
-    /// request heads received so far.
+    /// requests (head and body) received so far.
     async fn serve(script: Vec<Canned>) -> (String, Arc<Mutex<Vec<String>>>) {
         serve_after(Duration::ZERO, script)
     }
@@ -366,7 +519,7 @@ mod tests {
                 }
                 seen.lock()
                     .unwrap()
-                    .push(String::from_utf8_lossy(&buf[..head_end]).to_string());
+                    .push(String::from_utf8_lossy(&buf).to_string());
                 std::thread::sleep(delay);
                 let mut out = format!("HTTP/1.1 {}\r\n", canned.0);
                 for (k, v) in &canned.1 {
@@ -384,8 +537,8 @@ mod tests {
         (url, heads)
     }
 
-    fn provider(url: &str) -> AnthropicProvider {
-        AnthropicProvider::new(
+    fn provider(url: &str) -> HttpProvider {
+        HttpProvider::new(
             ProviderSettings::default(),
             Secret::new("sk-test-key".into()),
         )
@@ -394,14 +547,14 @@ mod tests {
 
     /// A provider whose retries wait milliseconds, not seconds: the retry
     /// tests run on the real clock (see `retry_unit`).
-    fn retrying(url: &str) -> AnthropicProvider {
-        AnthropicProvider {
+    fn retrying(url: &str) -> HttpProvider {
+        HttpProvider {
             retry_unit: Duration::from_millis(10),
             ..provider(url)
         }
     }
 
-    async fn send(p: &AnthropicProvider) -> Result<Reply, ProviderError> {
+    async fn send(p: &HttpProvider) -> Result<Reply, ProviderError> {
         let (tx, _rx) = unbounded_channel();
         let req = ChatRequest {
             system: "s".into(),
@@ -454,7 +607,7 @@ mod tests {
 
     #[test]
     fn retries_wait_a_second_then_two() {
-        let p = AnthropicProvider::new(ProviderSettings::default(), Secret::new("k".into()));
+        let p = HttpProvider::new(ProviderSettings::default(), Secret::new("k".into()));
         assert_eq!(p.retry_unit, Duration::from_secs(1));
     }
 
@@ -542,15 +695,18 @@ mod tests {
     async fn https_only_for_the_default_endpoint() {
         let (url, heads) = serve(vec![ok(), ok(), ok()]).await;
         let p = provider(&url);
-        let client = build_client(true).unwrap();
-        let err = p.attempt(&client, "{}").await.unwrap_err().0;
+        let client = build_client(ClientOptions::default()).unwrap();
+        let Err(Failure::Error(err, _)) = p.attempt(&client, "{}".into()).await else {
+            panic!("plain HTTP was let through");
+        };
         assert!(!matches!(err, ProviderError::Network(_)), "{err:?}");
         assert!(heads.lock().unwrap().is_empty());
         assert!(
-            AnthropicProvider::new(ProviderSettings::default(), Secret::new("k".into()))
-                .https_only()
+            HttpProvider::new(ProviderSettings::default(), Secret::new("k".into()))
+                .client_options()
+                .https_only
         );
-        assert!(!p.https_only());
+        assert!(!p.client_options().https_only);
     }
 
     /// The key is trimmed; one that cannot be a header value is an
@@ -558,7 +714,7 @@ mod tests {
     #[tokio::test]
     async fn the_key_is_trimmed_or_refused() {
         let (url, heads) = serve(vec![ok()]).await;
-        let p = AnthropicProvider::new(
+        let p = HttpProvider::new(
             ProviderSettings::default(),
             Secret::new("  sk-test-key\n".into()),
         )
@@ -566,7 +722,7 @@ mod tests {
         send(&p).await.unwrap();
         assert!(heads.lock().unwrap()[0].contains("x-api-key: sk-test-key\r\n"));
         let (url, heads) = serve(vec![ok(), ok(), ok()]).await;
-        let p = AnthropicProvider::new(ProviderSettings::default(), Secret::new("sk-a\nb".into()))
+        let p = HttpProvider::new(ProviderSettings::default(), Secret::new("sk-a\nb".into()))
             .with_base_url(&url);
         assert_eq!(send(&p).await.unwrap_err(), ProviderError::Auth);
         assert!(heads.lock().unwrap().is_empty());
@@ -603,11 +759,11 @@ mod tests {
     #[tokio::test]
     async fn openrouter_gets_a_bearer_key() {
         let (url, heads) = serve(vec![ok()]).await;
-        let p = AnthropicProvider::new(
+        let p = HttpProvider::new(
             ProviderSettings::of(ProviderKind::OpenRouter),
             Secret::new(" sk-or-test\n".into()),
         );
-        assert!(p.https_only());
+        assert!(p.client_options().https_only);
         assert_eq!(p.base_url, "https://openrouter.ai/api");
         assert_eq!(p.label(), "OpenRouter · anthropic/claude-opus-5.5");
         assert!(!format!("{p:?}").contains("sk-or-test"));
@@ -630,13 +786,201 @@ mod tests {
             ok(),
         ])
         .await;
-        let p = AnthropicProvider::new(
+        let p = HttpProvider::new(
             ProviderSettings::of(ProviderKind::OpenRouter),
             Secret::new("k".into()),
         )
         .with_base_url(&url);
         assert_eq!(send(&p).await.unwrap_err(), ProviderError::NoCredit);
         assert_eq!(heads.lock().unwrap().len(), 1);
+    }
+
+    /// OpenAI and xAI: the Responses API, with a bearer key.
+    #[tokio::test]
+    async fn direct_keys_speak_the_responses_api() {
+        const CALL: &str = include_str!("responses/fixtures/call.sse");
+        for (kind, base) in [
+            (ProviderKind::OpenAi, "https://api.openai.com"),
+            (ProviderKind::XAi, "https://api.x.ai"),
+        ] {
+            let sse = Canned("200 OK", vec![], CALL.to_string());
+            let (url, seen) = serve(vec![sse]).await;
+            let p = HttpProvider::new(ProviderSettings::of(kind), Secret::new("k-test".into()));
+            assert!(p.client_options().https_only);
+            assert_eq!(p.base_url, base);
+            let reply = send(&p.with_base_url(&url)).await.unwrap();
+            assert_eq!(reply.turn.calls.len(), 1);
+            let req = seen.lock().unwrap()[0].clone();
+            assert!(req.starts_with("POST /v1/responses "), "{req}");
+            assert!(req.contains("authorization: Bearer k-test\r\n"), "{req}");
+            assert!(!req.contains("anthropic"), "{req}");
+            assert!(req.contains("\"summary\":\"auto\""), "{req}");
+        }
+    }
+
+    /// An organization OpenAI has not verified gets no reasoning summary:
+    /// the question goes again without asking for it, and so do the next.
+    #[tokio::test]
+    async fn a_refused_summary_is_not_asked_again() {
+        const SSE: &str = include_str!("responses/fixtures/answer.sse");
+        let refused = r#"{"error":{"message":"Your organization must be verified to generate reasoning summaries.","type":"invalid_request_error","param":"reasoning.summary","code":"unsupported_value"}}"#;
+        let answer = || Canned("200 OK", vec![], SSE.to_string());
+        let (url, seen) = serve(vec![
+            Canned("400 Bad Request", vec![], refused.into()),
+            answer(),
+            answer(),
+        ])
+        .await;
+        let p = HttpProvider::new(
+            ProviderSettings::of(ProviderKind::OpenAi),
+            Secret::new("k".into()),
+        )
+        .with_base_url(&url);
+        send(&p).await.unwrap();
+        send(&p).await.unwrap();
+        let asked: Vec<bool> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.contains("\"summary\""))
+            .collect();
+        assert_eq!(asked, [true, false, false]);
+    }
+
+    /// Ollama: the Messages API, over plain HTTP and without a key.
+    #[tokio::test]
+    async fn ollama_gets_no_key() {
+        let (url, seen) = serve(vec![ok()]).await;
+        let cfg = ProviderSettings {
+            model: "qwen3:4b".into(),
+            base_url: url,
+            ..ProviderSettings::of(ProviderKind::Ollama)
+        };
+        let p = HttpProvider::new(cfg, Secret::new(String::new()));
+        assert_eq!(p.label(), "Ollama · qwen3:4b");
+        let options = p.client_options();
+        assert!(options.direct && !options.https_only);
+        assert_eq!(options.read_timeout, LOCAL_READ_TIMEOUT);
+        send(&p).await.unwrap();
+        let req = seen.lock().unwrap()[0].clone();
+        assert!(req.starts_with("POST /v1/messages "), "{req}");
+        assert!(!req.contains("x-api-key") && !req.contains("authorization"));
+    }
+
+    #[tokio::test]
+    async fn ollama_not_running_is_told() {
+        // A port nobody listens on any more.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let cfg = ProviderSettings {
+            base_url: url.clone(),
+            ..ProviderSettings::of(ProviderKind::Ollama)
+        };
+        let p = HttpProvider::new(cfg, Secret::new(String::new()));
+        assert_eq!(
+            send(&p).await.unwrap_err(),
+            ProviderError::NotRunning(url.clone())
+        );
+        assert_eq!(
+            crate::ai::ollama::fetch(&url).await.unwrap_err(),
+            ProviderError::NotRunning(url)
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_lists_the_models_that_call_tools() {
+        let json = |v: serde_json::Value| Canned("200 OK", vec![], v.to_string());
+        let (url, seen) = serve(vec![
+            json(serde_json::json!({"models": [
+                {"name": "qwen3:4b", "capabilities": ["completion", "tools"]},
+                {"name": "nomic-embed-text:latest", "capabilities": ["embedding"]},
+                {"name": "old:latest"},
+                {"name": "older:latest"},
+            ]})),
+            // Asked one by one when the list does not say.
+            json(serde_json::json!({"capabilities": ["tools"]})),
+            json(serde_json::json!({"capabilities": ["completion"]})),
+        ])
+        .await;
+        let models = crate::ai::ollama::fetch(&url).await.unwrap();
+        assert_eq!(models, ["qwen3:4b", "old:latest"]);
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].starts_with("GET /api/tags "));
+        assert!(seen[1].starts_with("POST /api/show ") && seen[1].contains("old:latest"));
+
+        let (url, _) = serve(vec![json(serde_json::json!({"hello": 1}))]).await;
+        assert!(matches!(
+            crate::ai::ollama::fetch(&url).await,
+            Err(ProviderError::Protocol(_))
+        ));
+    }
+
+    /// The same status means different things at each service.
+    #[test]
+    fn errors_of_each_service() {
+        use ProviderKind::{Ollama, OpenAi, OpenRouter, XAi};
+        let bad = |m: &str| ProviderError::BadRequest(m.into());
+        for (kind, status, body, want) in [
+            (
+                OpenAi,
+                429,
+                r#"{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}"#,
+                ProviderError::NoCredit,
+            ),
+            (
+                OpenAi,
+                429,
+                r#"{"error":{"message":"Slow down","code":"rate_limit_exceeded"}}"#,
+                ProviderError::RateLimited,
+            ),
+            (OpenAi, 401, "", ProviderError::Auth),
+            (
+                OpenAi,
+                403,
+                r#"{"error":{"message":"Country not supported"}}"#,
+                bad("Country not supported"),
+            ),
+            (
+                XAi,
+                400,
+                r#"{"code":"invalid-argument","error":"Incorrect API key provided: k."}"#,
+                ProviderError::Auth,
+            ),
+            (
+                XAi,
+                403,
+                r#"{"code":"permission-denied","error":"Your team has no credits yet."}"#,
+                ProviderError::NoCredit,
+            ),
+            (
+                XAi,
+                404,
+                r#"{"code":"not-found","error":"The model x does not exist"}"#,
+                bad("The model x does not exist"),
+            ),
+            (
+                OpenRouter,
+                429,
+                "insufficient_quota",
+                ProviderError::RateLimited,
+            ),
+            (
+                Ollama,
+                404,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model 'x' not found"}}"#,
+                bad("model 'x' not found"),
+            ),
+            (
+                Ollama,
+                500,
+                r#"{"error":{"message":"model requires more system memory"}}"#,
+                bad("model requires more system memory"),
+            ),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(classify(kind, status, body), want, "{kind:?} {status}");
+        }
     }
 
     #[test]
@@ -670,7 +1014,7 @@ mod tests {
 
     #[test]
     fn key_never_in_debug() {
-        let p = AnthropicProvider::new(
+        let p = HttpProvider::new(
             ProviderSettings::default(),
             Secret::new("sk-secret-value".into()),
         );
