@@ -38,6 +38,7 @@ pub mod nav;
 mod persist;
 mod plan;
 mod results;
+mod show_js;
 pub mod ssh;
 mod ssh_preview;
 mod status;
