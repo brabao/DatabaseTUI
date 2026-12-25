@@ -185,27 +185,45 @@ fn the_name_of_a_column() {
 }
 
 /// The start of a path may be a field or the name of a column, and nothing says which: both are
-/// shown, first the field, of the collection that has it in a column.
+/// shown, first the field, of each collection as for a name alone.
 #[test]
 fn a_path_that_starts_with_the_name_of_a_column() {
-    let both: &[&str] = &["b.cliente.uf", "b.cliente.nome.uf"];
+    let all: &[&str] = &["a.cliente.uf", "b.cliente.uf", "b.cliente.nome.uf"];
+    let of_a_group: &[&str] = &["MAX(b.cliente.uf)", "b.cliente.nome.uf"];
+    let of_four = "FROM a JOIN b ON a.x = b.x JOIN c ON a.x = c.x JOIN d ON a.x = d.x";
+    let in_four = |sql: &str| sql.replace("{four}", of_four);
     check(&[
-        ("SELECT b.cliente.nome AS cliente, b.cliente.uf {from} WHERE ^cliente.uf = 'SP'", both),
-        ("SELECT b.cliente.nome AS cliente {from} AND ^cliente.uf = 'SP'", both),
-        ("SELECT b.cliente.nome AS cliente, MAX(^cliente.uf) AS n {from} GROUP BY b.cliente.nome", both),
-        ("SELECT b.cliente.nome AS cliente {from} GROUP BY b.cliente.nome, ^cliente.uf", both),
+        ("SELECT b.cliente.nome AS cliente, b.cliente.uf {from} WHERE ^cliente.uf = 'SP'", all),
+        ("SELECT b.cliente.nome AS cliente {from} AND ^cliente.uf = 'SP'", all),
+        ("SELECT b.cliente.nome AS cliente, MAX(^cliente.uf) AS n {from} GROUP BY b.cliente.nome", all),
+        ("SELECT b.cliente.nome AS cliente {from} GROUP BY b.cliente.nome, ^cliente.uf", all),
         (
             "SELECT b.cliente.nome AS cliente {from} GROUP BY b.cliente.nome HAVING ^cliente.uf = 'SP'",
-            &["MAX(b.cliente.uf)", "b.cliente.nome.uf"],
+            of_a_group,
         ),
-        ("SELECT b.endereco AS e {from} WHERE ^e.uf = 'SP'", &["a.e.uf", "b.endereco.uf"]),
+        (
+            "SELECT b.endereco AS e {from} WHERE ^e.uf = 'SP'",
+            &["a.e.uf", "b.e.uf", "b.endereco.uf"],
+        ),
         (
             "SELECT b.endereco AS e {from} GROUP BY b.endereco HAVING ^e.uf = 'SP'",
             &["MAX(a.e.uf)", "b.endereco.uf"],
         ),
-        // Both are the same.
-        ("SELECT b.cliente {from} WHERE ^cliente.uf = 'SP'", &["b.cliente.uf"]),
+        // The part of the column is one of the fields.
+        (
+            "SELECT b.cliente {from} WHERE ^cliente.uf = 'SP'",
+            &["a.cliente.uf", "b.cliente.uf"],
+        ),
         ("SELECT b.cliente {from} GROUP BY b.cliente HAVING ^cliente.uf = 'SP'", &["b.cliente.uf"]),
+        (
+            &in_four("SELECT b.e {four} WHERE ^e.uf = 'SP'"),
+            &["a.e.uf", "b.e.uf", "c.e.uf"],
+        ),
+        // One that is not among the first ones is shown all the same.
+        (
+            &in_four("SELECT d.e {four} WHERE ^e.uf = 'SP'"),
+            &["a.e.uf", "b.e.uf", "c.e.uf", "d.e.uf"],
+        ),
     ]);
 }
 
@@ -251,12 +269,16 @@ fn an_expression_is_shown_as_it_is() {
     assert_eq!(what, SqlErrorKind::NoQualifier("k".into(), "a.k".into()));
 }
 
-/// A part of a column of a collection that is not joined yet cannot be written either.
+/// A part of a column of a collection that is not joined yet cannot be written, so only the
+/// fields of the ones before are shown.
 #[test]
 fn a_part_of_a_column_of_a_later_collection() {
-    let joins = "FROM a JOIN b ON a.x = b.x AND e.uf = 1 JOIN c ON c.x = a.x";
-    let said = Said::of(&format!("SELECT c.endereco AS e {joins}")).unwrap();
-    assert_eq!(said.what, SqlErrorKind::LaterCollection("c".into()));
+    let joins = "{from} AND ^e.uf = 1 JOIN c ON c.x = a.x";
+    let fields: &[&str] = &["a.e.uf", "b.e.uf"];
+    check(&[
+        (&format!("SELECT c.endereco AS e {joins}"), fields),
+        (&format!("SELECT LOWER(c.endereco) AS e {joins}"), fields),
+    ]);
 }
 
 /// A `GROUP BY` takes no constant: one is not what to write there.

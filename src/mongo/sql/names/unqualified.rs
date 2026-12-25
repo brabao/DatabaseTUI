@@ -168,16 +168,20 @@ impl<'t> Names<'t> {
             };
             return SqlError { what, at };
         }
-        if let Some(what) = column.and_then(|column| self.later(column)) {
-            return SqlError { what, at };
-        }
-        if let Some(ExprKind::Field(column)) = column.map(|column| &column.kind) {
+        if let Some(column) = column {
+            let fields = self.candidates(path);
+            let field = shown(&fields).unwrap_or_else(|| self.example(path));
             let text = part(self.text(span));
-            let field = self.example(path);
-            let inside = in_message(&[column, &path[1..]].concat());
-            let what = match field == inside {
-                true => SqlErrorKind::NoQualifier(text, field),
-                false => SqlErrorKind::FieldOrColumnPart(text, field, inside),
+            // Nothing of a collection that is not joined yet can be written here.
+            let inside = match &column.kind {
+                _ if self.later(column).is_some() => None,
+                ExprKind::Field(column) => Some([column, &path[1..]].concat()),
+                _ => return self.not_a_qualifier(path, || self.example(path), at),
+            };
+            let is_shown = |inside: &Vec<Name>| fields.iter().take(MOST_SHOWN).any(|f| f == inside);
+            let what = match inside.filter(|inside| !is_shown(inside)) {
+                Some(inside) => SqlErrorKind::FieldOrColumnPart(text, field, in_message(&inside)),
+                None => SqlErrorKind::NoQualifier(text, field),
             };
             return SqlError { what, at };
         }
@@ -373,16 +377,18 @@ impl<'t> Names<'t> {
     }
 }
 
+/// How many fields a message shows, one of each collection.
+const MOST_SHOWN: usize = 3;
+
 /// The first ones of `paths`, for a message that has them between `` ` ``: nothing when there
 /// is none.
 fn shown(paths: &[Vec<Name>]) -> Option<String> {
-    const MOST: usize = 3;
     let mut all: Vec<_> = paths
         .iter()
-        .take(MOST)
+        .take(MOST_SHOWN)
         .map(|path| in_message(path))
         .collect();
-    if paths.len() > MOST {
+    if paths.len() > MOST_SHOWN {
         all.push("…".into());
     }
     (!all.is_empty()).then(|| all.join("`, `"))

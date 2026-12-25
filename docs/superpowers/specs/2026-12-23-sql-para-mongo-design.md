@@ -123,7 +123,9 @@ mudam a divisão nem o realce.
   letras aparece cortada, e uma com um comentário, ou com uma quebra de linha dentro de um texto, não aparece: a
   mensagem só diz para repeti-la.
 - O começo de um caminho pode ser um campo ou o nome de uma coluna, e nada diz qual: em `p.cliente.nome AS
-  cliente … WHERE cliente.uf = 'SP'`, a mensagem mostra os dois, `p.cliente.uf` e `p.cliente.nome.uf`.
+  cliente … WHERE cliente.uf = 'SP'`, a mensagem mostra o campo de cada coleção, até três, como para um nome
+  sozinho (`p.cliente.uf`, `l.cliente.uf`), e a parte da coluna (`p.cliente.nome.uf`). Num `ON`, a parte de uma
+  coluna de uma coleção que só entra depois não aparece.
 - Um `GROUP BY` não aceita um valor escrito, então `'x' AS tipo … GROUP BY tipo` manda tirar o nome dali, ou
   escrever o campo (`p.tipo`).
 - Duas coleções com o mesmo apelido são um erro; apelidos que só diferem nas maiúsculas são duas
