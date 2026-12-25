@@ -235,7 +235,9 @@
 //! nothing starts and the run ends with `Elsewhere`, with neither a `Started`
 //! nor a `Failed`. A session that does not know where it is, because the server
 //! did not say after a `USE`, asks the server again for both; as long as it
-//! does not know, the statement does not start.
+//! does not know, the statement does not start, and both say why
+//! ([`Place::Unknown`]). [`Wanted::Known`] asks only that it knows, for a
+//! statement nobody was asked about.
 //!
 //! # Stopping a result that is enough
 //!
@@ -417,6 +419,36 @@ pub enum MetadataResponse {
     },
 }
 
+/// Where a session is, when it is asked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    /// In this database, or in none.
+    In(Option<String>),
+    /// Nobody knows: after a `USE`, this is what the server said instead.
+    Unknown(DbError),
+}
+
+/// Where the statement of a [`SessionCommand::ExecuteIn`] may run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wanted {
+    /// Only in this database (or in none), the one that a person read when
+    /// they approved it, as a [`Place`] named it.
+    Exactly(Option<String>),
+    /// In any database, as long as the session knows which one it is.
+    Known,
+}
+
+impl Wanted {
+    /// Whether a session at `place` may run it.
+    fn is(&self, place: &Place) -> bool {
+        match (self, place) {
+            (_, Place::Unknown(_)) => false,
+            (Wanted::Known, Place::In(_)) => true,
+            (Wanted::Exactly(wanted), Place::In(here)) => wanted == here,
+        }
+    }
+}
+
 /// A command for a session worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
@@ -430,17 +462,15 @@ pub enum SessionCommand {
         statements: Vec<String>,
     },
     /// Runs `statement` like an [`SessionCommand::Execute`] of it, only if the
-    /// session is in `database` when its turn comes: what a person approved
-    /// for that database. Anywhere else nothing runs, and the answer is a
-    /// [`SessionEvent::Elsewhere`].
+    /// session is where `wanted` says when its turn comes. Otherwise nothing
+    /// runs, and the answer is a [`SessionEvent::Elsewhere`].
     ExecuteIn {
         /// Caller-chosen id echoed in the run's events.
         run_id: u64,
         /// The statement.
         statement: String,
-        /// The database, as a [`SessionEvent::Located`] or a
-        /// [`SessionEvent::Elsewhere`] named it.
-        database: Option<String>,
+        /// Where it may run.
+        wanted: Wanted,
     },
     /// Explains `statements` in order, one [`Session::explain`] call each,
     /// reporting each plan as [`SessionEvent::Plan`]. A run like
@@ -651,19 +681,19 @@ pub enum SessionEvent {
         elapsed: Duration,
     },
     /// Run `run_id`, a [`SessionCommand::ExecuteIn`], did not start: the
-    /// session is not in the database it was for. The end of the run.
+    /// session is not where it was for. The end of the run.
     Elsewhere {
         /// The run.
         run_id: u64,
-        /// The database the session is in.
-        database: Option<String>,
+        /// Where the session is.
+        place: Place,
     },
     /// The answer to a [`SessionCommand::Locate`].
     Located {
         /// The id of the command.
         id: u64,
-        /// The database the session is in.
-        database: Option<String>,
+        /// Where the session is.
+        place: Place,
     },
     /// The answer to a [`SessionCommand::LoadMetadata`].
     Metadata {
@@ -1232,8 +1262,8 @@ struct RunRequest {
     run_id: u64,
     statements: Vec<String>,
     kind: RunKind,
-    /// The only database it may run in, for a [`SessionCommand::ExecuteIn`].
-    only_in: Option<Option<String>>,
+    /// The only place it may run in, for a [`SessionCommand::ExecuteIn`].
+    only_in: Option<Wanted>,
     /// How many of the commands waiting for the session were sent before it: it starts once
     /// they were served, and the others wait for its end.
     behind: usize,
@@ -1263,12 +1293,12 @@ fn run_request(cmd: SessionCommand, behind: usize) -> Result<RunRequest, Session
         SessionCommand::ExecuteIn {
             run_id,
             statement,
-            database,
+            wanted,
         } => Ok(RunRequest {
             run_id,
             statements: vec![statement],
             kind: RunKind::Query,
-            only_in: Some(database),
+            only_in: Some(wanted),
             behind,
         }),
         SessionCommand::Explain {
@@ -1538,9 +1568,8 @@ impl<'a> Worker<'a> {
                 return lost.map_or(Ok(()), Err);
             }
             Queued::Locate { id } => {
-                self.look_again(session).await?;
-                let database = self.known.database.clone();
-                self.out.emit(SessionEvent::Located { id, database });
+                let place = self.place(session).await?;
+                self.out.emit(SessionEvent::Located { id, place });
                 return Ok(());
             }
             Queued::Tx(cmd) => cmd,
@@ -1603,9 +1632,14 @@ impl<'a> Worker<'a> {
     }
 
     /// After a statement ran: asks the server when the session needs it,
-    /// then reports what changed. `Err` when the connection was lost.
-    async fn after_statement(&mut self, session: &mut dyn Session) -> Result<(), DbError> {
+    /// then reports what changed. Why the server did not say, if it did not;
+    /// `Err` when the connection was lost.
+    async fn after_statement(
+        &mut self,
+        session: &mut dyn Session,
+    ) -> Result<Option<DbError>, DbError> {
         let mut database = None;
+        let mut unsaid = None;
         if session.sync_after() {
             match session.sync_state().await {
                 Ok(synced) => {
@@ -1616,21 +1650,25 @@ impl<'a> Worker<'a> {
                 }
                 Err(e @ DbError::ConnectionLost(_)) => return Err(e),
                 // The session keeps the state it tracked.
-                Err(_) => {}
+                Err(e) => unsaid = Some(e),
             }
         }
         self.report_state(session, database);
-        Ok(())
+        Ok(unsaid)
     }
 
-    /// Asks again where the session is, when the last answer did not come
+    /// Where the session is: asked again when the last answer did not come
     /// ([`Session::sync_after`] stays true). `Err` when the connection was
     /// lost.
-    async fn look_again(&mut self, session: &mut dyn Session) -> Result<(), DbError> {
+    async fn place(&mut self, session: &mut dyn Session) -> Result<Place, DbError> {
+        let mut unsaid = None;
         if session.sync_after() {
-            self.after_statement(session).await?;
+            unsaid = self.after_statement(session).await?;
         }
-        Ok(())
+        Ok(match unsaid {
+            Some(e) if session.sync_after() => Place::Unknown(e),
+            _ => Place::In(self.known.database.clone()),
+        })
     }
 
     /// Takes the commands already waiting: queues those served between
@@ -1664,17 +1702,15 @@ impl<'a> Worker<'a> {
         } = req;
         // What was sent before it was served, and nothing else uses the
         // session until it ends.
-        let mut is_elsewhere = false;
         if let Some(wanted) = only_in {
-            if let Err(e) = self.look_again(session).await {
-                return RunEnd::Lost(e);
+            let place = match self.place(session).await {
+                Ok(place) => place,
+                Err(e) => return RunEnd::Lost(e),
+            };
+            if !wanted.is(&place) {
+                self.out.emit(SessionEvent::Elsewhere { run_id, place });
+                return RunEnd::Finished;
             }
-            is_elsewhere = session.sync_after() || wanted != self.known.database;
-        }
-        if is_elsewhere {
-            let database = self.known.database.clone();
-            self.out.emit(SessionEvent::Elsewhere { run_id, database });
-            return RunEnd::Finished;
         }
         let last = statements.len().saturating_sub(1);
         for (index, sql) in statements.into_iter().enumerate() {
@@ -1741,7 +1777,7 @@ impl<'a> Worker<'a> {
             }
             // A cancellation still in flight could reach whatever runs next.
             let settled = match cancels.settle().await {
-                Ok(()) => self.after_statement(session).await,
+                Ok(()) => self.after_statement(session).await.map(drop),
                 Err(e) => Err(e),
             };
             // A failure goes out after the state it left (`after_statement`).

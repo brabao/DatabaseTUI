@@ -605,14 +605,14 @@ impl App {
             self.tx_given_up();
             return Control::Continue;
         };
-        if target == TxTarget::Agent {
-            self.ai_user_ends_tx(tab, commit);
+        match target {
+            TxTarget::Agent => self.ai_user_ends_tx(tab, commit),
+            TxTarget::Editor => s.send(if commit {
+                SessionCommand::Commit
+            } else {
+                SessionCommand::Rollback
+            }),
         }
-        s.send(if commit {
-            SessionCommand::Commit
-        } else {
-            SessionCommand::Rollback
-        });
         let op = if commit { TxOp::Commit } else { TxOp::Rollback };
         self.tx_wait = Some(TxWait {
             tab,

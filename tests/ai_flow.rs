@@ -4402,9 +4402,7 @@ fn a_lost_connection_tells_what_was_waiting() {
                 t.pump_until("the call", TIMEOUT, |a| {
                     a.ai_conversation().unwrap().status == Status::RunningSql
                 });
-                t.app.poll_timers(Instant::now() + Duration::from_secs(31));
-                t.pump_for(Duration::from_millis(100));
-                t.app.poll_timers(Instant::now() + Duration::from_secs(40));
+                server.break_commits();
                 t.pump_until("the answer", TIMEOUT, |_| fake.requests().len() == 4);
                 assert_eq!(said(&t.app), Some(counts(0, 0, 1)), "{how}");
                 let note = vec![tried.into(), format!("{UNKNOWN}{insert}")];
@@ -5157,6 +5155,305 @@ fn a_question_whose_session_does_not_open_says_so() {
         "the connection to the database did not open in 1 s: nothing ran"
     );
     assert_eq!(dropped_in(&server), [] as [&str; 0]);
+}
+
+// ---- A `use` after which the server does not say where the session is ----
+
+const NOT_KNOWN: &str = "The current database is not known any more";
+const NOT_SAID: &str = "the server does not say which database the session is in";
+
+/// The agent of a MySQL server with the databases `app`, `crm` and `loja`, which does not
+/// answer `reads` of the times that it is asked where the session is.
+fn untold(
+    name: &str,
+    reads: std::ops::Range<usize>,
+    script: Vec<FakeStep>,
+) -> (TestApp, Arc<FakeProvider>, FakeServer) {
+    let behaviour = |b: FakeBehaviour| {
+        b.databases(&["app", "crm", "loja"])
+            .respond("update t set a = 1", FakeExec::Affected(1))
+            .fail_state_reads(reads)
+    };
+    two_mysql_databases(name, behaviour, script)
+}
+
+/// The databases where `sql` ran.
+fn ran_in(server: &FakeServer, sql: &str) -> Vec<Option<String>> {
+    let ran = server.executed_in().into_iter();
+    ran.filter(|(_, s)| s == sql).map(|(db, _)| db).collect()
+}
+
+/// No database is told to the model as the one it is in while nobody knows, neither the one
+/// before nor the tab's; and once the server says it, it is told.
+#[test]
+fn the_model_is_not_told_a_database_that_is_not_known() {
+    let (mut t, fake, server) = untold(
+        "ai-mysql-untold-read",
+        1..3,
+        vec![
+            sql_call("c1", "use crm"),
+            sql_call("c2", "use loja"),
+            sql_call("c3", "select 1"),
+            FakeStep::Reply(call("c4", "get_editor_context", json!({}))),
+            sql_call("c5", "select 1"),
+            FakeStep::Reply(text("feito")),
+        ],
+    );
+    ask(&mut t, "um");
+    until_done(&mut t);
+    let told: Vec<_> = (1..6).map(|i| heard(&fake, i).content).collect();
+    // What moves the session does not say where it was.
+    assert!(!told[0].contains("current database"), "{told:?}");
+    assert!(!told[1].contains("current database"), "{told:?}");
+    assert!(told[2].starts_with(NOT_KNOWN), "{told:?}");
+    // Told once.
+    assert!(!told[3].contains("current database"), "{told:?}");
+    assert!(told[4].starts_with(NOW_LOJA), "{told:?}");
+    assert_eq!(ran_in(&server, "select 1"), [Some("loja".to_string())]);
+}
+
+/// In Free mode nothing starts in a database that nobody knows, also what needs no question.
+#[test]
+fn a_write_does_not_run_in_a_database_that_is_not_known() {
+    let write = "update t set a = 1";
+    let (mut t, fake, server) = untold(
+        "ai-mysql-untold-write",
+        1..3,
+        vec![
+            sql_call("c1", "use crm"),
+            sql_call("c2", "use loja"),
+            sql_call("c3", write),
+            sql_call("c4", write),
+            FakeStep::Reply(text("feito")),
+        ],
+    );
+    ask(&mut t, "um");
+    until_done(&mut t);
+    let refused = heard(&fake, 3);
+    assert!(refused.is_error, "{refused:?}");
+    assert!(refused.content.starts_with(NOT_KNOWN), "{refused:?}");
+    assert!(refused.content.contains(NOT_SAID), "{refused:?}");
+    let ran = heard(&fake, 4);
+    assert!(
+        !ran.is_error && ran.content.starts_with(NOW_LOJA),
+        "{ran:?}"
+    );
+    assert_eq!(ran_in(&server, write), [Some("loja".to_string())]);
+}
+
+/// Undoes the transaction of the agent.
+fn undo(t: &mut TestApp) {
+    t.plain(KeyCode::F(8));
+    t.pump_until("the rollback", TIMEOUT, |a| {
+        status_is(a, tr(Msg::TxRolledBack))
+    });
+}
+
+/// The next question says it too, once, and a database that the user chooses ends the doubt.
+#[test]
+fn a_question_after_a_database_that_is_not_known_says_so() {
+    let (mut t, fake, server) = untold(
+        "ai-mysql-untold-question",
+        0..9,
+        vec![
+            sql_call("c1", "use crm"),
+            FakeStep::Reply(text("um")),
+            FakeStep::Reply(text("dois")),
+            FakeStep::Reply(text("tres")),
+            sql_call("c2", "update t set a = 1"),
+            FakeStep::Reply(text("quatro")),
+        ],
+    );
+    ask(&mut t, "um");
+    until_done(&mut t);
+    t.pump_for(Duration::from_millis(100));
+    ask(&mut t, "dois");
+    until_done(&mut t);
+    let note = note_before(&fake, 2).unwrap();
+    assert!(note.contains(NOT_KNOWN), "{note}");
+    ask(&mut t, "tres");
+    until_done(&mut t);
+    assert_eq!(note_before(&fake, 3), None);
+    undo(&mut t);
+    t.choose_database("loja");
+    focus_ai(&mut t);
+    ask(&mut t, "quatro");
+    until_done(&mut t);
+    assert_eq!(note_before(&fake, 4).as_deref(), Some(NOW_LOJA));
+    let ran = ran_in(&server, "update t set a = 1");
+    assert_eq!(ran, [Some("loja".to_string())]);
+}
+
+/// A session that closes without knowing where it was: the next one opens in the tab's database,
+/// which is the one that the model is told.
+#[test]
+fn another_mode_after_a_database_that_is_not_known_starts_in_the_one_of_the_tab() {
+    let (mut t, fake, server) = untold(
+        "ai-mysql-untold-mode",
+        0..9,
+        vec![
+            sql_call("c1", "use crm"),
+            FakeStep::Reply(text("um")),
+            FakeStep::Reply(text("dois")),
+            sql_call("c2", "select 1"),
+            FakeStep::Reply(text("tres")),
+        ],
+    );
+    ask(&mut t, "um");
+    until_done(&mut t);
+    t.pump_for(Duration::from_millis(100));
+    ask(&mut t, "dois");
+    until_done(&mut t);
+    undo(&mut t);
+    toggle_mode(&mut t);
+    ask(&mut t, "tres");
+    until_done(&mut t);
+    let note = note_before(&fake, 3).unwrap();
+    assert!(note.contains("The current database is now app."), "{note}");
+    assert_eq!(ran_in(&server, "select 1"), [Some("app".to_string())]);
+}
+
+/// The dialog says that the server does not tell the database, and not that it is another one;
+/// and the second time in a row the model hears it, and nobody is asked again.
+#[test]
+fn a_question_does_not_come_back_forever() {
+    // Asked after the `use`, for the question, and after the yes.
+    let (mut t, fake, server) = untold(
+        "ai-mysql-untold-yes",
+        0..99,
+        vec![
+            sql_call("c1", "use crm"),
+            sql_call("c2", DROP),
+            FakeStep::Reply(text("feito")),
+        ],
+    );
+    ask(&mut t, "apague");
+    let mut dialogs = 0;
+    loop {
+        t.pump_until("a question or the end", TIMEOUT, |a| {
+            let status = a.ai_conversation().map(|c| &c.status);
+            dialog_names(a).is_some() || status == Some(&Status::Idle)
+        });
+        let Some(connection) = dialog_names(&t.app) else {
+            break;
+        };
+        dialogs += 1;
+        assert_eq!(connection, "fake");
+        let screen = t.screen();
+        assert!(!screen.contains(tr(Msg::AiConfirmMoved)), "{screen}");
+        let why = tr(Msg::AiConfirmUnread).split(':').next().unwrap();
+        assert!(screen.contains(why), "{screen}");
+        assert!(dialogs < 5);
+        t.plain(KeyCode::Enter);
+    }
+    assert_eq!(dialogs, 1);
+    let out = heard(&fake, 2);
+    assert!(out.is_error && out.content.contains(NOT_SAID), "{out:?}");
+    assert_eq!(dropped_in(&server), [] as [&str; 0]);
+}
+
+/// The server says it after the yes: the question comes back with the name.
+#[test]
+fn a_question_comes_back_with_the_database_that_was_not_known() {
+    let (mut t, _fake, server) = untold(
+        "ai-mysql-untold-told",
+        0..2,
+        vec![
+            sql_call("c1", "use crm"),
+            sql_call("c2", DROP),
+            FakeStep::Reply(text("feito")),
+        ],
+    );
+    ask(&mut t, "apague");
+    let (names, ran) = approve_drop(&mut t, &server);
+    assert_eq!(names, ["fake", "fake/crm"]);
+    assert_eq!(ran, ["crm"]);
+}
+
+/// What was sent behind the user's own commit did not start: that time is not its own.
+#[test]
+fn nothing_behind_a_slow_commit_runs_out_of_time() {
+    let limit = Duration::from_secs(1);
+    for (name, next) in [
+        ("statement", sql_call("c2", "select 1")),
+        (
+            "load",
+            FakeStep::Reply(call("c2", "list_tables", json!({"schema": "outro"}))),
+        ),
+    ] {
+        let commit = Arc::new(Notify::new());
+        let (mut t, fake, server) = fake_kind_app_with(
+            &format!("ai-mysql-behind-commit-{name}"),
+            DriverKind::Mysql,
+            "",
+            |b| {
+                b.hold_commit(commit.clone())
+                    .respond("update t set a = 1", FakeExec::Affected(1))
+            },
+            vec![
+                sql_call("c1", "update t set a = 1"),
+                FakeStep::Reply(text("um")),
+                next,
+                FakeStep::Reply(text("feito")),
+            ],
+            |s| s.ai.agent.query_timeout = limit,
+        );
+        toggle_mode(&mut t);
+        ask(&mut t, "um");
+        until_done(&mut t);
+        t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a).is_some());
+        let session = t.app.ai_session_id();
+        t.plain(KeyCode::F(7));
+        ask(&mut t, "dois");
+        t.pump_until("the call", TIMEOUT, |a| {
+            a.ai_conversation()
+                .is_some_and(|c| c.status == Status::RunningSql)
+        });
+        t.pump_for(Duration::from_millis(50));
+        let wake = t.app.next_wakeup();
+        assert!(
+            wake.is_none_or(|at| at > Instant::now() + 2 * limit),
+            "{name}"
+        );
+        t.app.poll_timers(Instant::now() + 100 * limit);
+        t.app.poll_timers(Instant::now() + 200 * limit);
+        t.pump_for(Duration::from_millis(50));
+        assert_eq!(t.app.ai_session_id(), session, "{name}");
+        // Its time starts now.
+        commit.notify_one();
+        t.pump_until("the commit", TIMEOUT, |a| {
+            status_is(a, tr(Msg::TxCommitted))
+        });
+        until_done(&mut t);
+        assert_eq!(server.commits(), 1, "{name}");
+        let out = heard(&fake, 3);
+        assert!(!out.content.contains("timed out"), "{name}: {out:?}");
+        assert!(!out.content.contains("cancel"), "{name}: {out:?}");
+    }
+}
+
+/// A statement that runs has its time, whatever the user sent behind it.
+#[test]
+fn a_statement_before_a_commit_still_runs_out_of_time() {
+    let gate = Arc::new(Notify::new());
+    let limit = Duration::from_secs(1);
+    let (mut t, _fake, server) = fake_kind_app_with(
+        "ai-mysql-before-commit",
+        DriverKind::Mysql,
+        "",
+        |b| b.respond("select 1", FakeExec::Gated(gate.clone())),
+        vec![sql_call("c1", "select 1"), FakeStep::Reply(text("feito"))],
+        |s| s.ai.agent.query_timeout = limit,
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "um");
+    t.pump_until("the statement", TIMEOUT, |_| {
+        server.executed().contains(&"select 1".to_string())
+    });
+    t.plain(KeyCode::F(7));
+    t.app.poll_timers(Instant::now() + 2 * limit);
+    let wake = t.app.next_wakeup().expect("the end of the grace");
+    assert!(wake <= Instant::now() + limit + Duration::from_secs(6));
 }
 
 /// The time the user takes to say yes is not the statement's.

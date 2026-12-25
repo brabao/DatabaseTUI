@@ -2371,15 +2371,15 @@ fn an_approved_statement_runs_only_in_its_database() {
     let approved = |run_id, database: &str| SessionCommand::ExecuteIn {
         run_id,
         statement: format!("drop table t{run_id}"),
-        database: Some(database.into()),
+        wanted: Wanted::Exactly(Some(database.into())),
     };
     let located = |id, database: &str| SessionEvent::Located {
         id,
-        database: Some(database.into()),
+        place: Place::In(Some(database.into())),
     };
     let elsewhere = |run_id, database: &str| SessionEvent::Elsewhere {
         run_id,
-        database: Some(database.into()),
+        place: Place::In(Some(database.into())),
     };
     // Behind a `use` whose outcome is not known yet.
     exec(&h, 1, &["use crm"]);
@@ -2433,13 +2433,13 @@ fn an_approved_statement_does_not_run_in_a_database_that_is_not_known() {
         DriverKind::Mysql,
         FakeBehaviour::new(host)
             .databases(&["app", "crm"])
-            .fail_state_reads(4),
+            .fail_state_reads(0..5),
     );
     let (h, rx) = start_fake_server(&rt, DriverKind::Mysql, host);
     let approved = |run_id, database: Option<&str>| SessionCommand::ExecuteIn {
         run_id,
         statement: format!("drop table t{run_id}"),
-        database: database.map(str::to_string),
+        wanted: Wanted::Exactly(database.map(str::to_string)),
     };
     // The first read, right after the statement.
     exec(&h, 1, &["use crm"]);
@@ -2447,32 +2447,50 @@ fn an_approved_statement_does_not_run_in_a_database_that_is_not_known() {
     let evs = collect_until(&rx, of_database, TIMEOUT);
     let unknown = SessionEvent::DatabaseChanged { database: None };
     assert_eq!(evs.last(), Some(&unknown));
-    // The second one, the third and the fourth.
+    // The second one, the third, the fourth and the fifth.
     h.send(SessionCommand::Locate { id: 7 });
     h.send(approved(2, Some("app")));
     h.send(approved(3, None));
+    h.send(SessionCommand::ExecuteIn {
+        run_id: 5,
+        statement: "drop table t5".into(),
+        wanted: Wanted::Known,
+    });
+    let untold = || {
+        let message = "the server does not say".into();
+        Place::Unknown(DbError::Query {
+            message,
+            position: None,
+        })
+    };
     let elsewhere = |run_id| SessionEvent::Elsewhere {
         run_id,
-        database: None,
+        place: untold(),
     };
-    let evs = collect_until(&rx, |e| *e == elsewhere(3), TIMEOUT);
-    let located = |id, database: Option<&str>| SessionEvent::Located {
-        id,
-        database: database.map(str::to_string),
-    };
-    assert_eq!(evs, [located(7, None), elsewhere(2), elsewhere(3)]);
+    let evs = collect_until(&rx, |e| *e == elsewhere(5), TIMEOUT);
+    let located = |id, place| SessionEvent::Located { id, place };
+    let first = located(7, untold());
+    assert_eq!(evs, [first, elsewhere(2), elsewhere(3), elsewhere(5)]);
     // Then the server tells.
     h.send(SessionCommand::Locate { id: 8 });
-    let evs = collect_until(&rx, |e| *e == located(8, Some("crm")), TIMEOUT);
+    let in_crm = located(8, Place::In(Some("crm".into())));
+    let evs = collect_until(&rx, |e| *e == in_crm, TIMEOUT);
     let known = SessionEvent::DatabaseChanged {
         database: Some("crm".into()),
     };
-    assert_eq!(evs, [known, located(8, Some("crm"))]);
+    assert_eq!(evs, [known, in_crm]);
     h.send(approved(4, Some("crm")));
     collect_until(&rx, |e| is_end(e, 4), TIMEOUT);
+    h.send(SessionCommand::ExecuteIn {
+        run_id: 6,
+        statement: "drop table t6".into(),
+        wanted: Wanted::Known,
+    });
+    collect_until(&rx, |e| is_end(e, 6), TIMEOUT);
     let ran = server.executed_in().into_iter();
     let dropped: Vec<_> = ran.filter(|(_, sql)| sql.starts_with("drop")).collect();
-    assert_eq!(dropped, [(Some("crm".into()), "drop table t4".to_string())]);
+    let in_crm = |n| (Some("crm".to_string()), format!("drop table t{n}"));
+    assert_eq!(dropped, [in_crm(4), in_crm(6)]);
 }
 
 /// A connection of `kind` to the fake server at `host`.

@@ -63,9 +63,8 @@ pub struct AiPanel<'a> {
     /// A statement of the agent waits for the user's consent, asked once
     /// this AI tab is focused.
     pub waiting_confirm: bool,
-    /// What a statement of the agent waits for before the user is asked about
-    /// it, if one does.
-    pub before_question: Option<Msg>,
+    /// What a call of the agent that did not start waits for, if one does.
+    pub before_call: Option<Msg>,
     /// Why a question cannot be asked now, if so.
     pub blocker: Option<AiBlocker>,
     /// The text of the input line.
@@ -386,7 +385,7 @@ impl AiPanel<'_> {
                 } else {
                     Msg::AiStatusRunningSql
                 };
-                let running = self.before_question.unwrap_or(running);
+                let running = self.before_call.unwrap_or(running);
                 (self.t(running).to_string(), th.accent)
             }
             Some(Status::Failed(e)) => (
@@ -606,7 +605,7 @@ mod tests {
             model: "claude-opus-5-5",
             show_mode: true,
             waiting_confirm: false,
-            before_question: None,
+            before_call: None,
             blocker,
             input: "e em dezembro?",
             focused: true,

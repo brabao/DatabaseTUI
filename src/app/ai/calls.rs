@@ -12,7 +12,8 @@ use crate::app::App;
 use crate::config::connections::ConnectionConfig;
 use crate::db::types::ForeignKey;
 use crate::db::worker::{MetadataRequest, MetadataResponse, SessionCommand};
-use crate::db::DbError;
+use crate::db::{tx, DbError};
+use crate::lang::Language;
 use crate::metadata::{MetaKey, MetadataCache};
 
 /// What a structure tool can answer from what is loaded.
@@ -175,27 +176,35 @@ impl App {
         reply: &ToolReply,
         a: Answer,
     ) {
-        self.ai_reply_of(tab_id, None, (item, call_id, reply), a);
+        self.ai_reply_of(tab_id, None, false, (item, call_id, reply), a);
     }
 
     /// [`App::ai_reply`] with the result of statement `run`, if it is one.
+    /// `moves`: it may have moved the session, and where to is not known yet.
     fn ai_reply_of(
         &mut self,
         tab_id: u64,
         run: Option<u64>,
+        moves: bool,
         (item, call_id, reply): (usize, String, &ToolReply),
         a: Answer,
     ) {
         let mut content = a.content;
-        let database = self.ai_database(tab_id);
+        let database = self.ai_database(tab_id).filter(|_| !moves);
+        let unknown = self.ai_database_unknown(tab_id);
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
             // Where the next statement runs: this one may have moved the
             // session, or the user, meanwhile.
-            if database.is_some() && database != c.prompt_db {
+            if unknown {
+                if let Some(said) = c.tell_unknown() {
+                    content = format!("{said}\n{content}");
+                }
+            } else if database.is_some() && database != c.prompt_db {
                 if let Some(db) = &database {
                     content = format!("{}\n{content}", database_is(db));
                 }
                 c.prompt_db = database;
+                c.told_unknown = false;
             }
             // A transaction lost since the last answer comes first.
             if let Some(said) = c.take_tx_note(run) {
@@ -219,7 +228,10 @@ impl App {
             PendingKind::Sql(run) => Some(run.run_id),
             PendingKind::Metadata(_) | PendingKind::Locate(_) => None,
         };
-        self.ai_reply_of(tab_id, run, (p.item, p.call_id, &p.reply), a);
+        // On MongoDB the session says it before the end.
+        let on_mongo = self.language_of(tab_id) == Language::MongoShell;
+        let moves = matches!(&p.kind, PendingKind::Sql(run) if !on_mongo && tx::is_use(&run.sql));
+        self.ai_reply_of(tab_id, run, moves, (p.item, p.call_id, &p.reply), a);
     }
 
     /// `get_editor_context`: the statement under the cursor (or the
@@ -353,6 +365,7 @@ impl Called {
             kind,
             since: self.since,
             item: self.item,
+            behind: false,
         }
     }
 }

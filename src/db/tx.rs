@@ -66,6 +66,14 @@ fn words(sql: &str, dialect: Dialect) -> Vec<String> {
         .collect()
 }
 
+/// Whether `sql` is a `USE`, which moves a MySQL session: where it left it is
+/// known only once the server says so.
+pub(crate) fn is_use(sql: &str) -> bool {
+    words(sql, Dialect::Mysql)
+        .first()
+        .is_some_and(|w| w == "USE")
+}
+
 fn classify(w: &[String]) -> Class {
     let at = |i: usize| w.get(i).map_or("", String::as_str);
     let chain = w.windows(2).any(|p| p[0] == "AND" && p[1] == "CHAIN");

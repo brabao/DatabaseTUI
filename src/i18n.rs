@@ -616,6 +616,9 @@ pub enum Msg {
     AiConfirmConnection,
     /// The agent's session is not where the last yes was for: nothing ran.
     AiConfirmMoved,
+    /// The server did not say which database the agent's session is in:
+    /// nothing ran.
+    AiConfirmUnread,
     /// Status of a conversation whose statement waits for the user's
     /// consent, until its AI tab is focused.
     AiWaitingConfirm,
@@ -631,6 +634,9 @@ pub enum Msg {
     AiCallTimeout,
     /// A session that did not open within `query_timeout`; arg `secs`.
     AiCallConnectTimeout,
+    /// A statement that did not run because the server does not say which
+    /// database the session is in; arg `msg`, what it said.
+    AiCallDatabaseUnknown,
     /// A structure load past `query_timeout`; arg `secs`.
     AiCallStructureTimeout,
     /// A schema the agent asked for does not exist; arg `name`.
@@ -2997,6 +3003,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiConfirmMoved) => {
             "Nada foi executado: o banco não é mais o da pergunta anterior."
         }
+        (Locale::En, Msg::AiConfirmUnread) => {
+            "It has not run yet: the server had not said which database the agent's session is in."
+        }
+        (Locale::PtBr, Msg::AiConfirmUnread) => {
+            "Ainda não foi executado: o servidor não tinha dito em que banco está a sessão do agente."
+        }
         (Locale::En, Msg::AiWaitingConfirm) => {
             "waiting for your confirmation: focus this AI tab to answer"
         }
@@ -3015,6 +3027,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiCallTimeout) => "tempo esgotado após {secs} s",
         (Locale::En, Msg::AiCallConnectTimeout) => "the connection did not open in {secs} s",
         (Locale::PtBr, Msg::AiCallConnectTimeout) => "a conexão não abriu em {secs} s",
+        (Locale::En, Msg::AiCallDatabaseUnknown) => {
+            "nothing ran: the server does not say which database the session is in ({msg})"
+        }
+        (Locale::PtBr, Msg::AiCallDatabaseUnknown) => {
+            "nada foi executado: o servidor não diz em que banco a sessão está ({msg})"
+        }
         (Locale::En, Msg::AiCallStructureTimeout) => {
             "loading the structure timed out after {secs} s"
         }

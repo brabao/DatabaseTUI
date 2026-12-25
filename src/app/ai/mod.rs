@@ -66,7 +66,7 @@ use crate::output::RunStatus;
 use crate::secrets::Secret;
 use crate::ui::ai_panel::{AiBlocker, AiPanel};
 use crate::ui::input_line::{InputOutcome, LineInput};
-use crate::ui::modal::AiConfirmKind;
+use crate::ui::modal::{AiBack, AiConfirmKind};
 use crate::ui::statusbar::MessageLevel;
 use crate::ui::Theme;
 
@@ -148,6 +148,10 @@ fn database_is(name: &str) -> String {
     format!("The current database is now {name}.")
 }
 
+/// How the model is told that nobody knows its database.
+const DATABASE_UNKNOWN: &str = "The current database is not known any more. Write each table with \
+                                its database.";
+
 /// What to tell the model when its database went from `recorded` (the one
 /// the prompt, or a note or an answer after it, named) to `now`: only a
 /// move from a known database says anything.
@@ -193,6 +197,9 @@ pub(super) struct AiConv {
     /// the agent's ([`App::ai_database`]) differs, the model is told with
     /// the next tool result or question instead of editing the prompt.
     prompt_db: Option<String>,
+    /// The last thing that the model was told of its database is that nobody
+    /// knows it ([`DATABASE_UNKNOWN`]).
+    told_unknown: bool,
     /// The tab's database ([`chosen_database`]) that the agent's session
     /// last went to: another one is a choice of the user that it has yet to
     /// follow. `None`: it has to go there whatever the name is.
@@ -224,6 +231,7 @@ impl AiConv {
             stories: Vec::new(),
             system: None,
             prompt_db: None,
+            told_unknown: false,
             followed: None,
             left_in: None,
         }
@@ -231,6 +239,13 @@ impl AiConv {
 }
 
 impl AiConv {
+    /// The model hears that nobody knows its database, once.
+    fn tell_unknown(&mut self) -> Option<&'static str> {
+        self.prompt_db = None;
+        let told = std::mem::replace(&mut self.told_unknown, true);
+        (!told).then_some(DATABASE_UNKNOWN)
+    }
+
     /// What the model has not heard yet of the agent's transactions, once,
     /// with the result of statement `run` or with anything else.
     fn take_tx_note(&mut self, run: Option<u64>) -> Option<String> {
@@ -251,9 +266,20 @@ pub(super) struct Confirm {
     /// The database that the session said it is in: the dialog names it, and
     /// the statement runs there or not at all.
     database: Option<String>,
-    /// The user said yes for another database: nothing ran, and the dialog
-    /// says why it is back.
-    moved: bool,
+    /// What the dialog says of that database.
+    back: Option<AiBack>,
+    /// The server did not say the database.
+    unread: bool,
+}
+
+/// What the user said yes to.
+pub(super) struct Approved {
+    /// Why it was asked.
+    kind: AiConfirmKind,
+    /// See [`Confirm::database`].
+    database: Option<String>,
+    /// See [`Confirm::unread`].
+    unread: bool,
 }
 
 /// The agent's own database session (design §5.1): same connection as the
@@ -268,6 +294,11 @@ pub(super) struct AgentSession {
     /// The database it is in, as it last reported it; until it connects,
     /// the one it was asked to open.
     database: Option<String>,
+    /// Nobody knows the database it is in: it was in one, and the server did
+    /// not say which one it went to.
+    unknown: bool,
+    /// How many times it was told to end its transaction and did not answer.
+    ending: usize,
     /// The call waiting for it.
     pending: Option<PendingCall>,
     /// Its transaction state, as the worker last reported it (Free mode).
@@ -301,6 +332,9 @@ pub(super) struct PendingCall {
     since: Instant,
     /// The call's transcript item.
     item: usize,
+    /// It was sent behind the end of a transaction that the session did not
+    /// answer yet: it did not start, and its time did not either.
+    behind: bool,
 }
 
 /// What a [`PendingCall`] waits for.
@@ -321,8 +355,10 @@ pub(super) struct Unasked {
     kind: AiConfirmKind,
     /// The statement.
     sql: String,
-    /// See [`Confirm::moved`].
-    moved: bool,
+    /// See [`Confirm::back`].
+    back: Option<AiBack>,
+    /// The server did not say where the session is the last time either.
+    unread: bool,
 }
 
 /// A `run_sql` statement running on the agent's session.
@@ -332,7 +368,7 @@ pub(super) struct SqlRun {
     /// The statement.
     sql: String,
     /// What the user was asked to let it run, if they were.
-    approved: Option<AiConfirmKind>,
+    approved: Option<Approved>,
     /// The database it started in (for the history); until it starts, where
     /// the session is.
     database: Option<String>,
@@ -583,10 +619,12 @@ impl App {
             Some((key, path)) => {
                 let cat = Catalog::new(&self.cache, &key, path.as_deref());
                 let search_path = cat.search_path().to_vec();
+                let known = !self.ai_database_unknown(tab_id);
                 let database = self
                     .ai_database(tab_id)
                     .or_else(|| key.database.clone())
-                    .or_else(|| path.as_ref().and_then(|p| p.first().cloned()));
+                    .or_else(|| path.as_ref().and_then(|p| p.first().cloned()))
+                    .filter(|_| known);
                 let tables = prompt_tables(&self.cache, &key, &cat);
                 (database, search_path, tables)
             }
@@ -649,6 +687,7 @@ impl App {
             return;
         }
         let cx = self.ai_prompt_context(tab_id);
+        let unknown = self.ai_database_unknown(tab_id);
         let max_steps = self.ai.settings.agent.max_steps;
         self.ai.next_conv += 1;
         let id = self.ai.next_conv;
@@ -673,15 +712,22 @@ impl App {
             None => {
                 let s = system_prompt(&cx);
                 entry.prompt_db.clone_from(&cx.database);
+                entry.told_unknown = unknown;
                 entry.system = Some(s.clone());
                 s
             }
         };
-        if let Some(said) = database_note(entry.prompt_db.as_deref(), cx.database.as_deref()) {
+        let said = match &cx.database {
+            _ if unknown => entry.tell_unknown().map(str::to_string),
+            Some(db) if entry.told_unknown => Some(database_is(db)),
+            // An unknown database that became known is not a switch (the
+            // prompt said "unknown"); the model is told nothing.
+            now => database_note(entry.prompt_db.as_deref(), now.as_deref()),
+        };
+        if let Some(said) = said {
             entry.conv.note = Some(add_note(entry.conv.note.take(), &said));
         }
-        // An unknown database that became known is not a switch (the
-        // prompt said "unknown"); the model is told nothing.
+        entry.told_unknown = unknown || (entry.told_unknown && cx.database.is_none());
         entry.prompt_db = cx.database.clone();
         entry.conv.ask(question);
         let spec = TurnSpec {
@@ -1034,7 +1080,7 @@ impl App {
             show_mode: !self.buttons_on(),
             waiting_confirm: conv.is_some_and(|c| c.confirm.is_some())
                 || self.ai_op_question(tab.id).is_some(),
-            before_question: conv.and_then(|c| c.session.as_ref()?.before_question()),
+            before_call: conv.and_then(|c| c.session.as_ref()?.before_call()),
             blocker: self.ai_blocker(),
             input: &self.ai.input.text,
             focused,

@@ -634,7 +634,7 @@ impl AgentSession {
     /// Rolls back a transaction that cannot, or must not, be confirmed: its
     /// `TxDone` says nothing more.
     fn discard(&mut self) {
-        self.handle.send(SessionCommand::Rollback);
+        self.end_tx(false);
         self.discarding = true;
     }
 }

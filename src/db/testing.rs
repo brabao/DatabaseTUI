@@ -74,6 +74,7 @@
 //! [`driver_for_config`]: super::driver_for_config
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -295,7 +296,7 @@ pub struct FakeBehaviour {
     commit_error: Option<DbError>,
     cancel_hold: Option<Arc<Notify>>,
     state_hold: Option<Arc<Notify>>,
-    failed_state_reads: usize,
+    failed_state_reads: Range<usize>,
     commit_hold: Option<Arc<Notify>>,
 }
 
@@ -324,7 +325,7 @@ impl FakeBehaviour {
             commit_error: None,
             cancel_hold: None,
             state_hold: None,
-            failed_state_reads: 0,
+            failed_state_reads: 0..0,
             commit_hold: None,
         }
     }
@@ -343,11 +344,12 @@ impl FakeBehaviour {
         self
     }
 
-    /// The first `count` times a session asks where a `use X` left it, the
-    /// server answers with an error; until it tells, the session does not know
-    /// its database and asks again whenever the worker does.
-    pub fn fail_state_reads(mut self, count: usize) -> Self {
-        self.failed_state_reads = count;
+    /// The server answers with an error to `reads` of the times a session asks
+    /// where a `use X` left it, the first one being 0; until it tells, the
+    /// session does not know its database and asks again whenever the worker
+    /// does.
+    pub fn fail_state_reads(mut self, reads: Range<usize>) -> Self {
+        self.failed_state_reads = reads;
         self
     }
 
@@ -748,7 +750,7 @@ impl Driver for FakeDriver {
             tx: TxState::Idle,
             mode: TxMode::Auto,
             moved: false,
-            failed_state_reads: 0,
+            state_reads: 0,
             unknown_database: None,
             cancel: Arc::default(),
             read_only: target.read_only,
@@ -770,8 +772,8 @@ struct FakeSession {
     database: Option<String>,
     /// The last statement was a `use`.
     moved: bool,
-    /// How many reads of the state failed.
-    failed_state_reads: usize,
+    /// How many times it asked for its state.
+    state_reads: usize,
     /// The database it is in, when it does not know it.
     unknown_database: Option<String>,
     tx: TxState,
@@ -932,7 +934,10 @@ impl Session for FakeSession {
             self.tx = tx;
         }
         if let ("use", Ok(_), Some(db)) = (&*word, &result, text.split(' ').nth(1)) {
-            self.database = Some(db.to_owned());
+            match &mut self.unknown_database {
+                Some(unknown) => db.clone_into(unknown),
+                None => self.database = Some(db.to_owned()),
+            }
             self.moved = true;
         }
         if self.read_only {
@@ -1066,9 +1071,9 @@ impl Session for FakeSession {
     }
 
     fn sync_after(&self) -> bool {
-        let fails = self.failed_state_reads < self.behaviour.failed_state_reads;
+        let asks = !self.behaviour.failed_state_reads.is_empty();
         self.unknown_database.is_some()
-            || self.moved && (fails || self.behaviour.state_hold.is_some())
+            || self.moved && (asks || self.behaviour.state_hold.is_some())
     }
 
     async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
@@ -1076,8 +1081,9 @@ impl Session for FakeSession {
             hold.notified().await;
         }
         self.moved = false;
-        if self.failed_state_reads < self.behaviour.failed_state_reads {
-            self.failed_state_reads += 1;
+        let read = self.state_reads;
+        self.state_reads += 1;
+        if self.behaviour.failed_state_reads.contains(&read) {
             self.unknown_database = self.unknown_database.take().or(self.database.take());
             return Err(DbError::Query {
                 message: "the server does not say".into(),

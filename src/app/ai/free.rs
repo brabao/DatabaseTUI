@@ -9,7 +9,10 @@
 //! the statement goes out for that database only: the worker compares again
 //! just before it starts ([`SessionCommand::ExecuteIn`]). Whatever moved the
 //! session meanwhile (the tab, a choice that failed, the end of a transaction),
-//! nothing runs and the question comes back with the name that is true.
+//! nothing runs and the question comes back with the name that is true. While
+//! the server does not say where a `USE` left the session no SQL runs, asked
+//! about or not; the second time in a row that it does not say, the model hears
+//! that instead of the user ([`CallNote::DatabaseUnknown`]).
 //!
 //! The mode always starts as Read-only (a new conversation, a restarted
 //! app) and is never saved. Switching modes closes the agent's session, so
@@ -19,19 +22,21 @@
 
 use std::time::Instant;
 
-use super::{AgentSession, AiConv, Answer, Called, Confirm, PendingCall, PendingKind, Unasked};
+use super::{
+    AgentSession, AiConv, Answer, Approved, Called, Confirm, PendingCall, PendingKind, Unasked,
+};
 use crate::ai::conversation::{CallNote, TX_ROLLED_BACK};
 use crate::ai::guard::AgentMode;
 use crate::app::keys::Action;
 use crate::app::tx::{AfterTx, TxTarget};
 use crate::app::{App, Control};
 use crate::db::types::TxState;
-use crate::db::worker::{SessionCommand, SessionHandle, SessionId, TxOp};
+use crate::db::worker::{Place, SessionCommand, SessionHandle, SessionId, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::Language;
 use crate::ui::ai_panel::AiBlocker;
-use crate::ui::modal::{AiConfirmKind, Modal};
+use crate::ui::modal::{AiBack, AiConfirmKind, Modal};
 use crate::ui::statusbar::MessageLevel;
 
 impl AgentSession {
@@ -58,20 +63,61 @@ impl AgentSession {
                 ))
     }
 
-    /// What a statement waits for before the user is asked about it, if one
-    /// does: the session itself, or what was sent to it before.
-    pub(super) fn before_question(&self) -> Option<Msg> {
-        let kind = &self.pending.as_ref()?.kind;
-        matches!(kind, PendingKind::Locate(_)).then_some(match self.connected {
+    /// What the call that waits for it is behind, if it did not start: the
+    /// session itself, before the user is asked about a statement, or what was
+    /// sent to it before.
+    pub(super) fn before_call(&self) -> Option<Msg> {
+        let p = self.pending.as_ref()?;
+        let waits = p.behind || matches!(&p.kind, PendingKind::Locate(_));
+        waits.then_some(match self.connected {
             true => Msg::AiStatusWaitingTurn,
             false => Msg::AiStatusConnecting,
         })
+    }
+
+    /// Tells it to commit its transaction, or to undo it. The calls sent from
+    /// now on wait for that.
+    pub(super) fn end_tx(&mut self, commit: bool) {
+        self.ending += 1;
+        self.handle.send(match commit {
+            true => SessionCommand::Commit,
+            false => SessionCommand::Rollback,
+        });
+    }
+
+    /// It answered an [`AgentSession::end_tx`]: the time of the call behind it
+    /// starts, once there is no other.
+    fn tx_answered(&mut self) {
+        self.ending = self.ending.saturating_sub(1);
+        let behind = self.pending.as_mut().filter(|p| p.behind);
+        if let (0, Some(p)) = (self.ending, behind) {
+            p.behind = false;
+            p.since = Instant::now();
+        }
     }
 
     /// Whether it stays where it is, although the user chose `database` for
     /// the tab ([`App::ai_session`]).
     pub(super) fn stays(&self, database: Option<&String>) -> bool {
         self.tx_open() && (self.mongo.is_none() || database.is_none())
+    }
+}
+
+impl AiConv {
+    /// Whether the next statement goes to `chosen`, which the user chose for
+    /// the tab since the session last went there.
+    pub(super) fn follows(&self, chosen: Option<&String>) -> bool {
+        let stays = self.session.as_ref().is_some_and(|s| s.stays(chosen));
+        self.followed.as_ref().map(Option::as_ref) != Some(chosen) && !stays
+    }
+
+    /// Its session `s` closes: the next one opens where it was, or in the
+    /// tab's database when nobody knows where that is.
+    pub(super) fn left(&mut self, s: &AgentSession) {
+        self.left_in.clone_from(&s.database);
+        if s.unknown {
+            self.followed = None;
+        }
     }
 }
 
@@ -134,33 +180,22 @@ impl App {
     /// active tab's agent transaction.
     pub(in crate::app) fn ai_tx_command(&mut self, commit: bool) {
         let tab_id = self.tabs.active().id;
-        let handle = self
-            .ai
-            .convs
-            .get(&tab_id)
-            .and_then(|c| c.session.as_ref())
-            .filter(|s| s.tx_open())
-            .map(|s| s.handle.clone());
-        match handle {
-            Some(h) => {
-                self.ai_user_ends_tx(tab_id, commit);
-                h.send(if commit {
-                    SessionCommand::Commit
-                } else {
-                    SessionCommand::Rollback
-                });
-            }
-            None => self.set_status(tr(Msg::NoTransaction), MessageLevel::Warning),
+        match self.ai_tx_open(tab_id) {
+            true => self.ai_user_ends_tx(tab_id, commit),
+            false => self.set_status(tr(Msg::NoTransaction), MessageLevel::Warning),
         }
     }
 
-    /// Before the user's Commit or Rollback goes to tab `tab_id`'s agent
-    /// session: it runs once the statement that may be running ends, so an
-    /// operation of that statement that waits for a yes gets a no.
+    /// The user's Commit or Rollback goes to tab `tab_id`'s agent session:
+    /// it runs once the statement that may be running ends, so an operation of
+    /// that statement that waits for a yes gets a no before.
     pub(in crate::app) fn ai_user_ends_tx(&mut self, tab_id: u64, commit: bool) {
         self.ai_answer_op(tab_id, None, false);
-        if let Some(m) = self.ai_session_mut(tab_id).and_then(|s| s.mongo.as_mut()) {
-            m.user_ends = Some(if commit { TxOp::Commit } else { TxOp::Rollback });
+        if let Some(s) = self.ai_session_mut(tab_id) {
+            if let Some(m) = s.mongo.as_mut() {
+                m.user_ends = Some(if commit { TxOp::Commit } else { TxOp::Rollback });
+            }
+            s.end_tx(commit);
         }
     }
 
@@ -175,6 +210,9 @@ impl App {
         op: TxOp,
         result: &Result<(), DbError>,
     ) -> Control {
+        if let (TxOp::Commit | TxOp::Rollback, Some(s)) = (op, self.ai_session_mut(tab_id)) {
+            s.tx_answered();
+        }
         let discarded = op == TxOp::Rollback
             && self
                 .ai_session_mut(tab_id)
@@ -330,7 +368,7 @@ impl App {
         let old = c.session.take();
         let conn_id = c.connection_id.clone();
         if let Some(mut s) = old {
-            c.left_in = s.database.clone();
+            c.left(&s);
             // A statement that the user stopped may not have ended yet.
             self.ai_mongo_gone(tab_id, &mut s);
             self.ai_close_session(&conn_id, s);
@@ -340,14 +378,16 @@ impl App {
     /// `run_sql`'s statement needs the user's consent, which is for one
     /// database: the session goes where the statement would run, and says
     /// where that is once it did everything sent before
-    /// ([`App::ai_located`]). `moved`: a yes was given for another one.
+    /// ([`App::ai_located`]). `back`: what its dialog says of the database;
+    /// `unread`: the server did not say it the last time.
     pub(super) fn ai_confirm_ask(
         &mut self,
         tab_id: u64,
         call: Called,
         kind: AiConfirmKind,
         sql: String,
-        moved: bool,
+        back: Option<AiBack>,
+        unread: bool,
     ) {
         let Some(cfg) = self.ai_connection(tab_id) else {
             return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
@@ -362,15 +402,16 @@ impl App {
             id,
             kind,
             sql,
-            moved,
+            back,
+            unread,
         };
         self.ai_set_pending(tab_id, call.pending(PendingKind::Locate(Box::new(unasked))));
     }
 
-    /// Tab `tab_id`'s agent session said that it is in `database`: the
+    /// Tab `tab_id`'s agent session said that it is at `place`: the
     /// statement `id` waits for the [`Modal::AiConfirm`] that names it (opened
     /// once no other dialog is).
-    pub(super) fn ai_located(&mut self, tab_id: u64, id: u64, database: Option<String>) {
+    pub(super) fn ai_located(&mut self, tab_id: u64, id: u64, place: Place) {
         let session = self.ai_session_mut(tab_id);
         let asked = session.and_then(|s| {
             s.pending
@@ -379,6 +420,14 @@ impl App {
         let Some((PendingKind::Locate(u), call)) = asked.map(PendingCall::split) else {
             return;
         };
+        let (database, back, unread) = match place {
+            Place::In(database) => (database, u.back, false),
+            Place::Unknown(e) if u.unread => {
+                let note = CallNote::DatabaseUnknown(e.localized());
+                return call.answer(self, tab_id, Answer::failed(note));
+            }
+            Place::Unknown(_) => (None, Some(AiBack::Unread), true),
+        };
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
             c.conv.locate_call(call.item, database.clone());
             c.confirm = Some(Confirm {
@@ -386,28 +435,40 @@ impl App {
                 kind: u.kind,
                 sql: u.sql,
                 database,
-                moved: u.moved,
+                back,
+                unread,
             });
         }
     }
 
-    /// Statement `run_id` of tab `tab_id`'s agent, which the user approved for
-    /// one database, did not run, because the session is in another one: they
-    /// are asked again.
-    pub(super) fn ai_elsewhere(&mut self, tab_id: u64, run_id: u64) {
+    /// Statement `run_id` of tab `tab_id`'s agent did not run, because the
+    /// session is at `place`. When the user approved it for another database
+    /// they are asked again, unless the server keeps not saying where that is:
+    /// then the model hears it, as of a statement that nobody was asked about.
+    pub(super) fn ai_elsewhere(&mut self, tab_id: u64, run_id: u64, place: Place) {
         let session = self.ai_session_mut(tab_id);
-        let approved = session.and_then(|s| {
+        let sent = session.and_then(|s| {
             s.pending
                 .take_if(|p| matches!(&p.kind, PendingKind::Sql(r) if r.run_id == run_id))
         });
-        let Some((PendingKind::Sql(run), call)) = approved.map(PendingCall::split) else {
+        let Some((PendingKind::Sql(run), call)) = sent.map(PendingCall::split) else {
             return;
         };
         if let Some(s) = self.ai_session_mut(tab_id) {
             s.implicit_commit = false;
         }
-        if let Some(kind) = run.approved {
-            self.ai_confirm_ask(tab_id, call, kind, run.sql, true);
+        let (back, unread) = match (&place, &run.approved) {
+            (Place::Unknown(e), None | Some(Approved { unread: true, .. })) => {
+                let note = CallNote::DatabaseUnknown(e.localized());
+                return call.answer(self, tab_id, Answer::failed(note));
+            }
+            (Place::Unknown(_), _) => (AiBack::Unread, true),
+            // It names now the one that nobody knew.
+            (Place::In(_), Some(Approved { unread: true, .. })) => (AiBack::Unread, false),
+            (Place::In(_), _) => (AiBack::Moved, false),
+        };
+        if let Some(a) = run.approved {
+            self.ai_confirm_ask(tab_id, call, a.kind, run.sql, Some(back), unread);
         }
     }
 
@@ -422,7 +483,7 @@ impl App {
         // One without a name has nothing to compare.
         let left = |w: &mut Confirm| w.database.is_some() && now.is_some() && w.database != now;
         if let Some(w) = c.confirm.take_if(left) {
-            self.ai_confirm_ask(tab_id, w.call, w.kind, w.sql, w.moved);
+            self.ai_confirm_ask(tab_id, w.call, w.kind, w.sql, w.back, w.unread);
         }
     }
 
@@ -460,7 +521,7 @@ impl App {
         // An operation runs where its script is, which nothing else moves
         // until it ends.
         let here = c.session.as_ref().and_then(|s| s.database.clone());
-        let moved = c.confirm.as_ref().is_some_and(|w| w.moved);
+        let back = c.confirm.as_ref().and_then(|w| w.back);
         let (kind, sql, op, database) = match (&c.confirm, self.ai_op_dialog(tab.id, production)) {
             (Some(w), _) => (w.kind, w.sql.clone(), None, w.database.clone()),
             (None, Some((kind, detail, op))) => (kind, detail, Some(op), here),
@@ -475,7 +536,7 @@ impl App {
             conv: c.id,
             kind,
             connection,
-            moved,
+            back,
             sql,
             op,
         });
@@ -507,7 +568,12 @@ impl App {
         if approve {
             // The time the user took is not the statement's.
             w.call.since = Instant::now();
-            self.ai_exec_sql(tab_id, w.call, w.sql, Some((w.kind, w.database)));
+            let approved = Approved {
+                kind: w.kind,
+                database: w.database,
+                unread: w.unread,
+            };
+            self.ai_exec_sql(tab_id, w.call, w.sql, Some(approved));
         } else {
             w.call
                 .answer(self, tab_id, Answer::refused(CallNote::Declined));

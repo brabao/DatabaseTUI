@@ -7,7 +7,8 @@ use jiff::Timestamp;
 
 use super::mongo::MongoTx;
 use super::{
-    chosen_database, AgentSession, Answer, Called, PendingCall, PendingKind, RunEnd, SqlRun,
+    chosen_database, AgentSession, Answer, Approved, Called, PendingCall, PendingKind, RunEnd,
+    SqlRun,
 };
 use crate::ai::agent::ToolReply;
 use crate::ai::conversation::CallNote;
@@ -18,7 +19,8 @@ use crate::app::Control;
 use crate::config::connections::ConnectionConfig;
 use crate::db::types::{DriverKind, ExecSummary, StatementKind, TxState, Value};
 use crate::db::worker::{
-    spawn_session, SessionCommand, SessionEvent, SessionHandle, SessionId, SessionSpec, PAGE_SIZE,
+    spawn_session, SessionCommand, SessionEvent, SessionHandle, SessionId, SessionSpec, Wanted,
+    PAGE_SIZE,
 };
 use crate::db::{ConnectContext, DbError};
 use crate::i18n::tr;
@@ -81,19 +83,33 @@ impl Failure {
 impl App {
     /// The database that the next statement of tab `tab_id`'s agent runs in,
     /// when it is known: where its session is, or the tab's when the user
-    /// chose it since (the last to choose wins).
+    /// chose it since (the last to choose wins). Never the tab's because the
+    /// session's is not known ([`App::ai_database_unknown`]).
     pub(super) fn ai_database(&self, tab_id: u64) -> Option<String> {
         let tab = self.tabs.get(tab_id)?;
         let chosen = chosen_database(tab);
         if let Some(c) = self.ai.convs.get(&tab_id) {
             let here = c.session.as_ref().map_or(&c.left_in, |s| &s.database);
-            let follows = c.followed.as_ref().map(Option::as_ref) != Some(chosen);
-            let stays = c.session.as_ref().is_some_and(|s| s.stays(chosen));
-            if here.is_some() && (!follows || stays) {
+            let unknown = c.session.as_ref().is_some_and(|s| s.unknown);
+            if (here.is_some() || unknown) && !c.follows(chosen) {
                 return here.clone();
             }
         }
         chosen.or(tab.session_database.as_ref()).cloned()
+    }
+
+    /// Whether nobody knows the database that the next statement of tab
+    /// `tab_id`'s agent would run in: the server did not say where the last
+    /// `USE` left its session, and the user chose no other one since.
+    pub(super) fn ai_database_unknown(&self, tab_id: u64) -> bool {
+        let Some(tab) = self.tabs.get(tab_id) else {
+            return false;
+        };
+        let conv = self.ai.convs.get(&tab_id);
+        conv.is_some_and(|c| {
+            let unknown = c.session.as_ref().is_some_and(|s| s.unknown);
+            unknown && !c.follows(chosen_database(tab))
+        })
     }
 
     /// The user chose the database of tab `tab_id`: its agent goes there
@@ -137,9 +153,13 @@ impl App {
             }
         }
         let old = c.session.take();
+        let unknown = old.as_ref().is_some_and(|s| s.unknown);
         let left = old.as_ref().and_then(|s| s.database.clone());
         let left = left.or_else(|| c.left_in.take());
-        let database = if follows { chosen.clone() } else { left };
+        let database = match follows || unknown {
+            true => chosen.clone(),
+            false => left,
+        };
         c.followed = Some(chosen);
         let conn_id = c.connection_id.clone();
         if let Some(mut old) = old {
@@ -161,6 +181,8 @@ impl App {
             read_only,
             connected: false,
             database,
+            unknown: false,
+            ending: 0,
             pending: None,
             tx: TxState::Idle,
             writes: 0,
@@ -274,13 +296,14 @@ impl App {
     }
 
     /// Makes `p` the call tab `tab_id`'s agent session waits for.
-    pub(super) fn ai_set_pending(&mut self, tab_id: u64, p: PendingCall) {
+    pub(super) fn ai_set_pending(&mut self, tab_id: u64, mut p: PendingCall) {
         if let Some(s) = self
             .ai
             .convs
             .get_mut(&tab_id)
             .and_then(|c| c.session.as_mut())
         {
+            p.behind = s.ending > 0;
             s.pending = Some(p);
         }
     }
@@ -329,20 +352,22 @@ impl App {
             Ok(Verdict::ConfirmImplicitCommit) => AiConfirmKind::ImplicitCommit,
             Ok(Verdict::ConfirmDestructive(reason)) => AiConfirmKind::Destructive(reason),
         };
-        self.ai_confirm_ask(tab_id, call, kind, sql, false);
+        self.ai_confirm_ask(tab_id, call, kind, sql, None, false);
     }
 
     /// Runs `run_sql`'s statement (accepted by the guard, or by the user)
     /// on the agent's session.
     /// `approved`: what the user was asked and the database that they read,
     /// where it runs or not at all ([`App::ai_elsewhere`]). When it was about
-    /// a statement that commits the transaction, its end is then no loss.
+    /// a statement that commits the transaction, its end is then no loss. SQL
+    /// that nobody was asked about does not run either while the session does
+    /// not know its database.
     pub(super) fn ai_exec_sql(
         &mut self,
         tab_id: u64,
         call: Called,
         sql: String,
-        approved: Option<(AiConfirmKind, Option<String>)>,
+        approved: Option<Approved>,
     ) {
         let Some(cfg) = self.ai_connection(tab_id) else {
             return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
@@ -355,25 +380,18 @@ impl App {
         let mut here = None;
         if let Some(s) = self.ai_session_mut(tab_id) {
             here.clone_from(&s.database);
-            let kind = approved.as_ref().map(|(kind, _)| *kind);
+            let kind = approved.as_ref().map(|a| a.kind);
             s.implicit_commit = kind == Some(AiConfirmKind::ImplicitCommit);
         }
-        let (approved, command) = match approved {
-            Some((kind, database)) => {
-                let statement = sql.clone();
-                let command = SessionCommand::ExecuteIn {
-                    run_id,
-                    statement,
-                    database,
-                };
-                (Some(kind), command)
-            }
-            None => {
-                let statements = vec![sql.clone()];
-                (None, SessionCommand::Execute { run_id, statements })
-            }
+        let wanted = match &approved {
+            Some(a) => Wanted::Exactly(a.database.clone()),
+            None => Wanted::Known,
         };
-        handle.send(command);
+        handle.send(SessionCommand::ExecuteIn {
+            run_id,
+            statement: sql.clone(),
+            wanted,
+        });
         let run = SqlRun {
             run_id,
             sql,
@@ -427,7 +445,9 @@ impl App {
                 if let (Some(c), true) = (self.ai.convs.get_mut(&tab_id), database.is_some()) {
                     // A prompt that said "unknown" is not corrected: only a
                     // move after this is told.
-                    c.prompt_db = c.prompt_db.take().or_else(|| database.clone());
+                    if !c.told_unknown {
+                        c.prompt_db = c.prompt_db.take().or_else(|| database.clone());
+                    }
                     if let Some(s) = &mut c.session {
                         s.database = database;
                     }
@@ -440,6 +460,7 @@ impl App {
                 let Some(s) = &mut c.session else {
                     return Control::Continue;
                 };
+                s.unknown = database.is_none();
                 s.database = database;
                 // The end of a statement may be known before where it left the
                 // session: calls that did not run came between the two.
@@ -524,8 +545,8 @@ impl App {
                 request,
                 result,
             } => self.ai_metadata(tab_id, generation, request, result),
-            SessionEvent::Located { id, database } => self.ai_located(tab_id, id, database),
-            SessionEvent::Elsewhere { run_id, .. } => self.ai_elsewhere(tab_id, run_id),
+            SessionEvent::Located { id, place } => self.ai_located(tab_id, id, place),
+            SessionEvent::Elsewhere { run_id, place } => self.ai_elsewhere(tab_id, run_id, place),
             SessionEvent::CancelFailed { error } => {
                 let timed_out = self
                     .ai_session_mut(tab_id)
@@ -561,7 +582,7 @@ impl App {
                     // from getting here; should one still, it is a loss
                     // like any other, and the app rolls it back.
                     if state == TxState::Failed && !s.read_only {
-                        s.handle.send(SessionCommand::Rollback);
+                        s.end_tx(false);
                         s.discarding = true;
                         lost = true;
                     }
@@ -642,7 +663,7 @@ impl App {
         let Some(mut s) = c.session.take() else {
             return;
         };
-        c.left_in = s.database.clone();
+        c.left(&s);
         let conn_id = c.connection_id.clone();
         s.handle.send(SessionCommand::Close);
         if s.mongo.is_some() {
@@ -900,6 +921,8 @@ impl App {
             .values()
             .filter_map(|c| c.session.as_ref())
             .filter_map(|s| Some((s.pending.as_ref()?, s.connected)))
+            // It did not start.
+            .filter(|(p, _)| !p.behind)
             .filter_map(|(p, connected)| match &p.kind {
                 // It waits for the user, who takes the time it takes.
                 PendingKind::Sql(run) if run.question.is_some() => None,
@@ -921,7 +944,8 @@ impl App {
     /// [`CANCEL_GRACE`] later, dropping the session); a metadata load past
     /// it fails, dropping the session. So does a statement not asked about yet
     /// whose session did not open; once it is open, that statement waits as
-    /// long as what was sent before takes.
+    /// long as what was sent before takes. And whatever was sent behind the end
+    /// of a transaction has its time only from then on.
     pub(in crate::app) fn ai_poll_timers(&mut self, now: Instant) {
         let timeout = self.ai.settings.agent.query_timeout;
         let mut give_up = Vec::new();
@@ -930,7 +954,7 @@ impl App {
             let Some(s) = c.session.as_mut() else {
                 continue;
             };
-            let Some(p) = s.pending.as_mut() else {
+            let Some(p) = s.pending.as_mut().filter(|p| !p.behind) else {
                 continue;
             };
             let waited = match &p.kind {

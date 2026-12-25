@@ -60,6 +60,15 @@ use ssh::{
     HostKeyView, SSH_WIDTH,
 };
 
+/// What a [`Modal::AiConfirm`] says of the database it names: nothing ran yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiBack {
+    /// The session is no longer where the last yes was for.
+    Moved,
+    /// The server did not say where the session is.
+    Unread,
+}
+
 /// Why the agent's statement needs the user's consent
 /// ([`Modal::AiConfirm`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,9 +233,8 @@ pub enum Modal {
         kind: AiConfirmKind,
         /// The connection it would run on (`name` or `name/database`).
         connection: String,
-        /// The question is back, with another database: the statement did not
-        /// run after the last yes.
-        moved: bool,
+        /// Why the database is not the one of the last question, or not known.
+        back: Option<AiBack>,
         /// The statement; on MongoDB, the operation as it will be sent, all
         /// of it.
         sql: String,
@@ -1812,12 +1820,12 @@ impl ModalView<'_> {
             Modal::AiConfirm {
                 kind,
                 connection,
-                moved,
+                back,
                 sql,
                 ..
             } => {
                 let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
-                let lines = ai_confirm_lines(*kind, connection, *moved, sql, self.theme);
+                let lines = ai_confirm_lines(*kind, connection, *back, sql, self.theme);
                 let rows = wrapped_rows(&lines, inner);
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
@@ -2295,10 +2303,10 @@ impl Widget for ModalView<'_> {
             Modal::AiConfirm {
                 kind,
                 connection,
-                moved,
+                back,
                 sql,
                 ..
-            } => ai_confirm_lines(*kind, connection, *moved, sql, t),
+            } => ai_confirm_lines(*kind, connection, *back, sql, t),
             Modal::AiKey {
                 input,
                 from_env,
@@ -2514,12 +2522,12 @@ fn tx_close_message(tab: &str, target: TxTarget) -> String {
 const AI_CONFIRM_SQL_LINES: usize = 8;
 
 /// The lines of the [`Modal::AiConfirm`]: the connection, why the question
-/// is back (`moved`), why it asks, a blank line and the statement (its first
+/// is `back`, why it asks, a blank line and the statement (its first
 /// [`AI_CONFIRM_SQL_LINES`] lines).
 fn ai_confirm_lines(
     kind: AiConfirmKind,
     connection: &str,
-    moved: bool,
+    back: Option<AiBack>,
     sql: &str,
     t: &Theme,
 ) -> Vec<Line<'static>> {
@@ -2538,8 +2546,11 @@ fn ai_confirm_lines(
         crate::i18n::trf(Msg::AiConfirmConnection, &[("name", &connection)]),
         Style::default().fg(t.text).add_modifier(Modifier::BOLD),
     )];
-    if moved {
-        let back = tr(Msg::AiConfirmMoved);
+    if let Some(back) = back {
+        let back = tr(match back {
+            AiBack::Moved => Msg::AiConfirmMoved,
+            AiBack::Unread => Msg::AiConfirmUnread,
+        });
         out.push(Line::styled(back, Style::default().fg(t.warning)));
     }
     out.push(Line::styled(why, Style::default().fg(color)));

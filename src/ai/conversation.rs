@@ -112,6 +112,9 @@ pub enum CallNote {
         /// The limit, in seconds.
         secs: u64,
     },
+    /// The statement did not run: the server does not say which database the
+    /// session is in, but this (localized).
+    DatabaseUnknown(String),
     /// Loading the structure ran past `query_timeout`.
     StructureTimeout {
         /// The limit, in seconds.
@@ -163,6 +166,10 @@ impl CallNote {
             CallNote::ConnectTimeout { secs } => {
                 format!("the connection to the database did not open in {secs} s: nothing ran")
             }
+            CallNote::DatabaseUnknown(said) => format!(
+                "nothing ran: the server does not say which database the session is in ({said}). \
+                 Try again, or ask the user to choose the database"
+            ),
             CallNote::StructureTimeout { secs } => {
                 format!("loading the structure timed out after {secs} s")
             }
@@ -192,6 +199,9 @@ impl CallNote {
             }
             CallNote::ConnectTimeout { secs } => {
                 textf(l, Msg::AiCallConnectTimeout, &[("secs", secs)])
+            }
+            CallNote::DatabaseUnknown(said) => {
+                textf(l, Msg::AiCallDatabaseUnknown, &[("msg", said)])
             }
             CallNote::StructureTimeout { secs } => {
                 textf(l, Msg::AiCallStructureTimeout, &[("secs", secs)])

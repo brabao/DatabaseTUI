@@ -355,7 +355,8 @@ impl FakeDocs {
         self
     }
 
-    /// Makes the `nth` commit (from 1) stay pending forever, keeping nothing.
+    /// Makes the `nth` commit (from 1) stay pending, keeping nothing: forever, or until
+    /// [`FakeDocsServer::break_commits`].
     pub fn hold_commit(mut self, nth: usize) -> Self {
         self.commit_faults.push((nth, CommitFault::Hold));
         self
@@ -586,6 +587,8 @@ struct DocsState {
     checks_answered: AtomicBool,
     /// [`FakeDocsServer::answer_batches`] was called.
     batches_answered: AtomicBool,
+    /// [`FakeDocsServer::break_commits`] was called.
+    commits_broken: AtomicBool,
 }
 
 impl DocsState {
@@ -657,6 +660,11 @@ impl FakeDocsServer {
         self.0.batches_answered.store(true, Ordering::SeqCst);
     }
 
+    /// The driver panics in the commits that [`FakeDocs::hold_commit`] holds: the session dies.
+    pub fn break_commits(&self) {
+        self.0.commits_broken.store(true, Ordering::SeqCst);
+    }
+
     /// How many batches the cursors over `ns` (`db.coll`) were asked for, answered or not.
     pub fn batches_asked(&self, ns: &str) -> usize {
         let log = lock(&self.0.log);
@@ -721,6 +729,7 @@ pub fn register_fake_docs(docs: FakeDocs) -> FakeDocsServer {
         expiries: Arc::default(),
         checks_answered: AtomicBool::new(false),
         batches_answered: AtomicBool::new(false),
+        commits_broken: AtomicBool::new(false),
     });
     lock(docs_registry()).insert(state.spec.host.clone(), state.clone());
     FakeDocsServer(state)
@@ -1601,7 +1610,12 @@ impl MongoBackend for FakeDocsBackend {
         };
         let mut faults = self.state.spec.commit_faults.iter();
         match faults.find(|(n, _)| *n == nth).map(|(_, fault)| fault) {
-            Some(CommitFault::Hold) => std::future::pending::<()>().await,
+            Some(CommitFault::Hold) => {
+                while !self.state.commits_broken.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("fake server broken in a commit");
+            }
             Some(CommitFault::Fail(error)) => {
                 lock(&self.tx).open = None;
                 return Err(CommitError::Refused(error.clone()));
