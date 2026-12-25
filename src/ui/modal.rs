@@ -238,6 +238,8 @@ pub enum Modal {
         conv_tab: u64,
         /// The provider asked.
         cfg: Box<ProviderSettings>,
+        /// Whether its Ollama server passes the data on to a cloud.
+        cloud: bool,
         /// The provider's label (who receives the data).
         provider_label: String,
     },
@@ -1824,11 +1826,15 @@ impl ModalView<'_> {
             }
             Modal::AiNotice {
                 cfg,
+                cloud,
                 provider_label,
                 ..
             } => {
                 let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
-                let rows = wrapped_rows(&ai_notice_lines(cfg, provider_label, self.theme), inner);
+                let rows = wrapped_rows(
+                    &ai_notice_lines(cfg, *cloud, provider_label, self.theme),
+                    inner,
+                );
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
             Modal::SshHostKey { hop, .. } => (
@@ -2228,9 +2234,10 @@ impl Widget for ModalView<'_> {
             ),
             Modal::AiNotice {
                 cfg,
+                cloud,
                 provider_label,
                 ..
-            } => ai_notice_lines(cfg, provider_label, t),
+            } => ai_notice_lines(cfg, *cloud, provider_label, t),
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
             Modal::ConfirmAnalyze {
                 items,
@@ -2547,7 +2554,12 @@ fn ai_key_lines(
 }
 
 /// The lines of the [`Modal::AiNotice`].
-fn ai_notice_lines(cfg: &ProviderSettings, provider: &str, t: &Theme) -> Vec<Line<'static>> {
+fn ai_notice_lines(
+    cfg: &ProviderSettings,
+    cloud: bool,
+    provider: &str,
+    t: &Theme,
+) -> Vec<Line<'static>> {
     let text = Style::default().fg(t.text);
     let mut out = vec![Line::styled(
         trf(Msg::AiNoticeBody, &[("provider", &provider)]),
@@ -2555,15 +2567,26 @@ fn ai_notice_lines(cfg: &ProviderSettings, provider: &str, t: &Theme) -> Vec<Lin
     )];
     // Where else the data goes, or that it goes nowhere.
     let url = [("url", &cfg.base_url as &dyn std::fmt::Display)];
-    let more = match cfg.kind {
-        ProviderKind::OpenRouter => tr(Msg::AiNoticeRouter).to_string(),
-        ProviderKind::Ollama if cfg.ollama_cloud() => tr(Msg::AiNoticeCloud).to_string(),
-        ProviderKind::Ollama if cfg.on_this_machine() => trf(Msg::AiNoticeLocal, &url),
-        ProviderKind::Ollama => trf(Msg::AiNoticeServer, &url),
-        ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::XAi => return out,
-    };
-    out.push(Line::default());
-    out.push(Line::styled(more, text));
+    let mut more = Vec::new();
+    match cfg.kind {
+        ProviderKind::OpenRouter => more.push(tr(Msg::AiNoticeRouter).to_string()),
+        ProviderKind::Ollama => {
+            if !cfg.on_this_machine() {
+                more.push(trf(Msg::AiNoticeServer, &url));
+            }
+            if cloud {
+                more.push(tr(Msg::AiNoticeCloud).to_string());
+            }
+            if more.is_empty() {
+                more.push(trf(Msg::AiNoticeLocal, &url));
+            }
+        }
+        ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::XAi => {}
+    }
+    for line in more {
+        out.push(Line::default());
+        out.push(Line::styled(line, text));
+    }
     out
 }
 
@@ -5108,6 +5131,7 @@ mod tests {
             summary(&Modal::AiNotice {
                 conv_tab: 1,
                 cfg: Box::default(),
+                cloud: false,
                 provider_label: "p".into()
             }),
             [(BtnConfirm, "Enter", false), (BtnCancel, "Esc", false)]

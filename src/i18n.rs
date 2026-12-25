@@ -525,6 +525,8 @@ pub enum Msg {
     AiModelsLocal,
     /// Price column: the model is paid by an Ollama account.
     AiModelsCloud,
+    /// The Ollama server is asked about its models before a question.
+    AiModelsChecking,
     /// An Ollama server has no model that can call tools.
     AiModelsNoneLocal,
     /// Nothing answers at the Ollama server's address; arg `url`.
@@ -2347,6 +2349,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiModelsLocal) => "local",
         (Locale::En, Msg::AiModelsCloud) => "Ollama account",
         (Locale::PtBr, Msg::AiModelsCloud) => "conta Ollama",
+        (Locale::En, Msg::AiModelsChecking) => "Asking Ollama about the model…",
+        (Locale::PtBr, Msg::AiModelsChecking) => "Consultando o Ollama sobre o modelo…",
         (Locale::En, Msg::AiModelsNoneLocal) => "no installed model can call tools",
         (Locale::PtBr, Msg::AiModelsNoneLocal) => "nenhum modelo instalado usa ferramentas",
         (Locale::En, Msg::AiErrorNotRunning) => "Ollama does not answer at {url}: is it running?",

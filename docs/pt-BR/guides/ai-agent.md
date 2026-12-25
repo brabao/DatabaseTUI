@@ -81,7 +81,7 @@ Os modelos e preços acima são um exemplo; a lista mostra sempre os atuais.
 | `contexto` | Quantos tokens o modelo consegue ler de uma vez (`262k`, `1M`) |
 | `entra / sai` | Dólares por milhão de tokens enviados / recebidos; `grátis`, ou `—` quando varia ou não é conhecido. `chave própria`: veja o preço na empresa. `local`: não custa nada, roda no seu Ollama |
 
-Digite para buscar (basta parte do nome), `↑`/`↓` e `PgUp`/`PgDn` movem, `Enter` escolhe e `Esc` não muda nada. O mesmo modelo pode aparecer duas vezes (`xAI · grok-4.7` com a sua chave da xAI e `x-ai/grok-4.7` pelo OpenRouter); a busca mostra primeiro aquele cuja chave você tem.
+Digite para buscar (basta parte do nome), `↑`/`↓` e `PgUp`/`PgDn` movem, `Enter` escolhe e `Esc` não muda nada. O mesmo modelo pode aparecer duas vezes (`xAI · grok-4.7` com a sua chave da xAI e `x-ai/grok-4.7` pelo OpenRouter); a busca mostra primeiro aquele cuja chave está em uso ou na variável de ambiente.
 
 > **Modelos sem `★` pedem cuidado.** Muitos deles, principalmente os pequenos e baratos, usam as ferramentas corretamente e depois respondem errado com confiança. Leia o SQL que o agente mostra antes de confiar no número.
 
@@ -157,7 +157,7 @@ model = "qwen3:14b"
 base_url = "http://192.168.0.10:11434"
 ```
 
-Aí os dados vão para aquela máquina, sem criptografia num endereço `http://`, e o aviso diz o nome dela. O LM Studio e outros servidores locais ainda não são suportados.
+Aí os dados vão para aquela máquina, sem criptografia num endereço `http://`, e o aviso diz o nome dela. Se o seu sistema usa um proxy (`HTTP_PROXY`), inclua o endereço em `NO_PROXY`. O LM Studio e outros servidores locais ainda não são suportados.
 
 ## A aba IA
 

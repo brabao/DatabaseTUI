@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyModifiers};
 use databasetui::ai::conversation::Status;
+use databasetui::ai::ollama::LocalModel;
 use databasetui::ai::openrouter::{self, ModelInfo};
 use databasetui::ai::provider::{ChatRequest, Provider, ProviderFactory};
 use databasetui::ai::testing::text;
@@ -53,7 +54,7 @@ struct Factory {
     made: Mutex<Vec<(String, String, String)>>,
     catalogs: Mutex<VecDeque<Result<Vec<ModelInfo>, ProviderError>>>,
     /// What an Ollama server answers (absent: nobody does).
-    installed: Mutex<Option<Vec<String>>>,
+    installed: Mutex<Option<Vec<LocalModel>>>,
 }
 
 #[async_trait]
@@ -72,7 +73,7 @@ impl ProviderFactory for Factory {
         next.unwrap_or_else(|| Ok(Vec::new()))
     }
 
-    async fn ollama_models(&self, base_url: &str) -> Result<Vec<String>, ProviderError> {
+    async fn ollama_models(&self, base_url: &str) -> Result<Vec<LocalModel>, ProviderError> {
         let installed = self.installed.lock().unwrap().clone();
         installed.ok_or_else(|| ProviderError::NotRunning(base_url.to_string()))
     }
@@ -82,6 +83,16 @@ impl Factory {
     fn last(&self) -> (String, String, String) {
         self.made.lock().unwrap().last().unwrap().clone()
     }
+}
+
+/// Models that can call tools; the names in `cloud` run elsewhere.
+fn installed(names: &[&str], cloud: &[&str]) -> Option<Vec<LocalModel>> {
+    let model = |name: &&str| LocalModel {
+        name: name.to_string(),
+        tools: true,
+        cloud: cloud.contains(name),
+    };
+    Some(names.iter().map(model).collect())
 }
 
 /// A small catalog, read as the real one is.
@@ -486,7 +497,7 @@ fn a_search_picks_the_provider_that_has_a_key() {
 #[test]
 fn a_local_model_needs_no_key_and_has_its_notice() {
     let (mut t, f) = models_app(vec![Ok(catalog())]);
-    *f.installed.lock().unwrap() = Some(vec!["qwen3:4b".into(), "gpt-oss:120b-cloud".into()]);
+    *f.installed.lock().unwrap() = installed(&["qwen3:4b", "gpt-oss:120b-cloud"], &[]);
     open_list_with(&mut t, "Ollama · qwen3:4b");
     let screen = t.screen();
     let line = |id: &str| screen.lines().find(|l| l.contains(id)).unwrap().to_string();
@@ -515,7 +526,7 @@ fn a_local_model_needs_no_key_and_has_its_notice() {
     choose(&mut t, "gpt-oss");
     ask(&mut t, "hi");
     assert!(
-        matches!(t.app.modal(), Some(Modal::AiNotice { cfg, .. }) if cfg.ollama_cloud()),
+        matches!(t.app.modal(), Some(Modal::AiNotice { cloud: true, .. })),
         "{}",
         t.screen()
     );
@@ -536,7 +547,7 @@ fn only_who_uses_ollama_is_told_that_it_is_not_running() {
 #[test]
 fn ollama_without_a_model_offers_the_installed_ones() {
     let (mut t, f) = ollama_app(ProviderSettings::of(ProviderKind::Ollama));
-    *f.installed.lock().unwrap() = Some(vec!["qwen3:4b".into()]);
+    *f.installed.lock().unwrap() = installed(&["qwen3:4b"], &[]);
     let first_words = &tr(Msg::AiNoModel)[..20];
     assert!(t.screen().contains(first_words), "{}", t.screen());
     ask(&mut t, "my question");
@@ -552,14 +563,84 @@ fn ollama_without_a_model_offers_the_installed_ones() {
     assert_eq!(f.last().1, "qwen3:4b");
 }
 
+/// Asks and waits for the notice: the server tells about its model first.
+fn ask_ollama(t: &mut TestApp) {
+    ask(t, "hi");
+    t.pump_until("the notice", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::AiNotice { .. }))
+    });
+}
+
+/// A cloud model may have any name: the server tells, and the notice of the
+/// local ones does not count for it, nor one server's for another.
+#[test]
+fn a_disguised_cloud_model_is_told_in_the_notice() {
+    let local = |url: &str| ProviderSettings {
+        model: "mybot".into(),
+        base_url: url.into(),
+        ..ProviderSettings::of(ProviderKind::Ollama)
+    };
+    let (mut t, f) = ollama_app(local("http://localhost:11434"));
+    *f.installed.lock().unwrap() = installed(&["mybot:latest"], &["mybot:latest"]);
+    ask_ollama(&mut t);
+    assert!(
+        matches!(t.app.modal(), Some(Modal::AiNotice { cloud: true, .. })),
+        "{}",
+        t.screen()
+    );
+    let (mut t, f) = ollama_app(local("http://box.lan:11434"));
+    *f.installed.lock().unwrap() = installed(&["mybot:latest"], &["mybot:latest"]);
+    ask_ollama(&mut t);
+    let screen = t.screen();
+    let cloud_words = &tr(Msg::AiNoticeCloud)[..20];
+    assert!(screen.contains("http://box.lan:11434"), "{screen}");
+    assert!(screen.contains(cloud_words), "{screen}");
+}
+
+/// Nothing is promised, nor sent, about a model that nobody can tell of.
+#[test]
+fn a_question_stays_when_ollama_does_not_answer() {
+    let (mut t, _f) = ollama_app(ProviderSettings {
+        model: "qwen3".into(),
+        ..ProviderSettings::of(ProviderKind::Ollama)
+    });
+    ask(&mut t, "my question");
+    t.pump_for(std::time::Duration::from_millis(100));
+    assert!(t.app.modal().is_none(), "{}", t.screen());
+    assert!(t.app.ai_conversation().is_none());
+    let screen = t.screen();
+    assert!(screen.contains("my question"), "{screen}");
+    let said = t.app.status_message().unwrap().0.to_string();
+    assert!(said.contains("http://localhost:11434"), "{said}");
+}
+
+/// The models known stay when the server goes away while the list is open.
+#[test]
+fn a_server_that_went_away_does_not_move_the_highlight() {
+    let (mut t, f) = models_app(vec![Ok(catalog())]);
+    *f.installed.lock().unwrap() = installed(&["qwen3:4b"], &[]);
+    open_list_with(&mut t, "Ollama · qwen3:4b");
+    t.plain(KeyCode::Esc);
+    *f.installed.lock().unwrap() = None;
+    open_list(&mut t);
+    t.type_str("qwen3");
+    t.pump_for(std::time::Duration::from_millis(100));
+    let Some(Modal::AiModels(st)) = t.app.modal() else {
+        panic!("no list");
+    };
+    assert_eq!(st.chosen().unwrap().model, "qwen3:4b");
+    assert!(t.screen().contains("http://localhost:11434"));
+}
+
 #[test]
 fn another_ollama_server_is_named_in_the_notice() {
-    let (mut t, _f) = ollama_app(ProviderSettings {
+    let (mut t, f) = ollama_app(ProviderSettings {
         model: "qwen3".into(),
         base_url: "http://box.lan:11434".into(),
         ..ProviderSettings::of(ProviderKind::Ollama)
     });
-    ask(&mut t, "hi");
+    *f.installed.lock().unwrap() = installed(&["qwen3:latest"], &[]);
+    ask_ollama(&mut t);
     assert!(
         t.screen().contains("http://box.lan:11434"),
         "{}",

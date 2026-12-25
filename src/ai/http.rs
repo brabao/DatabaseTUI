@@ -1,7 +1,7 @@
 //! HTTP transport of every provider: one streaming `POST` per
 //! [`Provider::send`], retried on transient failures before any of the
 //! reply body has been read. The service decides the format (the
-//! [`anthropic`](super::anthropic) or the [`responses`](super::responses)
+//! [`anthropic`] or the [`responses`]
 //! one), how the key goes and what an error means.
 //!
 //! The key goes only where the request goes: redirects are never followed
@@ -181,12 +181,10 @@ impl HttpProvider {
     }
 
     /// The request's body, in the service's format.
-    fn body(&self, req: &ChatRequest) -> String {
+    fn body(&self, req: &ChatRequest, summary: bool) -> String {
         match Format::of(self.cfg.kind) {
             Format::Messages => anthropic::request_body(req, &self.cfg),
-            Format::Responses => {
-                responses::request_body(req, &self.cfg, self.summary.load(Ordering::Relaxed))
-            }
+            Format::Responses => responses::request_body(req, &self.cfg, summary),
         }
         .to_string()
     }
@@ -272,25 +270,30 @@ impl Provider for HttpProvider {
         deltas: &UnboundedSender<Delta>,
     ) -> Result<Reply, ProviderError> {
         let client = self.client().await?;
-        let mut body = self.body(req);
+        let mut summary = self.summary.load(Ordering::Relaxed);
+        let mut body = self.body(req, summary);
         let mut retries = 0;
         let resp = loop {
             match self.attempt(client, body.clone()).await {
                 Ok(resp) => break resp,
-                // Once: without it the answer is the same.
-                Err(Failure::NoSummary) if self.summary.swap(false, Ordering::Relaxed) => {
-                    body = self.body(req);
+                // Once per question (several may be on their way): without
+                // it the answer is the same.
+                Err(Failure::NoSummary) if summary => {
+                    self.summary.store(false, Ordering::Relaxed);
+                    summary = false;
+                    body = self.body(req, summary);
                 }
                 Err(Failure::NoSummary) => {
                     return Err(ProviderError::BadRequest("reasoning.summary".into()));
                 }
                 Err(Failure::Error(err, retry_after)) => {
-                    let transient = matches!(
-                        err,
-                        ProviderError::RateLimited
-                            | ProviderError::Overloaded
-                            | ProviderError::Network(_)
-                    );
+                    let transient = match err {
+                        ProviderError::RateLimited | ProviderError::Overloaded => true,
+                        // A local model that took too long would only start
+                        // its work over.
+                        ProviderError::Network(_) => self.cfg.kind != ProviderKind::Ollama,
+                        _ => false,
+                    };
                     if !transient || retries >= MAX_RETRIES {
                         return Err(err);
                     }
@@ -867,6 +870,52 @@ mod tests {
         assert!(!req.contains("x-api-key") && !req.contains("authorization"));
     }
 
+    /// Two tabs asking at once both go on without the summary.
+    #[tokio::test]
+    async fn questions_on_their_way_all_drop_a_refused_summary() {
+        const SSE: &str = include_str!("responses/fixtures/answer.sse");
+        let refused = || {
+            let body = r#"{"error":{"message":"m","param":"reasoning.summary"}}"#;
+            Canned("400 Bad Request", vec![], body.into())
+        };
+        let answer = || Canned("200 OK", vec![], SSE.to_string());
+        let (url, _) = serve(vec![refused(), refused(), answer(), answer()]).await;
+        let p = HttpProvider::new(
+            ProviderSettings::of(ProviderKind::OpenAi),
+            Secret::new("k".into()),
+        )
+        .with_base_url(&url);
+        let (a, b) = tokio::join!(send(&p), send(&p));
+        a.unwrap();
+        b.unwrap();
+    }
+
+    /// A local model that took too long is not asked to start over.
+    #[tokio::test]
+    async fn ollama_is_asked_once() {
+        // Closes every connection without an answer.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                *count.lock().unwrap() += 1;
+                drop(sock);
+            }
+        });
+        let cfg = ProviderSettings {
+            base_url: url,
+            ..ProviderSettings::of(ProviderKind::Ollama)
+        };
+        let p = HttpProvider {
+            retry_unit: Duration::from_millis(1),
+            ..HttpProvider::new(cfg, Secret::new(String::new()))
+        };
+        assert!(matches!(send(&p).await, Err(ProviderError::Network(_))));
+        assert_eq!(*asked.lock().unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn ollama_not_running_is_told() {
         // A port nobody listens on any more.
@@ -889,11 +938,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ollama_lists_the_models_that_call_tools() {
+    async fn ollama_tells_which_models_call_tools_or_run_elsewhere() {
         let json = |v: serde_json::Value| Canned("200 OK", vec![], v.to_string());
         let (url, seen) = serve(vec![
             json(serde_json::json!({"models": [
                 {"name": "qwen3:4b", "capabilities": ["completion", "tools"]},
+                // A cloud model under a name of the user's.
+                {"name": "mybot:latest", "capabilities": ["tools"],
+                 "remote_host": "https://ollama.com:443", "remote_model": "x:120b"},
                 {"name": "nomic-embed-text:latest", "capabilities": ["embedding"]},
                 {"name": "old:latest"},
                 {"name": "older:latest"},
@@ -904,7 +956,21 @@ mod tests {
         ])
         .await;
         let models = crate::ai::ollama::fetch(&url).await.unwrap();
-        assert_eq!(models, ["qwen3:4b", "old:latest"]);
+        let of = |name: &str, tools, cloud| crate::ai::ollama::LocalModel {
+            name: name.into(),
+            tools,
+            cloud,
+        };
+        assert_eq!(
+            models,
+            [
+                of("qwen3:4b", true, false),
+                of("mybot:latest", true, true),
+                of("nomic-embed-text:latest", false, false),
+                of("old:latest", true, false),
+                of("older:latest", false, false),
+            ]
+        );
         let seen = seen.lock().unwrap().clone();
         assert!(seen[0].starts_with("GET /api/tags "));
         assert!(seen[1].starts_with("POST /api/show ") && seen[1].contains("old:latest"));

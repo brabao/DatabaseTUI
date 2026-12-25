@@ -1,4 +1,4 @@
-//! The models installed in an Ollama server that can run the agent.
+//! The models installed in an Ollama server.
 
 use std::time::Duration;
 
@@ -11,9 +11,20 @@ use crate::config::settings::is_loopback;
 /// How long the server may take to answer: it is asked about files it has.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Asks the server at `base_url` for the names of its models that can call
-/// tools, in its order (the last changed first).
-pub async fn fetch(base_url: &str) -> Result<Vec<String>, ProviderError> {
+/// A model of an Ollama server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModel {
+    /// Its name, as the server takes it.
+    pub name: String,
+    /// Whether it can call tools, which the agent works through.
+    pub tools: bool,
+    /// Whether it runs elsewhere: the server passes the questions on.
+    pub cloud: bool,
+}
+
+/// Asks the server at `base_url` for its models, in its order (the last
+/// changed first).
+pub async fn fetch(base_url: &str) -> Result<Vec<LocalModel>, ProviderError> {
     let options = ClientOptions {
         https_only: false,
         direct: is_loopback(base_url),
@@ -43,7 +54,7 @@ pub async fn fetch(base_url: &str) -> Result<Vec<String>, ProviderError> {
     let models = tags["models"]
         .as_array()
         .ok_or_else(|| ProviderError::Protocol("invalid model list".into()))?;
-    let mut names = Vec::new();
+    let mut found = Vec::new();
     for m in models {
         let Some(name) = m["name"].as_str() else {
             continue;
@@ -63,11 +74,14 @@ pub async fn fetch(base_url: &str) -> Result<Vec<String>, ProviderError> {
                     .is_ok_and(|v| can_call_tools(&v) == Some(true))
             }
         };
-        if tools {
-            names.push(name.to_string());
-        }
+        let remote = |key: &str| m[key].as_str().is_some_and(|v| !v.is_empty());
+        found.push(LocalModel {
+            name: name.to_string(),
+            tools,
+            cloud: remote("remote_host") || remote("remote_model"),
+        });
     }
-    Ok(names)
+    Ok(found)
 }
 
 /// Whether the model described by `v` can call tools; `None`: not told.

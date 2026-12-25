@@ -426,14 +426,16 @@ impl ProviderSettings {
         }
     }
 
-    /// Whether the model is one of Ollama's cloud ones, which the local
-    /// server passes on to Ollama's own (`gpt-oss:120b-cloud`, `x:cloud`).
+    /// Whether the model's name is of one of Ollama's cloud models, which
+    /// the local server passes on to Ollama's own (`gpt-oss:120b-cloud`,
+    /// `x:cloud`). One may have any other name too: the server knows
+    /// ([`crate::ai::ollama::LocalModel::cloud`]).
     pub fn ollama_cloud(&self) -> bool {
         self.kind == ProviderKind::Ollama
             && self
                 .model
                 .rsplit_once([':', '-'])
-                .is_some_and(|(_, tag)| tag == "cloud")
+                .is_some_and(|(_, tag)| tag.eq_ignore_ascii_case("cloud"))
     }
 
     /// Whether the API is on this machine.
@@ -442,16 +444,18 @@ impl ProviderSettings {
     }
 
     /// What the first-use notice is accepted for: whoever gets the data.
-    /// Another Ollama server, or its cloud, is asked about on its own.
-    pub fn notice_id(&self) -> String {
-        let id = self.kind.id();
-        if self.ollama_cloud() {
-            format!("{id}-cloud")
-        } else if self.base_url != self.kind.default_base_url() {
-            format!("{id} {}", self.base_url)
-        } else {
-            id.to_string()
+    /// Another Ollama server, or a model that runs in its cloud (`cloud`),
+    /// is asked about on its own.
+    pub fn notice_id(&self, cloud: bool) -> String {
+        let mut id = self.kind.id().to_string();
+        if cloud {
+            id.push_str("-cloud");
         }
+        if self.base_url != self.kind.default_base_url() {
+            id.push(' ');
+            id.push_str(&self.base_url);
+        }
+        id
     }
 }
 
@@ -1375,15 +1379,20 @@ mod tests {
     fn the_notice_is_for_whoever_gets_the_data() {
         let mut p = ProviderSettings::of(ProviderKind::Ollama);
         p.model = "qwen3:4b".into();
-        assert_eq!(p.notice_id(), "ollama");
-        for cloud in ["gpt-oss:120b-cloud", "kimi:cloud"] {
+        assert!(!p.ollama_cloud());
+        for cloud in ["gpt-oss:120b-cloud", "kimi:cloud", "x:120b-CLOUD"] {
             p.model = cloud.into();
-            assert_eq!(p.notice_id(), "ollama-cloud");
+            assert!(p.ollama_cloud(), "{cloud}");
         }
         p.model = "cloud-tuned".into();
+        assert!(!p.ollama_cloud());
+        assert_eq!(p.notice_id(false), "ollama");
+        assert_eq!(p.notice_id(true), "ollama-cloud");
         p.base_url = "http://box:11434".into();
-        assert_eq!(p.notice_id(), "ollama http://box:11434");
-        assert_eq!(ProviderSettings::of(ProviderKind::XAi).notice_id(), "xai");
+        assert_eq!(p.notice_id(false), "ollama http://box:11434");
+        assert_eq!(p.notice_id(true), "ollama-cloud http://box:11434");
+        let xai = ProviderSettings::of(ProviderKind::XAi);
+        assert_eq!(xai.notice_id(false), "xai");
     }
 
     #[test]

@@ -42,9 +42,7 @@ impl ResponsesReader {
         let Some(stop) = self.stop.take() else {
             return Err(ProviderError::Network("stream ended early".into()));
         };
-        if stop == StopReason::MaxTokens {
-            self.drop_unfinished();
-        }
+        self.drop_unfinished();
         let mut texts = Vec::new();
         let mut thoughts = Vec::new();
         let mut calls = Vec::new();
@@ -91,8 +89,9 @@ impl ResponsesReader {
         })
     }
 
-    /// A reply cut at the limit may end in a call without all its arguments
-    /// or in reasoning that led to nothing, and neither can be sent back.
+    /// A reply cut short (at the limit, by a filter) may end in a call
+    /// without all its arguments or in reasoning that led to nothing, and
+    /// neither can be sent back.
     fn drop_unfinished(&mut self) {
         self.items
             .retain(|i| i["type"] != "function_call" || i["status"] != "incomplete");
@@ -318,6 +317,28 @@ mod tests {
         assert_eq!(turn.text, "one\n\ntwo");
         assert_eq!(turn.thinking, "a\n\nb");
         assert_eq!(streamed(&deltas), (turn.text, turn.thinking));
+    }
+
+    /// So is one that a filter cut, or that ends in reasoning alone.
+    #[test]
+    fn a_reply_cut_by_a_filter_can_be_followed() {
+        let thought = json!({"type":"reasoning","summary":[]});
+        let filtered = json!({"type":"response.incomplete",
+            "response":{"incomplete_details":{"reason":"content_filter"}}});
+        for (items, end, stop) in [
+            (
+                vec![thought.clone(), function_call("{\"sq", "incomplete")],
+                filtered,
+                StopReason::Refusal,
+            ),
+            (vec![thought], completed(), StopReason::EndTurn),
+        ] {
+            let mut all: Vec<Value> = items.into_iter().map(done).collect();
+            all.push(end);
+            let reply = read(&events(&all)).1.unwrap();
+            assert_eq!(reply.stop, stop);
+            assert_eq!(reply.turn.raw, json!([]));
+        }
     }
 
     /// What cannot be sent back is left out of a reply cut at the limit.

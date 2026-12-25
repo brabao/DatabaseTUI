@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A search in the model list shows first the providers whose key you have.
+- A search in the model list shows first the providers whose key is in use or in the
+  environment.
 
 ### Fixed
 

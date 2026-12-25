@@ -39,7 +39,7 @@ pub struct ConnectionConfig {
     #[serde(default, skip_serializing_if = "is_false")]
     pub ai_notice_accepted: bool,
     /// The other providers it was accepted for
-    /// ([`ProviderSettings::notice_id`]): each one gets the data, so each one asks.
+    /// ([`notice_id`](super::settings::ProviderSettings::notice_id)): each one gets the data, so each one asks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ai_notice_accepted_for: Vec<String>,
     /// Engine-specific parameters, flattened into the same TOML table.
@@ -49,7 +49,7 @@ pub struct ConnectionConfig {
 
 impl ConnectionConfig {
     /// Whether the AI agent's first-use notice was accepted for `notice`
-    /// ([`ProviderSettings::notice_id`]).
+    /// ([`notice_id`](super::settings::ProviderSettings::notice_id)).
     pub fn ai_notice_accepted_by(&self, notice: &str) -> bool {
         if notice == ProviderKind::Anthropic.id() {
             return self.ai_notice_accepted;
