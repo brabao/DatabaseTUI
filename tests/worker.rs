@@ -2422,6 +2422,59 @@ fn an_approved_statement_runs_only_in_its_database() {
     assert_eq!(dropped, [(Some("crm".into()), "drop table t3".to_string())]);
 }
 
+/// After a `use` whose outcome the server did not tell, nobody knows where the session is: it
+/// asks again before it answers, and while there is no answer nothing approved runs, whatever
+/// database it was for.
+#[test]
+fn an_approved_statement_does_not_run_in_a_database_that_is_not_known() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-approved-unknown";
+    let server = register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host)
+            .databases(&["app", "crm"])
+            .fail_state_reads(4),
+    );
+    let (h, rx) = start_fake_server(&rt, DriverKind::Mysql, host);
+    let approved = |run_id, database: Option<&str>| SessionCommand::ExecuteIn {
+        run_id,
+        statement: format!("drop table t{run_id}"),
+        database: database.map(str::to_string),
+    };
+    // The first read, right after the statement.
+    exec(&h, 1, &["use crm"]);
+    let of_database = |e: &SessionEvent| matches!(e, SessionEvent::DatabaseChanged { .. });
+    let evs = collect_until(&rx, of_database, TIMEOUT);
+    let unknown = SessionEvent::DatabaseChanged { database: None };
+    assert_eq!(evs.last(), Some(&unknown));
+    // The second one, the third and the fourth.
+    h.send(SessionCommand::Locate { id: 7 });
+    h.send(approved(2, Some("app")));
+    h.send(approved(3, None));
+    let elsewhere = |run_id| SessionEvent::Elsewhere {
+        run_id,
+        database: None,
+    };
+    let evs = collect_until(&rx, |e| *e == elsewhere(3), TIMEOUT);
+    let located = |id, database: Option<&str>| SessionEvent::Located {
+        id,
+        database: database.map(str::to_string),
+    };
+    assert_eq!(evs, [located(7, None), elsewhere(2), elsewhere(3)]);
+    // Then the server tells.
+    h.send(SessionCommand::Locate { id: 8 });
+    let evs = collect_until(&rx, |e| *e == located(8, Some("crm")), TIMEOUT);
+    let known = SessionEvent::DatabaseChanged {
+        database: Some("crm".into()),
+    };
+    assert_eq!(evs, [known, located(8, Some("crm"))]);
+    h.send(approved(4, Some("crm")));
+    collect_until(&rx, |e| is_end(e, 4), TIMEOUT);
+    let ran = server.executed_in().into_iter();
+    let dropped: Vec<_> = ran.filter(|(_, sql)| sql.starts_with("drop")).collect();
+    assert_eq!(dropped, [(Some("crm".into()), "drop table t4".to_string())]);
+}
+
 /// A connection of `kind` to the fake server at `host`.
 fn fake_cfg(kind: DriverKind, host: &str) -> ConnectionConfig {
     ConnectionConfig {

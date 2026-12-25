@@ -106,6 +106,12 @@ pub enum CallNote {
         /// What failed after it (localized), if anything.
         detail: Option<String>,
     },
+    /// The session of a statement that the user has yet to be asked about did
+    /// not open within `query_timeout`.
+    ConnectTimeout {
+        /// The limit, in seconds.
+        secs: u64,
+    },
     /// Loading the structure ran past `query_timeout`.
     StructureTimeout {
         /// The limit, in seconds.
@@ -154,6 +160,9 @@ impl CallNote {
                     None => t,
                 }
             }
+            CallNote::ConnectTimeout { secs } => {
+                format!("the connection to the database did not open in {secs} s: nothing ran")
+            }
             CallNote::StructureTimeout { secs } => {
                 format!("loading the structure timed out after {secs} s")
             }
@@ -180,6 +189,9 @@ impl CallNote {
                     Some(d) => format!("{t} ({d})"),
                     None => t,
                 }
+            }
+            CallNote::ConnectTimeout { secs } => {
+                textf(l, Msg::AiCallConnectTimeout, &[("secs", secs)])
             }
             CallNote::StructureTimeout { secs } => {
                 textf(l, Msg::AiCallStructureTimeout, &[("secs", secs)])

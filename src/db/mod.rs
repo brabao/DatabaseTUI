@@ -599,7 +599,8 @@ pub trait Session: Send {
     }
     /// Whether the last executed statement may have changed session state
     /// the session cannot track by itself; the caller then calls
-    /// [`Session::sync_state`].
+    /// [`Session::sync_state`]. It stays true while the session does not
+    /// know its current database, because that call failed.
     fn sync_after(&self) -> bool {
         false
     }

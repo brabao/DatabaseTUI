@@ -159,6 +159,7 @@ impl App {
         c.session = Some(AgentSession {
             handle: handle.clone(),
             read_only,
+            connected: false,
             database,
             pending: None,
             tx: TxState::Idle,
@@ -420,6 +421,9 @@ impl App {
         self.ai_mongo_event(tab_id, &ev);
         match ev {
             SessionEvent::Connected { database, .. } => {
+                if let Some(s) = self.ai_session_mut(tab_id) {
+                    s.connected = true;
+                }
                 if let (Some(c), true) = (self.ai.convs.get_mut(&tab_id), database.is_some()) {
                     // A prompt that said "unknown" is not corrected: only a
                     // move after this is told.
@@ -894,8 +898,9 @@ impl App {
         self.ai
             .convs
             .values()
-            .filter_map(|c| c.session.as_ref()?.pending.as_ref())
-            .filter_map(|p| match &p.kind {
+            .filter_map(|c| c.session.as_ref())
+            .filter_map(|s| Some((s.pending.as_ref()?, s.connected)))
+            .filter_map(|(p, connected)| match &p.kind {
                 // It waits for the user, who takes the time it takes.
                 PendingKind::Sql(run) if run.question.is_some() => None,
                 // It is over: the user's commit takes the time it takes.
@@ -904,6 +909,8 @@ impl App {
                     Some(p.since + run.waited + timeout + CANCEL_GRACE)
                 }
                 PendingKind::Sql(run) => Some(p.since + run.waited + timeout),
+                // Behind what was sent before, as the user's commit.
+                PendingKind::Locate(_) if connected => None,
                 PendingKind::Metadata(_) | PendingKind::Locate(_) => Some(p.since + timeout),
             })
             .min()
@@ -912,10 +919,13 @@ impl App {
     /// With every tick: a statement of the agent past `query_timeout` is
     /// cancelled (and the agent told once the database gave it up, or
     /// [`CANCEL_GRACE`] later, dropping the session); a metadata load past
-    /// it fails, dropping the session.
+    /// it fails, dropping the session. So does a statement not asked about yet
+    /// whose session did not open; once it is open, that statement waits as
+    /// long as what was sent before takes.
     pub(in crate::app) fn ai_poll_timers(&mut self, now: Instant) {
         let timeout = self.ai.settings.agent.query_timeout;
         let mut give_up = Vec::new();
+        let secs = timeout.as_secs();
         for (tab_id, c) in &mut self.ai.convs {
             let Some(s) = c.session.as_mut() else {
                 continue;
@@ -940,22 +950,20 @@ impl App {
                 }
                 PendingKind::Sql(_) => {
                     if ran >= timeout + CANCEL_GRACE {
-                        give_up.push((*tab_id, true));
+                        let note = CallNote::Timeout { secs, detail: None };
+                        give_up.push((*tab_id, note));
                     }
                 }
-                PendingKind::Metadata(_) => give_up.push((*tab_id, false)),
-                // The session does not get to it.
-                PendingKind::Locate(_) => give_up.push((*tab_id, true)),
+                PendingKind::Metadata(_) => {
+                    give_up.push((*tab_id, CallNote::StructureTimeout { secs }));
+                }
+                PendingKind::Locate(_) if s.connected => {}
+                PendingKind::Locate(_) => {
+                    give_up.push((*tab_id, CallNote::ConnectTimeout { secs }));
+                }
             }
         }
-        for (tab_id, sql) in give_up {
-            let note = if sql {
-                self.ai_timeout(None)
-            } else {
-                CallNote::StructureTimeout {
-                    secs: timeout.as_secs(),
-                }
-            };
+        for (tab_id, note) in give_up {
             self.ai_session_lost(tab_id, note);
         }
     }

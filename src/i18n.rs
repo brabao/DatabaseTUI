@@ -565,6 +565,12 @@ pub enum Msg {
     AiStatusThinking,
     /// Status: a tool call runs.
     AiStatusRunningSql,
+    /// Status while the agent's session opens, before the user is asked about
+    /// a statement.
+    AiStatusConnecting,
+    /// Status while the agent's session does what was sent to it before, and
+    /// the user is asked about a statement after that.
+    AiStatusWaitingTurn,
     /// Status: the question failed; arg `msg`.
     AiStatusError,
     /// Prefix of the user's questions in the transcript.
@@ -623,6 +629,8 @@ pub enum Msg {
     AiCallCancelled,
     /// A statement past `query_timeout`; arg `secs`.
     AiCallTimeout,
+    /// A session that did not open within `query_timeout`; arg `secs`.
+    AiCallConnectTimeout,
     /// A structure load past `query_timeout`; arg `secs`.
     AiCallStructureTimeout,
     /// A schema the agent asked for does not exist; arg `name`.
@@ -2919,6 +2927,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiStatusThinking) => "pensando…",
         (Locale::En, Msg::AiStatusRunningSql) => "running SQL…",
         (Locale::PtBr, Msg::AiStatusRunningSql) => "executando SQL…",
+        (Locale::En, Msg::AiStatusConnecting) => "connecting…",
+        (Locale::PtBr, Msg::AiStatusConnecting) => "conectando…",
+        (Locale::En, Msg::AiStatusWaitingTurn) => "waiting for the command before it…",
+        (Locale::PtBr, Msg::AiStatusWaitingTurn) => "esperando o comando anterior…",
         (Locale::En, Msg::AiStatusError) => "error: {msg}",
         (Locale::PtBr, Msg::AiStatusError) => "erro: {msg}",
         (Locale::En, Msg::AiYou) => "you",
@@ -3001,6 +3013,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiCallCancelled) => "cancelada",
         (Locale::En, Msg::AiCallTimeout) => "timed out after {secs} s",
         (Locale::PtBr, Msg::AiCallTimeout) => "tempo esgotado após {secs} s",
+        (Locale::En, Msg::AiCallConnectTimeout) => "the connection did not open in {secs} s",
+        (Locale::PtBr, Msg::AiCallConnectTimeout) => "a conexão não abriu em {secs} s",
         (Locale::En, Msg::AiCallStructureTimeout) => {
             "loading the structure timed out after {secs} s"
         }

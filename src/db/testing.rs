@@ -295,6 +295,7 @@ pub struct FakeBehaviour {
     commit_error: Option<DbError>,
     cancel_hold: Option<Arc<Notify>>,
     state_hold: Option<Arc<Notify>>,
+    failed_state_reads: usize,
     commit_hold: Option<Arc<Notify>>,
 }
 
@@ -323,6 +324,7 @@ impl FakeBehaviour {
             commit_error: None,
             cancel_hold: None,
             state_hold: None,
+            failed_state_reads: 0,
             commit_hold: None,
         }
     }
@@ -338,6 +340,14 @@ impl FakeBehaviour {
     /// and `DatabaseChanged` after.
     pub fn hold_state(mut self, hold: Arc<Notify>) -> Self {
         self.state_hold = Some(hold);
+        self
+    }
+
+    /// The first `count` times a session asks where a `use X` left it, the
+    /// server answers with an error; until it tells, the session does not know
+    /// its database and asks again whenever the worker does.
+    pub fn fail_state_reads(mut self, count: usize) -> Self {
+        self.failed_state_reads = count;
         self
     }
 
@@ -738,6 +748,8 @@ impl Driver for FakeDriver {
             tx: TxState::Idle,
             mode: TxMode::Auto,
             moved: false,
+            failed_state_reads: 0,
+            unknown_database: None,
             cancel: Arc::default(),
             read_only: target.read_only,
         }))
@@ -758,6 +770,10 @@ struct FakeSession {
     database: Option<String>,
     /// The last statement was a `use`.
     moved: bool,
+    /// How many reads of the state failed.
+    failed_state_reads: usize,
+    /// The database it is in, when it does not know it.
+    unknown_database: Option<String>,
     tx: TxState,
     mode: TxMode,
     cancel: Arc<Cancel>,
@@ -843,7 +859,8 @@ impl Session for FakeSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
         self.cancel.requested.store(false, Ordering::SeqCst);
         let text = normalize(sql);
-        lock(&self.server.0.executed_in).push(self.database.clone());
+        let here = self.unknown_database.as_ref().or(self.database.as_ref());
+        lock(&self.server.0.executed_in).push(here.cloned());
         lock(&self.server.0.executed).push(text.clone());
         self.moved = false;
         let word = first_word(&text);
@@ -1049,13 +1066,25 @@ impl Session for FakeSession {
     }
 
     fn sync_after(&self) -> bool {
-        self.moved && self.behaviour.state_hold.is_some()
+        let fails = self.failed_state_reads < self.behaviour.failed_state_reads;
+        self.unknown_database.is_some()
+            || self.moved && (fails || self.behaviour.state_hold.is_some())
     }
 
     async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
         if let Some(hold) = &self.behaviour.state_hold {
             hold.notified().await;
         }
+        self.moved = false;
+        if self.failed_state_reads < self.behaviour.failed_state_reads {
+            self.failed_state_reads += 1;
+            self.unknown_database = self.unknown_database.take().or(self.database.take());
+            return Err(DbError::Query {
+                message: "the server does not say".into(),
+                position: None,
+            });
+        }
+        self.database = self.unknown_database.take().or(self.database.take());
         Ok(SyncedState::default())
     }
 

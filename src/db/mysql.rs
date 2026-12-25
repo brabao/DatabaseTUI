@@ -196,6 +196,9 @@ pub struct MySqlSession {
     /// Whether the transaction state after the last statement rests on
     /// the sync that follows it (`CALL`, a `SET` of `autocommit`).
     tx_uncertain: bool,
+    /// Whether the sync after a `USE` failed: `database` is `None` because
+    /// nobody knows it, until the server tells.
+    database_unknown: bool,
     /// Where a cancel goes: the session's own target and connection id.
     side: Arc<Side>,
     /// Set when a cancel was requested for the current statement, so a
@@ -394,6 +397,7 @@ impl Driver for MySqlDriver {
             tracker: Tracker::new(product, mode_of(autocommit)),
             sync_pending: false,
             tx_uncertain: false,
+            database_unknown: false,
             side: Arc::new(side),
             cancel_requested: Arc::new(AtomicBool::new(false)),
             read_only: target.read_only,
@@ -1574,6 +1578,7 @@ impl Session for MySqlSession {
     async fn use_database(&mut self, db: &str) -> Result<(), DbError> {
         self.command(&use_sql(db)).await?;
         self.database = Some(db.to_owned());
+        self.database_unknown = false;
         Ok(())
     }
 
@@ -1582,9 +1587,10 @@ impl Session for MySqlSession {
     }
 
     /// After `CALL`, a `SET` of `autocommit` and `USE` (see
-    /// [`Tracker::needs_sync`]), whether or not it succeeded.
+    /// [`Tracker::needs_sync`]), whether or not it succeeded; and as long as
+    /// the database is not known.
     fn sync_after(&self) -> bool {
-        self.sync_pending
+        self.sync_pending || self.database_unknown
     }
 
     /// Reads `@@autocommit` and `DATABASE()` (and `@@in_transaction` on
@@ -1597,7 +1603,8 @@ impl Session for MySqlSession {
     /// When the read fails (the connection still up), the state after a
     /// `CALL` or a `SET` of `autocommit`, which rested on this read,
     /// becomes [`TxState::Unknown`] rather than claim what the tracker
-    /// guessed; after a `USE` it stays.
+    /// guessed; after a `USE` it stays, and the database is not known any
+    /// more: the old name could be the wrong one.
     async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
         self.sync_pending = false;
         self.cancel_requested.store(false, Ordering::SeqCst);
@@ -1622,6 +1629,9 @@ impl Session for MySqlSession {
                         tx: Some(TxState::Unknown),
                         ..SyncedState::default()
                     });
+                } else if !lost {
+                    self.database = None;
+                    self.database_unknown = true;
                 }
                 return Err(e);
             }
@@ -1638,6 +1648,7 @@ impl Session for MySqlSession {
         }
         self.tracker.apply_sync(&synced);
         self.database = database;
+        self.database_unknown = false;
         Ok(synced)
     }
 

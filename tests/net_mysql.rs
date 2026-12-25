@@ -2190,3 +2190,40 @@ fn agent_sessions_bound_lock_waits_and_idle_transactions() {
         }
     }
 }
+
+/// When the server does not say where a `USE` left the session, the old name is not kept as if
+/// it were sure: the session asks again until the server says.
+#[test]
+fn a_use_whose_outcome_is_not_told_leaves_no_name() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            fresh_database(&t, "it_untold").await;
+            let mut s = open(&t).await;
+            // Every read of the server gives no row.
+            query(&mut s, "set sql_select_limit = 0").await.unwrap();
+            query(&mut s, "use it_untold").await.unwrap();
+            assert_eq!(s.current_database(), Some("dbtui"));
+            for _ in 0..2 {
+                assert!(s.sync_after(), "{}", t.name);
+                s.sync_state().await.unwrap_err();
+                assert_eq!(s.current_database(), None, "{}", t.name);
+            }
+            query(&mut s, "set sql_select_limit = default")
+                .await
+                .unwrap();
+            assert!(s.sync_after(), "{}", t.name);
+            s.sync_state().await.unwrap();
+            assert_eq!(s.current_database(), Some("it_untold"), "{}", t.name);
+            assert!(!s.sync_after(), "{}", t.name);
+            // A choice says where it goes.
+            query(&mut s, "set sql_select_limit = 0").await.unwrap();
+            query(&mut s, "use it_untold").await.unwrap();
+            s.sync_state().await.unwrap_err();
+            s.use_database("dbtui").await.unwrap();
+            assert_eq!(s.current_database(), Some("dbtui"), "{}", t.name);
+            query(&mut s, "select 1").await.unwrap();
+            assert!(!s.sync_after(), "{}", t.name);
+        }
+    });
+}

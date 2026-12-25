@@ -58,6 +58,16 @@ impl AgentSession {
                 ))
     }
 
+    /// What a statement waits for before the user is asked about it, if one
+    /// does: the session itself, or what was sent to it before.
+    pub(super) fn before_question(&self) -> Option<Msg> {
+        let kind = &self.pending.as_ref()?.kind;
+        matches!(kind, PendingKind::Locate(_)).then_some(match self.connected {
+            true => Msg::AiStatusWaitingTurn,
+            false => Msg::AiStatusConnecting,
+        })
+    }
+
     /// Whether it stays where it is, although the user chose `database` for
     /// the tab ([`App::ai_session`]).
     pub(super) fn stays(&self, database: Option<&String>) -> bool {

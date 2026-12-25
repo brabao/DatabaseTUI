@@ -263,6 +263,8 @@ pub(super) struct AgentSession {
     handle: SessionHandle,
     /// Whether it was opened read-only (Read-only mode).
     read_only: bool,
+    /// Whether it opened.
+    connected: bool,
     /// The database it is in, as it last reported it; until it connects,
     /// the one it was asked to open.
     database: Option<String>,
@@ -1032,6 +1034,7 @@ impl App {
             show_mode: !self.buttons_on(),
             waiting_confirm: conv.is_some_and(|c| c.confirm.is_some())
                 || self.ai_op_question(tab.id).is_some(),
+            before_question: conv.and_then(|c| c.session.as_ref()?.before_question()),
             blocker: self.ai_blocker(),
             input: &self.ai.input.text,
             focused,

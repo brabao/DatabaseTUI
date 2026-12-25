@@ -233,7 +233,9 @@
 //! starts, with the commands sent before it served, the worker compares the
 //! name with where the session is, as it last reported it. If they differ
 //! nothing starts and the run ends with `Elsewhere`, with neither a `Started`
-//! nor a `Failed`.
+//! nor a `Failed`. A session that does not know where it is, because the server
+//! did not say after a `USE`, asks the server again for both; as long as it
+//! does not know, the statement does not start.
 //!
 //! # Stopping a result that is enough
 //!
@@ -1536,6 +1538,7 @@ impl<'a> Worker<'a> {
                 return lost.map_or(Ok(()), Err);
             }
             Queued::Locate { id } => {
+                self.look_again(session).await?;
                 let database = self.known.database.clone();
                 self.out.emit(SessionEvent::Located { id, database });
                 return Ok(());
@@ -1620,6 +1623,16 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    /// Asks again where the session is, when the last answer did not come
+    /// ([`Session::sync_after`] stays true). `Err` when the connection was
+    /// lost.
+    async fn look_again(&mut self, session: &mut dyn Session) -> Result<(), DbError> {
+        if session.sync_after() {
+            self.after_statement(session).await?;
+        }
+        Ok(())
+    }
+
     /// Takes the commands already waiting: queues those served between
     /// runs and returns the abort the others ask for, if any.
     fn queued_abort(&mut self) -> Option<Abort> {
@@ -1651,7 +1664,14 @@ impl<'a> Worker<'a> {
         } = req;
         // What was sent before it was served, and nothing else uses the
         // session until it ends.
-        if only_in.is_some_and(|wanted| wanted != self.known.database) {
+        let mut is_elsewhere = false;
+        if let Some(wanted) = only_in {
+            if let Err(e) = self.look_again(session).await {
+                return RunEnd::Lost(e);
+            }
+            is_elsewhere = session.sync_after() || wanted != self.known.database;
+        }
+        if is_elsewhere {
             let database = self.known.database.clone();
             self.out.emit(SessionEvent::Elsewhere { run_id, database });
             return RunEnd::Finished;

@@ -5080,6 +5080,85 @@ fn no_question_without_a_session() {
     assert_eq!(dropped_in(&server), [] as [&str; 0]);
 }
 
+/// A question waits behind the user's own commit, whatever time that takes: nothing is given up.
+#[test]
+fn a_question_behind_a_slow_commit_waits_for_it() {
+    let commit = Arc::new(Notify::new());
+    let limit = Duration::from_secs(1);
+    let (mut t, fake, server) = fake_kind_app_with(
+        "ai-mysql-yes-commit",
+        DriverKind::Mysql,
+        "",
+        |b| {
+            b.hold_commit(commit.clone())
+                .respond("update t set a = 1", FakeExec::Affected(1))
+                .respond(DROP, FakeExec::Ddl)
+        },
+        vec![
+            sql_call("c1", "update t set a = 1"),
+            FakeStep::Reply(text("um")),
+            sql_call("c2", DROP),
+            FakeStep::Reply(text("feito")),
+        ],
+        |s| s.ai.agent.query_timeout = limit,
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "um");
+    until_done(&mut t);
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a).is_some());
+    let session = t.app.ai_session_id();
+    t.plain(KeyCode::F(7));
+    ask(&mut t, "apague");
+    t.pump_until("the call", TIMEOUT, |a| {
+        a.ai_conversation()
+            .is_some_and(|c| c.status == Status::RunningSql)
+    });
+    // Nobody was asked: nothing runs, and there is no time to wake up for.
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::AiStatusWaitingTurn)), "{screen}");
+    let wake = t.app.next_wakeup();
+    assert!(wake.is_none_or(|at| at > Instant::now() + 2 * limit));
+    t.app.poll_timers(Instant::now() + 100 * limit);
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(t.app.ai_session_id(), session);
+    assert!(!status_is(&t.app, tr(Msg::TxLost)));
+    commit.notify_one();
+    let (_, ran) = approve_drop(&mut t, &server);
+    assert_eq!((ran.len(), server.commits()), (1, 1));
+    let out = heard(&fake, 3);
+    assert!(!out.is_error, "{out:?}");
+}
+
+/// A session that is slow to open is not a statement that runs.
+#[test]
+fn a_question_whose_session_does_not_open_says_so() {
+    let (mut t, fake, server) = fake_kind_app_with(
+        "ai-mysql-yes-opening",
+        DriverKind::Mysql,
+        "",
+        |b| b.connect(FakeConnect::Hang),
+        vec![sql_call("c1", DROP), FakeStep::Reply(text("feito"))],
+        |s| s.ai.agent.query_timeout = Duration::from_secs(1),
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "apague");
+    t.pump_until("the session", TIMEOUT, |a| a.ai_session_id().is_some());
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::AiStatusConnecting)), "{screen}");
+    assert!(!screen.contains(tr(Msg::AiStatusRunningSql)), "{screen}");
+    let wake = t.app.next_wakeup().expect("a wake-up for the time limit");
+    assert!(wake <= Instant::now() + Duration::from_secs(1));
+    t.app.poll_timers(Instant::now() + Duration::from_secs(2));
+    until_done(&mut t);
+    let out = heard(&fake, 1);
+    assert!(out.is_error);
+    assert_eq!(
+        out.content,
+        "the connection to the database did not open in 1 s: nothing ran"
+    );
+    assert_eq!(dropped_in(&server), [] as [&str; 0]);
+}
+
 /// The time the user takes to say yes is not the statement's.
 #[test]
 fn the_time_before_a_yes_does_not_count() {
