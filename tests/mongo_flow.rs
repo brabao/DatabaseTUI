@@ -3490,6 +3490,31 @@ fn a_database_chosen_while_a_script_runs_is_the_one_written() {
     assert_eq!((left("test"), left("loja")), (0, 3));
 }
 
+/// `F5` right behind `F6`: the history names the database that the run went to, not the one the
+/// session had yet to leave.
+#[test]
+fn the_history_names_the_database_just_chosen() {
+    let (mut t, server) = two_databases("mongo-flow-choose-history", 1);
+    t.choose_database("test");
+    retype(&mut t, "db.c.countDocuments()");
+    run_shown(&mut t);
+    t.choose_database("loja");
+    retype(&mut t, "db.c.deleteMany({})");
+    assert_eq!(t.app.tabs().active().use_pending.as_deref(), Some("loja"));
+    run_shown(&mut t);
+    assert_eq!(server.docs("loja", "c").len(), 0);
+    t.pump_until("both entries", TIMEOUT, |a| a.output().entries.len() == 2);
+    let entries = &t.app.output().entries;
+    let named = |sql: &str| {
+        let e = entries.iter().find(|e| e.sql.contains(sql)).unwrap();
+        e.database.clone().unwrap()
+    };
+    assert_eq!(
+        (named("count"), named("delete")),
+        ("test".into(), "loja".into())
+    );
+}
+
 /// Choosing the database that the session is on says, asks and undoes nothing.
 #[test]
 fn a_database_chosen_again_changes_nothing() {

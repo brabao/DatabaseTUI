@@ -434,9 +434,11 @@ impl App {
             st.origin = origin;
         }
         run.kind = kind;
+        // A choice not answered yet comes before this run in the session.
         run.database = tab
-            .session_database
+            .use_pending
             .clone()
+            .or_else(|| tab.session_database.clone())
             .or_else(|| tab.database.clone());
         let count = run.statements.len();
         tab.pending = Some(run);

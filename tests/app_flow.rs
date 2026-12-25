@@ -7551,6 +7551,41 @@ fn the_last_mysql_database_chosen_while_a_statement_runs_wins() {
     assert_eq!(tab.database.as_deref(), Some("app"));
 }
 
+/// `F5` right behind `F6`: the history names the database chosen, which the session was told of
+/// first; the one it stayed in, when it could not go there.
+#[test]
+fn the_history_names_the_mysql_database_the_run_went_to() {
+    let host = "fake://the_history_names_the_mysql_database";
+    let with = |databases: &[&str]| {
+        register_fake(
+            DriverKind::Mysql,
+            FakeBehaviour::new(host).databases(databases),
+        )
+    };
+    with(&["app", "crm", "gone"]);
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    pick_fake_database(&mut t, 0);
+    // The list stays; the server of the tab's session has lost a database.
+    with(&["app", "crm"]);
+    let mut names = Vec::new();
+    for (i, choice) in [None, Some(1), Some(2)].into_iter().enumerate() {
+        if let Some(index) = choice {
+            pick_fake_database(&mut t, index);
+            assert!(t.app.tabs().active().use_pending.is_some());
+        } else {
+            t.type_str("select 1");
+        }
+        t.plain(KeyCode::F(5));
+        t.pump_until("the entry", TIMEOUT, |a| {
+            a.tabs().active().running.is_none() && a.output().entries.len() == i + 1
+        });
+        let mut entries: Vec<_> = t.app.output().entries.iter().cloned().collect();
+        entries.sort_by_key(|e| e.at);
+        names.push(entries[i].database.clone().unwrap());
+    }
+    assert_eq!(names, ["app", "crm", "crm"]);
+}
+
 #[test]
 fn n_on_a_mysql_schema_uses_it_as_database() {
     let host = "fake://n_on_a_mysql_schema_uses_it_as_database";
