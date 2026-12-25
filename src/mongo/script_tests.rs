@@ -212,7 +212,9 @@ fn first_dash_comment(src: &str, tokens: &[Token]) -> Option<usize> {
     None
 }
 
-/// Each text of [`CORPUS`] with its tokens and, below, its statements. The snapshot
+/// Each text of [`CORPUS`] with its tokens and, below, its statements and a hash of how the
+/// texts are read that end in the middle of it, as while it is typed: the ones without
+/// SQL, which `select ` alone is. The snapshot
 /// was made with the lexer and the splitter from before they knew SQL: a script
 /// without SQL is still read that way.
 #[test]
@@ -220,6 +222,20 @@ fn what_a_script_is_read_as() {
     let mut all = String::new();
     for src in CORPUS {
         write_reading(&mut all, src, &tokenize(src), &split_statements(src));
+        let mut starts = String::new();
+        for (end, _) in src.char_indices() {
+            let start = &src[..end];
+            let (tokens, statements) = (tokenize(start), split_statements(start));
+            let is_select = |s| opens_select(start, first_code(&tokens, s));
+            if !statements.iter().any(is_select) && first_dash_comment(start, &tokens).is_none() {
+                write_reading(&mut starts, start, &tokens, &statements);
+            }
+        }
+        // FNV-1a: the same on every version of Rust.
+        let hash = starts.bytes().fold(0xcbf2_9ce4_8422_2325, |hash: u64, b| {
+            (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        writeln!(all, "  cut short: {hash:016x}\n").unwrap();
     }
     insta::assert_snapshot!(all);
 }
@@ -242,7 +258,6 @@ fn write_reading(out: &mut String, src: &str, tokens: &[Token], statements: &[Ra
     for r in statements {
         writeln!(out, "  = {:?}", &src[r.clone()]).unwrap();
     }
-    out.push('\n');
 }
 
 /// The tokens of `src` and its statements, each with whether it is a
