@@ -135,8 +135,8 @@ aperte `n`: um console novo abre nessa conexão e ganha o foco. Numa linha de da
 schema, tabela ou coleção, o console usa a database daquela linha (no MySQL e no MariaDB, o
 schema é a database); na linha da própria conexão, a database configurada na conexão (no
 PostgreSQL sem uma, o nome do usuário, como ao conectar; no MongoDB sem uma, `test`, como no
-mongosh). Numa conexão MongoDB o console recebe JavaScript no estilo do mongosh, como
-qualquer aba nela. O botão `❯` na borda de cima do painel faz o mesmo.
+mongosh). Numa conexão MongoDB o console recebe JavaScript no estilo do mongosh e
+[SELECT](mongodb-sql.md), como qualquer aba nela. O botão `❯` na borda de cima do painel faz o mesmo.
 
 ## Versões do servidor
 

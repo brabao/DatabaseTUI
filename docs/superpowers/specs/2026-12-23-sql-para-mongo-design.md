@@ -439,7 +439,9 @@ Vai para a documentação, com exemplos:
   Numa soma ou num produto com parênteses, o servidor pode mudar a ordem das contas e, com ela, o último
   dígito.
 - Uma data menos outra, e o `CAST` de uma data para `BIGINT`, são milissegundos; o `CAST` de um número
-  para uma data também os lê, e não segundos. `NOW() - prazo` conta milissegundos quando `prazo` é um número.
+  para uma data também os lê, e não segundos. Um inteiro de 32 bits, escrito (`CAST(1000 AS TIMESTAMP)`)
+  ou de um campo, faz a consulta falhar, e `CAST(d AS INT)` também (medido em 6.0 e 8.0): o número é um
+  `BIGINT`, e um inteiro pequeno pede `CAST(CAST(n AS BIGINT) AS DATE)`. `NOW() - prazo` conta milissegundos quando `prazo` é um número.
 - `EXTRACT(SECOND FROM x)` não tem a fração.
 - `CAST(x AS TEXT)` escreve como o servidor: `5.0` vira `5`, e uma data vira `2026-01-31T00:00:00.000Z`.
 - `CONCAT(a, b)` é `NULL` quando uma das partes é, como `a || b`; em alguns bancos, o SQLite entre eles, ele

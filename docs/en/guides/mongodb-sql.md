@@ -85,8 +85,9 @@ the tab's database. For another database, run `use other` first.
 
 [Autocomplete](autocomplete-snippets.md#mongodb) suggests in a `SELECT` the collections, their
 fields and the words and functions accepted here, and `Ctrl+E` and `Alt+E` show its
-[plan](explain.md#mongodb). When a `SELECT` cannot be translated, nothing runs: the error says
-which part, and its line and column.
+[plan](explain.md#mongodb). A `SELECT` that cannot be translated is not sent to the server: the
+error says which part, and its line and column. In a script, the statements before it have already
+run.
 
 ## What is different from a SQL database
 
@@ -169,15 +170,17 @@ says so. For an `_id` that is a UUID, write `UUID('…')`.
 ### Quotes and names
 
 Single quotes make a text, and double quotes (or backticks) make a name. A name needs them when
-it is a word of SQL, or has a space or a character that is not plain:
+it is a word of SQL, or has a space or a hyphen (letters with accents need none):
 
 ```sql
 SELECT "order", "delivery note" FROM shipments WHERE carrier = 'mail'
 ```
 
 So `WHERE carrier = "mail"` compares the field `carrier` with a field `mail`, and a note says so in
-the same places as the one about dates. Names keep their case: `Status` and `status` are two fields. A name that no document has is not an error: the
-column is `NULL`, and a collection that does not exist has no rows.
+the same places as the one about dates. Without the quotes, `SELECT delivery-note` is a subtraction
+of two fields, and shows `NULL` with no note. Names keep their case: `Status` and `status` are two
+fields. A name that no document has is not an error: the column is `NULL`, and a collection that does
+not exist has no rows.
 
 ### LIKE
 
@@ -185,9 +188,9 @@ column is `NULL`, and a collection that does not exist has no rows.
 passes a `NOT LIKE`. In the pattern, `\%` and `\_` are the characters themselves.
 
 A pattern with a `%` between two parts, as in the next one, is slow over very large texts: with
-100 KB or more, a text that has the first part many times and not the second took from 1 to
-30 seconds in our measures. Put next to it a condition on another field that has an index, so
-that few documents are read:
+100 KB or more, a text that has the first part many times and not the second can take from 1 to
+30 seconds. Put next to it a condition on another field that has an index, so that few documents
+are read:
 
 ```sql
 SELECT _id FROM logs
@@ -195,7 +198,8 @@ WHERE created_at >= DATE '2026-01-31' AND message LIKE '%timeout%retry%'
 ```
 
 In such a pattern, `LIKE` finds the second part only up to about 200,000 characters after the
-first one; beyond that, `NOT LIKE` is the one that is true.
+first one; beyond that, `NOT LIKE` is the one that is true. In a `CASE`, or over a function
+(`LOWER(message) LIKE '%timeout%retry%'`), the query fails instead.
 
 ### JOIN
 
@@ -232,9 +236,9 @@ WHERE created_at >= '2026-01-01'
 
 That is a text compared with a date again, so the row is `0`, `0` and `NULL`, and a note below
 the grid says why. In a `WHERE` like this one the notes show when a `SELECT` has no rows, or when
-every column of this one row is what an empty collection would give. The documents found can also add up to 0, or have only `NULL`: then
-the note shows below a right answer. With a `COUNT(*)` in the columns, a count that is not 0
-keeps it away.
+every column of this one row is what an empty collection would give. The documents found can also
+add up to 0, or have only `NULL`: then the note shows below a right answer. With a `COUNT(*)` in the
+columns, a count that is not 0 keeps it away.
 
 ### SQL and JavaScript in the same tab
 
@@ -304,7 +308,9 @@ SELECT CONCAT(name, ' ', COALESCE(surname, '')) AS name FROM customers
 - The two ends of a `BETWEEN` can be true for different elements of an array, and a `null` in an
   array makes `IS NULL` true.
 - A date minus another date is a number of milliseconds, and `CAST` between dates and numbers also
-  counts them. `EXTRACT(SECOND FROM x)` has no fraction.
+  counts them. The number has to be a `BIGINT`: with an `INT`, or a small whole number such as 1000,
+  the query fails. Write `CAST(created_at AS BIGINT)` and `CAST(CAST(n AS BIGINT) AS DATE)`.
+- `EXTRACT(SECOND FROM x)` has no fraction.
 - The values of a `COUNT(DISTINCT x)` stay in the memory of the server: over 100 MB in a group,
   the query fails.
 - `SELECT *, LOWER(name) AS name` changes the field `name` of the document that it shows.
@@ -322,7 +328,12 @@ SELECT CONCAT(name, ' ', COALESCE(surname, '')) AS name FROM customers
 | `EXPLAIN SELECT …` | `Ctrl+E` or `Alt+E` in the `SELECT` |
 | `WITH`, `UNION`, a `SELECT` inside another | a `JOIN`, or JavaScript |
 | `RIGHT JOIN` | swap the collections and use `LEFT JOIN` |
-| `FULL JOIN`, `CROSS JOIN`, `NATURAL JOIN`, `USING` | `JOIN` or `LEFT JOIN` with an `ON` |
+| `FULL JOIN`, `CROSS JOIN`, `NATURAL JOIN`, `USING`, `FROM a, b` | `JOIN` or `LEFT JOIN` with an `ON` |
+| `HAVING n > 1`, where `n` is the name of a column | the aggregate again: `HAVING COUNT(*) > 1` |
+| `SELECT DISTINCT *` | the names of the columns |
+| `SUM(DISTINCT x)`, `COUNT(DISTINCT x, y)` | JavaScript: only `COUNT` takes a `DISTINCT`, of one value |
+| `SELECT TOP 10 *` | `LIMIT 10` |
+| `REGEXP`, `~` | `LIKE`, or `$regex` in JavaScript |
 | `SUM(x) OVER (…)` | `$setWindowFields`, in JavaScript |
 | `WHERE active` | `WHERE active = TRUE` |
 | `WHERE total = NULL` | `WHERE total IS NULL` |
@@ -331,6 +342,9 @@ SELECT CONCAT(name, ' ', COALESCE(surname, '')) AS name FROM customers
 | `total::text`, `CAST(total AS DECIMAL(10,2))` | `CAST(total AS TEXT)`, `ROUND(total, 2)` |
 | `NULLS LAST` with `ASC`, `NULLS FIRST` with `DESC` | the order of `NULL` cannot change |
 | `SELECT 1` | a `SELECT` needs a `FROM` |
+
+For a function of another database, such as `ISNULL`, `LEFT` or `DATE_ADD`, the error says what to
+write here. There is no `information_schema`: `show collections` lists the collections.
 
 [Format SQL](format-sql.md) does not format a `SELECT` on a MongoDB connection.
 

@@ -90,6 +90,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- AI agent, on MySQL and MariaDB above all: the dialog before a statement could name another
+  database than the one where it ran. It now names the one where it runs, and a yes counts only
+  for that one: if the session has moved since, nothing runs and the question comes back, and a
+  statement is refused when the server does not say which database the session is in.
+- The AI agent is told its database after a `USE` of its own, and stays there through a change
+  of mode and a lost connection, until you choose a database for the tab (with its transaction
+  open, once that ends; on MongoDB, at once). `o` opens a call's console on the database where the
+  call ran.
+- The time you take to answer the agent's question, and a commit before its statement, no longer
+  count in `query_timeout`.
+- Two databases chosen for a tab while a statement runs: the tab ends in the last one. One chosen
+  just before the connection is lost is kept.
 - MCP server: after a query cut at its row limit, the next statement on the same connection
   could fail as cancelled.
 - A commit or a rollback sent right after a statement that was waiting for the previous

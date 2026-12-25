@@ -1283,8 +1283,9 @@ SQL database, is `superpowers/specs/2026-12-23-sql-para-mongo-design.md`; the gu
   refused, never approximated. `js` is the only place that writes a name or a value of the person
   as JavaScript, and no variant of its tree holds raw text.
 - **The logic of `NULL`** (`cond`). The server's `$not` takes "neither true nor false" for true. So
-  a `NOT` is never written: it goes down to the comparisons, and each one has a form for when it
-  is true and another for when it is false.
+  a condition is never wrapped in one: a `NOT` goes down to the comparisons, and each one has a form
+  for when it is true and another for when it is false. (`LIKE` and lists have a `$not` of their
+  own, next to a guard that leaves out `NULL`.)
 - **Running it** (`db::mongo::session::select`). The text runs in a function whose parameters are
   the shell's own `ObjectId`, `ISODate`, `NumberLong`, `UUID` and `Date`, so a variable of a script
   with one of these names changes nothing; only `db` is the session's. When the `SELECT` says its
@@ -1293,8 +1294,10 @@ SQL database, is `superpowers/specs/2026-12-23-sql-para-mongo-design.md`; the gu
 - **Notes** (`Translation::notes`, `nothing`). They explain an empty answer: a text compared with a
   field that may be a date or an `ObjectId`, a name between double quotes where a text was meant.
   They go to the log after the rows, only when nothing was found: no rows, or the one row of an
-  aggregate when every column whose value over nothing is known has that value. The result panel
-  draws them below the grid.
+  aggregate when every column whose value over nothing is known has that value. Those of
+  `notes_with_rows` go with rows too: a date or a quoted name where a row found does not prove that
+  the comparison was read as meant (in an `OR`, a `CASE`, a `HAVING`…). The result panel draws them
+  below the grid.
 - **The generated JavaScript** (`app::show_js`). The action opens `commented_script` in a new tab
   of the same connection and database and runs nothing. It is in the palette only on a MongoDB
   tab.

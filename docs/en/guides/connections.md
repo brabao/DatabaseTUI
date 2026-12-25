@@ -137,8 +137,8 @@ database, schema, table or collection row the console uses that row's database (
 and MariaDB, the schema is the database); on the connection's own row, the connection's
 configured database (on PostgreSQL without one, the user name, as when connecting; on
 MongoDB without one, `test`, as in mongosh). On a MongoDB connection the console takes
-mongosh-style JavaScript, like any tab there. The `❯` button on the panel's top border
-does the same.
+mongosh-style JavaScript and [SELECT](mongodb-sql.md), like any tab there. The `❯` button on the
+panel's top border does the same.
 
 ## Server versions
 

@@ -212,6 +212,20 @@ fn what_the_guide_refuses_is_refused() {
         ("NULLS LAST", "SELECT a FROM b ORDER BY a ASC NULLS LAST"),
         ("NULLS FIRST", "SELECT a FROM b ORDER BY a DESC NULLS FIRST"),
         ("SELECT 1", "SELECT 1"),
+        ("FROM a, b", "SELECT * FROM a, b"),
+        (
+            "HAVING n > 1",
+            "SELECT a, COUNT(*) AS n FROM b GROUP BY a HAVING n > 1",
+        ),
+        ("SELECT DISTINCT *", "SELECT DISTINCT * FROM a"),
+        ("SUM(DISTINCT x)", "SELECT SUM(DISTINCT x) FROM a"),
+        ("COUNT(DISTINCT x, y)", "SELECT COUNT(DISTINCT x, y) FROM a"),
+        ("SELECT TOP 10 *", "SELECT TOP 10 * FROM a"),
+        ("REGEXP", "SELECT * FROM a WHERE b REGEXP 'x'"),
+        ("~", "SELECT * FROM a WHERE b ~ 'x'"),
+        ("ISNULL", "SELECT ISNULL(a, b) FROM c"),
+        ("LEFT", "SELECT LEFT(a, 2) FROM c"),
+        ("DATE_ADD", "SELECT DATE_ADD(a, INTERVAL 1 DAY) FROM c"),
         (":name", "SELECT a FROM b WHERE a = :name"),
     ] {
         for guide in &guides {

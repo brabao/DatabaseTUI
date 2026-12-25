@@ -20,7 +20,7 @@ ORDER BY total DESC
 LIMIT 10
 ```
 
-`F5` a executa, e o resultado enche a grade. Este é o JavaScript que rodou:
+`F5` a executa, e o resultado preenche a grade. Este é o JavaScript que rodou:
 
 ```js
 db.orders.aggregate([
@@ -86,8 +86,8 @@ aba. Para outro database, rode `use outro` antes.
 
 O [autocomplete](autocomplete-snippets.md#mongodb) sugere num `SELECT` as coleções, os campos
 delas e as palavras e funções aceitas aqui, e `Ctrl+E` e `Alt+E` mostram o
-[plano](explain.md#mongodb) dele. Quando um `SELECT` não pode ser traduzido, nada roda: o erro diz
-qual parte, e a linha e a coluna dela.
+[plano](explain.md#mongodb) dele. Um `SELECT` que não pode ser traduzido não é enviado ao servidor:
+o erro diz qual parte, e a linha e a coluna dela. Num script, os comandos antes dele já rodaram.
 
 ## O que é diferente de um banco SQL
 
@@ -170,16 +170,17 @@ Para um `_id` que é um UUID, escreva `UUID('…')`.
 ### Aspas e nomes
 
 Aspas simples fazem um texto, e aspas duplas (ou crases) fazem um nome. Um nome precisa delas
-quando é uma palavra do SQL, ou tem um espaço ou um caractere que não é simples:
+quando é uma palavra do SQL, ou tem um espaço ou um hífen (letras com acento não precisam):
 
 ```sql
 SELECT "order", "delivery note" FROM shipments WHERE carrier = 'mail'
 ```
 
 Por isso `WHERE carrier = "mail"` compara o campo `carrier` com um campo `mail`, e um aviso diz isso
-nos mesmos lugares que o das datas. Os nomes
-diferenciam maiúsculas: `Status` e `status` são dois campos. Um nome que nenhum documento tem não é
-um erro: a coluna fica `NULL`, e uma coleção que não existe não tem linhas.
+nos mesmos lugares que o das datas. Sem as aspas, `SELECT delivery-note` é a subtração de dois
+campos, e mostra `NULL` sem nenhum aviso. Os nomes diferenciam maiúsculas: `Status` e `status` são
+dois campos. Um nome que nenhum documento tem não é um erro: a coluna fica `NULL`, e uma coleção que
+não existe não tem linhas.
 
 ### LIKE
 
@@ -187,9 +188,9 @@ O `LIKE` diferencia maiúsculas, e o `ILIKE` não. Só um texto casa com eles: u
 `NOT LIKE`. No padrão, `\%` e `\_` são os próprios caracteres.
 
 Um padrão com um `%` entre duas partes, como no próximo exemplo, é lento em textos muito grandes:
-com 100 KB ou mais, um texto que tem a primeira parte muitas vezes e não tem a segunda levou de 1 a
-30 segundos nas nossas medidas. Ponha ao lado dele uma condição em outro campo que tenha um
-índice, para poucos documentos serem lidos:
+com 100 KB ou mais, um texto que tem a primeira parte muitas vezes e não tem a segunda pode levar de
+1 a 30 segundos. Ponha ao lado dele uma condição em outro campo que tenha um índice, para poucos
+documentos serem lidos:
 
 ```sql
 SELECT _id FROM logs
@@ -197,7 +198,8 @@ WHERE created_at >= DATE '2026-01-31' AND message LIKE '%timeout%retry%'
 ```
 
 Num padrão assim, o `LIKE` só acha a segunda parte até cerca de 200.000 caracteres depois da
-primeira; além disso, quem vale é o `NOT LIKE`.
+primeira; a partir daí, vale o `NOT LIKE`. Num `CASE`, ou sobre uma função
+(`LOWER(message) LIKE '%timeout%retry%'`), a consulta falha.
 
 ### JOIN
 
@@ -234,9 +236,9 @@ WHERE created_at >= '2026-01-01'
 
 É de novo um texto comparado com uma data, então a linha é `0`, `0` e `NULL`, e um aviso abaixo da
 grade diz por quê. Num `WHERE` como este, os avisos aparecem quando um `SELECT` não tem linhas, ou
-quando cada coluna dessa linha única é o que uma coleção vazia daria. Os documentos achados também podem somar 0, ou só ter
-`NULL`: aí o aviso aparece abaixo de uma resposta certa. Com um `COUNT(*)` nas colunas, uma
-contagem que não é 0 o evita.
+quando cada coluna dessa linha única é o que uma coleção vazia daria. Os documentos achados também
+podem somar 0, ou só ter `NULL`: aí o aviso aparece abaixo de uma resposta certa. Com um `COUNT(*)`
+nas colunas, uma contagem que não é 0 o evita.
 
 ### SQL e JavaScript na mesma aba
 
@@ -305,7 +307,9 @@ SELECT CONCAT(name, ' ', COALESCE(surname, '')) AS name FROM customers
 - As duas pontas de um `BETWEEN` podem valer por elementos diferentes de um array, e um `null` dentro
   de um array faz o `IS NULL` valer.
 - Uma data menos outra é um número de milissegundos, e o `CAST` entre datas e números também os
-  conta. `EXTRACT(SECOND FROM x)` não tem fração.
+  conta. O número tem que ser um `BIGINT`: com um `INT`, ou um inteiro pequeno como 1000, a consulta
+  falha. Escreva `CAST(created_at AS BIGINT)` e `CAST(CAST(n AS BIGINT) AS DATE)`.
+- `EXTRACT(SECOND FROM x)` não tem fração.
 - Os valores de um `COUNT(DISTINCT x)` ficam na memória do servidor: acima de 100 MB num grupo, a
   consulta falha.
 - `SELECT *, LOWER(name) AS name` muda o campo `name` do documento que mostra.
@@ -323,7 +327,12 @@ SELECT CONCAT(name, ' ', COALESCE(surname, '')) AS name FROM customers
 | `EXPLAIN SELECT …` | `Ctrl+E` ou `Alt+E` no `SELECT` |
 | `WITH`, `UNION`, um `SELECT` dentro de outro | um `JOIN`, ou JavaScript |
 | `RIGHT JOIN` | troque a ordem das coleções e use `LEFT JOIN` |
-| `FULL JOIN`, `CROSS JOIN`, `NATURAL JOIN`, `USING` | `JOIN` ou `LEFT JOIN` com um `ON` |
+| `FULL JOIN`, `CROSS JOIN`, `NATURAL JOIN`, `USING`, `FROM a, b` | `JOIN` ou `LEFT JOIN` com um `ON` |
+| `HAVING n > 1`, em que `n` é o nome de uma coluna | o agregado de novo: `HAVING COUNT(*) > 1` |
+| `SELECT DISTINCT *` | os nomes das colunas |
+| `SUM(DISTINCT x)`, `COUNT(DISTINCT x, y)` | JavaScript: só o `COUNT` aceita um `DISTINCT`, de um valor |
+| `SELECT TOP 10 *` | `LIMIT 10` |
+| `REGEXP`, `~` | `LIKE`, ou `$regex` em JavaScript |
 | `SUM(x) OVER (…)` | `$setWindowFields`, em JavaScript |
 | `WHERE active` | `WHERE active = TRUE` |
 | `WHERE total = NULL` | `WHERE total IS NULL` |
@@ -332,6 +341,9 @@ SELECT CONCAT(name, ' ', COALESCE(surname, '')) AS name FROM customers
 | `total::text`, `CAST(total AS DECIMAL(10,2))` | `CAST(total AS TEXT)`, `ROUND(total, 2)` |
 | `NULLS LAST` com `ASC`, `NULLS FIRST` com `DESC` | a ordem do `NULL` não muda |
 | `SELECT 1` | um `SELECT` precisa de um `FROM` |
+
+Para uma função de outro banco, como `ISNULL`, `LEFT` ou `DATE_ADD`, o erro diz o que escrever aqui.
+Não há `information_schema`: `show collections` lista as coleções.
 
 O [Formatar SQL](format-sql.md) não formata um `SELECT` numa conexão MongoDB.
 

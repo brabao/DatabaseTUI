@@ -817,6 +817,7 @@ Spec próprio: `../specs/2026-12-23-sql-para-mongo-design.md`. Plano `2026-12-23
 | 8. autocomplete | concluída | `4a0409a`, `1ea59bb`, `b6b74e8`, `11def39`, `bf0945e`, `cfe5e10`, `047ebf9` |
 | 9. servidor real | concluída | `70d1f05`, `605ee5a`, `982f5f6`, `9ff4607`, `08a516b` |
 | 10. documentação e verificação final | concluída | `e81fede`, `df6bc0f`, `e89be05`, `b0a8728`, `657518e` |
+| Correções da revisão final | concluída | `0a4656a`, `ddd112f`, `f0c4d02`, `249275c`, `d90f819` e o commit deste texto |
 
 Verificado em servidor real (`DBTUI_IT=1 scripts/it.sh`, com os três do MongoDB, e uma vez com todos os
 serviços, PostgreSQL, MySQL, MariaDB e SSH incluídos; tudo verde):
@@ -872,7 +873,10 @@ O que o tradutor aceita:
   ela para um dia antes — custo: nenhum;
 - (35) `SUBSTR` é outro nome de `SUBSTRING`, porque os três bancos SQL o têm — custo: nenhum;
 - (34) `CONCAT` com um `NULL` é `NULL`, como no MySQL e como `||`, para as duas formas terem uma regra só —
-  custo: quem vem do PostgreSQL precisa de `COALESCE` (está no guia).
+  custo: quem vem do PostgreSQL precisa de `COALESCE` (está no guia);
+- (36) `LOWER`, `UPPER` e `SUBSTRING` leem um número ou uma data como texto, porque o servidor faz assim e
+  recusar pediria uma guarda em toda consulta; §6 do spec e o guia dizem isso — custo: o PostgreSQL recusa
+  um número ali (o MySQL e o SQLite não).
 
 Nomes:
 - (19) uma coluna com o nome da expressão perde os qualificadores e troca os outros pontos por `_`, porque
@@ -906,7 +910,11 @@ Avisos:
   por quê — custo: um elemento a mais no painel;
 - (28) com uma linha só de agregados, o aviso aparece só quando uma coluna prova que nada foi achado,
   porque um aviso à toa faz duvidar de um número certo — custo: `COALESCE(MAX(b), 7)` de nada fica sem
-  explicação.
+  explicação;
+- (37) o aviso de um nome entre aspas duplas ou de uma data como texto aparece também com linhas quando a
+  comparação não é uma parte ligada por `AND` do `WHERE` (amplia a 15 e a 28), porque ali ela dá um número
+  errado com linhas — custo: quem guarda datas como texto vê, num `OR` ou num `CASE`, um aviso com um "se"
+  que não vale para ele.
 
 O database da sessão e o agente:
 - (30) o database atual segue o `db` depois de cada statement, como o `mongosh` — custo: uma leitura do
@@ -931,8 +939,17 @@ Limites / fica para depois:
   execução inteira com a máquina ocupada, e passou 10 de 10 depois;
 - o tipo de uma coluna de um `SELECT` cujo primeiro valor vem depois de 100 documentos é "null" no JSON do
   CLI e do MCP;
-- `if (1) {} const db = …getSiblingDB('x')` numa linha só cria um `db` que esconde o global: o `SELECT` lê o
-  `x`, a sessão diz o nome antigo e o `use` não muda nada (raro, anterior à etapa);
+- (38) `if (1) {} const db = …getSiblingDB('x')` numa linha só cria um `db` que esconde o global: o `SELECT` lê o
+  `x`, a sessão diz o nome antigo e o `use` não muda nada (raro, anterior à etapa; a correção mexe em como
+  todo script é reescrito — custo: o nome mostrado está errado com esse texto);
+- no MySQL, quando a leitura do estado depois de um `USE` falha, a aba parece estar no database padrão até
+  o próximo statement;
+- a pergunta ao servidor sobre onde a sessão do agente está não tem limite de tempo quando a rede para; o
+  F9 a interrompe;
+- com linhas, um `ObjectId` escrito como texto e um apelido no `WHERE` continuam sem aviso num `OR` ou num
+  `CASE`: a (37) é só das datas e dos nomes entre aspas duplas;
+- `missing_password_prompts_then_runs` (`tests/app_flow.rs`) estoura o tempo em cerca de 1 de cada 75
+  execuções, também antes destas correções;
 - snippets para o MongoDB: aceitar "mongodb" em `dialects` e oferecer num `SELECT` só os da pessoa que o
   citam;
 - a pergunta de produção de um SQL rodado numa aba não diz a conexão nem o database;

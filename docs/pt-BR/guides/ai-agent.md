@@ -69,6 +69,8 @@ Nos dois modos o agente roda **um comando por chamada**, e a sessão dele é pre
 
 Para que isso valha a conversa inteira, o guarda recusa, nos dois modos, qualquer comando que mude esses ajustes, o `autocommit` ou o conjunto de caracteres do cliente: um `SET` de `sql_mode`, `standard_conforming_strings`, `autocommit`, `character_set_client`, `character_set_connection`, `client_encoding` ou dos limites de lock do modo Livre abaixo (`lock_timeout`, `idle_in_transaction_session_timeout`, `innodb_lock_wait_timeout`, `lock_wait_timeout`, `idle_transaction_timeout`) em qualquer grafia (`SET SESSION …`, `SET @@…`, `SET LOCAL …`), `SET NAMES`, `SET CHARACTER SET`, `RESET` deles, `RESET ALL`, `DISCARD ALL`, `UPDATE pg_settings` e `set_config(…)` deles. A recusa volta para o agente como um erro. As suas próprias abas não são afetadas. No modo Livre o agente ainda pode mudar esses ajustes de forma indireta, com um bloco `DO` no PostgreSQL ou `PREPARE` e `EXECUTE` no MySQL (o `EXECUTE` pede confirmação antes); a análise feita pelo servidor continua limitando cada chamada a um único comando.
 
+**O database que ele usa** começa como o da aba. O agente pode ir para outro com um `USE` (MySQL e MariaDB), e fica nele, também depois de uma troca de modo ou de uma conexão perdida, até você escolher outro database para a aba: aí o próximo comando dele roda nesse. Com a transação dele aberta, num banco SQL, ele só muda quando ela termina. O diálogo antes de um comando diz o database em que ele vai rodar, e o seu sim vale só para esse. Se a sessão já está em outro, o diálogo volta e diz `Nada foi executado: o banco não é mais o da pergunta anterior.` Se o servidor não diz em que database a sessão está, o comando é recusado.
+
 ### Modo Leitura
 
 Duas camadas o protegem, e a segunda é a garantia:
@@ -96,7 +98,7 @@ Isso protege os seus dados e o seu schema. **Não** cobre o que uma transação 
 
 ## MongoDB
 
-Numa conexão MongoDB o agente escreve JavaScript do shell do MongoDB, com os métodos do [guia do MongoDB](mongodb.md#o-editor), um comando por chamada. As variáveis ficam para as próximas chamadas dele. A aba, as teclas e os dois modos são os mesmos; o que muda está abaixo.
+Numa conexão MongoDB o agente escreve JavaScript do shell do MongoDB, com os métodos do [guia do MongoDB](mongodb.md#o-editor), um comando por chamada. Um `SELECT` também roda (veja [SQL no MongoDB](mongodb-sql.md)). As variáveis ficam para as próximas chamadas dele. A aba, as teclas e os dois modos são os mesmos; o que muda está abaixo.
 
 **Leitura** funciona em qualquer servidor. O agente só pode ler: uma escrita, uma mudança de estrutura ou um comando administrativo é recusado antes de chegar ao servidor. O MongoDB não tem sessão somente leitura, então quem recusa é o databasetui, e não o servidor: para uma garantia total, use uma conexão cujo usuário só tenha o papel `read` (veja [Segurança](mongodb.md#segurança)).
 

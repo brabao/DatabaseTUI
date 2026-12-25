@@ -3,7 +3,7 @@
 //!
 //! In SQL a condition is true, false or, when a `NULL` is compared, neither; a
 //! row stays only when it is true. The server has only true and false, and its
-//! `$not` takes "neither" for true. So a `NOT` is never written: it goes down to
+//! `$not` takes "neither" for true. So no condition is wrapped in one: a `NOT` goes down to
 //! the comparisons, and each one has two forms, one for when it is true and one
 //! for when it is false. A `NULL` is in neither.
 

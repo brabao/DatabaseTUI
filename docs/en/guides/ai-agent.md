@@ -39,7 +39,7 @@ The header shows the connection, the model and the mode; after each answer a lin
 | `Ctrl+L` | Switch between Read-only and Free mode |
 | `Space` | Expand or collapse the selected call |
 | `y` | Copy the selected call's SQL |
-| `o` | Open the selected call's SQL in a new console of the same connection |
+| `o` | Open the selected call's SQL in a new console of the same connection, on the database where it ran |
 | `F9` | Cancel the answer in progress and the agent's running query |
 | `F7` / `F8` | Commit / roll back the agent's transaction (Free mode, AI tab focused) |
 
@@ -69,6 +69,8 @@ In both modes the agent runs **one statement per call**, and its session is set 
 
 So that this holds for the whole conversation, the guard refuses, in both modes, any statement that changes these settings, `autocommit` or the client character set: a `SET` of `sql_mode`, `standard_conforming_strings`, `autocommit`, `character_set_client`, `character_set_connection`, `client_encoding` or the lock limits of Free mode below (`lock_timeout`, `idle_in_transaction_session_timeout`, `innodb_lock_wait_timeout`, `lock_wait_timeout`, `idle_transaction_timeout`) in any spelling (`SET SESSION …`, `SET @@…`, `SET LOCAL …`), `SET NAMES`, `SET CHARACTER SET`, `RESET` of them, `RESET ALL`, `DISCARD ALL`, `UPDATE pg_settings` and `set_config(…)` of them. The refusal goes back to the agent as an error. Your own tabs are not affected. In Free mode the agent can still change these settings indirectly, with a PostgreSQL `DO` block or MySQL `PREPARE` and `EXECUTE` (`EXECUTE` asks first); the server's parse check still keeps every call to a single statement.
 
+**The database it uses** starts as the tab's. The agent can move with a `USE` (MySQL and MariaDB), and stays there, also after a change of mode or a lost connection, until you choose another database for the tab: then its next statement runs in that one. With its transaction open, on a SQL database, it only moves when the transaction ends. The dialog before a statement names the database where it will run, and your yes counts only for that one. If the session is in another by then, the dialog comes back and says `Nothing ran: the database is no longer the one you were asked about.` If the server does not say which database the session is in, the statement is refused.
+
 ### Read-only mode
 
 Two layers protect it, and the second one is the guarantee:
@@ -96,7 +98,7 @@ This protects your data and your schema. It does **not** cover what a read-only 
 
 ## MongoDB
 
-On a MongoDB connection the agent writes JavaScript of the MongoDB shell, with the methods of the [MongoDB guide](mongodb.md#the-editor), one statement per call. Variables stay for its next calls. The tab, the keys and the two modes are the same; what changes is below.
+On a MongoDB connection the agent writes JavaScript of the MongoDB shell, with the methods of the [MongoDB guide](mongodb.md#the-editor), one statement per call. A `SELECT` runs too (see [SQL on MongoDB](mongodb-sql.md)). Variables stay for its next calls. The tab, the keys and the two modes are the same; what changes is below.
 
 **Read-only** works on any server. The agent can only read: a write, a change to the structure or an administrative command is refused before it reaches the server. MongoDB has no read-only session, so it is databasetui that refuses, not the server: for a full guarantee, use a connection whose user only has the `read` role (see [Safety](mongodb.md#safety)).
 
