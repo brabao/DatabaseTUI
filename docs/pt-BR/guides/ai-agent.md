@@ -245,7 +245,7 @@ Numa conexão MongoDB o agente escreve JavaScript do shell do MongoDB, com os m�
 
 ### Confirme logo o que ele escreveu
 
-A primeira escrita do agente abre a transação, e `F7` faz commit ou `F8` faz rollback com a aba IA focada. O servidor encerra a transação **cerca de 60 segundos depois que ela abre**, e não depois de 10 minutos parada: leia a alteração e decida na hora. Se o tempo acaba, nada dela foi salvo, e a barra de status avisa.
+A primeira escrita do agente abre a transação, e `F7` faz commit ou `F8` faz rollback com a aba IA focada. O servidor encerra a transação **cerca de 60 segundos depois que ela abre**, e não depois de 10 minutos parada: leia a alteração e decida na hora. Se o tempo acaba, nada dela foi salvo, e a barra de status avisa. Os segundos que o modelo leva para escrever o próximo passo também contam: com um lento, como um [modelo local](#modelos-locais-com-o-ollama) sem GPU, peça uma alteração por vez.
 
 O MongoDB também não tem savepoints. Quando um comando do agente falha ou passa do `query_timeout`, tudo o que ainda não teve commit é desfeito, inclusive o que os comandos anteriores escreveram. O agente é avisado e pode escrever de novo. Recusar uma operação mantém o que os comandos anteriores escreveram. O que o mesmo comando escreveu na transação antes da pergunta também fica, à sua espera, a não ser que tenha sido ele que abriu a transação: aí é desfeito.
 

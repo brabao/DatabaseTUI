@@ -245,7 +245,7 @@ On a MongoDB connection the agent writes JavaScript of the MongoDB shell, with t
 
 ### Confirm what it wrote soon
 
-The agent's first write opens the transaction, and `F7` commits or `F8` rolls back with the AI tab focused. The server ends the transaction **about 60 seconds after it opens**, not after 10 idle minutes: read the change and decide right away. If the time runs out, nothing in it was saved, and the status bar says so.
+The agent's first write opens the transaction, and `F7` commits or `F8` rolls back with the AI tab focused. The server ends the transaction **about 60 seconds after it opens**, not after 10 idle minutes: read the change and decide right away. If the time runs out, nothing in it was saved, and the status bar says so. The seconds that the model takes to write its next step count too: with a slow one, such as a [local model](#local-models-with-ollama) without a GPU, ask for one change at a time.
 
 MongoDB has no savepoints either. When a statement of the agent fails or passes `query_timeout`, everything you had not committed is undone, what earlier statements wrote included. The agent is told, and can write it again. Declining an operation keeps what earlier statements wrote. What the same statement wrote in the transaction before the question stays too, waiting for you, unless it was that statement that opened the transaction: then it is undone.
 
