@@ -248,8 +248,8 @@ impl<'t> Names<'t> {
         all
     }
 
-    /// Whether `column` is only the field called `name` of a collection.
-    fn is_only_field(&self, column: &Expr, name: &Name) -> bool {
+    /// Whether `column` is only the field called `name` of a document, or of a collection.
+    pub(in crate::mongo::sql) fn is_only_field(&self, column: &Expr, name: &Name) -> bool {
         match &column.kind {
             ExprKind::Field(path) => self.inside(path) == std::slice::from_ref(name),
             _ => false,

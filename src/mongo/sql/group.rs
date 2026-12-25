@@ -268,7 +268,7 @@ fn keys<'e>(
             ExprKind::Int(n) => (Some(columns.at_position(*n).ok_or_else(no_group)?), None),
             _ if is_constant(by) => return Err(no_group()),
             ExprKind::Field(path) if path.len() == 1 => match columns.named(&path[0]) {
-                Some(column) if is_field(column, &path[0], names) => (Some(column), None),
+                Some(column) if names.is_only_field(column, &path[0]) => (Some(column), None),
                 column => {
                     let column = column.filter(|_| !fields.contains(&path[0]));
                     (column, Some(&path[0]))
@@ -308,14 +308,6 @@ fn keys<'e>(
 /// Whether `e` is a written value, which a `GROUP BY` does not take.
 pub(super) fn is_constant(e: &Expr) -> bool {
     e.kind == ExprKind::Null || written(e).is_some()
-}
-
-/// Whether `column` is only the field called `name` of a document.
-fn is_field(column: &Expr, name: &Name, names: &Names<'_>) -> bool {
-    match &column.kind {
-        ExprKind::Field(path) => names.inside(path) == std::slice::from_ref(name),
-        _ => false,
-    }
 }
 
 /// A name in a `GROUP BY` that is a column and may be a field too.
