@@ -212,6 +212,17 @@ fn conditions_and_values_that_are_refused() {
             NullInNotIn,
         ),
         ("SELECT ^a > 5 FROM t", ConditionAsValue(s("a > 5"))),
+        // A sum takes no `TRUE`.
+        ("SELECT SUM(^a > 5) FROM t", ConditionInSum(s("a > 5"))),
+        (
+            "SELECT AVG(^(a = 1 OR b = 2)) FROM t",
+            ConditionInSum(s("(a = 1 OR b = 2)")),
+        ),
+        (
+            "SELECT SUM(COALESCE(^a > 5, 1)) FROM t",
+            ConditionAsValue(s("a > 5")),
+        ),
+        ("SELECT MAX(^a > 5) FROM t", ConditionAsValue(s("a > 5"))),
         (
             "SELECT ^a = 1 OR b = 2 FROM t",
             ConditionAsValue(s("a = 1 OR b = 2")),

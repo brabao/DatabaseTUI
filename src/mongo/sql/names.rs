@@ -1,10 +1,10 @@
 //! What a name of a `SELECT` is: a field of the document, a column, or what a
 //! group has of it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use super::ast::{Name, Source, Span};
+use super::ast::{Expr, Name, Source, Span};
 use super::error::{part, SqlError, SqlErrorKind};
 use super::js::Js;
 
@@ -16,8 +16,12 @@ pub(crate) struct Names<'t> {
     /// The columns, which only an `ORDER BY` knows. One goes before a field of
     /// the same name.
     columns: Vec<Column>,
-    /// The names of the columns that this part does not see, to say so.
-    unseen: Vec<Name>,
+    /// The expressions of the columns, which only an `ORDER BY` knows too, written
+    /// [without them](Self::of_fields).
+    expressions: Rc<Texts<()>>,
+    /// The names of the columns when this is a `HAVING`, which does not see them, to
+    /// say so.
+    unseen: Option<Vec<Name>>,
     /// What there is in the place of the documents, after a `$group`.
     grouped: Option<Rc<Grouped<'t>>>,
     /// The number of the next variable.
@@ -43,13 +47,52 @@ impl Column {
     }
 }
 
+/// What there is of each of some expressions, by their JavaScript, written
+/// [afresh](Names::afresh): the ones that mean the same are one.
+#[derive(Debug, Clone)]
+pub(super) struct Texts<T> {
+    by_text: HashMap<String, T>,
+    /// The numbers of [parts](Expr::parts) that they have.
+    parts: BTreeSet<usize>,
+}
+
+impl<T> Default for Texts<T> {
+    fn default() -> Texts<T> {
+        Texts {
+            by_text: HashMap::new(),
+            parts: BTreeSet::new(),
+        }
+    }
+}
+
+impl<T> Texts<T> {
+    /// Whether `e`, which is `text`, is a new one. It then has `value`.
+    pub(super) fn insert(&mut self, e: &Expr, text: String, value: T) -> bool {
+        let is_new = !self.by_text.contains_key(&text);
+        if is_new {
+            self.parts.extend(e.parts());
+            self.by_text.insert(text, value);
+        }
+        is_new
+    }
+
+    pub(super) fn get(&self, text: &str) -> Option<&T> {
+        self.by_text.get(text)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_text.is_empty()
+    }
+}
+
 /// What a `$group` leaves: the values that it has calculated, and no document.
 pub(super) struct Grouped<'t> {
     /// The names before it, in which its values are written.
     pub(super) before: Names<'t>,
-    /// The path to each value, by the JavaScript it has [before](Self::before)
-    /// the group, [written afresh](Names::afresh).
-    pub(super) places: HashMap<String, Vec<Name>>,
+    /// The path to each value, by what it is [before](Self::before) the group.
+    pub(super) places: Rc<Texts<Vec<Name>>>,
+    /// The ones in `places` that are not there after all.
+    pub(super) without: HashSet<String>,
     /// The refusal of what is not one of its values.
     pub(super) refusal: fn(String) -> SqlErrorKind,
 }
@@ -57,7 +100,11 @@ pub(super) struct Grouped<'t> {
 impl Grouped<'_> {
     /// Where the value that is `js` before the group is.
     pub(super) fn place(&self, js: &Js) -> Option<Place> {
-        let path = self.places.get(&js.to_string())?;
+        let text = js.to_string();
+        let path = self.places.get(&text)?;
+        if self.without.contains(&text) {
+            return None;
+        }
         Some(Place::Field(path.clone()))
     }
 
@@ -111,7 +158,8 @@ impl<'t> Names<'t> {
             statement,
             source,
             columns: Vec::new(),
-            unseen: Vec::new(),
+            expressions: Rc::default(),
+            unseen: None,
             grouped: None,
             next: std::cell::Cell::new(0),
         }
@@ -125,10 +173,42 @@ impl<'t> Names<'t> {
         }
     }
 
-    /// The same names, for a part that does not see the columns called `unseen`.
-    pub(crate) fn without_columns(&self, unseen: Vec<Name>) -> Names<'t> {
+    /// The same names, and the [expressions](Self::expressions) of the columns.
+    pub(super) fn with_expressions(&self, expressions: Texts<()>) -> Names<'t> {
         Names {
-            unseen,
+            expressions: Rc::new(expressions),
+            ..self.clone()
+        }
+    }
+
+    /// The expressions of the columns.
+    pub(super) fn expressions(&self) -> &Texts<()> {
+        &self.expressions
+    }
+
+    /// How many [parts](Expr::parts) the expressions have whose value is known as a
+    /// whole, less than `most` and from the most to the least.
+    pub(super) fn known_parts(&self, most: usize) -> Vec<usize> {
+        let mut known: BTreeSet<_> = self.expressions.parts.range(..most).collect();
+        if let Some(grouped) = &self.grouped {
+            known.extend(grouped.places.parts.range(..most));
+        }
+        known.into_iter().rev().copied().collect()
+    }
+
+    /// The same names with none of the columns, written [afresh](Self::afresh).
+    pub(super) fn of_fields(&self) -> Names<'t> {
+        Names {
+            columns: Vec::new(),
+            expressions: Rc::default(),
+            ..self.afresh()
+        }
+    }
+
+    /// The same names in a `HAVING`, which does not see the columns, called `unseen`.
+    pub(crate) fn in_having(&self, unseen: Vec<Name>) -> Names<'t> {
+        Names {
+            unseen: Some(unseen),
             ..self.clone()
         }
     }
@@ -188,6 +268,15 @@ impl<'t> Names<'t> {
         path.len() > 1 && path[0] == self.source.name
     }
 
+    /// The name at `span`, with what qualifies it as a field.
+    pub(super) fn qualified(&self, span: Span) -> String {
+        let (name, field) = (self.source.name.as_str(), self.text(span));
+        match name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            true => format!("{name}.{field}"),
+            false => format!("\"{}\".{field}", name.replace('"', "\"\"")),
+        }
+    }
+
     /// The refusal of `name` as a qualifier, unless it is the one there is.
     pub(crate) fn check_qualifier(&self, name: &Name, at: usize) -> Result<(), SqlError> {
         match *name == self.source.name {
@@ -212,10 +301,10 @@ impl<'t> Names<'t> {
                 Place::Field(path) => grouped.place_of_path(&path),
                 Place::Variable(..) => None,
             };
-            let is_unseen = path.len() == 1 && self.unseen.contains(&path[0]);
-            let refusal = match is_unseen {
-                true => SqlErrorKind::ColumnInHaving,
-                false => grouped.refusal,
+            let refusal = match (&self.unseen, path) {
+                (Some(unseen), [name]) if unseen.contains(name) => SqlErrorKind::ColumnInHaving,
+                (Some(_), [name]) if name.is_in_double_quotes() => SqlErrorKind::QuotedInHaving,
+                _ => grouped.refusal,
             };
             return place.ok_or_else(|| self.refusal(refusal, span));
         } else if is_qualified {

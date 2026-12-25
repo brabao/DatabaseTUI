@@ -263,6 +263,76 @@ fn a_path_in_an_order_is_of_the_document() {
     }
 }
 
+/// The expression of a column, written again inside another, is that column, and the names
+/// in it are the ones it has there. With all the fields, groups and a `DISTINCT` too.
+#[test]
+fn the_expression_of_a_column_in_an_order_is_the_column() {
+    let minus = "{$subtract: [\"$a\", \"$b\"]}";
+    let abs = format!("k0: {{$abs: {minus}}}}}}}");
+    for (sql, sorted) in [
+        ("SELECT a - b AS a FROM t ORDER BY ABS(a - b)", abs.clone()),
+        (
+            "SELECT *, a - b AS a FROM t ORDER BY ABS(a - b)",
+            abs.clone(),
+        ),
+        // However it is written, and at any level.
+        (
+            "SELECT p.a - p.b AS a FROM t p ORDER BY ABS( a-b ) DESC",
+            abs.clone(),
+        ),
+        (
+            "SELECT a - b AS a FROM t ORDER BY CASE WHEN a - b > 5 THEN 1 END",
+            format!("k0: {{$cond: [{{$let: {{vars: {{v0: {minus}}}, in: "),
+        ),
+        // `a - b + a` is `(a - b) + a`, and `a * 2 * a` likewise.
+        (
+            "SELECT a - b AS x, c AS a FROM t ORDER BY a - b + 1",
+            format!("k0: {{$add: [{minus}, 1]}}}}}}"),
+        ),
+        (
+            "SELECT -a AS b, a * 2 AS a FROM t ORDER BY a * 2 * b * 3",
+            "k0: {$let: {vars: {v0: {$multiply: [\"$a\", -1]}}, \
+             in: {$multiply: [{$multiply: [\"$a\", 2]}, \"$$v0\", 3]}}}}}"
+                .into(),
+        ),
+        // A name out of it is the column.
+        (
+            "SELECT -a AS a FROM t ORDER BY -a * a",
+            "k0: {$let: {vars: {v0: {$multiply: [\"$a\", -1]}}, \
+             in: {$multiply: [{$multiply: [\"$a\", -1]}, \"$$v0\"]}}}}}"
+                .into(),
+        ),
+        // A path is an expression too: the column `cliente` is another field.
+        (
+            "SELECT cliente.nome AS n, x AS cliente FROM t ORDER BY cliente.nome",
+            "{$sort: {\"cliente.nome\": 1}}".into(),
+        ),
+        (
+            "SELECT -a AS a, COUNT(*) FROM t GROUP BY a ORDER BY ABS(-a)",
+            "k0: {$abs: {$multiply: [\"$_id.k0\", -1]}}}}".into(),
+        ),
+        (
+            "SELECT -a AS a, COUNT(*) FROM t GROUP BY -a ORDER BY ABS(-a)",
+            "k0: {$abs: \"$_id.k0\"}}}".into(),
+        ),
+        (
+            "SELECT SUM(a) + 1 AS a FROM t GROUP BY b ORDER BY ABS(SUM(a) + 1)",
+            "k0: {$abs: {$add: [\"$a0\", 1]}}}}".into(),
+        ),
+        (
+            "SELECT DISTINCT -a AS a FROM t ORDER BY ABS(-a)",
+            "k0: {$abs: \"$_id.k0\"}}}".into(),
+        ),
+        (
+            "SELECT DISTINCT -a AS a, COUNT(*) AS n FROM t GROUP BY a ORDER BY ABS(-a)",
+            "k0: {$abs: \"$_id.k0\"}}}".into(),
+        ),
+    ] {
+        let js = read(sql).js;
+        assert!(js.contains(&sorted), "{sql}\n{sorted}\n{js}");
+    }
+}
+
 fn notes(sql: &str) -> Vec<Note> {
     read(sql).notes
 }

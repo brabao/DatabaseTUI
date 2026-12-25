@@ -314,6 +314,7 @@ const GROUPED: &[&str] = &[
     "SELECT ~ AS x, a AS a0 FROM t| GROUP BY \"x$\\\", a, b.c, t.\"x y\" HAVING NOT (~ IN (#, $) OR ?)",
     "SELECT DISTINCT $ AS x, ~ AS b FROM t| GROUP BY a, b.c, t.\"x y\", \"x$\\\" ORDER BY 2, x",
     "SELECT DISTINCT $ AS x, b.c FROM t| ORDER BY x, LOWER(b.c)",
+    "SELECT $ AS x, $ AS y, COUNT(*) AS n FROM t| GROUP BY x, y ORDER BY COALESCE(x, y), n",
 ];
 
 const AGGREGATES: &[&str] = &[
@@ -416,12 +417,13 @@ async fn what_is_generated_is_a_read() {
             Ok(translated) => translated,
             Err(err) => {
                 use SqlErrorKind::{
-                    DateAndNumber, NoGroup, NoOrder, NotANumber, NullComparison, NullInNotIn,
-                    NullLimit, SubstringStart,
+                    ColumnOrField, DateAndNumber, NoGroup, NoOrder, NotANumber, NullComparison,
+                    NullInNotIn, NullLimit, SubstringStart,
                 };
                 let is_meant = matches!(
                     err.what,
-                    DateAndNumber(_)
+                    ColumnOrField(..)
+                        | DateAndNumber(_)
                         | NoGroup(_)
                         | NoOrder(_)
                         | NotANumber(_)
@@ -516,6 +518,7 @@ const PLACES: &[(&str, &str, &str)] = &[
     ("SELECT * FROM t ORDER BY ", "a", ""),
     ("SELECT ", "a", " AS k FROM t ORDER BY k + 1, k"),
     ("SELECT a + 1 AS a FROM t ORDER BY ", "a", ""),
+    ("SELECT a + 1 AS a FROM t ORDER BY ", "a + 1", ""),
     // In an aggregate.
     ("SELECT COUNT(", "a", ") + 1 AS k FROM t"),
     (

@@ -300,6 +300,29 @@ pub(crate) enum ExprKind {
     Aggregate(Aggregate),
 }
 
+impl Expr {
+    /// How many parts it has, when it is a sum, a product or a text in parts.
+    pub(super) fn parts(&self) -> Option<usize> {
+        match &self.kind {
+            ExprKind::Add(all) => Some(all.len()),
+            ExprKind::Mul(all) | ExprKind::Concat(all) => Some(all.len()),
+            _ => None,
+        }
+    }
+
+    /// The expression of its first `n` parts: `a + b + c` is `(a + b) + c`.
+    pub(super) fn start(&self, n: usize) -> Option<Expr> {
+        let kind = match &self.kind {
+            ExprKind::Add(all) => ExprKind::Add(all.get(..n)?.to_vec()),
+            ExprKind::Mul(all) => ExprKind::Mul(all.get(..n)?.to_vec()),
+            ExprKind::Concat(all) => ExprKind::Concat(all.get(..n)?.to_vec()),
+            _ => return None,
+        };
+        let span = self.span;
+        Some(Expr { kind, span })
+    }
+}
+
 /// A part of a sum, with the sign before it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Term {

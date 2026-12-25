@@ -47,6 +47,15 @@ impl Parser<'_> {
         self.as_value(read)
     }
 
+    /// A value to add up, where a condition has an advice of its own: the numbers to
+    /// count with.
+    pub(super) fn tall_number(&mut self) -> Parsed<Tall<Expr>> {
+        match self.under(false, Self::or)? {
+            Read::Cond(c) => Err(self.refusal(SqlErrorKind::ConditionInSum, c.node.span)),
+            read => self.as_value(read),
+        }
+    }
+
     /// Reads with `read` what is `negated`, or not, by the `NOT`s around it.
     fn under<T>(&mut self, negated: bool, read: fn(&mut Self) -> Parsed<T>) -> Parsed<T> {
         let before = std::mem::replace(&mut self.negated, negated);

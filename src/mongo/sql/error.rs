@@ -92,6 +92,8 @@ pub enum SqlErrorKind {
     NullInNotIn,
     /// A condition where a value goes.
     ConditionAsValue(String),
+    /// A condition in a `SUM` or an `AVG`.
+    ConditionInSum(String),
     /// A value where a condition goes.
     ValueAsCondition(String),
     /// `IS TRUE`, `IS NOT FALSE` and the like.
@@ -158,6 +160,8 @@ pub enum SqlErrorKind {
     SubstringStart(String),
     /// A field that is neither in the `GROUP BY` nor in an aggregate.
     NotGrouped(String),
+    /// A name between `"` in a `HAVING` that is not in the `GROUP BY`.
+    QuotedInHaving(String),
     /// The name of a column in a `HAVING`.
     ColumnInHaving(String),
     /// An aggregate in a `WHERE`.
@@ -172,6 +176,9 @@ pub enum SqlErrorKind {
     AllWithGroup(String),
     /// A value in a `GROUP BY` that is no position of a column.
     NoGroup(String),
+    /// A name in a `GROUP BY` that may be a field or a column, each one with other
+    /// groups, and what is always the field.
+    ColumnOrField(String, String),
     /// What a `SELECT DISTINCT` is sorted by and is not one of its columns.
     DistinctOrder(String),
     /// A part of a `SELECT` that is read and has no translation yet.
@@ -302,6 +309,7 @@ impl SqlErrorKind {
             NullLimit(p) => with(Msg::SqlNullLimit, p),
             NullInNotIn => tr(Msg::SqlNullInNotIn).into(),
             ConditionAsValue(p) => with(Msg::SqlConditionAsValue, p),
+            ConditionInSum(p) => with(Msg::SqlConditionInSum, p),
             ValueAsCondition(p) => with(Msg::SqlValueAsCondition, p),
             IsTruth(p) => with(Msg::SqlIsTruth, p),
             DistinctAll(p) => with(Msg::SqlDistinctAll, p),
@@ -341,6 +349,7 @@ impl SqlErrorKind {
             DateAndNumber(p) => with(Msg::SqlDateAndNumber, p),
             SubstringStart(p) => with(Msg::SqlSubstringStart, p),
             NotGrouped(p) => with(Msg::SqlNotGrouped, p),
+            QuotedInHaving(p) => with(Msg::SqlQuotedInHaving, p),
             ColumnInHaving(p) => with(Msg::SqlColumnInHaving, p),
             AggregateInWhere(p) => with(Msg::SqlAggregateInWhere, p),
             AggregateInGroupBy(p) => with(Msg::SqlAggregateInGroupBy, p),
@@ -348,6 +357,7 @@ impl SqlErrorKind {
             NotANumber(p) => with(Msg::SqlNotANumber, p),
             AllWithGroup(p) => with(Msg::SqlAllWithGroup, p),
             NoGroup(p) => with(Msg::SqlNoGroup, p),
+            ColumnOrField(p, field) => trf(Msg::SqlColumnOrField, &[("field", field), ("part", p)]),
             DistinctOrder(p) => with(Msg::SqlDistinctOrder, p),
             NotYet(p) => with(Msg::SqlNotYet, p),
         }
@@ -412,6 +422,7 @@ mod tests {
             NullComparison("cliente.nome = NULL".into()),
             NullInNotIn,
             ConditionAsValue("total > 5".into()),
+            ConditionInSum("total > 5".into()),
             ValueAsCondition(p()),
             IsTruth("IS NOT FALSE".into()),
             DistinctAll("p.*".into()),
@@ -440,6 +451,8 @@ mod tests {
             DateAndNumber("7".into()),
             SubstringStart("0".into()),
             NotGrouped(p()),
+            QuotedInHaving("\"SP\"".into()),
+            ColumnOrField("estado".into(), "p.estado".into()),
             ColumnInHaving("pedidos".into()),
             AggregateInWhere("SUM(total)".into()),
             AggregateInGroupBy("SUM(total)".into()),

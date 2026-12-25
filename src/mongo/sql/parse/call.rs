@@ -104,6 +104,9 @@ impl Parser<'_> {
         let mut height = 0;
         let mut args = match self.sign_at(0, ")") {
             true => Vec::new(),
+            false if matches!(function.name, "SUM" | "AVG") => {
+                nodes(self.list(Self::tall_number)?, &mut height)
+            }
             false => nodes(self.list(Self::tall_value)?, &mut height),
         };
         if !self.sign_at(0, ")") {

@@ -8,9 +8,9 @@ use crate::sql::{self, Dialect};
 
 use super::ast::{Expr, ExprKind, Item, Name, Node, Order, Select};
 use super::error::{part, SqlError, SqlErrorKind};
-use super::expr::{is_a_choice, may_be_null, value, written};
+use super::expr::{is_a_choice, may_be_null, paths_read, value, written};
 use super::js::{collection, Js, Key};
-use super::names::{Column, Names, Place};
+use super::names::{Column, Names, Place, Texts};
 use super::notes::{self, Note};
 use super::{cond, group, literal, parse};
 
@@ -60,7 +60,7 @@ pub fn translate(statement: &str) -> Result<Translation, SqlError> {
     }
     if let Some(having) = &select.having {
         let unseen = columns.values.iter().map(|(name, _)| name.clone());
-        let filter = cond::filter(having, true, &names.without_columns(unseen.collect()))?;
+        let filter = cond::filter(having, true, &names.in_having(unseen.collect()))?;
         stages.having.push(Js::op("$match", filter));
     }
     if select.distinct {
@@ -226,10 +226,15 @@ impl<'t> Columns<'t> {
         found.map(|(_, column)| *column)
     }
 
-    /// The JavaScript of each one, written afresh.
-    fn texts(&self, names: &Names<'_>) -> HashSet<String> {
-        let columns = self.values.iter();
-        columns.filter_map(|(_, e)| text(e, names)).collect()
+    /// The expression of each one, but for the ones where something is refused.
+    fn expressions(&self, names: &Names<'_>) -> Texts<()> {
+        let mut texts = Texts::default();
+        for (_, e) in &self.values {
+            if let Ok(js) = value(e, &names.afresh()) {
+                texts.insert(e, js.to_string(), ());
+            }
+        }
+        texts
     }
 }
 
@@ -286,22 +291,16 @@ enum SortKey {
     Value(Js),
 }
 
-/// The JavaScript of `e`, written [afresh](Names::afresh), when nothing in it is
-/// refused.
-fn text(e: &Expr, names: &Names<'_>) -> Option<String> {
-    Some(value(e, &names.afresh()).ok()?.to_string())
-}
-
 /// The stages of an `ORDER BY`.
 fn sort(order: &[Order], columns: &Columns<'_>, names: &Names<'_>) -> Result<Vec<Js>, SqlError> {
     let mut keys: Vec<(SortKey, bool)> = Vec::new();
     let mut seen = HashSet::new();
-    let texts = match order {
-        [] => return Ok(Vec::new()),
-        _ => columns.texts(names),
-    };
+    if order.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = &names.with_expressions(columns.expressions(names));
     for Order { by, descending } in order {
-        let key = sort_key(by, columns, &texts, names)?;
+        let key = sort_key(by, columns, names)?;
         // The first time decides; and an object has a key only once.
         let is_new = match &key {
             SortKey::Field(path) => seen.insert(path.clone()),
@@ -352,14 +351,9 @@ fn is_another_field(column: &Expr, name: &Name, names: &Names<'_>) -> bool {
     matches!(place, Ok(Place::Field(path)) if path.first() != Some(name))
 }
 
-/// What `by` sorts by: a column by its position, its name or its expression, which is
-/// one of `texts`, or an expression of columns and fields.
-fn sort_key(
-    by: &Expr,
-    columns: &Columns<'_>,
-    texts: &HashSet<String>,
-    names: &Names<'_>,
-) -> Result<SortKey, SqlError> {
+/// What `by` sorts by: a column by its position, its name or its expression, or an
+/// expression of columns and fields.
+fn sort_key(by: &Expr, columns: &Columns<'_>, names: &Names<'_>) -> Result<SortKey, SqlError> {
     let column = match &by.kind {
         ExprKind::Int(n) => columns.at_position(*n),
         ExprKind::Field(path) if path.len() == 1 => columns.named(&path[0]),
@@ -371,31 +365,20 @@ fn sort_key(
     if written(by).is_some() || by.kind == ExprKind::Null {
         return Err(names.refusal(SqlErrorKind::NoOrder, by.span));
     }
-    // `ORDER BY -a` is by the column `-a AS a`, and not by the opposite of it.
-    let is_name = matches!(by.kind, ExprKind::Field(_));
-    let is_column = !is_name && text(by, names).is_some_and(|text| texts.contains(&text));
-    if is_column || group::calculated(by, names)?.is_some() {
-        return key_of(by, names);
-    }
     // The columns that the expression names, each one once: the ones that are not
-    // a field are variables around it. In an aggregate, a name is a field.
+    // a field are variables around it. In an aggregate, a name is a field; and in
+    // `-a`, the expression of the column `-a AS a`, it is the one it is there.
     let mut used: Vec<Used> = Vec::new();
-    Node::Expr(by).walk(&mut |node| {
-        let Node::Expr(e) = node else {
-            return true;
-        };
-        if let ExprKind::Field(path) = &e.kind {
-            let is_new = !used.iter().any(|(name, ..)| *name == path[0]);
-            let column = columns.named(&path[0]);
-            let column = column.filter(|_| is_new && !names.is_qualified(path));
-            if let Some(column) = column {
-                let has_parts = is_another_field(column, &path[0], names);
-                if path.len() == 1 || has_parts {
-                    used.push((path[0].clone(), column, has_parts));
-                }
+    paths_read(Node::Expr(by), names, &mut |path| {
+        let is_new = !used.iter().any(|(name, ..)| *name == path[0]);
+        let column = columns.named(&path[0]);
+        let column = column.filter(|_| is_new && !names.is_qualified(path));
+        if let Some(column) = column {
+            let has_parts = is_another_field(column, &path[0], names);
+            if path.len() == 1 || has_parts {
+                used.push((path[0].clone(), column, has_parts));
             }
         }
-        !matches!(e.kind, ExprKind::Aggregate(_))
     });
     let mut places = Vec::with_capacity(used.len());
     let mut variables = Vec::new();

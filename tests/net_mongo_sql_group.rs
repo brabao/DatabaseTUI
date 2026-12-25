@@ -7,7 +7,7 @@
 mod common;
 
 use bson::{doc, Bson, Document};
-use databasetui::mongo::sql::translate;
+use databasetui::mongo::sql::{translate, SqlErrorKind};
 
 use common::mongo::{seed, targets, Scratch, DB};
 use common::mongo_session::{open, run};
@@ -15,8 +15,8 @@ use common::mongo_sql::{
     check_rows, check_select, date, execute, moment, on_mongo, sqlite, text, Cell, Random,
 };
 
-/// Documents with few different values in the keys `k`, `l`, `j` and `e`, numbers in `n` and
-/// `m`, texts in `s` and any value in `v`; and all of them `null` or missing in some.
+/// Documents with few different values in the keys `k`, `l`, `j` and `e`, numbers in `n`, `m`
+/// and `w`, texts in `s` and `u` and any value in `v`; and all of them `null` or missing in some.
 fn documents() -> Vec<Document> {
     let text = |text: &str| Some(Bson::String(text.into()));
     let nothing = [None, Some(Bson::Null)];
@@ -55,6 +55,8 @@ fn documents() -> Vec<Document> {
             ("m", &numbers),
             ("s", &texts),
             ("v", &any),
+            ("u", &texts),
+            ("w", &numbers),
         ] {
             if let Some(value) = random.of(values) {
                 doc.insert(name, value.clone());
@@ -107,6 +109,14 @@ const QUERIES: &[&str] = &[
     "SELECT k, SUM(n * m) AS a, SUM(CASE WHEN v IS NULL THEN 1 ELSE 0 END) AS b FROM t GROUP BY k",
     "SELECT k, MAX(n) - MIN(n) AS d FROM t GROUP BY k",
     "SELECT k AS _id, l AS a0, COUNT(*) AS k0, MAX(n) AS a1, MIN(n) AS r FROM t GROUP BY k, l",
+    // Names of columns that are fields too, or not: with one of them the column, SQL takes the
+    // field of the other.
+    "SELECT UPPER(k) AS c, UPPER(k) || '-x' AS u, COUNT(*) AS n FROM t GROUP BY c, u",
+    "SELECT UPPER(k) AS c, UPPER(k) || '-x' AS u, COUNT(*) AS n FROM t GROUP BY u, c",
+    "SELECT UPPER(k) AS c, UPPER(k) || '-x' AS u, COUNT(*) AS n FROM t GROUP BY 1, u",
+    "SELECT UPPER(k) AS c, UPPER(k) || '-x' AS d, COUNT(*) AS n FROM t GROUP BY c, d",
+    "SELECT n * 2 AS c, n * 2 + 1 AS w, COUNT(*) AS q FROM t GROUP BY c, w",
+    "SELECT n * 2 AS c, m AS d, n * 2 * 100 + m AS w, COUNT(*) AS q FROM t GROUP BY c, d, w",
     // Which groups stay.
     "SELECT k FROM t GROUP BY k HAVING COUNT(*) > 30",
     "SELECT k, l FROM t GROUP BY k, l HAVING k IS NULL AND COUNT(*) > 1",
@@ -127,6 +137,12 @@ const QUERIES: &[&str] = &[
     "SELECT LOWER(k) AS k, l FROM t GROUP BY LOWER(k), l ORDER BY LOWER(k) DESC, l",
     "SELECT -j AS j, COUNT(*) FROM t GROUP BY -j ORDER BY -j",
     "SELECT _id, -_id AS a FROM t ORDER BY -_id LIMIT 3",
+    // The expression of a column inside another.
+    "SELECT _id, n - m AS n FROM t ORDER BY ABS(n - m) DESC, _id LIMIT 5",
+    "SELECT -_id AS _id FROM t ORDER BY -_id * 1 LIMIT 3",
+    "SELECT -n AS n, COUNT(*) FROM t GROUP BY n ORDER BY -n * 1",
+    "SELECT -n AS n, COUNT(*) FROM t GROUP BY -n ORDER BY -n * 1",
+    "SELECT DISTINCT n - m AS n FROM t ORDER BY ABS(n - m), 1",
     // Rows that are not the same.
     "SELECT DISTINCT k FROM t",
     "SELECT DISTINCT k, l FROM t",
@@ -163,7 +179,142 @@ async fn a_select_with_groups_answers_as_in_sqlite() {
     }
 }
 
-/// A random `SELECT` with groups.
+/// The fields of the documents, all of one letter.
+const FIELDS: [&str; 10] = ["k", "l", "j", "e", "n", "m", "s", "v", "u", "w"];
+
+/// Whether `sql` is the name of a field alone.
+fn is_field(sql: &str) -> bool {
+    FIELDS.contains(&sql)
+}
+
+/// The fields in `sql`, out of its texts.
+fn fields_of(sql: &str) -> Vec<&str> {
+    let out_of_texts = sql.split('\'').step_by(2);
+    let words = out_of_texts.flat_map(|part| part.split(|c: char| !c.is_alphanumeric()));
+    words.filter(|word| is_field(word)).collect()
+}
+
+/// Whether a group by `keys` has the value of `sql`, which has no aggregate: each field is
+/// in a key that is written in it.
+fn is_of_keys(sql: &str, keys: &[String]) -> bool {
+    let plain = |sql: &str| sql.replace("t.", "");
+    let mut keys: Vec<_> = keys.iter().map(|key| plain(key)).collect();
+    keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+    let mut rest = plain(sql);
+    for key in keys.iter().filter(|key| !is_field(key)) {
+        rest = rest.replace(key.as_str(), "0");
+    }
+    let fields = fields_of(&rest);
+    fields
+        .iter()
+        .all(|field| keys.iter().any(|key| key == field))
+}
+
+/// A random `SELECT` with groups, in its parts.
+struct Select {
+    /// The expression and the name of each column.
+    columns: Vec<(String, String)>,
+    /// What is between `SELECT` and the columns, and between them and the `GROUP BY`.
+    around: (&'static str, String),
+    by: Vec<String>,
+    /// The keys in the `HAVING`.
+    in_having: Vec<String>,
+    /// The `HAVING`, and what comes after it.
+    rest: String,
+}
+
+/// What SQL says of a [`Select`], when nobody knows which fields there are.
+enum Meaning {
+    /// It is refused, whatever the fields are.
+    Refused,
+    /// Two fields of a `GROUP BY` may be there, and not both.
+    Ambiguous,
+    /// Its answer is the one of this `GROUP BY`.
+    By(Vec<String>),
+}
+
+impl Select {
+    fn sql(&self, by: &[String]) -> String {
+        let named = self
+            .columns
+            .iter()
+            .map(|(sql, name)| format!("{sql} AS {name}"));
+        let named: Vec<_> = named.collect();
+        let mut sql = format!(
+            "SELECT {}{} FROM t{}",
+            self.around.0,
+            named.join(", "),
+            self.around.1
+        );
+        if !by.is_empty() {
+            sql += &format!(" GROUP BY {}", by.join(", "));
+        }
+        sql + &self.rest
+    }
+
+    /// Whether SQL takes the columns with these keys.
+    fn has_columns(&self, by: &[String]) -> bool {
+        let mut columns = self.columns.iter().filter(|(sql, _)| !is_aggregate(sql));
+        columns.all(|(sql, _)| is_of_keys(sql, by))
+    }
+
+    /// The rule of a name in a `GROUP BY`, tried with each set of fields that there may be:
+    /// it is the field if there is one, and the column if not. A field that a column uses is
+    /// there.
+    fn meaning(&self) -> Meaning {
+        let mut keys = Vec::new();
+        for (i, by) in self.by.iter().enumerate() {
+            // The same name again is the same key.
+            if self.by[..i].contains(by) {
+                continue;
+            }
+            let position = by.parse::<usize>().ok().map(|n| &self.columns[n - 1].0);
+            let is_used = self
+                .columns
+                .iter()
+                .any(|(sql, _)| fields_of(sql).contains(&by.as_str()));
+            let column = self.columns.iter().find(|(_, name)| name == by && !is_used);
+            keys.push(match (position, column) {
+                (Some(sql), _) => (sql.clone(), None),
+                (_, Some((sql, _))) if is_aggregate(sql) => return Meaning::Refused,
+                (_, Some((sql, name))) => (format!("t.{name}"), Some(sql.clone())),
+                _ => (by.clone(), None),
+            });
+        }
+        // The keys where the names that are a field are the ones of the bits of `fields`.
+        let read = |fields: usize| -> Vec<String> {
+            let is_column = |i: usize| fields & (1 << i) == 0;
+            let key = |(i, (field, column)): (usize, &(String, Option<String>))| match column {
+                Some(column) if is_column(i) => column.clone(),
+                _ => field.clone(),
+            };
+            keys.iter().enumerate().map(key).collect()
+        };
+        // Of a name that no field of the documents has, the key is `t.c0`, which has none.
+        let works = |fields: &usize| self.has_columns(&read(*fields));
+        let working: Vec<usize> = (0..1 << keys.len()).filter(works).collect();
+        let all = working.iter().fold(0, |all, fields| all | fields);
+        match () {
+            () if working.is_empty() => Meaning::Refused,
+            () if !works(&all) => Meaning::Ambiguous,
+            () if !self.in_having.iter().all(|key| is_of_keys(key, &read(all))) => Meaning::Refused,
+            () => {
+                // SQLite has the fields it has.
+                let is_there = |i: &usize| is_field(keys[*i].0.trim_start_matches("t."));
+                let there = (0..keys.len()).filter(is_there).map(|i| 1 << i);
+                Meaning::By(read(all & there.sum::<usize>()))
+            }
+        }
+    }
+}
+
+fn is_aggregate(sql: &str) -> bool {
+    ["COUNT(", "SUM(", "AVG(", "MIN(", "MAX("]
+        .iter()
+        .any(|name| sql.contains(name))
+}
+
+/// Random `SELECT`s with groups.
 struct Selects(Random);
 
 impl Selects {
@@ -174,17 +325,20 @@ impl Selects {
             "j",
             "e",
             "LOWER(k)",
+            "LOWER(k) || '-x'",
             "COALESCE(l, '-')",
             "n * 2",
+            "n * 2 + 1",
+            "n * 2 * m",
             "k || l",
+            "k || l || 'y'",
             "CASE WHEN n > 1 THEN 'g' ELSE k END",
         ];
         let mut keys = Vec::new();
         for _ in 0..1 + self.0.below(3) {
-            let key = self.0.of(&all).to_string();
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
+            // The same one again, which two columns may be.
+            let last = keys.last().cloned().filter(|_| self.0.below(3) == 0);
+            keys.push(last.unwrap_or_else(|| self.0.of(&all).to_string()));
         }
         keys
     }
@@ -223,13 +377,14 @@ impl Selects {
         self.0.of(&all).to_string()
     }
 
-    fn having(&mut self, keys: &[String], depth: usize) -> String {
+    /// A condition of groups, with the `keys` it has in `used`.
+    fn having(&mut self, keys: &[String], depth: usize, used: &mut Vec<String>) -> String {
         if depth > 0 && self.0.below(2) == 0 {
-            let a = self.having(keys, depth - 1);
+            let a = self.having(keys, depth - 1, used);
             if self.0.below(3) == 0 {
                 return format!("NOT ({a})");
             }
-            let b = self.having(keys, depth - 1);
+            let b = self.having(keys, depth - 1, used);
             let word = self.0.of(&["AND", "OR"]);
             return format!("({a}) {word} ({b})");
         }
@@ -238,81 +393,112 @@ impl Selects {
         let not = *self.0.of(&["", "NOT "]);
         let number = self.number();
         match self.0.below(6) {
-            0 | 1 => format!("{number} {op} {n}"),
-            2 => format!("{number} {op} {}", self.number()),
-            3 => format!("{number} IS {not}NULL"),
-            4 => {
-                let op = self.0.of(&["=", "<>"]);
-                let value = self.0.of(&["'a'", "'b'", "1", "MIN(s)"]);
-                format!("{} {op} {value}", self.0.of(keys))
-            }
-            _ => format!("{} IS {not}NULL", self.0.of(keys)),
+            0 | 1 => return format!("{number} {op} {n}"),
+            2 => return format!("{number} {op} {}", self.number()),
+            3 => return format!("{number} IS {not}NULL"),
+            _ => {}
+        }
+        let Some(key) = keys.get(self.0.below(keys.len().max(1))) else {
+            return format!("COUNT(*) {op} {n}");
+        };
+        used.push(key.clone());
+        if self.0.below(2) == 0 {
+            return format!("{key} IS {not}NULL");
+        }
+        let op = self.0.of(&["=", "<>"]);
+        let value = self.0.of(&["'a'", "'b'", "1", "MIN(s)"]);
+        format!("{key} {op} {value}")
+    }
+
+    /// A name that no column in `columns` has: of a field, or of none.
+    fn name(&mut self, columns: &[(String, String)]) -> String {
+        let field = self.0.of(&FIELDS).to_string();
+        let is_new = columns.iter().all(|(_, name)| *name != field);
+        match is_new && self.0.below(2) == 0 {
+            true => field,
+            false => format!("c{}", columns.len()),
         }
     }
 
-    fn select(&mut self) -> String {
+    fn select(&mut self) -> Select {
         let is_grouped = self.0.below(6) > 0;
         let keys = if is_grouped { self.keys() } else { Vec::new() };
-        let mut columns: Vec<String> = Vec::new();
+        let mut of_columns: Vec<String> = Vec::new();
         for key in &keys {
-            if self.0.below(4) > 0 {
-                columns.push(key.clone());
-            }
+            // Some of them twice.
+            let times = *self.0.of(&[0, 1, 1, 1, 1, 1, 2, 2]);
+            of_columns.extend(std::iter::repeat_n(key.clone(), times));
         }
-        for _ in 0..usize::from(columns.is_empty()) + self.0.below(3) {
-            columns.push(self.aggregate());
+        for _ in 0..usize::from(of_columns.is_empty()) + self.0.below(3) {
+            of_columns.push(self.aggregate());
         }
         if self.0.below(5) == 0 {
-            columns.push(format!("{} + {} * 2", self.number(), self.number()));
+            of_columns.push(format!("{} + {} * 2", self.number(), self.number()));
         }
-        // `c0` is a field of no document.
-        let named: Vec<_> = (0..)
-            .zip(&columns)
-            .map(|(i, c)| format!("{c} AS c{i}"))
-            .collect();
-        let distinct = *self.0.of(&["", "", "DISTINCT "]);
-        let filter = *self
-            .0
-            .of(&["", "", " WHERE n > 0", " WHERE k <> 'a'", " WHERE 1 = 2"]);
-        let mut sql = format!("SELECT {distinct}{} FROM t{filter}", named.join(", "));
+        let mut columns = Vec::new();
+        for sql in of_columns {
+            let name = self.name(&columns);
+            columns.push((sql, name));
+        }
+        let filters = ["", "", " WHERE n > 0", " WHERE k <> 'a'", " WHERE 1 = 2"];
+        let around = (
+            *self.0.of(&["", "", "DISTINCT "]),
+            self.0.of(&filters).to_string(),
+        );
         let mut by = Vec::new();
         for key in &keys {
-            let place = columns.iter().position(|column| column == key);
-            by.push(match (self.0.below(3), place) {
-                (0, Some(i)) => format!("c{i}"),
-                (1, Some(i)) => (i + 1).to_string(),
+            let mut places = (0..columns.len()).filter(|i| columns[*i].0 == *key);
+            let place = match self.0.below(2) {
+                0 => places.next(),
+                _ => places.next_back(),
+            };
+            by.push(match (self.0.below(4), place) {
+                (0 | 1, Some(i)) => columns[i].1.clone(),
+                (2, Some(i)) => (i + 1).to_string(),
                 _ => key.clone(),
             });
         }
-        if is_grouped {
-            sql += &format!(" GROUP BY {}", by.join(", "));
-        }
+        let (mut in_having, mut rest) = (Vec::new(), String::new());
         if self.0.below(2) == 0 {
-            let some = ["COUNT(*)".to_string()];
-            let of = if is_grouped { &keys[..] } else { &some };
-            sql += &format!(" HAVING {}", self.having(of, 2));
+            rest += &format!(" HAVING {}", self.having(&keys, 2, &mut in_having));
         }
         if self.0.below(2) == 0 {
             // By all the columns: two rows in any order are the same.
             let mut order: Vec<String> = Vec::new();
-            for (i, column) in columns.iter().enumerate() {
+            for (i, (sql, name)) in columns.iter().enumerate() {
                 let by = match self.0.below(3) {
-                    0 => column.clone(),
-                    1 => (i + 1).to_string(),
-                    _ => format!("c{i}"),
+                    // A name alone is first the one of a column.
+                    0 if !is_field(sql) => sql.clone(),
+                    1 => name.clone(),
+                    _ => (i + 1).to_string(),
                 };
                 let direction = self.0.of(&["", " DESC"]);
                 order.insert(self.0.below(i + 1), format!("{by}{direction}"));
             }
-            sql += &format!(" ORDER BY {}", order.join(", "));
-            sql += *self
+            // The expression of a column inside another.
+            let (sql, _) = self.0.of(&columns);
+            if self.0.below(3) == 0 && !is_field(sql) {
+                order.insert(0, format!("COALESCE({sql}, 'M')"));
+            }
+            rest += &format!(" ORDER BY {}", order.join(", "));
+            rest += *self
                 .0
                 .of(&["", " LIMIT 5", " LIMIT 5 OFFSET 2", " LIMIT 0"]);
         }
-        sql
+        Select {
+            columns,
+            around,
+            by,
+            in_having,
+            rest,
+        }
     }
 }
 
+/// Half of the columns have the name of a field. None is left out: SQLite answers with the
+/// `GROUP BY` that SQL reads, [written](Select::meaning) with no name that may be two things,
+/// for it would take also a column that is not in the groups, where PostgreSQL has an error.
+/// Where SQL refuses the `SELECT`, or two readings of it differ, so does the translation.
 #[tokio::test(flavor = "multi_thread")]
 async fn random_groups_are_the_ones_of_sqlite() {
     let docs = documents();
@@ -322,16 +508,32 @@ async fn random_groups_are_the_ones_of_sqlite() {
         seed(&t, DB, scratch.name(), docs.clone()).await;
         let (mut mongo, mut lite) = (open(&t).await, sqlite(&docs).await);
         let mut selects = Selects(Random(seed_of_selects));
-        let mut found = 0;
-        for n in 0..2_000 {
-            let sql = selects.select();
+        let (mut found, mut ambiguous) = (0, 0);
+        for n in 0..3_000 {
+            let select = selects.select();
+            let sql = select.sql(&select.by);
             let what = format!("{}, seed {seed_of_selects:#x}, SELECT {n}", t.name);
-            let both = (sql.as_str(), sql.as_str());
+            let other = match select.meaning() {
+                Meaning::By(by) => select.sql(&by),
+                Meaning::Refused => {
+                    assert!(translate(&sql).is_err(), "{what}: {sql}");
+                    continue;
+                }
+                Meaning::Ambiguous => {
+                    let err = translate(&sql).map_err(|err| err.what);
+                    let is_meant = matches!(err, Err(SqlErrorKind::ColumnOrField(..)));
+                    assert!(is_meant, "{what}: {sql}\n{err:?}");
+                    ambiguous += 1;
+                    continue;
+                }
+            };
+            let both = (sql.as_str(), other.as_str());
             let rows = check_select((&mut mongo, scratch.name()), &mut lite, both, &what).await;
             found += usize::from(rows > 1);
         }
         // One that finds nothing says little.
-        assert!(found > 800, "{found}");
+        assert!(found > 1_000, "{found}");
+        assert!(ambiguous > 10, "{ambiguous}");
     }
 }
 

@@ -120,11 +120,7 @@ fn the_same_aggregate_is_calculated_once() {
          GROUP BY LOWER(TRIM(c)) HAVING LOWER(TRIM(c)) <> 'x' AND MIN(NULLIF(a + 1, b)) > 1",
     );
     assert_eq!(js.matches("$min").count(), 1, "{js}");
-    assert_eq!(
-        js.matches("$trim").count(),
-        js.matches("$trim").count().min(2),
-        "{js}"
-    );
+    assert_eq!(js.matches("$trim").count(), 1, "{js}");
     assert!(
         js.contains("{$match: {\"_id.k0\": {$nin: [\"x\", null]}, a0: {$gt: 1}}}"),
         "{js}"
@@ -155,6 +151,15 @@ fn two_keys_that_mean_the_same_are_one() {
                 "{_id: {k0: {$ifNull: [{$year: \"$d\"}, null]}}}",
                 "a: {$add: [\"$_id.k0\", 1]}",
             ],
+        ),
+        // The start of a sum, of a product or of a text; and no other part of one.
+        (
+            "SELECT a - b + 1 AS x, a * b * 2 * c AS y, a || b || c AS z, c - (a - b) AS w FROM t \
+             GROUP BY c, a - b, a * b * 2, a * b, a || b",
+            &["{$project: {_id: 0, x: {$add: [\"$_id.k1\", 1]}, \
+                 y: {$multiply: [\"$_id.k2\", \"$_id.k0\"]}, \
+                 z: {$concat: [\"$_id.k4\", \"$_id.k0\"]}, \
+                 w: {$subtract: [\"$_id.k0\", \"$_id.k1\"]}}}"],
         ),
         // Inside a key.
         (
@@ -205,10 +210,11 @@ fn a_having_and_a_column_have_the_rules_of_null() {
 }
 
 /// In a `GROUP BY` a name is the field. It is the column only where, as a field, SQL would
-/// refuse the column.
+/// refuse the `SELECT`.
 #[test]
 fn a_name_in_a_group_by() {
     let field = |name: &str| format!("{{k0: {{$ifNull: [\"${name}\", null]}}}}");
+    let minus = "{$ifNull: [{$multiply: [\"$a\", -1]}, null]}";
     for (sql, key) in [
         (
             "SELECT LOWER(uf) AS uf, COUNT(*) FROM t GROUP BY uf",
@@ -249,6 +255,42 @@ fn a_name_in_a_group_by() {
             "{k0: {$ifNull: [\"$a\", null]}, k1: {$ifNull: [\"$n\", null]}}".into(),
         ),
         ("SELECT COUNT(*) FROM t GROUP BY t.n", field("n")),
+        // With the column of the other name there, SQL takes the field of this one.
+        (
+            "SELECT -a AS dobro, -a + 1 AS meta, COUNT(*) FROM t GROUP BY dobro, meta",
+            format!("{{k0: {minus}, k1: {{$ifNull: [\"$meta\", null]}}}}"),
+        ),
+        (
+            "SELECT -a AS dobro, -a + 1 AS meta, COUNT(*) FROM t GROUP BY meta, dobro",
+            format!("{{k0: {{$ifNull: [\"$meta\", null]}}, k1: {minus}}}"),
+        ),
+        (
+            "SELECT -a AS dobro, -a + 1 AS meta, COUNT(*) FROM t GROUP BY 1, meta",
+            format!("{{k0: {minus}, k1: {{$ifNull: [\"$meta\", null]}}}}"),
+        ),
+        (
+            "SELECT -a AS x, -a + 1 AS y, (-a + 1) * 2 AS z FROM t GROUP BY z, y, x",
+            format!(
+                "{{k0: {{$ifNull: [\"$z\", null]}}, k1: {{$ifNull: [\"$y\", null]}}, k2: {minus}}}"
+            ),
+        ),
+        // `a * 2` is the start of `a * 2 * 3`, as `(a * 2) * 3` is what that means.
+        (
+            "SELECT b - a AS x, b - a + c.d + 1 AS y, c.d AS z FROM t GROUP BY x, y, z",
+            "{k0: {$ifNull: [{$subtract: [\"$b\", \"$a\"]}, null]}, \
+             k1: {$ifNull: [\"$y\", null]}, k2: {$ifNull: [\"$c.d\", null]}}"
+                .into(),
+        ),
+        // The same name twice is one.
+        (
+            "SELECT -a AS x, COUNT(*) FROM t GROUP BY x, x",
+            format!("{{k0: {minus}}}"),
+        ),
+        // Of two columns that are the same, the one that is qualified is a field.
+        (
+            "SELECT b AS x, b AS c FROM t GROUP BY c, t.x",
+            "{k0: {$ifNull: [\"$b\", null]}, k1: {$ifNull: [\"$x\", null]}}".into(),
+        ),
     ] {
         check(&[(sql, &[&format!("{{$group: {{_id: {key}")])]);
     }
@@ -424,8 +466,8 @@ fn a_single_row_comes_whatever_the_documents_are() {
 fn what_a_select_with_groups_may_not_have() {
     use SqlErrorKind::{
         AggregateInGroupBy, AggregateInWhere, AllWithGroup, ArrayIndex, ColumnInHaving,
-        DistinctAggregate, DistinctAll, DistinctOrder, NestedAggregate, NoGroup, NoOrder,
-        NotANumber, NotGrouped, Qualifier,
+        ColumnOrField, DistinctAggregate, DistinctAll, DistinctOrder, NestedAggregate, NoGroup,
+        NoOrder, NotANumber, NotGrouped, Qualifier, QuotedInHaving,
     };
     type Refusal = fn(String) -> SqlErrorKind;
     let of = |what: Refusal, part: &str| what(part.into());
@@ -443,6 +485,10 @@ fn what_a_select_with_groups_may_not_have() {
         (
             "SELECT LOWER(^uf) FROM t GROUP BY UPPER(uf)",
             of(NotGrouped, "uf"),
+        ),
+        (
+            "SELECT ^c + a + b FROM t GROUP BY a + b",
+            of(NotGrouped, "c"),
         ),
         (
             "SELECT ^cliente FROM t GROUP BY cliente.uf",
@@ -510,7 +556,42 @@ fn what_a_select_with_groups_may_not_have() {
             "SELECT uf FROM t GROUP BY uf HAVING MAX(1 + ^SUM(a)) > 1",
             of(NestedAggregate, "SUM(a)"),
         ),
+        // The one inside, before what is around it.
+        (
+            "SELECT SUM(^MAX(LOWER(uf))) FROM t",
+            of(NestedAggregate, "MAX(LOWER(uf))"),
+        ),
+        (
+            "SELECT AVG(LOWER(^MIN(uf))) FROM t",
+            of(NestedAggregate, "MIN(uf)"),
+        ),
         ("SELECT SUM(^LOWER(a)) FROM t", of(NotANumber, "LOWER(a)")),
+        // Each one could be the field, and not both.
+        (
+            "SELECT b AS x, b AS c, COUNT(*) FROM t GROUP BY c, ^x",
+            ColumnOrField("x".into(), "t.x".into()),
+        ),
+        (
+            "SELECT -a AS \"x y\", b, -a AS z FROM app.t p GROUP BY z, b, ^\"x y\"",
+            ColumnOrField("\"x y\"".into(), "p.\"x y\"".into()),
+        ),
+        (
+            "SELECT b AS x, b AS c FROM \"a'b\" GROUP BY c, ^x",
+            ColumnOrField("x".into(), "\"a'b\".x".into()),
+        ),
+        // A text between the quotes of a name.
+        (
+            "SELECT uf FROM t GROUP BY uf HAVING uf = ^\"SP\"",
+            of(QuotedInHaving, "\"SP\""),
+        ),
+        (
+            "SELECT uf FROM t GROUP BY uf HAVING LOWER(^\"d'x\") = uf",
+            of(QuotedInHaving, "\"d'x\""),
+        ),
+        (
+            "SELECT ^\"SP\" FROM t GROUP BY uf",
+            of(NotGrouped, "\"SP\""),
+        ),
         ("SELECT AVG(^DATE(a)) FROM t", of(NotANumber, "DATE(a)")),
         (
             "SELECT SUM(^CASE WHEN a > 5 THEN TRUE END) FROM t",
@@ -580,6 +661,14 @@ fn a_long_select_with_groups_takes_no_longer() {
         many(|n| format!("k || 'x{n}'")),
     );
     read(&sql);
+    // Names that may be a field or a column, half of them each.
+    read(&format!(
+        "SELECT {}, {} FROM t GROUP BY {} ORDER BY {}",
+        many(|n| format!("-a{n} AS x{n}")),
+        many(|n| format!("-a{n} * 2 AS y{n}")),
+        many(|n| format!("x{n}, y{n}")),
+        many(|n| format!("ABS(-a{n} * 2)")),
+    ));
     let took = start.elapsed();
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }

@@ -2136,6 +2136,8 @@ pub enum Msg {
     SqlNullInNotIn,
     /// SELECT on MongoDB: condition `{part}` used as a value.
     SqlConditionAsValue,
+    /// SELECT on MongoDB: condition `{part}` in a `SUM` or an `AVG`.
+    SqlConditionInSum,
     /// SELECT on MongoDB: value `{part}` used as a condition.
     SqlValueAsCondition,
     /// SELECT on MongoDB: `{part}` is `IS TRUE` or another of its kind.
@@ -2202,6 +2204,8 @@ pub enum Msg {
     SqlSubstringStart,
     /// SELECT on MongoDB: `{part}` is a field outside the `GROUP BY` and of any aggregate.
     SqlNotGrouped,
+    /// SELECT on MongoDB: `{part}`, between `"` in a `HAVING`, is not in the `GROUP BY`.
+    SqlQuotedInHaving,
     /// SELECT on MongoDB: `{part}` is the name of a column in a `HAVING`.
     SqlColumnInHaving,
     /// SELECT on MongoDB: `{part}` is an aggregate in a `WHERE`.
@@ -2214,6 +2218,8 @@ pub enum Msg {
     SqlNotANumber,
     /// SELECT on MongoDB: `{part}` is a `*` in a SELECT with groups.
     SqlAllWithGroup,
+    /// SELECT on MongoDB: `{part}` in a `GROUP BY` may be the field `{field}` or a column.
+    SqlColumnOrField,
     /// SELECT on MongoDB: `{part}` is a value in a `GROUP BY`.
     SqlNoGroup,
     /// SELECT on MongoDB: `{part}` orders a `SELECT DISTINCT` and is not a column.
@@ -4761,6 +4767,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlNullInNotIn) => "`NULL` na lista faz o NOT IN nunca ser verdadeiro: tire-o e acrescente `AND … IS NOT NULL`.",
         (Locale::En, Msg::SqlConditionAsValue) => "`{part}` is a condition, not a value: use `CASE WHEN … THEN TRUE ELSE FALSE END`.",
         (Locale::PtBr, Msg::SqlConditionAsValue) => "`{part}` é uma condição, não um valor: use `CASE WHEN … THEN TRUE ELSE FALSE END`.",
+        (Locale::En, Msg::SqlConditionInSum) => "`{part}` is a condition, and SUM and AVG take numbers: use `CASE WHEN … THEN 1 ELSE 0 END`.",
+        (Locale::PtBr, Msg::SqlConditionInSum) => "`{part}` é uma condição, e SUM e AVG aceitam números: use `CASE WHEN … THEN 1 ELSE 0 END`.",
         (Locale::En, Msg::SqlValueAsCondition) => "`{part}` alone is not a condition: compare it, as in `a = TRUE`.",
         (Locale::PtBr, Msg::SqlValueAsCondition) => "`{part}` sozinho não é uma condição: compare, como em `a = TRUE`.",
         (Locale::En, Msg::SqlIsTruth) => "`{part}` is not accepted: use `= TRUE` or `= FALSE`, with `OR … IS NULL` to keep the empty ones.",
@@ -4827,6 +4835,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlSubstringStart) => "`{part}` não é aceito: o primeiro caractere de um SUBSTRING é 1.",
         (Locale::En, Msg::SqlNotGrouped) => "`{part}` is not in the GROUP BY: add it there, or use it in an aggregate, as in `MAX(…)`.",
         (Locale::PtBr, Msg::SqlNotGrouped) => "`{part}` não está no GROUP BY: ponha lá, ou use dentro de um agregado, como em `MAX(…)`.",
+        (Locale::En, Msg::SqlQuotedInHaving) => "`{part}` is a name, not in the GROUP BY. For a text, use single quotes: `'…'`.",
+        (Locale::PtBr, Msg::SqlQuotedInHaving) => "`{part}` é um nome, e não está no GROUP BY. Para um texto, use aspas simples: `'…'`.",
         (Locale::En, Msg::SqlColumnInHaving) => "`{part}` is a column, which a HAVING does not see: repeat its expression there.",
         (Locale::PtBr, Msg::SqlColumnInHaving) => "`{part}` é uma coluna, que um HAVING não enxerga: repita a expressão dela ali.",
         (Locale::En, Msg::SqlAggregateInWhere) => "`{part}` is not accepted in a WHERE, which comes before the groups: use a HAVING.",
@@ -4839,6 +4849,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlNotANumber) => "`{part}` não é um número, o único que SUM e AVG aceitam: use `CASE WHEN … THEN 1 END` para contar.",
         (Locale::En, Msg::SqlAllWithGroup) => "`{part}` is not accepted with a GROUP BY, a HAVING or an aggregate: name the columns.",
         (Locale::PtBr, Msg::SqlAllWithGroup) => "`{part}` não é aceito com um GROUP BY, um HAVING ou um agregado: diga as colunas.",
+        (Locale::En, Msg::SqlColumnOrField) => "`{part}` may be a field or a column here: write `{field}`, or repeat the expression of the column.",
+        (Locale::PtBr, Msg::SqlColumnOrField) => "`{part}` pode ser um campo ou uma coluna: escreva `{field}`, ou repita a expressão da coluna.",
         (Locale::En, Msg::SqlNoGroup) => "`{part}` is not the position of a column of this SELECT: group by a field or an expression.",
         (Locale::PtBr, Msg::SqlNoGroup) => "`{part}` não é a posição de uma coluna deste SELECT: agrupe por um campo ou uma expressão.",
         (Locale::En, Msg::SqlDistinctOrder) => "`{part}` is not a column of this SELECT DISTINCT: add it there, or order by one that is.",

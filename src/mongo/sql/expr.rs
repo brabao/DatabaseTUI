@@ -10,10 +10,10 @@
 //! variable. Every level of the tree becomes at most six of JavaScript, and most
 //! become two or three, so that the deepest tree fits in what the engine takes.
 
-use super::ast::{Aggregate, Expr, ExprKind, Function, Node, Term, Type, Unit};
+use super::ast::{Aggregate, Expr, ExprKind, Function, Name, Node, Term, Type, Unit};
 use super::error::{SqlError, SqlErrorKind};
 use super::js::{Js, Key};
-use super::names::{variable, Names};
+use super::names::{variable, Names, Place};
 use super::{cond, group, words};
 
 /// The type of a value, when it is known without a document.
@@ -260,22 +260,70 @@ pub(super) fn is_a_choice(js: &Js) -> bool {
     }
 }
 
-/// The value of `e`, as an expression of the server. After a group, it is made of
-/// what the group has [calculated](group::calculated).
+/// The value of `e` when nothing in it is to be read: it is what the group has
+/// [calculated](group::calculated), or, in an `ORDER BY`, the expression of a column,
+/// where a name is what it is in the column. A name alone is the one of a column.
+pub(super) fn whole(e: &Expr, names: &Names<'_>) -> Result<Option<Js>, SqlError> {
+    let is_name = matches!(&e.kind, ExprKind::Field(path) if path.len() == 1);
+    let is_plain = is_name || e.kind == ExprKind::Null || written(e).is_some();
+    if !is_plain && !names.expressions().is_empty() {
+        let js = value(e, &names.of_fields()).ok();
+        let js = js.filter(|js| names.expressions().get(&js.to_string()).is_some());
+        if js.is_some() {
+            return Ok(js);
+        }
+    }
+    Ok(group::calculated(e, names)?.map(Place::value))
+}
+
+/// The value of the first [parts](Expr::parts) of `e`, as many as there are with one
+/// that is known as a [whole], and how many they are: `a + b` in `a + b + c`.
+fn start(e: &Expr, names: &Names<'_>) -> Option<(Js, usize)> {
+    let known = names.known_parts(e.parts()?);
+    known.into_iter().find_map(|n| {
+        let js = whole(&e.start(n)?, names).ok()??;
+        Some((js, n))
+    })
+}
+
+/// Gives to `visit` each path that is [read](Names::place) for the value of `node`, out
+/// of the aggregates: none of what is known as a [whole].
+pub(super) fn paths_read<'e>(node: Node<'e>, names: &Names<'_>, visit: &mut dyn FnMut(&'e [Name])) {
+    let mut known = 0;
+    if let Node::Expr(e) = node {
+        if matches!(e.kind, ExprKind::Aggregate(_)) || !matches!(whole(e, names), Ok(None)) {
+            return;
+        }
+        if let ExprKind::Field(path) = &e.kind {
+            visit(path);
+        }
+        known = start(e, names).map_or(0, |(_, n)| n);
+    }
+    for child in node.children().into_iter().skip(known) {
+        paths_read(child, names, visit);
+    }
+}
+
+/// The value of `e`, as an expression of the server: the [whole] of it, or what its
+/// parts make.
 pub(crate) fn value(e: &Expr, names: &Names<'_>) -> Result<Js, SqlError> {
-    if let Some(place) = group::calculated(e, names)? {
-        return Ok(place.value());
+    if let Some(js) = whole(e, names)? {
+        return Ok(js);
     }
     let of = |e: &Expr| value(e, names);
-    let all = |all: &[Expr]| all.iter().map(of).collect::<Result<Vec<_>, _>>();
+    let parts = |all: &[Expr]| -> Result<Vec<Js>, SqlError> {
+        let (first, n) = start(e, names).unzip();
+        let rest = all[n.unwrap_or(0)..].iter().map(of);
+        first.into_iter().map(Ok).chain(rest).collect()
+    };
     Ok(match &e.kind {
         ExprKind::Field(path) => names.place(path, e.span)?.value(),
         ExprKind::Neg(a) => Js::ops("$multiply", vec![of(a)?, Js::Int(-1)]),
-        ExprKind::Add(terms) => sum(terms, names)?,
-        ExprKind::Mul(factors) => Js::ops("$multiply", all(factors)?),
+        ExprKind::Add(terms) => sum(terms, start(e, names), names)?,
+        ExprKind::Mul(factors) => Js::ops("$multiply", parts(factors)?),
         ExprKind::Div(a, b) => Js::ops("$divide", vec![of(a)?, of(b)?]),
         ExprKind::Rem(a, b) => Js::ops("$mod", vec![of(a)?, of(b)?]),
-        ExprKind::Concat(parts) => Js::ops("$concat", all(parts)?),
+        ExprKind::Concat(all) => Js::ops("$concat", parts(all)?),
         ExprKind::Shift {
             date,
             back,
@@ -366,12 +414,15 @@ const MAX_SUM_LEVELS: usize = 16;
 
 /// The sum of `terms`, one after the other from the left, as in SQL: in another
 /// order the last digit may change, and a date may not have a number to go with.
-fn sum(terms: &[Term], names: &Names<'_>) -> Result<Js, SqlError> {
+/// `first` is the value of the first ones, and how many they are, when it is known.
+fn sum(terms: &[Term], first: Option<(Js, usize)>, names: &Names<'_>) -> Result<Js, SqlError> {
     if let Err(number) = sum_kind(terms) {
         return Err(names.refusal(SqlErrorKind::DateAndNumber, number.span));
     }
     let mut values = Vec::with_capacity(terms.len());
-    for term in terms {
+    let (first, known) = first.unzip();
+    values.extend(first.map(|js| (false, js)));
+    for term in &terms[known.unwrap_or(0)..] {
         let is_minus = matches!(term, Term::Minus(_));
         values.push((is_minus, value(term.of(), names)?));
     }

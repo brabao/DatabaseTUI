@@ -196,6 +196,43 @@ async fn a_select_answers_as_in_sqlite() {
     }
 }
 
+/// Columns with the names of fields, sorted by an expression around their own: a name in it
+/// is the one it is in the column, as in SQLite.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_random_order_by_the_expressions_of_the_columns_is_the_one_of_sqlite() {
+    let docs = documents();
+    let of_numbers = ["-n", "n - m", "m + 1", "n * m", "COALESCE(n, m)", "ABS(m)"];
+    let around = [
+        "ABS(?)",
+        "? * -2 + !",
+        "COALESCE(?, !, 3)",
+        "CASE WHEN ? > ! THEN ? END",
+    ];
+    let seed_of_orders = 0x5eed_2026_1227;
+    for t in targets() {
+        let scratch = Scratch::new(&t, "random_orders");
+        seed(&t, DB, scratch.name(), docs.clone()).await;
+        let (mut mongo, mut lite) = (open(&t).await, sqlite(&docs).await);
+        let mut random = Random(seed_of_orders);
+        for n in 0..300 {
+            let (one, other) = (*random.of(&of_numbers), *random.of(&of_numbers));
+            let names = random.of(&[["n", "m"], ["m", "n"], ["a", "n"], ["m", "x"]]);
+            let distinct = random.of(&["", "DISTINCT "]);
+            let by = random.of(&around).replace('?', &format!("({one})"));
+            let by = by.replace('!', &format!("({other})"));
+            let direction = random.of(&["", " DESC"]);
+            let sql = format!(
+                "SELECT {distinct}{one} AS {}, {other} AS {} FROM t ORDER BY {by}{direction}, 1, 2 \
+                 LIMIT 40",
+                names[0], names[1],
+            );
+            let what = format!("{}, seed {seed_of_orders:#x}, SELECT {n}", t.name);
+            let both = (sql.as_str(), sql.as_str());
+            check_select((&mut mongo, scratch.name()), &mut lite, both, &what).await;
+        }
+    }
+}
+
 /// An operand of a random condition: its text for both, and the type it is known to have (a
 /// test of `?` in SQLite), as only a comparison with one of those looks at types.
 type Operand = (String, Option<&'static str>);

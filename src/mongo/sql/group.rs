@@ -9,12 +9,13 @@
 //! `DISTINCT` is a group by all of the columns, which may come after the other.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::ast::{Aggregate, Expr, ExprKind, Item, Name, Node, Select};
 use super::error::{part, SqlError, SqlErrorKind};
 use super::expr::{is_not_null, kind, may_be_null, value, written, Kind};
 use super::js::{Js, Key};
-use super::names::{Grouped, Names, Place};
+use super::names::{Grouped, Names, Place, Texts};
 use super::translate::Columns;
 
 /// Where the value of `e` is, when the group before `names` calculated the whole of
@@ -48,10 +49,15 @@ pub(super) fn calculated(e: &Expr, names: &Names<'_>) -> Result<Option<Place>, S
 /// in the [next stage](Group::stages).
 fn accumulator(aggregate: &Aggregate, names: &Names<'_>) -> Result<Js, SqlError> {
     let one = || Js::op("$sum", Js::Int(1));
-    let number = |of: &Expr| match kind(of) {
-        // The server leaves them out, and says nothing.
-        Some(kind) if kind != Kind::Number => Err(names.refusal(SqlErrorKind::NotANumber, of.span)),
-        _ => value(of, names),
+    let number = |of: &Expr| {
+        no_aggregate(Node::Expr(of), SqlErrorKind::NestedAggregate, names)?;
+        match kind(of) {
+            // The server leaves them out, and says nothing.
+            Some(kind) if kind != Kind::Number => {
+                Err(names.refusal(SqlErrorKind::NotANumber, of.span))
+            }
+            _ => value(of, names),
+        }
     };
     Ok(match aggregate {
         Aggregate::CountRows => one(),
@@ -90,7 +96,7 @@ struct Group<'t> {
     /// What each aggregate is of no documents.
     of_nothing: Vec<(Key, Js)>,
     /// The path to each value, as [`Grouped`] has it.
-    places: HashMap<String, Vec<Name>>,
+    places: Texts<Vec<Name>>,
 }
 
 impl<'t> Group<'t> {
@@ -101,7 +107,7 @@ impl<'t> Group<'t> {
             aggregates: Vec::new(),
             sizes: Vec::new(),
             of_nothing: Vec::new(),
-            places: HashMap::new(),
+            places: Texts::default(),
         }
     }
 
@@ -110,7 +116,7 @@ impl<'t> Group<'t> {
         let js = value(e, &self.before.afresh())?;
         let n = self.keys.len();
         let place = vec![Name::internal("_id", None), Name::internal("k", Some(n))];
-        if self.add_place(&js, place) {
+        if self.places.insert(e, js.to_string(), place) {
             // With two keys the server tells `null` from what is missing.
             let js = Js::ops("$ifNull", vec![js, Js::Null]);
             self.keys.push((Key::Internal("k", n), js));
@@ -136,7 +142,7 @@ impl<'t> Group<'t> {
             let js = accumulator(aggregate, &self.before.afresh())?;
             let n = self.aggregates.len();
             let (key, name) = (Key::Internal("a", n), Name::internal("a", Some(n)));
-            if !self.add_place(&js, vec![name.clone()]) {
+            if !self.places.insert(e, js.to_string(), vec![name.clone()]) {
                 continue;
             }
             if matches!(aggregate, Aggregate::CountDistinct(_)) {
@@ -153,22 +159,13 @@ impl<'t> Group<'t> {
         Ok(())
     }
 
-    /// Whether `js` is a new value, which is then at `place`.
-    fn add_place(&mut self, js: &Js, place: Vec<Name>) -> bool {
-        let text = js.to_string();
-        let is_new = !self.places.contains_key(&text);
-        if is_new {
-            self.places.insert(text, place);
-        }
-        is_new
-    }
-
     /// The names after it, where anything that is not one of its values has the
     /// `refusal`.
     fn names(&self, refusal: fn(String) -> SqlErrorKind) -> Names<'t> {
         Names::after(Grouped {
             before: self.before.clone(),
-            places: self.places.clone(),
+            places: Rc::new(self.places.clone()),
+            without: HashSet::new(),
             refusal,
         })
     }
@@ -251,9 +248,7 @@ pub(super) fn distinct<'t>(
 ///
 /// A name is the field, as in SQL, where the column of that name is one only if there
 /// is no such field; and nothing here says which fields there are. When a column has
-/// the field in it, there is one. When the column of that name can be calculated from
-/// the groups of the field, the answer is the same with the field or without it. For
-/// any other column SQL would refuse the field, so the name is the column.
+/// the field in it, there is one. The other names are [`Doubtful`].
 fn keys<'e>(
     select: &'e Select,
     columns: &Columns<'e>,
@@ -261,48 +256,121 @@ fn keys<'e>(
 ) -> Result<Vec<&'e Expr>, SqlError> {
     let mut keys = Vec::with_capacity(select.group.len());
     let fields = fields_of(columns, names);
-    // The names that may be a column, by their index in `keys`.
-    let mut may_be_columns = Vec::new();
+    let mut doubtful: Vec<Doubtful> = Vec::new();
+    let mut seen = HashSet::new();
     for by in &select.group {
         no_aggregate(Node::Expr(by), SqlErrorKind::AggregateInGroupBy, names)?;
         let no_group = || names.refusal(SqlErrorKind::NoGroup, by.span);
-        let column = match &by.kind {
-            ExprKind::Int(n) => Some(columns.at_position(*n).ok_or_else(no_group)?),
+        let (column, name) = match &by.kind {
+            ExprKind::Int(n) => (Some(columns.at_position(*n).ok_or_else(no_group)?), None),
             ExprKind::Null => return Err(no_group()),
             _ if written(by).is_some() => return Err(no_group()),
-            ExprKind::Field(path) if path.len() == 1 => {
-                let column = columns.named(&path[0]);
-                column.filter(|_| !fields.contains(&path[0]))
+            ExprKind::Field(path) if path.len() == 1 && !fields.contains(&path[0]) => {
+                (columns.named(&path[0]), Some(&path[0]))
             }
-            _ => None,
+            _ => (None, None),
         };
-        let is_position = matches!(by.kind, ExprKind::Int(_));
-        if let Some(column) = column {
-            if Node::Expr(column).any(&mut is_aggregate) {
-                let what = SqlErrorKind::AggregateInGroupBy(part(names.text(column.span)));
-                let at = by.span.start;
-                return Err(SqlError { what, at });
-            }
-            if !is_position {
-                may_be_columns.push((keys.len(), column));
-            }
+        let Some(column) = column else {
+            keys.push(by);
+            continue;
+        };
+        if Node::Expr(column).any(&mut is_aggregate) {
+            let what = SqlErrorKind::AggregateInGroupBy(part(names.text(column.span)));
+            let at = by.span.start;
+            return Err(SqlError { what, at });
         }
-        keys.push(column.filter(|_| is_position).unwrap_or(by));
-    }
-    if may_be_columns.is_empty() {
-        return Ok(keys);
-    }
-    let mut by_fields = Group::new(names);
-    for key in &keys {
-        by_fields.add_key(key)?;
-    }
-    let by_fields = by_fields.names(SqlErrorKind::NotGrouped);
-    for (i, column) in may_be_columns {
-        if value(column, &by_fields).is_err() {
-            keys[i] = column;
+        if name.is_none() {
+            keys.push(column);
+        } else if seen.insert(name) {
+            let i = keys.len();
+            let text = value(column, &names.afresh())?.to_string();
+            doubtful.push(Doubtful { i, column, text });
+            keys.push(by);
         }
     }
+    decide(doubtful, &mut keys, names)?;
     Ok(keys)
+}
+
+/// A name in a `GROUP BY` that is a column and may be a field too.
+struct Doubtful<'e> {
+    /// Its index among the keys.
+    i: usize,
+    column: &'e Expr,
+    /// The JavaScript of the column.
+    text: String,
+}
+
+/// Puts the column in the place of each name in `keys` that is not a field.
+///
+/// SQL takes a `SELECT` where a name is the field only when the column of that name can
+/// be calculated from the other keys. Its groups are then the same without the field,
+/// where the column would only repeat the others: so the name is the field, whether
+/// there is one or not. Any other name is the column.
+///
+/// With more names as fields, less can be calculated. So the names that can be fields
+/// are the ones that can be the only one, if they can all be at once: when they cannot,
+/// as `x` and `y` of `a AS x, a AS y`, the answer depends on which of them there is.
+fn decide<'e>(
+    doubtful: Vec<Doubtful<'e>>,
+    keys: &mut [&'e Expr],
+    names: &Names<'_>,
+) -> Result<(), SqlError> {
+    if doubtful.is_empty() {
+        return Ok(());
+    }
+    // As if they were all columns, and how many keys give each value.
+    let mut group = Group::new(names);
+    let mut times: HashMap<&str, usize> = HashMap::new();
+    for doubtful in &doubtful {
+        group.add_key(doubtful.column)?;
+        *times.entry(&doubtful.text).or_default() += 1;
+    }
+    let mut certain = Group::new(names);
+    let mut names_left = doubtful.iter().map(|doubtful| doubtful.i).peekable();
+    for (i, key) in keys.iter().enumerate() {
+        if names_left.next_if_eq(&i).is_none() {
+            certain.add_key(key)?;
+            group.add_key(key)?;
+        }
+    }
+    let places = Rc::new(group.places);
+    // The names after the group, with these as fields.
+    let with_fields = |fields: &[&Doubtful<'e>]| {
+        let mut of_fields: HashMap<&str, usize> = HashMap::new();
+        for name in fields {
+            *of_fields.entry(&name.text).or_default() += 1;
+        }
+        let is_gone = |(text, n): &(&str, usize)| {
+            times.get(text) == Some(n) && certain.places.get(text).is_none()
+        };
+        let without = of_fields.into_iter().filter(is_gone);
+        let without = without.map(|(text, _)| text.to_string()).collect();
+        Names::after(Grouped {
+            before: names.clone(),
+            places: places.clone(),
+            without,
+            refusal: SqlErrorKind::NotGrouped,
+        })
+    };
+    let has = |names: &Names<'_>, name: &Doubtful<'_>| value(name.column, names).is_ok();
+    let is_field = |name: &&Doubtful<'e>| has(&with_fields(&[*name]), name);
+    let fields: Vec<_> = doubtful.iter().filter(is_field).collect();
+    let after = with_fields(&fields);
+    if let Some(name) = fields.iter().rev().find(|name| !has(&after, name)) {
+        let span = keys[name.i].span;
+        let field = part(&names.qualified(span));
+        let refused = |name| SqlErrorKind::ColumnOrField(name, field);
+        return Err(SqlError {
+            what: refused(part(names.text(span))),
+            at: span.start,
+        });
+    }
+    let fields: HashSet<usize> = fields.iter().map(|name| name.i).collect();
+    for name in doubtful.iter().filter(|name| !fields.contains(&name.i)) {
+        keys[name.i] = name.column;
+    }
+    Ok(())
 }
 
 /// The fields of the document that `columns` have, by the first part of their paths.

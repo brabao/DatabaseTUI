@@ -135,15 +135,22 @@ mudam a divisão nem o realce.
 - Num `ORDER BY`, um nome que é de uma coluna e de um campo é a coluna, também dentro de uma expressão.
   Um caminho de duas partes ou mais só segue a coluna quando ela é um campo com outro nome (`cliente AS x
   … ORDER BY x.nome`); senão, é o campo do documento: `LOWER(cliente.nome) AS cliente … ORDER BY
-  cliente.uf` ordena pelo `uf`. A expressão de uma coluna, escrita de novo, é essa coluna: `-a AS a …
-  ORDER BY -a` ordena por `-a`, e não pelo oposto. Num `WHERE`, um apelido não existe, como em SQL: o nome
-  é lido como campo, com um aviso (§5.4). Num `HAVING` também não, e ali é um erro que diz para repetir a
-  expressão.
+  cliente.uf` ordena pelo `uf`. A expressão de uma coluna, escrita de novo, é essa coluna, também
+  dentro de outra expressão, e os nomes nela são os que ela tem na coluna: `total - desconto AS total …
+  ORDER BY ABS(total - desconto)` ordena pelo valor mostrado, e não desconta duas vezes. Isso é visto antes
+  dos nomes, com `*`, grupos e `DISTINCT` também. `a + b + c` é `(a + b) + c`, então `a + b` está nela, e
+  `b + c` não; o mesmo vale para `*`, para `||` e para as chaves de um `GROUP BY`.
+- Num `WHERE`, um apelido não existe, como em SQL: o nome é lido como campo, com um aviso (§5.4). Num
+  `HAVING` também não, e ali é um erro que diz para repetir a expressão. Um nome entre aspas duplas que não
+  está no `GROUP BY` é um erro que lembra que um texto vai entre aspas simples.
 - Num `GROUP BY`, um nome é o campo, como em SQL, onde ele só é a coluna quando não há esse campo. Aqui não
   há esquema que diga isso, então o nome é o campo quando alguma coluna usa o campo (`LOWER(uf) AS uf …
-  GROUP BY uf`), ou quando a coluna com esse nome pode ser calculada a partir dos grupos do campo: aí a
-  resposta é a mesma, exista ele ou não. Em qualquer outro caso o SQL recusaria o campo, e o nome é a
-  coluna (`YEAR(d) AS ano … GROUP BY ano`). `t.ano` é sempre o campo.
+  GROUP BY uf`), ou quando a coluna com esse nome pode ser calculada a partir das outras chaves: aí a
+  resposta é a mesma, exista ele ou não. Em `UPPER(uf) AS estado, UPPER(uf) || '-BR' AS regiao … GROUP BY
+  estado, regiao`, `estado` é a coluna, e `regiao`, que se calcula com ela, é o campo. Em qualquer outro
+  caso o SQL recusaria o campo, e o nome é a coluna (`YEAR(d) AS ano … GROUP BY ano`). Quando dois nomes
+  poderiam ser o campo, mas não os dois (`b AS x, b AS c … GROUP BY c, x`), a resposta depende de qual deles
+  existe: é um erro que sugere `t.x`, que é sempre o campo, ou repetir a expressão da coluna.
 
 ### 5.2 Ordem dos estágios
 
@@ -333,7 +340,14 @@ Vai para a documentação, com exemplos:
   conta como `NULL`; as duas pontas de um `BETWEEN` podem valer por elementos diferentes; e um `ORDER
   BY` olha o menor elemento, ou o maior no `DESC`. Num `GROUP BY`, num `DISTINCT`, em `COUNT`, `MIN` e
   `MAX`, o array é um valor só: `[1, 2]` e `[2, 1]` são dois grupos. `SUM` e `AVG` ignoram um array, então
-  `SUM(itens.valor)` é 0 quando `itens` é um array de documentos: use JavaScript, com `$unwind`.
+  `SUM(itens.valor)` é 0 quando `itens` é um array de documentos: use JavaScript, com `$unwind`. Num
+  `HAVING` vale a regra dos elementos do `WHERE`: `HAVING MAX(tags) = 'y'` acha o grupo em que o maior é
+  `["y"]`.
+- Num `ORDER BY`, um nome dentro de uma expressão é a coluna, e em SQL é o campo: `-a AS a … ORDER BY a * 2`
+  dá a ordem oposta, e em `YEAR(d) AS d … ORDER BY MONTH(d)` o `d` é um número, e a consulta falha. `t.a` é
+  sempre o campo.
+- Um `GROUP BY` de um documento inteiro olha a ordem dos campos: `{a: 1, b: 2}` e `{b: 2, a: 1}` são dois
+  grupos.
 - Valores de tipos diferentes não são iguais: `'10'` não é `10`, e um texto não é uma data. Um valor de
   outro tipo não passa em `a < 5` nem em `NOT (a < 5)`. Entre dois campos de tipos diferentes, `<` e `>`
   seguem a ordem de tipos do MongoDB.
