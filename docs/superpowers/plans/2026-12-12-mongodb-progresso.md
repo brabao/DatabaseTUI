@@ -812,7 +812,7 @@ Spec próprio: `../specs/2026-12-23-sql-para-mongo-design.md`. Plano `2026-12-23
 | 3. uma coleção | concluída | `96223e0`, `e39125c`, `e7bed84`, `2e2319a` |
 | 4. agregados | concluída | `cd4b3d0`, `635fd0a`, `622f2e4`, `f07b1f6` |
 | 5. `JOIN` | concluída | `8918bc7`, `03abf82`, `810ae3b`, `d183378` |
-| 6. rodar, explicar, avisar | pendente | |
+| 6. rodar, explicar, avisar | concluída | `5ffc52c`, `451d8a9`, `6f27387` |
 | 7. mostrar o JavaScript gerado | pendente | |
 | 8. autocomplete | pendente | |
 | 9. servidor real | pendente | |
