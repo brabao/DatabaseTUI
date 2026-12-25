@@ -279,7 +279,7 @@ impl App {
                     file,
                     title: t.title.clone(),
                     connection: t.connection_id.clone(),
-                    database: t.database.clone(),
+                    database: t.use_pending().or(t.database.as_ref()).cloned(),
                     cursor: (c.line, c.col),
                 }
             })

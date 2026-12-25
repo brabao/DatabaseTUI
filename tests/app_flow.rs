@@ -5693,6 +5693,51 @@ fn connect_failure_resets_use_pending() {
     assert!(t.screen().contains(" my/other "));
 }
 
+/// A database picked while a statement runs is not lost with the session either.
+#[test]
+fn a_lost_session_keeps_the_database_just_picked() {
+    let lost = SessionEvent::Disconnected {
+        error: DbError::ConnectionLost("gone".into()),
+        tx_lost: false,
+    };
+    let died = SessionEvent::WorkerDied {
+        message: "boom".into(),
+    };
+    for (i, end) in [lost, died].into_iter().enumerate() {
+        let host = format!("fake://lost_session_keeps_picked_{i}");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let behaviour = FakeBehaviour::new(&host).databases(&["app", "other"]);
+        let gated = FakeExec::Gated(gate.clone());
+        let behaviour = behaviour.respond("select gated", gated);
+        let server = register_fake(DriverKind::Mysql, behaviour);
+        let mut t = TestApp::with_connections_toml(&fake_mysql_toml(&host));
+        pick_fake_database(&mut t, 0);
+        t.type_str("select gated");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the statement", TIMEOUT, |_| {
+            server.executed().iter().any(|s| s == "select gated")
+        });
+        pick_fake_database(&mut t, 1);
+        assert_eq!(
+            t.app.tabs().active().use_pending().map(String::as_str),
+            Some("other")
+        );
+        // Closed now, it opens there next time.
+        let saved = t.app.session_state();
+        assert_eq!(saved.tabs[0].database.as_deref(), Some("other"));
+        let session = tab_session(&t.app).expect("a session");
+        t.send(AppEvent::Session(session, end));
+        let tab = t.app.tabs().active();
+        assert!(tab.session.is_none() && tab.use_pending().is_none());
+        assert_eq!(tab.database.as_deref(), Some("other"));
+        t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        t.type_str("select 1");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+        assert_eq!(server.connected_to().last(), Some(&Some("other".into())));
+    }
+}
+
 #[test]
 fn picker_closes_unused_home_metadata_worker() {
     let (mut t, server) = fake_pg_app("picker_closes_unused_home_metadata_worker", |b| {

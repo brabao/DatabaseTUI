@@ -68,7 +68,8 @@ impl AgentSession {
     /// sent to it before.
     pub(super) fn before_call(&self) -> Option<Msg> {
         let p = self.pending.as_ref()?;
-        let waits = p.behind > 0 || matches!(&p.kind, PendingKind::Locate(_));
+        let locates = matches!(&p.kind, PendingKind::Locate(_));
+        let waits = p.behind > 0 || !self.connected || locates;
         waits.then_some(match self.connected {
             true => Msg::AiStatusWaitingTurn,
             false => Msg::AiStatusConnecting,

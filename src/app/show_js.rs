@@ -61,7 +61,7 @@ impl App {
         }
         let tab = self.tabs.active();
         let conn = tab.connection_id.clone();
-        let database = tab.database.clone();
+        let database = tab.use_pending().or(tab.database.as_ref()).cloned();
         self.tabs.open_console_with(&scripts.join("\n"));
         let new = self.tabs.active_mut();
         new.connection_id = conn;

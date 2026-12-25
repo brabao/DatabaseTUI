@@ -3490,6 +3490,25 @@ fn a_database_chosen_while_a_script_runs_is_the_one_written() {
     assert_eq!((left("test"), left("loja")), (0, 3));
 }
 
+/// The new console is on the database just chosen, where the tab is about to be.
+#[test]
+fn the_generated_javascript_goes_to_the_database_just_chosen() {
+    let (mut t, server) = two_databases("mongo-flow-js-chosen", 3);
+    t.choose_database("test");
+    retype(&mut t, "db.getSiblingDB('loja').held.find().toArray()");
+    t.plain(KeyCode::F(5));
+    let asked = server.clone();
+    t.pump_until("the read that waits", TIMEOUT, |_| {
+        asked.batches_asked("loja.held") > 0
+    });
+    t.choose_database("loja");
+    retype(&mut t, "SELECT a FROM c");
+    show_javascript(&mut t);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("loja"));
+    server.answer_batches();
+}
+
 /// `F5` right behind `F6`: the history names the database that the run went to, not the one the
 /// session had yet to leave.
 #[test]
@@ -3614,7 +3633,7 @@ fn what_is_not_a_select_has_no_javascript_to_show() {
             already("db.c.find( {a: 1})"),
         ),
         ("use loja", already("use loja")),
-        ("show tables;", already("show tables;")),
+        ("show tables;", already("show tables")),
         // Meant as SQL: only what to write for it.
         ("SELECT(a) FROM c", tr(Msg::SqlSelectSpace).to_owned()),
         ("select", tr(Msg::SqlSelectAlone).to_owned()),

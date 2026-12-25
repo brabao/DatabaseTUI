@@ -1078,10 +1078,12 @@ impl App {
                 tab.connecting_hop = None;
                 tab.session_database.clone_from(database);
             }
-            // A database picked while connecting (a `UseDatabase` the
-            // session never answered) is not lost: the next session opens
-            // there.
-            SessionEvent::ConnectFailed(_) => {
+            // A database picked while connecting or before the session was
+            // gone (a `UseDatabase` it never answered) is not lost: the next
+            // session opens there.
+            SessionEvent::ConnectFailed(_)
+            | SessionEvent::Disconnected { .. }
+            | SessionEvent::WorkerDied { .. } => {
                 picked = tab.uses_pending.pop_back();
                 tab.uses_pending.clear();
             }

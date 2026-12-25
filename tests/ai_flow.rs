@@ -5157,6 +5157,27 @@ fn a_question_whose_session_does_not_open_says_so() {
     assert_eq!(dropped_in(&server), [] as [&str; 0]);
 }
 
+/// Nor when nothing is asked before the first statement.
+#[test]
+fn a_statement_whose_session_does_not_open_says_so() {
+    let (mut t, _fake, _server) = fake_kind_app_with(
+        "ai-mysql-read-opening",
+        DriverKind::Mysql,
+        "",
+        |b| b.connect(FakeConnect::Hang),
+        vec![sql_call("c1", "select 1"), FakeStep::Reply(text("feito"))],
+        |_| (),
+    );
+    ask(&mut t, "leia");
+    t.pump_until("the call", TIMEOUT, |a| {
+        a.ai_conversation()
+            .is_some_and(|c| c.status == Status::RunningSql)
+    });
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::AiStatusConnecting)), "{screen}");
+    assert!(!screen.contains(tr(Msg::AiStatusRunningSql)), "{screen}");
+}
+
 // ---- A `use` after which the server does not say where the session is ----
 
 const NOT_KNOWN: &str = "The current database is not known any more";
