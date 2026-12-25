@@ -293,16 +293,14 @@ claude mcp add databasetui -- \\
     },
     points: {
       en: [
-        'Runs on Anthropic, OpenAI or xAI with your own key, on any OpenRouter model that can call tools, or on a local model with Ollama, chosen from one list',
-        'The API keys come from the environment or the system keyring, never from a file',
+        'Runs on Anthropic, OpenAI, xAI or any OpenRouter model that can call tools, with your own key (from the environment or the system keyring, never from a file), or on a local model with Ollama, chosen from one list',
         'One conversation per editor tab; its statements go to the Output history marked `[AI]`',
         'Rows sent to the model are capped by `max_rows`; a notice about what leaves your machine is accepted once per connection and provider',
         'Use a database user that only has `SELECT` for a full guarantee',
         'On MongoDB it writes shell scripts, and asks before what a transaction cannot undo',
       ],
       'pt-br': [
-        'Roda na Anthropic, na OpenAI ou na xAI com a sua chave, em qualquer modelo do OpenRouter que use ferramentas ou num modelo local com o Ollama, escolhido numa lista só',
-        'As chaves de API vêm do ambiente ou do chaveiro do sistema, nunca de um arquivo',
+        'Roda na Anthropic, na OpenAI, na xAI ou em qualquer modelo do OpenRouter que use ferramentas, com a sua chave (do ambiente ou do chaveiro do sistema, nunca de um arquivo), ou num modelo local com o Ollama, escolhido numa lista só',
         'Uma conversa por aba do editor; os comandos dela entram no histórico da Saída marcados com `[IA]`',
         'As linhas enviadas ao modelo são limitadas por `max_rows`; um aviso sobre o que sai da sua máquina é aceito uma vez por conexão e provedor',
         'Use um usuário de banco que só tenha `SELECT` para uma garantia total',
