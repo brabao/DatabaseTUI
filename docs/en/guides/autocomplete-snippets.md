@@ -51,7 +51,11 @@ tab's database and the database methods; after a collection, its methods; after 
 methods; after `use `, the databases; at the start of a statement, `db`, `use`, `show` and the
 shell's functions (`ObjectId`, `ISODate`, `print`, ...). A collection whose name is not a plain
 JavaScript name (`order-items`, or one named like a method, such as `stats`) is written as
-`db.getCollection("order-items")`. MongoDB has no snippets yet.
+`db.getCollection("order-items")`. MongoDB has no snippets yet, not even in a `SELECT`.
+
+In a [`SELECT`](mongodb-sql.md) the list is the one of SQL, with what is translated there: the
+words, the functions, the collections and their fields. It suggests no `JOIN … ON` clause, since
+a collection has no foreign keys.
 
 Inside the arguments the list has the collection's fields, with their types, and the `$`
 operators that fit where the cursor is: in filters, updates, pipeline stages, accumulators

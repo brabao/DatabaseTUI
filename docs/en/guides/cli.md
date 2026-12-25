@@ -33,6 +33,8 @@ Each call starts with a fresh JavaScript context, so a variable or a `use` does 
 over to the next one. `schemas` lists the databases, `tables` the collections, and
 `describe` a collection's fields and indexes: it takes the whole collection name (`a.b`
 is the collection `a.b`, never `b` in a database `a`), and `-d` picks the database.
+A `SELECT` runs too, translated to the shell's JavaScript (see
+[SQL on MongoDB](mongodb-sql.md)).
 
 ```sh
 databasetui query -c events -d shop "

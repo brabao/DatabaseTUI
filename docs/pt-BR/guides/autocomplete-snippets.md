@@ -52,7 +52,11 @@ métodos de banco; depois de uma coleção, os métodos dela; depois de `find(..
 cursor; depois de `use `, os bancos; no começo de um statement, `db`, `use`, `show` e as
 funções do shell (`ObjectId`, `ISODate`, `print`, ...). Uma coleção cujo nome não é um nome
 simples de JavaScript (`itens-pedido`, ou um nome de método, como `stats`) é escrita como
-`db.getCollection("itens-pedido")`. O MongoDB ainda não tem snippets.
+`db.getCollection("itens-pedido")`. O MongoDB ainda não tem snippets, nem num `SELECT`.
+
+Num [`SELECT`](mongodb-sql.md) a lista é a do SQL, com o que é traduzido ali: as palavras, as
+funções, as coleções e os campos delas. Ela não sugere a cláusula `JOIN … ON`, porque uma coleção
+não tem chaves estrangeiras.
 
 Dentro dos argumentos a lista traz os campos da coleção, com os tipos, e os operadores `$` que
 cabem onde está o cursor: em filtros, atualizações, estágios de pipeline, acumuladores e

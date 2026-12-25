@@ -99,11 +99,12 @@ active field and `Delete` does nothing, so they never edit the SQL behind the ba
 
 ## Command palette
 
-`Ctrl+P` opens a fuzzy-searchable list of every action; `Enter` runs it. Typing `exp`
-finds "Export…", for example. While the [completion list](autocomplete-snippets.md) is
-open `Ctrl+P` moves in it instead, and in vim insert mode it opens the list: press
-`Esc` first to reach the palette. "Reload metadata" and "Reload snippets" are in the
-palette too.
+`Ctrl+P` opens a fuzzy-searchable list of the actions; `Enter` runs the one chosen. Some depend
+on the connection of the tab: "Show generated JavaScript" is only there on
+[MongoDB](mongodb-sql.md#see-the-javascript-of-a-select). Typing `exp` finds "Export…", for
+example. While the [completion list](autocomplete-snippets.md) is open `Ctrl+P` moves in it
+instead, and in vim insert mode it opens the list: press `Esc` first to reach the palette.
+"Reload metadata" and "Reload snippets" are in the palette too.
 
 ![Using the command palette](../../media/palette.gif)
 

@@ -3,11 +3,11 @@ title: MongoDB
 description: Connect to MongoDB, run mongosh-style scripts, read documents as a grid or as text, write in transactions, read query plans, and do the same from the command line and MCP.
 ---
 
-A MongoDB connection speaks the JavaScript of the MongoDB shell instead of SQL: you type
+A MongoDB connection speaks the JavaScript of the MongoDB shell: you type
 `db.orders.find({status: "paid"})` as you would in mongosh, and the documents come back in
-the result grid. This page covers connecting, the editor, results, writing, transactions,
-query plans, the AI agent, what is allowed to run, and the command line and MCP server.
-MongoDB 6.0 or newer.
+the result grid. A `SELECT` in SQL works too (see [SQL on MongoDB](mongodb-sql.md)). This page
+covers connecting, the editor, results, writing, transactions, query plans, the AI agent, what
+is allowed to run, and the command line and MCP server. MongoDB 6.0 or newer.
 
 ![A MongoDB connection: a collection's fields and indexes in the tree, a find completed and run into the grid, the documents as text, and a count from the command line](../../media/mongodb.gif)
 
@@ -53,6 +53,9 @@ const since = ISODate("2026-01-01")
 db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
 ```
 
+- **SQL:** a statement that starts with `SELECT` is translated and runs. It ends at a `;` or a
+  blank line, and "Show generated JavaScript" in the command palette shows what it becomes (see
+  [SQL on MongoDB](mongodb-sql.md)).
 - **Shell commands:** `use <database>`, `show dbs` (or `show databases`), and `show
   collections` (or `show tables`).
 - **Current database:** `use shop` moves the tab to `shop`, and so does a script that runs
@@ -154,9 +157,9 @@ each write at once. All the rules are in [Transactions](transactions.md#mongodb)
 
 ## Query plans
 
-`Ctrl+E` shows the plan of the `find` or `aggregate` the statement ends with, and `Alt+E` also
-measures it. Nothing is written, so neither asks anything. In a script, `cursor.explain()`
-returns the plan as a document. See [EXPLAIN](explain.md#mongodb).
+`Ctrl+E` shows the plan of the `find` or `aggregate` the statement ends with, or of a `SELECT`,
+and `Alt+E` also measures it. Nothing is written, so neither asks anything. In a script,
+`cursor.explain()` returns the plan as a document. See [EXPLAIN](explain.md#mongodb).
 
 ## AI agent
 
@@ -219,6 +222,8 @@ db.orders.find(paid).sort({at: -1}).limit(5)"
 - `query` takes a whole script: its statements run in order, and the result is the last
   one's. What `print` wrote comes back in a `log` array (above the grid in `table`, on
   stderr in the other text formats).
+- A `SELECT` runs too, alone or among the statements of the script (see
+  [SQL on MongoDB](mongodb-sql.md)).
 - With `--write`, on a replica set or a sharded cluster, the script runs in one transaction:
   all of it stays or nothing does, except what cannot run in one. `atomic` in the answer
   says which. The rules are in [Writing to MongoDB](cli.md#writing-to-mongodb).

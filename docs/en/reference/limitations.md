@@ -72,7 +72,13 @@ Things databasetui does not do, or does differently from what you might expect, 
   array are looked at. A field whose name holds a dot (`"a.b"`) shows with the same name as
   the field `b` inside the document `a`, in the tree and in the collection's description.
 - Autocomplete does not suggest the stages that only Atlas (`$search`, `$vectorSearch`…) or a
-  sharded cluster (`$shardedDataDistribution`) has, and there are no snippets.
+  sharded cluster (`$shardedDataDistribution`) has, and there are no snippets,
+  not even in a `SELECT`.
+- Of SQL, only `SELECT` runs, without `WITH`, `UNION`, subqueries, window functions or
+  `RIGHT JOIN`, and some answers are not the ones of a SQL database. What it takes and what is
+  different are in [SQL on MongoDB](../guides/mongodb-sql.md).
+- In a `SELECT`, the type of a column whose first value comes after the first 100 documents is
+  `null` in the JSON of the command line and MCP. The values are right.
 - A collection that its first insert creates is not suggested until the metadata reloads
   (`R` in the Databases panel, or "Reload metadata").
 - Transactions need a replica set or a sharded cluster: on a standalone server the tab stays
@@ -86,8 +92,8 @@ Things databasetui does not do, or does differently from what you might expect, 
 - To notice that the server ended the transaction, databasetui reads one document of the
   collection last written. A database user that may write to it but not read it loses the
   transaction at that moment.
-- Explain takes only a `find` or an `aggregate` that the statement ends with, and never sees
-  what the open transaction wrote.
+- Explain takes only a `SELECT`, or a `find` or an `aggregate` that the statement ends with, and
+  never sees what the open transaction wrote.
 - A cancelled or failed script leaves what it had already written outside a transaction. The
   message counts the write operations that completed; of an `updateMany`, a `deleteMany`, an
   `$out` or a `$merge` that failed it only says that some documents may have changed.
@@ -110,7 +116,7 @@ Things databasetui does not do, or does differently from what you might expect, 
   cut); the command line keeps up to 1 MB.
 - The AI agent works only in Read-only mode on a standalone server, since it has no
   transaction for you to commit (see [AI agent](../guides/ai-agent.md#mongodb)).
-- Format SQL leaves a MongoDB script as it is.
+- Format SQL leaves a MongoDB script as it is, and a `SELECT` in it too.
 
 ## Autocomplete
 

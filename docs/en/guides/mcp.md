@@ -197,7 +197,8 @@ Extended JSON (`{"$oid": ...}`, `{"$date": ...}`), with their fields in the docu
 order. `describe_table` takes the whole collection name (`a.b` is the collection `a.b`,
 never `b` in a database `a`); the database goes in `schema` or `database`. To see how the
 server runs a query, the script can end with `cursor.explain()` (see
-[EXPLAIN](explain.md#mongodb)).
+[EXPLAIN](explain.md#mongodb)). A `SELECT` runs too, translated to the shell's JavaScript (see
+[SQL on MongoDB](mongodb-sql.md)).
 
 The permissions stop an agent from writing where you did not allow it, and a password
 kept in the keyring or in the client's configuration stays out of the agent's

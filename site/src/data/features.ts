@@ -377,14 +377,14 @@ claude mcp add databasetui -- \\
     },
     points: {
       en: [
-        'SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ and MongoDB 6.0+',
+        'SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ and MongoDB 6.0+, where a `SELECT` in SQL also runs',
         'TLS from `disable` to `verify-full`, with a CA file of your own',
         'Passwords in the system keyring, asked for when needed, or none; never written to a file',
         '`Ctrl+T` in the form tests a connection without saving it',
         '`F9` sends the database’s own cancel: `pg_cancel_backend`, `KILL QUERY` or `killOp`',
       ],
       'pt-br': [
-        'SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ e MongoDB 6.0+',
+        'SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ e MongoDB 6.0+, onde um `SELECT` em SQL também roda',
         'TLS de `disable` a `verify-full`, com um arquivo de CA seu',
         'Senhas no keyring do sistema, pedidas quando precisa ou nenhuma; nunca gravadas em arquivo',
         '`Ctrl+T` no formulário testa a conexão sem salvar',
@@ -434,14 +434,14 @@ claude mcp add databasetui -- \\
         'After `JOIN`: the whole clause, built from the foreign keys (`customers c ON c.id = o.customer_id`)',
         'After `alias.`: the columns of that table, with their types',
         'Fuzzy matching that ignores case and accents; names that need quoting are quoted for the dialect',
-        'On MongoDB: collections, methods, the fields of a collection and the `$` operators',
+        'On MongoDB: collections, methods, the fields of a collection and the `$` operators, and the same collections and fields in a `SELECT`',
         'Metadata loads in the background, so typing never waits for the network',
       ],
       'pt-br': [
         'Depois de `JOIN`: a cláusula inteira, montada com as chaves estrangeiras (`customers c ON c.id = o.customer_id`)',
         'Depois de `alias.`: as colunas daquela tabela, com seus tipos',
         'Busca aproximada que ignora maiúsculas e acentos; nomes que precisam de aspas recebem as do dialeto',
-        'No MongoDB: coleções, métodos, os campos de uma coleção e os operadores `$`',
+        'No MongoDB: coleções, métodos, os campos de uma coleção e os operadores `$`, e as mesmas coleções e campos num `SELECT`',
         'Os metadados carregam em segundo plano, então digitar nunca espera a rede',
       ],
     },
@@ -488,13 +488,13 @@ claude mcp add databasetui -- \\
         'Cost, estimated and real rows, loops, time and each node’s share',
         'The most expensive node is highlighted; row counts off by 10× or more are marked',
         '`v` shows every attribute of a node, `r` the raw text the database returned',
-        'PostgreSQL, MySQL, MariaDB and SQLite, each with its own `EXPLAIN`, and MongoDB’s `find` and `aggregate`',
+        'PostgreSQL, MySQL, MariaDB and SQLite, each with its own `EXPLAIN`, and MongoDB’s `find`, `aggregate` and `SELECT`',
       ],
       'pt-br': [
         'Custo, linhas estimadas e reais, loops, tempo e a parte de cada nó',
         'O nó mais caro fica destacado; contagens erradas por 10× ou mais ficam marcadas',
         '`v` mostra todos os atributos de um nó, `r` o texto bruto que o banco devolveu',
-        'PostgreSQL, MySQL, MariaDB e SQLite, cada um com o seu `EXPLAIN`, e o `find` e o `aggregate` do MongoDB',
+        'PostgreSQL, MySQL, MariaDB e SQLite, cada um com o seu `EXPLAIN`, e o `find`, o `aggregate` e o `SELECT` do MongoDB',
       ],
     },
   },
@@ -633,9 +633,9 @@ claude mcp add databasetui -- \\
     docs: 'guides/editor',
     title: { en: 'Command palette', 'pt-br': 'Paleta de comandos' },
     body: {
-      en: '`Ctrl+P` opens a fuzzy-searchable list of every action, and `Enter` runs it: typing `exp` finds “Export…”.',
+      en: '`Ctrl+P` opens a fuzzy-searchable list of the actions, and `Enter` runs the one chosen: typing `exp` finds “Export…”.',
       'pt-br':
-        '`Ctrl+P` abre uma lista de todas as ações com busca aproximada, e `Enter` executa: digitar `exp` acha “Exportar…”.',
+        '`Ctrl+P` abre uma lista das ações com busca aproximada, e `Enter` executa a escolhida: digitar `exp` acha “Exportar…”.',
     },
     points: {
       en: [

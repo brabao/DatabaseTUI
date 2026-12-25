@@ -197,7 +197,8 @@ dela). Os documentos voltam em Extended JSON relaxado (`{"$oid": ...}`, `{"$date
 com os campos na ordem do documento. O `describe_table` recebe o nome inteiro da coleção
 (`a.b` é a coleção `a.b`, nunca a `b` de um database `a`); o database vai em `schema` ou
 `database`. Para ver como o servidor roda uma consulta, o script pode terminar em
-`cursor.explain()` (veja [EXPLAIN](explain.md#mongodb)).
+`cursor.explain()` (veja [EXPLAIN](explain.md#mongodb)). Um `SELECT` também roda, traduzido
+para o JavaScript do shell (veja [SQL no MongoDB](mongodb-sql.md)).
 
 As permissões impedem o agente de escrever onde você não deixou, e a senha guardada no
 keyring ou na configuração do cliente fica fora da conversa do agente. Mas um agente que

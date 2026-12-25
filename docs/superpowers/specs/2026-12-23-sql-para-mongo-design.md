@@ -418,7 +418,8 @@ Vai para a documentação, com exemplos:
 - Um `NaN` não passa em `WHERE a < 5`; num `CASE`, entre dois campos, contra uma expressão (`a < 10 / 2`) e
   num `MIN` ou `MAX`, é menor que qualquer número.
 - `19.9` não é igual a um `Decimal128` de 19.9: use `CAST(19.9 AS DECIMAL)`.
-- Uma função que recebe um valor do tipo errado faz a consulta falhar, e não só aquela linha. Com `JOIN`,
+- Uma função que recebe um tipo que ela não aceita (o `LENGTH` ou o `CONCAT` de um número) faz a consulta
+  falhar, e não só aquela linha; `LOWER`, `UPPER` e `SUBSTRING` leem um número ou uma data como texto. Com `JOIN`,
   também numa linha que não teria par: a parte do `WHERE` da primeira coleção é calculada antes. Uma conta só
   de constantes que falha (`1 / 0`) faz a consulta falhar também num ramo de um `CASE` a que nunca se chega.
 - `SUM` de nenhum número é 0, e não `NULL`: `SUM(a) IS NULL` nunca vale, e `SUM(a) / COUNT(*)` de nenhuma

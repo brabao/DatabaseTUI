@@ -32,7 +32,8 @@ em ordem, e o resultado é o do último; o que o `print` escreveu volta como `lo
 chamada começa com um contexto JavaScript novo, então uma variável ou um `use` não passa
 para a próxima. O `schemas` lista os databases, o `tables` as coleções e o `describe` os
 campos e índices de uma coleção: ele recebe o nome inteiro da coleção (`a.b` é a coleção
-`a.b`, nunca a `b` de um database `a`), e o `-d` escolhe o database.
+`a.b`, nunca a `b` de um database `a`), e o `-d` escolhe o database. Um `SELECT` também
+roda, traduzido para o JavaScript do shell (veja [SQL no MongoDB](mongodb-sql.md)).
 
 ```sh
 databasetui query -c eventos -d loja "

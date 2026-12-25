@@ -28,6 +28,7 @@ const sidebar = [
   group('Guides', 'Guias', 'guides', [
     'connections',
     'mongodb',
+    'mongodb-sql',
     'ssh-tunnels',
     'transactions',
     'production-safety',

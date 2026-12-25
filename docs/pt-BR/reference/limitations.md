@@ -73,7 +73,12 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   array são olhados. Um campo cujo nome tem ponto (`"a.b"`) aparece com o mesmo nome do
   campo `b` dentro do documento `a`, na árvore e na descrição da coleção.
 - O autocomplete não sugere os estágios que só o Atlas (`$search`, `$vectorSearch`…) ou um
-  cluster shardado (`$shardedDataDistribution`) tem, e não há snippets.
+  cluster shardado (`$shardedDataDistribution`) tem, e não há snippets, nem num `SELECT`.
+- De SQL, só o `SELECT` roda, sem `WITH`, `UNION`, subconsultas, funções de janela nem
+  `RIGHT JOIN`, e algumas respostas não são as de um banco SQL. O que ele aceita e o que é
+  diferente está em [SQL no MongoDB](../guides/mongodb-sql.md).
+- Num `SELECT`, o tipo de uma coluna cujo primeiro valor vem depois dos 100 primeiros documentos é
+  `null` no JSON da linha de comando e do MCP. Os valores estão certos.
 - Uma coleção criada pela primeira inserção nela não é sugerida até os metadados recarregarem
   (`R` no painel Bancos, ou "Recarregar metadados").
 - As transações pedem um replica set ou um cluster shardado: num servidor standalone a aba fica
@@ -87,8 +92,8 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
 - Para perceber que o servidor encerrou a transação, o databasetui lê um documento da coleção em
   que você escreveu por último. Um usuário do banco que pode escrever nela, mas não ler, perde a
   transação nesse momento.
-- O explain só aceita um `find` ou um `aggregate` com que o statement termine, e nunca vê o que a
-  transação aberta escreveu.
+- O explain só aceita um `SELECT`, ou um `find` ou `aggregate` com que o statement termine, e nunca
+  vê o que a transação aberta escreveu.
 - Um script cancelado ou que falhou deixa o que já tinha escrito fora de uma transação. A
   mensagem conta as operações de escrita que completaram; de um `updateMany`, um
   `deleteMany`, um `$out` ou um `$merge` que falhou ela só diz que alguns documentos podem
@@ -112,7 +117,7 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   dizendo que foi cortado); a linha de comando guarda até 1 MB.
 - O agente de IA só funciona no modo Leitura num servidor standalone, que não tem uma transação
   para você confirmar (veja [Agente de IA](../guides/ai-agent.md#mongodb)).
-- O Formatar SQL deixa um script do MongoDB como está.
+- O Formatar SQL deixa um script do MongoDB como está, e um `SELECT` dentro dele também.
 
 ## Autocomplete
 

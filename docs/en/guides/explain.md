@@ -56,9 +56,9 @@ server version), the tab shows the raw text with a note.
 
 ## MongoDB
 
-End the statement with a `find` or an `aggregate` and press the same keys: `Ctrl+E` shows the
-plan the server chose, and `Alt+E` runs the query to measure the documents, the index keys and
-the time of each stage.
+End the statement with a `find` or an `aggregate`, or write a [`SELECT`](mongodb-sql.md), and
+press the same keys: `Ctrl+E` shows the plan the server chose, and `Alt+E` runs the query to
+measure the documents, the index keys and the time of each stage.
 
 ```js
 db.orders.find({status: "paid"}).sort({at: -1})

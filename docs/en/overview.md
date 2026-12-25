@@ -19,7 +19,7 @@ history) and a paged Result grid around a SQL editor with tabs. The binary is ca
 - Panels and editor: run the statement under the cursor or a selection, with saved connections, filling in the query parameters of code pasted as is, or just the subquery or CTE under the cursor; see the [Editor](guides/editor.md).
 - Results: one result tab per statement, range selection, copy in eight formats and export; see [Results](guides/results.md).
 - Connections: SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+, with TLS and a real server-side cancel; see [Connections](guides/connections.md).
-- MongoDB 6.0+: mongosh-style scripts in the editor, documents in the grid or as Extended JSON text, transactions, query plans, and writes that ask first on production when they are destructive; see [MongoDB](guides/mongodb.md).
+- MongoDB 6.0+: mongosh-style scripts and [`SELECT` in SQL](guides/mongodb-sql.md) in the editor, documents in the grid or as Extended JSON text, transactions, query plans, and writes that ask first on production when they are destructive; see [MongoDB](guides/mongodb.md).
 - SSH tunnels: reach a database through a bastion or a chain of them; see [SSH tunnels](guides/ssh-tunnels.md).
 - Docker containers: pick a database container and the connection is filled in, its port looked up again on every connect; see [Docker containers](guides/connections.md#docker-containers).
 - Transactions: autocommit or manual mode per tab, with commit and rollback keys; see [Transactions](guides/transactions.md).

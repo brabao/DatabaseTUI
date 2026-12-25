@@ -57,9 +57,9 @@ servidor), a aba mostra o texto bruto com uma nota.
 
 ## MongoDB
 
-Termine o statement com um `find` ou um `aggregate` e use as mesmas teclas: `Ctrl+E` mostra o
-plano que o servidor escolheu, e `Alt+E` roda a consulta para medir os documentos, as chaves de
-índice e o tempo de cada estágio.
+Termine o statement com um `find` ou um `aggregate`, ou escreva um [`SELECT`](mongodb-sql.md), e
+use as mesmas teclas: `Ctrl+E` mostra o plano que o servidor escolheu, e `Alt+E` roda a consulta
+para medir os documentos, as chaves de índice e o tempo de cada estágio.
 
 ```js
 db.orders.find({status: "paid"}).sort({at: -1})

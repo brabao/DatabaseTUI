@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Editor:** a tab runs mongosh-style JavaScript in an embedded engine: queries,
     aggregations, `use`, `show dbs`, `show collections`, variables and loops, with documents
     in the result grid.
+  - **SQL:** a `SELECT` typed on a MongoDB connection runs, translated to an `aggregate`: one
+    collection or a `JOIN`, conditions with the `NULL` of SQL, groups and aggregates, `ORDER BY`
+    and `LIMIT`. It works in the editor, with highlighting, autocomplete and `EXPLAIN`, in the
+    command line, in MCP and for the AI agent, and "Show generated JavaScript" in the command
+    palette opens what it became. What cannot be translated with the same meaning is refused,
+    with the part and its place.
   - **Autocomplete:** databases, collections and methods and, inside the arguments, the
     collection's fields with their types (from a sample of its documents) and the `$`
     operators of filters, updates, pipeline stages, accumulators and expressions.
@@ -59,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Settings:** `[mongodb]` in `config.toml` sets how many documents are sampled per
     collection (`sample_size`) and the memory and stack a script may use
     (`memory_limit_mb`, `stack_limit_kb`).
-  - A guide in English and Portuguese.
+  - Guides in English and Portuguese: MongoDB, and SQL on MongoDB.
 - A text view of the result (`t` in the Result panel, or its Text button): the rows as JSON,
   after what the statement printed. MongoDB documents show there, and copy and export as
   JSON and JSON Lines, in relaxed Extended JSON (`$oid`, `$date`, …), in the order of their

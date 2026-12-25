@@ -3,11 +3,11 @@ title: MongoDB
 description: Conecte ao MongoDB, rode scripts no estilo do mongosh, leia documentos em grade ou em texto, escreva em transações, veja planos de consulta e faça o mesmo pela linha de comando e pelo MCP.
 ---
 
-Uma conexão MongoDB fala o JavaScript do shell do MongoDB em vez de SQL: você digita
+Uma conexão MongoDB fala o JavaScript do shell do MongoDB: você digita
 `db.orders.find({status: "paid"})` como no mongosh, e os documentos voltam na grade de
-resultado. Esta página cobre como conectar, o editor, os resultados, a escrita, as transações,
-os planos de consulta, o agente de IA, o que pode rodar, e a linha de comando e o servidor MCP.
-MongoDB 6.0 ou mais novo.
+resultado. Um `SELECT` em SQL também funciona (veja [SQL no MongoDB](mongodb-sql.md)). Esta página
+cobre como conectar, o editor, os resultados, a escrita, as transações, os planos de consulta, o
+agente de IA, o que pode rodar, e a linha de comando e o servidor MCP. MongoDB 6.0 ou mais novo.
 
 ![Uma conexão MongoDB: os campos e índices de uma coleção na árvore, um find completado e rodado na grade, os documentos em texto e uma contagem pela linha de comando](../../media/mongodb.gif)
 
@@ -53,6 +53,9 @@ const since = ISODate("2026-01-01")
 db.orders.find({status: "paid", at: {$gte: since}}).sort({at: -1}).limit(20)
 ```
 
+- **SQL:** um statement que começa com `SELECT` é traduzido e roda. Ele termina num `;` ou numa
+  linha em branco, e "Mostrar o JavaScript gerado", na paleta de comandos, mostra em que ele se
+  transforma (veja [SQL no MongoDB](mongodb-sql.md)).
 - **Comandos do shell:** `use <database>`, `show dbs` (ou `show databases`) e `show
   collections` (ou `show tables`).
 - **Database atual:** o `use shop` leva a aba para o `shop`, e um script que roda
@@ -157,9 +160,9 @@ tem transações, e salva cada escrita na hora. Todas as regras estão em
 
 ## Planos de consulta
 
-`Ctrl+E` mostra o plano do `find` ou do `aggregate` com que o statement termina, e `Alt+E`
-também o mede. Nada é escrito, então nenhum dos dois pergunta nada. Num script,
-`cursor.explain()` devolve o plano como documento. Veja [EXPLAIN](explain.md#mongodb).
+`Ctrl+E` mostra o plano do `find` ou do `aggregate` com que o statement termina, ou de um
+`SELECT`, e `Alt+E` também o mede. Nada é escrito, então nenhum dos dois pergunta nada. Num
+script, `cursor.explain()` devolve o plano como documento. Veja [EXPLAIN](explain.md#mongodb).
 
 ## Agente de IA
 
@@ -222,6 +225,8 @@ db.orders.find(paid).sort({at: -1}).limit(5)"
 - O `query` recebe um script inteiro: os statements rodam em ordem, e o resultado é o do
   último. O que o `print` escreveu volta num array `log` (acima da grade em `table`, no
   stderr nos outros formatos de texto).
+- Um `SELECT` também roda, sozinho ou entre os statements do script (veja
+  [SQL no MongoDB](mongodb-sql.md)).
 - Com `--write`, num replica set ou num cluster shardado, o script roda numa transação só: ou
   tudo fica ou nada fica, menos o que não pode rodar numa. O `atomic` da resposta diz qual foi
   o caso. As regras estão em [Escrevendo no MongoDB](cli.md#escrevendo-no-mongodb).
