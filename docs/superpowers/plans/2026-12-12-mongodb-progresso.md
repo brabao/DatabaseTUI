@@ -808,7 +808,7 @@ Spec próprio: `../specs/2026-12-23-sql-para-mongo-design.md`. Plano `2026-12-23
 | Task | Estado | Commits |
 |---|---|---|
 | 1. SQL no meio do JavaScript | concluída | `8dc36a4`, `bcf6180` |
-| 2. ler o `SELECT` | pendente | |
+| 2. ler o `SELECT` | concluída | `76aea4e`, `b635875`, `5183961` |
 | 3. uma coleção | pendente | |
 | 4. agregados | pendente | |
 | 5. `JOIN` | pendente | |
