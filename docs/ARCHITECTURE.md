@@ -18,7 +18,7 @@ section numbers below refer to it.
 | `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let`/`class` rewrite (`mongo::split`), the statement starts an editor tab keeps across edits (`mongo::starts`), the shell commands `use`, `show` and `it` (`mongo::shell`), the method lists of the shell's objects and its global functions, one source for the "not a method" error and autocomplete (`mongo::methods`), the stages and `$` operators (`mongo::operators`), the context and the candidates of autocomplete (`mongo::complete`) and the connection URI (`mongo::uri`: a pasted URI into form fields, the string the driver parses, without credentials or TLS options, and the masked drawing of a URI or of its options), and `SELECT` as an `aggregate` (`mongo::sql`). See [MongoDB (stage 2a)](#mongodb-stage-2a), [MongoDB (stage 2b)](#mongodb-stage-2b), [MongoDB (stage 4)](#mongodb-stage-4) and [MongoDB (stage 5)](#mongodb-stage-5) |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`), the log of what a statement wrote (`db::journal`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `structure` for the fields inferred from sampled documents and the conversion of indexes, `backend` for the server operations the shell needs, `writes` for the ones that change the server, their options and their counts, `tx` for which operations run in a transaction, `outcome` for what is known of a write once it was answered, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
 | `headless` | The core of the command line and the MCP server, without UI: errors and exit codes (`CliError`, `ErrorCode`), the access rules (`headless::access`), connection targets and `--url` (`headless::target`), passwords (`headless::password`), and running statements (`headless::run`) and MongoDB scripts (`headless::script`). Its front ends are `cli` (the `databasetui` commands) and `mcp` (the MCP server); see [MongoDB (stage 2c)](#mongodb-stage-2c) and [MongoDB (stage 3)](#mongodb-stage-3) |
-| `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history), `ai::fates` (what became of the agent's writes on MongoDB) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, `app::ai::mongo` for a MongoDB one, the key and notice) |
+| `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::http` (the transport of every provider: keys, retries and errors, over rustls), `ai::sse` (the framing of the streamed replies), `ai::anthropic` (the Messages API: Anthropic, OpenRouter and Ollama), `ai::responses` (the Responses API: OpenAI and xAI), `ai::openrouter` and `ai::ollama` (their model lists), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history), `ai::fates` (what became of the agent's writes on MongoDB) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, `app::ai::mongo` for a MongoDB one, the keys and notice, the model list) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets; `ssh::tunnel::socks`, the SOCKS5 front of a lease for the MongoDB driver), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys), with generations and per-schema load state, and the indexed read-only `Catalog` view autocomplete queries |
@@ -29,7 +29,7 @@ section numbers below refer to it.
 | `result_text` | The text view of a result: what the statement printed, each loaded row as indented JSON (`TextFlavor::Documents`, relaxed Extended JSON, for MongoDB; `TextFlavor::Rows`, the JSON export's objects, for SQL), then a failed statement's error; only a line index per row is kept |
 | `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
-| `session` | Shape of `session.toml` (open tabs, connections, cursors, panels), loading and serializing it |
+| `session` | Shape of `session.toml` (open tabs, connections, cursors, panels, the AI model chosen), loading and serializing it |
 | `workspace` | Sandboxed SQL folder: listing and file I/O |
 | `config` | Saved connections (network fields, password mode, TLS, transaction mode; never a password), `config.toml` settings (`config::settings`, including `keymap` and `connect_timeout_secs`) and the file-to-connection index (`config::file_connections`, connection and database) |
 | `paths` | Config, data and workspace directories (`DATABASETUI_HOME` override), user-typed paths |
@@ -327,7 +327,8 @@ future channels are in [RELEASING.md](RELEASING.md).
 
 `ai` has no I/O of its own besides the HTTP call and never touches the UI. The loop
 (`ai::agent`) runs as one tokio task per question, started by `spawn_turn(rt, id, spec,
-events)`. It asks the `Provider` (Anthropic over streaming HTTP; a scripted fake in tests),
+events)`. It asks the `Provider` (the Messages or the Responses API over streaming
+HTTP, as `ProviderKind` says; a scripted fake in tests),
 and reports back through `AppEvent::Agent(ConversationId, AgentEvent)` on the same channel
 as every other event: `Delta`s of the reply, the complete `Assistant` message, `ToolCall`,
 `ToolResults`, and the end (`Finished`, `StepLimit` or `Failed`, with the token usage).
@@ -340,6 +341,15 @@ reply dropped without an answer counts as a cancelled call. Only `JoinHandle::ab
 a task; events already queued from an aborted question are still delivered, so each
 question gets a fresh `ConversationId` and the `App` ignores events of ids it no longer
 waits for (a cancelled question, a closed tab, a changed connection).
+
+The next conversation uses the model picked in the list (`Modal::AiModels`, kept in
+`session.toml`), else the `[ai]` provider (`app::ai::models`). A conversation records its
+entry with its first question and keeps it: the history holds the model's own opaque blocks
+(`AssistantTurn::raw`), which another model cannot take. The API keys and their keyring lookups
+are per `ProviderKind` (Ollama has none); the first-use notice is per
+`ProviderSettings::notice_id`, whoever gets the data. OpenRouter's catalog and the models of
+an Ollama server are fetched through the `ProviderFactory` when the list opens, so tests
+script them too.
 
 `run_sql` runs on the agent's own session: a second `spawn_session` with the tab's
 `ConnectionConfig` and database, opened by the first call, kept per conversation and

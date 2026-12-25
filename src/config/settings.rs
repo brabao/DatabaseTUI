@@ -385,12 +385,109 @@ impl Effort {
     }
 }
 
-/// The API a provider entry talks to (`kind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// The service a provider entry talks to (`kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
     /// The Anthropic Messages API.
     Anthropic,
+    /// The OpenAI Responses API.
+    OpenAi,
+    /// The xAI API (Grok), in the Responses format too.
+    XAi,
+    /// OpenRouter: the models of many companies behind one key.
+    OpenRouter,
+    /// An Ollama server: models that run on the user's own machine.
+    Ollama,
+}
+
+impl ProviderKind {
+    /// Every service, in the order the model list shows them.
+    pub const ALL: [ProviderKind; 5] = [
+        ProviderKind::Anthropic,
+        ProviderKind::OpenAi,
+        ProviderKind::XAi,
+        ProviderKind::Ollama,
+        ProviderKind::OpenRouter,
+    ];
+
+    /// Its value in `config.toml` and `connections.toml`, and the name of
+    /// the entry that exists without any configuration.
+    pub fn id(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::OpenAi => "openai",
+            ProviderKind::XAi => "xai",
+            ProviderKind::OpenRouter => "openrouter",
+            ProviderKind::Ollama => "ollama",
+        }
+    }
+
+    /// Its name on the screen.
+    pub fn name(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => "Anthropic",
+            ProviderKind::OpenAi => "OpenAI",
+            ProviderKind::XAi => "xAI",
+            ProviderKind::OpenRouter => "OpenRouter",
+            ProviderKind::Ollama => "Ollama",
+        }
+    }
+
+    /// The environment variable its API key is read from; `None`: it takes
+    /// no key.
+    pub fn key_var(self) -> Option<&'static str> {
+        match self {
+            ProviderKind::Anthropic => Some("ANTHROPIC_API_KEY"),
+            ProviderKind::OpenAi => Some("OPENAI_API_KEY"),
+            ProviderKind::XAi => Some("XAI_API_KEY"),
+            ProviderKind::OpenRouter => Some("OPENROUTER_API_KEY"),
+            ProviderKind::Ollama => None,
+        }
+    }
+
+    /// Whether it asks for an API key.
+    pub fn needs_key(self) -> bool {
+        self.key_var().is_some()
+    }
+
+    /// The keyring id of its API key.
+    pub fn key_id(self) -> String {
+        format!("ai-provider:{}", self.id())
+    }
+
+    /// The model of an entry that names none; empty for Ollama, where it
+    /// depends on what is installed.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => DEFAULT_AI_MODEL,
+            ProviderKind::OpenAi => DEFAULT_OPENAI_MODEL,
+            ProviderKind::XAi => DEFAULT_XAI_MODEL,
+            ProviderKind::OpenRouter => DEFAULT_OPENROUTER_MODEL,
+            ProviderKind::Ollama => "",
+        }
+    }
+
+    /// The models listed for a direct key: those that did well as
+    /// OpenRouter's (see [`crate::ai::openrouter::RECOMMENDED`]).
+    pub fn suggested_models(self) -> &'static [&'static str] {
+        match self {
+            ProviderKind::OpenAi => &[DEFAULT_OPENAI_MODEL, "gpt-6-luna"],
+            ProviderKind::XAi => &[DEFAULT_XAI_MODEL],
+            ProviderKind::Anthropic | ProviderKind::OpenRouter | ProviderKind::Ollama => &[],
+        }
+    }
+
+    /// Where its API is, without the `/v1/…` path.
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => "https://api.anthropic.com",
+            ProviderKind::OpenAi => "https://api.openai.com",
+            ProviderKind::XAi => "https://api.x.ai",
+            ProviderKind::OpenRouter => "https://openrouter.ai/api",
+            ProviderKind::Ollama => "http://localhost:11434",
+        }
+    }
 }
 
 /// One `[ai.providers.<name>]` entry.
@@ -398,24 +495,75 @@ pub enum ProviderKind {
 pub struct ProviderSettings {
     /// Which API adapter to use.
     pub kind: ProviderKind,
-    /// The model id.
+    /// The model id; empty when an Ollama entry names none.
     pub model: String,
     /// The reasoning effort.
     pub effort: Effort,
+    /// Where the API is (no `/` at the end); only Ollama's can be changed.
+    pub base_url: String,
+}
+
+impl ProviderSettings {
+    /// The defaults of an entry of `kind`.
+    pub fn of(kind: ProviderKind) -> ProviderSettings {
+        ProviderSettings {
+            kind,
+            model: kind.default_model().to_string(),
+            effort: Effort::High,
+            base_url: kind.default_base_url().to_string(),
+        }
+    }
+
+    /// Whether the model's name is of one of Ollama's cloud models, which
+    /// the local server passes on to Ollama's own (`gpt-oss:120b-cloud`,
+    /// `x:cloud`). One may have any other name too: the server knows
+    /// ([`crate::ai::ollama::LocalModel::cloud`]).
+    pub fn ollama_cloud(&self) -> bool {
+        self.kind == ProviderKind::Ollama
+            && self
+                .model
+                .rsplit_once([':', '-'])
+                .is_some_and(|(_, tag)| tag.eq_ignore_ascii_case("cloud"))
+    }
+
+    /// Whether the API is on this machine.
+    pub fn on_this_machine(&self) -> bool {
+        is_loopback(&self.base_url)
+    }
+
+    /// What the first-use notice is accepted for: whoever gets the data.
+    /// Another Ollama server, or a model that runs in its cloud (`cloud`),
+    /// is asked about on its own.
+    pub fn notice_id(&self, cloud: bool) -> String {
+        let mut id = self.kind.id().to_string();
+        if cloud {
+            id.push_str("-cloud");
+        }
+        if self.base_url != self.kind.default_base_url() {
+            id.push(' ');
+            id.push_str(&self.base_url);
+        }
+        id
+    }
 }
 
 impl Default for ProviderSettings {
     fn default() -> Self {
-        ProviderSettings {
-            kind: ProviderKind::Anthropic,
-            model: DEFAULT_AI_MODEL.to_string(),
-            effort: Effort::High,
-        }
+        ProviderSettings::of(ProviderKind::Anthropic)
     }
 }
 
-/// Default model of a provider.
+/// Default model of the Anthropic API.
 pub const DEFAULT_AI_MODEL: &str = "claude-opus-5-5";
+
+/// Default model of the OpenAI API.
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-sol";
+
+/// Default model of the xAI API.
+pub const DEFAULT_XAI_MODEL: &str = "grok-4.7";
+
+/// Default model of OpenRouter: the same one, under its name there.
+pub const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-opus-5.5";
 
 /// Name of the provider entry that exists without any configuration.
 pub const DEFAULT_AI_PROVIDER: &str = "anthropic";
@@ -456,8 +604,8 @@ impl Default for AgentSettings {
 pub struct AiSettings {
     /// Name of the entry of `providers` in use.
     pub provider: String,
-    /// The configured providers; always holds `anthropic` unless the file
-    /// overrides it.
+    /// The configured providers; always holds one of each kind, named by
+    /// its [`ProviderKind::id`], which the file may change.
     pub providers: BTreeMap<String, ProviderSettings>,
     /// Agent limits.
     pub agent: AgentSettings,
@@ -467,10 +615,10 @@ impl Default for AiSettings {
     fn default() -> Self {
         AiSettings {
             provider: DEFAULT_AI_PROVIDER.to_string(),
-            providers: BTreeMap::from([(
-                DEFAULT_AI_PROVIDER.to_string(),
-                ProviderSettings::default(),
-            )]),
+            providers: ProviderKind::ALL
+                .into_iter()
+                .map(|k| (k.id().to_string(), ProviderSettings::of(k)))
+                .collect(),
             agent: AgentSettings::default(),
         }
     }
@@ -596,14 +744,26 @@ fn parse_provider(
     if let Some(v) = table.get("kind") {
         let key = format!("ai.providers.{name}.kind");
         match v.as_str() {
-            Some("anthropic") => out.kind = ProviderKind::Anthropic,
             Some("openai-compatible") => {
                 warnings.push(trf(
                     Msg::AiProviderUnsupported,
                     &[("key", &key), ("kind", &v)],
                 ));
             }
-            _ => warnings.push(ai_invalid(&key, v)),
+            k => match ProviderKind::ALL.into_iter().find(|p| k == Some(p.id())) {
+                // Another service has other models.
+                Some(kind) if kind != out.kind => out = ProviderSettings::of(kind),
+                Some(_) => {}
+                None => warnings.push(ai_invalid(&key, v)),
+            },
+        }
+    }
+    if let Some(v) = table.get("base_url") {
+        // Only a server of the user's own has an address to tell: a key is
+        // never sent anywhere but to its service.
+        match v.as_str().and_then(server_url) {
+            Some(url) if out.kind == ProviderKind::Ollama => out.base_url = url,
+            _ => warnings.push(ai_invalid(&format!("ai.providers.{name}.base_url"), v)),
         }
     }
     if let Some(v) = table.get("model") {
@@ -619,6 +779,32 @@ fn parse_provider(
         }
     }
     out
+}
+
+/// Whether `url` is of this machine.
+pub fn is_loopback(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The address of an `http://` or `https://` server, without the `/` at its
+/// end; `None` when `text` is not one.
+fn server_url(text: &str) -> Option<String> {
+    let url = reqwest::Url::parse(text.trim()).ok()?;
+    let plain = matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    plain.then(|| url.as_str().trim_end_matches('/').to_string())
 }
 
 /// Default of [`Settings::connect_timeout`].
@@ -1286,13 +1472,116 @@ mod tests {
              query_timeout = 3600\n",
         );
         assert_eq!(warn, None);
-        assert_eq!(s.ai.providers.len(), 2);
+        assert_eq!(s.ai.providers.len(), ProviderKind::ALL.len() + 1);
         let (name, p) = s.ai.active().unwrap();
         assert_eq!(
             (name, p.model.as_str(), p.effort),
             ("work", "m", Effort::Max)
         );
         assert_eq!(s.ai.agent.query_timeout, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn openrouter_exists_without_configuration() {
+        let (s, warn) = ai_load("[ai]\nprovider = \"openrouter\"\n");
+        assert_eq!(warn, None);
+        let (name, p) = s.ai.active().unwrap();
+        assert_eq!(name, "openrouter");
+        assert_eq!(*p, ProviderSettings::of(ProviderKind::OpenRouter));
+        assert_eq!(p.model, "anthropic/claude-opus-5.5");
+
+        // Its own table keeps the kind; another entry names it.
+        let (s, warn) = ai_load(
+            "[ai]\nprovider = \"cheap\"\n[ai.providers.openrouter]\nmodel = \"x-ai/grok-4.7\"\n\
+             [ai.providers.cheap]\nkind = \"openrouter\"\neffort = \"low\"\n",
+        );
+        assert_eq!(warn, None);
+        let p = &s.ai.providers["openrouter"];
+        assert_eq!(
+            (p.kind, p.model.as_str()),
+            (ProviderKind::OpenRouter, "x-ai/grok-4.7")
+        );
+        let (_, p) = s.ai.active().unwrap();
+        assert_eq!(
+            (p.kind, p.model.as_str(), p.effort),
+            (
+                ProviderKind::OpenRouter,
+                "anthropic/claude-opus-5.5",
+                Effort::Low
+            )
+        );
+    }
+
+    #[test]
+    fn every_provider_exists_without_configuration() {
+        for (id, model) in [
+            ("anthropic", "claude-opus-5-5"),
+            ("openai", "gpt-6.2-sol"),
+            ("xai", "grok-4.7"),
+            ("ollama", ""),
+            ("openrouter", "anthropic/claude-opus-5.5"),
+        ] {
+            let (s, warn) = ai_load(&format!("[ai]\nprovider = \"{id}\"\n"));
+            assert_eq!(warn, None);
+            let (name, p) = s.ai.active().unwrap();
+            assert_eq!((name, p.kind.id(), p.model.as_str()), (id, id, model));
+        }
+    }
+
+    #[test]
+    fn only_ollama_takes_an_address() {
+        let (s, warn) = ai_load(
+            "[ai.providers.ollama]\nmodel = \"qwen3\"\nbase_url = \"http://192.168.0.9:11434/\"\n",
+        );
+        assert_eq!(warn, None);
+        let p = &s.ai.providers["ollama"];
+        assert_eq!(p.base_url, "http://192.168.0.9:11434");
+        assert_eq!(p.model, "qwen3");
+        for bad in [
+            "[ai.providers.ollama]\nbase_url = \"localhost:11434\"\n",
+            "[ai.providers.ollama]\nbase_url = \"file:///etc\"\n",
+            "[ai.providers.ollama]\nbase_url = \"http://me:pw@host\"\n",
+            "[ai.providers.ollama]\nbase_url = 3\n",
+            // A key goes to its own service only.
+            "[ai.providers.openai]\nbase_url = \"https://example.com\"\n",
+        ] {
+            let (s, warn) = ai_load(bad);
+            assert!(warn.unwrap().contains("base_url"), "{bad}");
+            assert_eq!(s.ai, AiSettings::default(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn loopback_addresses() {
+        for (url, is) in [
+            ("http://localhost:11434", true),
+            ("http://127.0.0.2:1", true),
+            ("http://[::1]:11434", true),
+            ("http://192.168.0.9:11434", false),
+            ("http://localhost.example.com", false),
+        ] {
+            assert_eq!(is_loopback(url), is, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_notice_is_for_whoever_gets_the_data() {
+        let mut p = ProviderSettings::of(ProviderKind::Ollama);
+        p.model = "qwen3:4b".into();
+        assert!(!p.ollama_cloud());
+        for cloud in ["gpt-oss:120b-cloud", "kimi:cloud", "x:120b-CLOUD"] {
+            p.model = cloud.into();
+            assert!(p.ollama_cloud(), "{cloud}");
+        }
+        p.model = "cloud-tuned".into();
+        assert!(!p.ollama_cloud());
+        assert_eq!(p.notice_id(false), "ollama");
+        assert_eq!(p.notice_id(true), "ollama-cloud");
+        p.base_url = "http://box:11434".into();
+        assert_eq!(p.notice_id(false), "ollama http://box:11434");
+        assert_eq!(p.notice_id(true), "ollama-cloud http://box:11434");
+        let xai = ProviderSettings::of(ProviderKind::XAi);
+        assert_eq!(xai.notice_id(false), "xai");
     }
 
     #[test]

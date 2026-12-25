@@ -154,8 +154,9 @@ Things databasetui does not do, or does differently from what you might expect, 
   locks until you commit or roll back. On MongoDB the server ends the transaction about 60
   seconds after it opens, idle or not, and any statement of the agent that fails undoes what
   you had not committed.
-- Only the Anthropic API is supported; there is no masking of columns, and the rows the
-  agent reads are sent to the provider. Conversations are not saved between runs, and the
+- The Anthropic, OpenAI and xAI APIs, OpenRouter and Ollama are supported (not Google's API
+  directly, nor LM Studio and other local servers); there is no masking of columns, and the rows the
+  agent reads are sent to the provider (with a local model, a program on your machine). Conversations are not saved between runs, and the
   mode always starts in Read-only. See the [AI agent guide](../guides/ai-agent.md).
 
 ## Formatter and plans

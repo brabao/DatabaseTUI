@@ -7,18 +7,157 @@ A aba IA é um agente que conversa com você sobre o banco da aba do editor em q
 
 ![Perguntando ao agente de IA por que uma consulta está lenta e deixando que ele crie um índice](../../media/ai.gif)
 
-A primeira versão fala com a API da Anthropic. As suas perguntas, a estrutura do banco e as linhas das consultas que o agente roda saem da sua máquina (veja [O que vai para o provedor](#o-que-vai-para-o-provedor)).
+Ele roda na API da Anthropic, da OpenAI ou da xAI com a sua própria chave, em qualquer modelo do [OpenRouter](https://openrouter.ai) que saiba usar ferramentas (GPT, Grok, Gemini, DeepSeek e muitos outros), ou num [modelo local com o Ollama](#modelos-locais-com-o-ollama), sem chave: veja [Escolher o modelo](#escolher-o-modelo). A não ser que o modelo seja local, as suas perguntas, a estrutura do banco e as linhas das consultas que o agente roda saem da sua máquina (veja [O que vai para o provedor](#o-que-vai-para-o-provedor)).
+
+## Começo rápido
+
+Você precisa de uma [conexão](connections.md) salva e de **um** destes provedores:
+
+| Provedor | Modelos | Escolha se | Você precisa de | Quem recebe os seus dados |
+|---|---|---|---|---|
+| Anthropic (padrão) | Claude | você tem uma chave da Anthropic | uma chave de [platform.claude.com](https://platform.claude.com) | a Anthropic |
+| OpenAI | GPT | você tem uma chave da OpenAI | uma chave de [platform.openai.com](https://platform.openai.com/api-keys) | a OpenAI |
+| xAI | Grok | você tem uma chave da xAI | uma chave de [console.x.ai](https://console.x.ai) | a xAI |
+| OpenRouter | centenas, de muitas empresas, com uma chave só | você quer escolher ou comparar modelos | uma chave de [openrouter.ai](https://openrouter.ai/settings/keys) | o OpenRouter e a empresa que roda o modelo |
+| Ollama | os que você instalar | os seus dados não podem sair da sua máquina | o [Ollama](https://ollama.com) rodando, e uma boa placa de vídeo ou paciência | ninguém |
+
+Todos menos o Ollama cobram pelo uso, numa conta com créditos lá. Uma assinatura do ChatGPT, do Claude ou do Grok não é uma chave de API e não funciona aqui (veja as [Perguntas frequentes](../faq.md#posso-usar-a-minha-assinatura-do-chatgpt-ou-do-claude-na-aba-ia)).
+
+**Com a OpenAI, a xAI ou o OpenRouter:**
+
+1. Crie uma chave no provedor e adicione créditos à conta.
+2. No databasetui, escolha a conexão da aba com `F6` e abra a aba IA com `Alt+5`.
+3. Tecle `Ctrl+P`, execute "IA: escolher o modelo", escolha um modelo daquele provedor e tecle `Enter`. No OpenRouter, escolha um marcado com `★`.
+4. O diálogo da chave abre: cole a chave e tecle `Enter`. Ela só é pedida uma vez.
+5. Digite uma pergunta e tecle `Enter`. A primeira em cada conexão mostra um aviso sobre o que é enviado; `Enter` aceita.
+
+**Com a Anthropic:** faça os passos 2, 4 e 5 (envie a pergunta primeiro e o diálogo da chave abre sozinho). Não há o que escolher: ela é o padrão.
+
+**Com o Ollama:** veja [Modelos locais com o Ollama](#modelos-locais-com-o-ollama).
+
+O agente começa no [modo Leitura](#os-dois-modos): ele não consegue alterar os seus dados até você mesmo trocar o modo.
 
 ## Configurar a chave de API
 
-A chave vem de um de dois lugares:
+Cada provedor tem a sua chave, e só o que você usa precisa dela (o Ollama não tem):
 
-- A variável de ambiente `ANTHROPIC_API_KEY`. Quando ela existe, ela vale, e uma chave salva no diálogo não é usada enquanto isso.
-- O chaveiro do sistema, com o id `ai-provider:anthropic`, como as senhas das conexões. Ele é consultado na primeira vez que a aba IA é mostrada.
+| Provedor | Variável de ambiente | Id no chaveiro do sistema |
+|---|---|---|
+| Anthropic | `ANTHROPIC_API_KEY` | `ai-provider:anthropic` |
+| OpenAI | `OPENAI_API_KEY` | `ai-provider:openai` |
+| xAI | `XAI_API_KEY` | `ai-provider:xai` |
+| OpenRouter | `OPENROUTER_API_KEY` | `ai-provider:openrouter` |
 
-Para digitar uma chave, tecle `Ctrl+P` e execute "IA: configurar a chave de API" (ou envie uma pergunta sem chave: o diálogo abre sozinho e a pergunta segue assim que a chave é salva). `Enter` salva, `Ctrl+D` apaga a chave salva e `Esc` cancela. Quando o chaveiro não está disponível, a chave fica só na memória, durante a execução, e a barra de status avisa.
+A variável de ambiente vale quando existe: uma chave salva no diálogo não é usada enquanto isso. O chaveiro do sistema, onde também ficam as senhas das conexões, é consultado na primeira vez que a aba IA é mostrada com aquele provedor.
+
+Para digitar a chave do provedor em uso, tecle `Ctrl+P` e execute "IA: configurar a chave de API" (ou envie uma pergunta sem chave: o diálogo abre sozinho e a pergunta segue assim que a chave é salva). `Enter` salva, `Ctrl+D` apaga a chave salva e `Esc` cancela. Quando o chaveiro não está disponível, a chave fica só na memória, durante a execução, e a barra de status avisa.
 
 A chave nunca aparece no `config.toml`, no histórico, numa mensagem de erro nem na tela. Uma chave que o provedor rejeita mostra um erro com a tecla que abre o diálogo de novo.
+
+## Escolher o modelo
+
+Tecle `Ctrl+P` e execute "IA: escolher o modelo", ou clique em `❖` na borda de cima da aba:
+
+```text
+╭ Modelo da IA ──────────────────────────────────────────╮
+│ > gpt                                                  │
+│                               contexto     entra / sai │
+│  ★ openai/gpt-6-luna                1M     0.05 / 0.25 │
+│  ★ openai/gpt-6.2-sol               1M          2 / 10 │
+│ ● em uso · ★ recomendado · US$ por milhão de tokens    │
+╰ Digite para buscar · Enter escolher · Esc cancelar ────╯
+```
+
+Os modelos e preços acima são um exemplo; a lista mostra sempre os atuais.
+
+| Na lista | O que é |
+|---|---|
+| `Anthropic · …` | O modelo do seu `config.toml`, na API da Anthropic, com a sua chave da Anthropic |
+| `OpenAI · …`, `xAI · …` | Um modelo GPT ou Grok, direto da empresa, com a sua chave de lá (`chave própria` na coluna do preço). Só aparecem os que foram bem nos nossos testes; [qualquer outro](#usar-outro-modelo-da-openai-ou-da-xai) se põe no `config.toml` |
+| `Ollama · …` | Um modelo instalado no seu Ollama que sabe usar ferramentas |
+| `empresa/modelo` | Um modelo do OpenRouter, com a sua chave do OpenRouter. Só aparecem os que sabem usar ferramentas, porque é por elas que o agente trabalha |
+| `●` | O modelo que a conversa atual usa |
+| `★` | Recomendado: nos nossos testes ele explorou um banco pequeno e descobriu por que uma soma saiu errada |
+| `contexto` | Quantos tokens o modelo consegue ler de uma vez (`262k`, `1M`) |
+| `entra / sai` | Dólares por milhão de tokens enviados / recebidos; `grátis`, ou `—` quando varia ou não é conhecido. `chave própria`: veja o preço na empresa. `local`: não custa nada, roda no seu Ollama |
+
+Digite para buscar (basta parte do nome), `↑`/`↓` e `PgUp`/`PgDn` movem, `Enter` escolhe e `Esc` não muda nada. O mesmo modelo pode aparecer duas vezes (`xAI · grok-4.7` com a sua chave da xAI e `x-ai/grok-4.7` pelo OpenRouter); a busca mostra primeiro aquele cuja chave está em uso ou na variável de ambiente.
+
+> **Modelos sem `★` pedem cuidado.** Muitos deles, principalmente os pequenos e baratos, usam as ferramentas corretamente e depois respondem errado com confiança. Leia o SQL que o agente mostra antes de confiar no número.
+
+O que acontece quando você escolhe:
+
+- **A escolha é lembrada.** Ela fica em `session.toml` para as próximas execuções e vale mais que `[ai] provider` do `config.toml`. Para voltar, escolha o modelo do seu `config.toml` na mesma lista.
+- **A conversa recomeça** na aba atual do editor, porque um modelo não consegue continuar o raciocínio de outro. Se o agente tem uma transação aberta, o app pergunta antes se é commit ou rollback, e `Esc` mantém a conversa com o modelo dela. As outras abas do editor seguem com o delas até você começar uma conversa nova nelas.
+- **A chave é pedida** se aquele provedor ainda não tem uma.
+
+Os modelos do OpenRouter vêm do site dele quando você abre a lista, sem a sua chave, e são guardados até você sair; os do Ollama são consultados toda vez. Sem rede ela avisa e continua oferecendo os outros.
+
+Para definir o OpenRouter num arquivo (por exemplo, para levar a mesma configuração a várias máquinas), use o `config.toml`; o id do modelo é o que a lista mostra:
+
+```toml
+[ai]
+provider = "openrouter"
+
+[ai.providers.openrouter]
+model = "x-ai/grok-4.7"
+effort = "medium"
+```
+
+Uma escolha feita na tela continua valendo mais que esse arquivo.
+
+### Usar outro modelo da OpenAI ou da xAI
+
+Escreva o id dele, como a empresa o chama, no `config.toml`. Ele passa a aparecer na lista também:
+
+```toml
+[ai]
+provider = "openai"
+
+[ai.providers.openai]
+model = "gpt-6.1-terra"
+```
+
+Para o Grok, use `provider = "xai"` e `[ai.providers.xai]`. O modelo precisa usar ferramentas pela API Responses da empresa; se não for o caso, o erro do provedor diz por quê.
+
+## Modelos locais com o Ollama
+
+O [Ollama](https://ollama.com) roda modelos no seu próprio computador. Não há chave nem custo, e nada do que você pergunta ou lê do banco sai da máquina.
+
+1. Instale o Ollama e um modelo que saiba usar ferramentas:
+
+   ```sh
+   ollama pull qwen3
+   ```
+
+2. Dê mais contexto aos modelos. O agente lê estruturas e linhas, e os 4.096 tokens de costume enchem em uma ou duas perguntas. Feche o Ollama e o inicie com:
+
+   ```sh
+   OLLAMA_CONTEXT_LENGTH=32768 ollama serve
+   ```
+
+   Se o Ollama roda como serviço, defina a variável nele. Mais contexto ocupa mais memória.
+3. No databasetui, abra a aba IA (`Alt+5`), tecle `Ctrl+P`, execute "IA: escolher o modelo" e escolha um `Ollama · …`.
+
+O que esperar:
+
+- **A qualidade é a do modelo.** Nos nossos testes, um de 4 bilhões de parâmetros usou as ferramentas e acertou perguntas simples, mas às vezes escreveu a consulta sem executá-la (bastou pedir que executasse). Prefira o maior modelo que caiba na memória da sua placa de vídeo e confira o SQL.
+- **Pode ser lento.** Sem placa de vídeo, uma resposta leva de segundos a minutos. O databasetui espera até 10 minutos por um modelo calado enquanto carrega ou lê; `F9` cancela.
+- **Só aparecem os modelos que usam ferramentas.** Se o seu não está na lista, `ollama show <modelo>` diz o que ele sabe fazer.
+- **Modelos na nuvem não são locais.** Os que têm nome terminado em `cloud` passam pelo seu Ollama até os servidores da empresa Ollama. A lista os marca com `conta Ollama`, e eles têm um aviso próprio.
+
+Para usar o Ollama de outra máquina da sua rede, informe o endereço:
+
+```toml
+[ai]
+provider = "ollama"
+
+[ai.providers.ollama]
+model = "qwen3:14b"
+base_url = "http://192.168.0.10:11434"
+```
+
+Aí os dados vão para aquela máquina, sem criptografia num endereço `http://`, e o aviso diz o nome dela. Se o seu sistema usa um proxy (`HTTP_PROXY`), inclua o endereço em `NO_PROXY`. O LM Studio e outros servidores locais ainda não são suportados.
 
 ## A aba IA
 
@@ -43,7 +182,7 @@ O cabeçalho mostra a conexão, o modelo e o modo; depois de cada resposta, uma 
 | `F9` | Cancelar a resposta em andamento e a consulta do agente em execução |
 | `F7` / `F8` | Commit / rollback da transação do agente (modo Livre, aba IA focada) |
 
-O que você digita vai para a linha da pergunta, então `Space`, `y` e `o` só agem com uma chamada selecionada (o texto colado também vai para ela, com as quebras de linha trocadas por espaços): com a linha vazia, `↑` seleciona a última chamada e `↑`/`↓` andam entre as chamadas; `Esc` ou digitar um caractere volta para a linha. `PgUp`/`PgDn` rolam. "Configurar a chave de API" fica só na paleta. Todas as teclas são remapeáveis em `[keys]` e `[keys.ai]` (veja [Remapear teclas](../customization/remapping-keys.md)) e estão em [Atalhos](../reference/shortcuts.md#ia-painel-em-foco).
+O que você digita vai para a linha da pergunta, então `Space`, `y` e `o` só agem com uma chamada selecionada (o texto colado também vai para ela, com as quebras de linha trocadas por espaços): com a linha vazia, `↑` seleciona a última chamada e `↑`/`↓` andam entre as chamadas; `Esc` ou digitar um caractere volta para a linha. `PgUp`/`PgDn` rolam. "Escolher o modelo" e "configurar a chave de API" ficam só na paleta. Todas as teclas são remapeáveis em `[keys]` e `[keys.ai]` (veja [Remapear teclas](../customization/remapping-keys.md)) e estão em [Atalhos](../reference/shortcuts.md#ia-painel-em-foco).
 
 O agente roda fora da thread da interface: o editor continua utilizável enquanto ele trabalha, e uma pergunta pode ser cancelada com `F9` a qualquer momento (a conversa fica como estava até ali). `Ctrl+L` é recusado enquanto uma pergunta roda; `Ctrl+N` a cancela e recomeça.
 
@@ -147,14 +286,20 @@ A barra de status traz a contagem, como `Escritas do agente: salvas 1, perdidas 
 
 ## O que vai para o provedor
 
-Com o provedor Anthropic, cada pergunta envia:
+Cada pergunta envia ao provedor:
 
 - O **prompt de sistema**: o papel, as regras de trabalho, o motor e a versão, o banco atual, o caminho de busca de schemas e, quando há no máximo 200 tabelas e views no cache, os nomes delas. Acima disso, o agente usa `list_tables`. Ele também traz o modo; uma troca posterior vai como mensagem.
 - As suas **perguntas** e as mensagens anteriores do próprio agente, inclusive o resumo do raciocínio.
 - Os **resultados das ferramentas**: schemas e tabelas (do cache de metadados); de cada tabela que ele descreve, as colunas, a chave primária, os índices (nomes e colunas), as chaves estrangeiras e as chaves estrangeiras de outras tabelas que apontam para ela; e as linhas de cada `run_sql`, cortadas como descrito [abaixo](#limites-e-custo). São linhas reais do seu banco. No MongoDB eles são, de cada coleção que ele descreve, os campos com os tipos (de uma amostra dos documentos) e os índices, e, de cada `run_query`, os documentos, o que o script imprimiu e as respostas às escritas.
 - O **contexto do editor**, só quando o agente o pede (`get_editor_context`): o statement sob o cursor ou a seleção, e o último executado na aba, com um resumo do resultado.
 
-A chave de API vai como credencial do pedido e em mais nenhum lugar. Não há mascaramento de colunas nem restrição por conexão: o que o usuário da conexão consegue ler, o agente consegue enviar. Na primeira pergunta numa conexão, um aviso diz o provedor e o modelo e pede para aceitar (`Enter`). A aceitação é salva junto da conexão como `ai_notice_accepted = true` no `connections.toml` e não é perguntada de novo; recusar (`Esc`) não envia nada e mantém o texto que você digitou.
+A chave de API vai como credencial do pedido e em mais nenhum lugar. Não há mascaramento de colunas nem restrição por conexão: o que o usuário da conexão consegue ler, o agente consegue enviar. Na primeira pergunta numa conexão, um aviso diz o provedor e o modelo e pede para aceitar (`Enter`). A aceitação é salva junto da conexão no `connections.toml` (`ai_notice_accepted = true` para a Anthropic, os nomes dos outros em `ai_notice_accepted_for`) e não é perguntada de novo para aquele provedor; recusar (`Esc`) não envia nada e mantém o texto que você digitou.
+
+Com o OpenRouter, tudo isso vai para o OpenRouter **e** para a empresa que roda o modelo escolhido, agora ou depois. Quais empresas podem guardar os seus dados ou treinar com eles se define nas opções de privacidade da sua conta do OpenRouter; o databasetui não envia nada sobre isso.
+
+Com a OpenAI e a xAI, cada pedido diz à empresa para não armazenar a resposta (`store: false`), e a conversa inteira vai de novo a cada pergunta; o que elas ainda guardam, e por quanto tempo, está nos termos da sua conta.
+
+Com um modelo local do Ollama nada sai da sua máquina: "o provedor" acima é um programa dentro dela.
 
 Os comandos do agente entram no histórico da Saída marcados com `[IA]`, com os seus resultados, como os seus.
 
@@ -170,4 +315,26 @@ As opções de `[ai.agent]` no `config.toml` limitam o que o agente faz (veja a 
 
 Um resultado enviado ao modelo também tem limites fixos: no máximo 32 KB de texto, e cada célula cortada em 500 caracteres. Valores binários vão como `<N bytes>`. Os erros do banco voltam para o agente como erros que ele consegue ler e corrigir.
 
-O provedor e o modelo ficam em `[ai]` e `[ai.providers.<nome>]`: por padrão `claude-opus-5-5` com esforço `high`. Os tokens de cada pergunta (entrada, saída e lidos do cache) aparecem depois da resposta; não há conversão para dinheiro, porque os preços mudam. Uma investigação longa, com muitas chamadas, custa mais: use "nova conversa" (`Ctrl+N`) ao mudar de assunto, e um `effort` ou `max_steps` menor para gastar menos.
+O provedor e o modelo ficam em `[ai]` e `[ai.providers.<nome>]`, a não ser que você tenha [escolhido outro](#escolher-o-modelo) na tela: por padrão `claude-opus-5-5` com esforço `high`. O `effort` vale para qualquer modelo que você escolher no mesmo provedor. Os tokens de cada pergunta (entrada, saída e lidos do cache) aparecem depois da resposta; não há conversão para dinheiro, porque os preços mudam: multiplique-os pelos preços da [lista de modelos](#escolher-o-modelo) ou veja o custo exato na sua conta no provedor.
+
+Uma resposta tem no máximo 64.000 tokens na API da Anthropic, 32.000 na OpenAI e na xAI, e 16.000 no OpenRouter e no Ollama. A xAI não tem o esforço `max`: ele vira `xhigh`. O OpenRouter reserva o custo da resposta mais longa possível antes de começar, então um modelo caro pode ser recusado por falta de crédito enquanto um barato ainda funciona.
+
+Uma investigação longa, com muitas chamadas, custa mais: use "nova conversa" (`Ctrl+N`) ao mudar de assunto, e um `effort` ou `max_steps` menor para gastar menos.
+
+## Quando algo dá errado
+
+| O que aparece | O que significa | O que fazer |
+|---|---|---|
+| "Sem chave de API da …" | Aquele provedor não tem chave salva e a variável dele não está definida | `Enter` na aba IA para digitá-la, ou escolha um modelo do provedor cuja chave você tem |
+| "Chave de API inválida" | O provedor rejeitou a chave (errada, apagada ou vencida) | "IA: configurar a chave de API" na paleta. Se o diálogo disser que a variável de ambiente manda, corrija a variável |
+| "Crédito insuficiente no provedor" | A conta não cobre a resposta mais longa possível, mesmo que ainda tenha algum crédito | Adicione créditos no provedor ([OpenRouter](https://openrouter.ai/settings/credits)) ou escolha um modelo mais barato |
+| "O provedor rejeitou a requisição: …" | O motivo dado pelo provedor vem em seguida: um modelo que não existe mais ou uma regra da sua conta | No OpenRouter, escolha outro modelo ou confira as [opções de privacidade](https://openrouter.ai/settings/privacy), que podem deixar um modelo sem ninguém para rodá-lo. Na OpenAI, alguns modelos podem pedir antes que você verifique a organização |
+| "O Ollama não responde em …" | Não há nada rodando naquele endereço | Abra o Ollama ou execute `ollama serve`; se ele está em outro lugar, defina o [`base_url`](#modelos-locais-com-o-ollama) |
+| "… exceeds the available context size" | A conversa não cabe mais no modelo local | Comece uma nova (`Ctrl+N`) e [aumente o contexto](#modelos-locais-com-o-ollama) |
+| "Ollama: nenhum modelo instalado usa ferramentas" | O Ollama está rodando, mas nenhum modelo dele pode ser o agente | Instale um que possa, como o `qwen3` |
+| "Limite de requisições" ou "sobrecarregado" | O provedor está ocupado; o databasetui já tentou de novo duas vezes | Espere um pouco e pergunte de novo |
+| "OpenRouter: …" na lista de modelos | A lista não veio (em geral, falta de rede) | Abra a lista de novo: ela tenta outra vez. Os modelos do seu `config.toml` continuam funcionando |
+| "… não é uma entrada de [ai.providers]" | O nome no `config.toml` está errado | Corrija o arquivo ou escolha um modelo na lista |
+| A resposta não bate com os dados | O modelo errou | Selecione a chamada com `↑` e tecle `o` para rodar o SQL você mesmo; prefira um modelo com `★` |
+
+A pergunta digitada nunca se perde por falta de chave ou por um aviso recusado: ela fica na linha de entrada.

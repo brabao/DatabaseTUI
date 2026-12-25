@@ -157,8 +157,9 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   linhas até você fazer commit ou rollback. No MongoDB o servidor encerra a transação cerca
   de 60 segundos depois que ela abre, parada ou não, e qualquer comando do agente que falha
   desfaz o que ainda não teve commit.
-- Só a API da Anthropic é suportada; não há mascaramento de colunas, e as linhas que o
-  agente lê são enviadas ao provedor. As conversas não são salvas entre execuções, e o
+- As APIs da Anthropic, da OpenAI e da xAI, o OpenRouter e o Ollama são suportados (não a API do
+  Google diretamente, nem o LM Studio e outros servidores locais); não há mascaramento de colunas, e as linhas que o
+  agente lê são enviadas ao provedor (com um modelo local, um programa na sua máquina). As conversas não são salvas entre execuções, e o
   modo sempre começa em Leitura. Veja o [guia do agente de IA](../guides/ai-agent.md).
 
 ## Formatter e planos

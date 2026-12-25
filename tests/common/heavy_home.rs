@@ -145,6 +145,7 @@ fn write_connections(dir: &Path, paths: &AppPaths) {
             production: i % 17 == 0,
             transactions: TxDefault::Default,
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params: ConnectionParams::Sqlite {
                 path: dir.join("missing").join(format!("db-{i}.sqlite")),
             },
@@ -211,6 +212,7 @@ fn write_session(paths: &AppPaths, big: &[String]) {
         version: SESSION_VERSION,
         active,
         panels: PanelState::default(),
+        ai: None,
         tabs,
     };
     let path = paths.data_dir.join("session.toml");

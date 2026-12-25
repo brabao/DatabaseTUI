@@ -64,7 +64,7 @@ glifos da Nerd Font.
 | Plano, borda de cima | `¶` árvore/texto, `⊡` detalhes, `⇕` expandir, `⧉` copiar plano |
 | Result vazio | `▶` Executar |
 | Output, borda de cima | `▽` filtro (`▼` quando ligado; o tooltip diz qual), `⌕` buscar, `↯` ir para o erro, `↗` abrir no console, `⊡` ver SQL, `⧉` copiar SQL |
-| IA, borda de cima | `➤` enviar, `■` parar, `✚` conversa nova, `◐` modo, `✓` `↺` commit e rollback enquanto a transação do agente está aberta; na chamada selecionada, `⇕` expandir, `⧉` copiar SQL, `↗` abrir no console; `⚿` chave da API; com um bloqueio, só o botão que o resolve (escolher conexão ou definir a chave) |
+| IA, borda de cima | `➤` enviar, `■` parar, `✚` conversa nova, `◐` modo, `✓` `↺` commit e rollback enquanto a transação do agente está aberta; na chamada selecionada, `⇕` expandir, `⧉` copiar SQL, `↗` abrir no console; `❖` modelo; `⚿` chave da API; com um bloqueio, só os botões que o resolvem (escolher conexão, ou definir a chave e escolher outro modelo) |
 | Dock, à direita da borda de cima | `Result │ Output │ AI` trocam a aba; com o dock mais estreito que 70 colunas só aparece o nome da aba ativa, e um clique nele passa para a próxima (também com `buttons = false`) |
 | Barra de status, à direita | `▤` Arquivos, `⛁` Bancos, `▦` Result, `▭` Output, `✦` IA mostram ou escondem um painel (um escondido aparece e ganha o foco; os visíveis ficam em destaque, os escondidos apagados); `⤢` maximizar; `≡` paleta de comandos; `?` ajuda |
 | Diálogos | a dica da borda de baixo vira botões de texto com as mesmas teclas, como `[Salvar]`; o `×` no canto de cima à direita é o `Esc` |

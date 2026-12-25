@@ -197,6 +197,8 @@ pub enum Action {
     AiToggleMode,
     /// AI: set the provider's API key (palette only).
     AiSetKey,
+    /// Choose the AI provider and model from a list.
+    AiChooseModel,
     /// AI: expand or collapse the selected call.
     AiExpandCall,
     /// AI: copy the selected call's SQL.
@@ -289,6 +291,7 @@ impl Action {
         Action::AiNewConversation,
         Action::AiToggleMode,
         Action::AiSetKey,
+        Action::AiChooseModel,
         Action::AiExpandCall,
         Action::AiCopySql,
         Action::AiOpenInConsole,
@@ -303,6 +306,7 @@ impl Action {
         Action::ReloadSnippets,
         Action::ShowJavaScript,
         Action::AiSetKey,
+        Action::AiChooseModel,
     ];
 
     /// Whether the palette lists the action on a tab whose language is `lang`.
@@ -412,6 +416,7 @@ impl Action {
             Action::AiNewConversation => Msg::KeyAiNewConversation,
             Action::AiToggleMode => Msg::KeyAiToggleMode,
             Action::AiSetKey => Msg::KeyAiSetKey,
+            Action::AiChooseModel => Msg::KeyAiChooseModel,
             Action::AiExpandCall => Msg::KeyAiExpandCall,
             Action::AiCopySql => Msg::KeyAiCopySql,
             Action::AiOpenInConsole => Msg::KeyAiOpenInConsole,
@@ -503,6 +508,7 @@ impl Action {
             Action::AiNewConversation => "new_conversation",
             Action::AiToggleMode => "toggle_mode",
             Action::AiSetKey => "set_ai_key",
+            Action::AiChooseModel => "choose_ai_model",
             Action::AiExpandCall => "expand_call",
             Action::AiCopySql => "copy_sql",
             Action::AiOpenInConsole => "open_in_console",
@@ -2175,6 +2181,7 @@ mod tests {
             | Action::AiNewConversation
             | Action::AiToggleMode
             | Action::AiSetKey
+            | Action::AiChooseModel
             | Action::AiExpandCall
             | Action::AiCopySql
             | Action::AiOpenInConsole => assert!(Action::ALL.contains(&a), "{a:?}"),

@@ -743,6 +743,7 @@ mod tests {
                     production,
                     transactions: Default::default(),
                     ai_notice_accepted: false,
+                    ai_notice_accepted_for: Vec::new(),
                     params: ConnectionParams::Sqlite {
                         path: "unused".into(),
                     },

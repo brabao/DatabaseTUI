@@ -84,7 +84,7 @@ tunnels included.
 - **EXPLAIN:** the plan of a statement as a tree, with `EXPLAIN ANALYZE` that always rolls back (on MongoDB, an explain only reads). [EXPLAIN](docs/en/guides/explain.md)
 - **Format SQL:** lays out the file or the selected lines, changing only whitespace and keyword case. [Format SQL](docs/en/guides/format-sql.md)
 - **Output and session:** execution history, and tabs, connections and cursors that come back when you reopen the app. [Output and history](docs/en/guides/output-history.md)
-- **AI agent:** ask about your data in plain language; the agent explores the database and runs SQL read-only, or in a transaction only you commit. [AI agent](docs/en/guides/ai-agent.md)
+- **AI agent:** ask about your data in plain language; the agent explores the database and runs SQL read-only, or in a transaction only you commit. Runs on Claude, GPT or Grok with your own key, on hundreds of models through OpenRouter, or on a local model with Ollama. [AI agent](docs/en/guides/ai-agent.md)
 - **Command line and AI agents:** `databasetui query -c <connection> "select …"` and `connections`, `tables`, `describe`, read-only by default, JSON for agents. [Command line](docs/en/guides/cli.md)
 - **MCP server:** `databasetui mcp` serves your saved connections to Claude, Codex, ChatGPT, Grok and other MCP clients; writes only if you allow them. [MCP server](docs/en/guides/mcp.md)
 - **Vim mode and mouse:** an optional vim keymap for the editor, with vim navigation in the panels; clicks, drags and the wheel in the panels and the editor. [Vim mode](docs/en/guides/vim-mode.md), [Mouse](docs/en/guides/mouse.md)
@@ -125,7 +125,7 @@ this README, so read the pages there.
 - [Overview](docs/en/overview.md) — what DatabaseTUI is, what it can do and which platforms it runs on.
 - [Installation](docs/en/getting-started/installation.md) — the one-line installer, verifying a release, building from source, Termux, uninstalling.
 - [First steps](docs/en/getting-started/first-steps.md) — run it, open a demo SQLite database, send a first query, start a network database with Docker.
-- [FAQ](docs/en/faq.md) — passwords, colors in tmux and SSH, `Ctrl+Alt+L` on KDE, keyboard or mouse only, uninstalling, language, where files live.
+- [FAQ](docs/en/faq.md) — passwords, colors in tmux and SSH, `Ctrl+Alt+L` on KDE, keyboard or mouse only, uninstalling, language, where files live, the AI tab's models, cost and privacy.
 
 **Guides**
 
@@ -141,7 +141,7 @@ this README, so read the pages there.
 - [EXPLAIN](docs/en/guides/explain.md) — query plans as a tree, and `EXPLAIN ANALYZE` that rolls back (on MongoDB, it only reads).
 - [Format SQL](docs/en/guides/format-sql.md) — lay out SQL without changing what it means.
 - [Output and history](docs/en/guides/output-history.md) — every run recorded, with row counts, filters and search.
-- [AI agent](docs/en/guides/ai-agent.md) — the AI tab: the API key, Read-only and Free modes, what goes to the provider and the limits.
+- [AI agent](docs/en/guides/ai-agent.md) — the AI tab: the API key, choosing the model (Anthropic, OpenAI, xAI, OpenRouter or a local one with Ollama), Read-only and Free modes, what goes to the provider and the limits.
 - [Command line and AI agents](docs/en/guides/cli.md) — the CLI commands, access rules, passwords from the environment, output formats and exit codes.
 - [MCP server](docs/en/guides/mcp.md) — register `databasetui mcp` in an MCP client, its permissions, tools and passwords.
 - [Vim mode](docs/en/guides/vim-mode.md) — the vim keymap and what it supports.

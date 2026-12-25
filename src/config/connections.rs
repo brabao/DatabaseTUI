@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use super::settings::ProviderKind;
 use crate::db::types::{DriverKind, TxMode};
 
 /// One saved connection, as stored in a `[[connection]]` TOML table.
@@ -34,15 +35,37 @@ pub struct ConnectionConfig {
     #[serde(default)]
     pub transactions: TxDefault,
     /// The user accepted the AI agent's first-use notice (what it sends to
-    /// the provider) for this connection.
+    /// the provider) for this connection, with the Anthropic API.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ai_notice_accepted: bool,
+    /// The other providers it was accepted for
+    /// ([`notice_id`](super::settings::ProviderSettings::notice_id)): each one gets the data, so each one asks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_notice_accepted_for: Vec<String>,
     /// Engine-specific parameters, flattened into the same TOML table.
     #[serde(flatten)]
     pub params: ConnectionParams,
 }
 
 impl ConnectionConfig {
+    /// Whether the AI agent's first-use notice was accepted for `notice`
+    /// ([`notice_id`](super::settings::ProviderSettings::notice_id)).
+    pub fn ai_notice_accepted_by(&self, notice: &str) -> bool {
+        if notice == ProviderKind::Anthropic.id() {
+            return self.ai_notice_accepted;
+        }
+        self.ai_notice_accepted_for.iter().any(|p| p == notice)
+    }
+
+    /// Records that the notice was accepted for `notice`.
+    pub fn accept_ai_notice(&mut self, notice: &str) {
+        if notice == ProviderKind::Anthropic.id() {
+            self.ai_notice_accepted = true;
+        } else if !self.ai_notice_accepted_by(notice) {
+            self.ai_notice_accepted_for.push(notice.to_string());
+        }
+    }
+
     /// The transaction mode a new tab on this connection starts in: an
     /// explicit `auto` or `manual` as is; `default` is manual on production
     /// connections and autocommit elsewhere. A MongoDB server without
@@ -642,6 +665,7 @@ user = "me"
             production,
             transactions,
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params: ConnectionParams::Network {
                 host: "db".into(),
                 port: 5432,
@@ -937,6 +961,7 @@ container = "legado-mysql"
             production: true,
             transactions: TxDefault::Default,
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params: ConnectionParams::Sqlite {
                 path: "/tmp/x.db".into(),
             },

@@ -1075,6 +1075,7 @@ mod tests {
             production: false,
             transactions: TxDefault::Default,
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params: ConnectionParams::Sqlite { path: path.clone() },
         };
         // Free mode: read-write, in a manual transaction.

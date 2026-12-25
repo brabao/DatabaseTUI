@@ -37,6 +37,10 @@ use tokio::sync::Notify;
 
 use common::app::{TestApp, TIMEOUT};
 
+/// The keyring id of the Anthropic key; it must never change, or saved keys
+/// are lost.
+const ANTHROPIC_KEY_ID: &str = "ai-provider:anthropic";
+
 /// An app whose AI tab answers with `script`, with an API key, the fixture
 /// connection picked and the AI tab focused.
 fn ai_app(script: Vec<FakeStep>) -> (TestApp, Arc<FakeProvider>) {
@@ -1204,6 +1208,40 @@ fn new_conversation_asks_about_the_open_transaction() {
     assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 4);
 }
 
+/// Choosing another model starts the conversation over: the open
+/// transaction is asked about first, and `Esc` keeps the conversation.
+#[test]
+fn another_model_asks_about_the_open_transaction() {
+    let (mut t, _fake) = free_write(INSERT, vec![]);
+    let id = t.app.tabs().active().id;
+    let choose = |t: &mut TestApp| {
+        t.app.set_ai_env_key_for(
+            databasetui::config::settings::ProviderKind::OpenRouter,
+            Some("k".into()),
+        );
+        t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        t.type_str(tr(Msg::KeyAiChooseModel));
+        t.plain(KeyCode::Enter);
+        // OpenRouter's default model is there without its catalog.
+        t.type_str("anthropic/claude-opus-5.5");
+        t.plain(KeyCode::Enter);
+        assert_eq!(
+            tx_close(&t.app),
+            Some((id, TxTarget::Agent, AfterTx::AiNewConversation))
+        );
+    };
+    choose(&mut t);
+    t.plain(KeyCode::Esc);
+    assert!(t.app.ai_conversation().is_some());
+    assert_eq!(agent_tx(&t.app), Some(1));
+    choose(&mut t);
+    t.plain(KeyCode::Char('r'));
+    t.pump_until("the new conversation", TIMEOUT, |a| {
+        a.ai_conversation().is_none()
+    });
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
+}
+
 #[test]
 fn quit_asks_about_the_agent_transaction() {
     let (mut t, _fake) = free_write(INSERT, vec![]);
@@ -1796,7 +1834,7 @@ fn key_app_with(
     let mut t = TestApp::with_extra(extra);
     if let Some(key) = stored {
         t.keyring
-            .set(databasetui::app::AI_KEY_ID, &Secret::new(key.into()))
+            .set(ANTHROPIC_KEY_ID, &Secret::new(key.into()))
             .unwrap();
     }
     let fake = FakeProvider::new(script);
@@ -1813,6 +1851,13 @@ fn set_key_from_palette(t: &mut TestApp) {
     assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
     t.type_str(tr(Msg::KeyAiSetKey));
     t.plain(KeyCode::Enter);
+}
+
+/// How the panel starts to say that Anthropic has no key (the rest may be
+/// on the next line).
+fn no_key() -> String {
+    let all = trf(Msg::AiNoKey, &[("provider", &"Anthropic")]);
+    all.split(':').next().unwrap().to_string()
 }
 
 fn modal_is_notice(a: &App) -> bool {
@@ -1905,10 +1950,10 @@ fn key_is_saved_in_the_keyring() {
     assert_eq!(fake.requests().len(), 1);
     let keyring = t.keyring.clone();
     t.pump_until("the keyring write", TIMEOUT, |_| {
-        common::app::keyring_password(&keyring, databasetui::app::AI_KEY_ID).is_some()
+        common::app::keyring_password(&keyring, ANTHROPIC_KEY_ID).is_some()
     });
     assert_eq!(
-        common::app::keyring_password(&t.keyring, databasetui::app::AI_KEY_ID).as_deref(),
+        common::app::keyring_password(&t.keyring, ANTHROPIC_KEY_ID).as_deref(),
         Some("sk-secret")
     );
     // Ctrl+D in the dialog deletes it again.
@@ -1917,7 +1962,7 @@ fn key_is_saved_in_the_keyring() {
     t.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
     assert!(t.app.modal().is_none());
     t.pump_until("the keyring delete", TIMEOUT, |_| {
-        common::app::keyring_password(&keyring, databasetui::app::AI_KEY_ID).is_none()
+        common::app::keyring_password(&keyring, ANTHROPIC_KEY_ID).is_none()
     });
     ask(&mut t, "outra");
     t.pump_until("the key dialog again", TIMEOUT, modal_is_key);
@@ -1960,10 +2005,7 @@ fn env_key_wins() {
     t.app.set_provider_factory(factory.clone());
     // Stored before the tab is shown, whose lookup then finds it.
     t.keyring
-        .set(
-            databasetui::app::AI_KEY_ID,
-            &Secret::new("from-keyring".into()),
-        )
+        .set(ANTHROPIC_KEY_ID, &Secret::new("from-keyring".into()))
         .unwrap();
     t.pick_connection();
     alt5(&mut t);
@@ -2065,10 +2107,7 @@ fn panel_never_claims_no_key_when_the_keyring_has_one() {
         let fake = FakeProvider::new(vec![FakeStep::Reply(text("um"))]);
         let mut t = TestApp::new();
         t.keyring
-            .set(
-                databasetui::app::AI_KEY_ID,
-                &Secret::new("from-keyring".into()),
-            )
+            .set(ANTHROPIC_KEY_ID, &Secret::new("from-keyring".into()))
             .unwrap();
         t.app
             .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
@@ -2077,22 +2116,38 @@ fn panel_never_claims_no_key_when_the_keyring_has_one() {
         (t, fake)
     };
     // Right after opening the tab, and while the lookup runs or ends.
-    assert!(!t.screen().contains(tr(Msg::AiNoKey)));
+    assert!(!t.screen().contains(&no_key()));
     t.pump_for(Duration::from_millis(200));
-    assert!(!t.screen().contains(tr(Msg::AiNoKey)));
+    assert!(!t.screen().contains(&no_key()));
     ask(&mut t, "oi");
     assert!(t.app.modal().is_none());
     t.pump_until("the answer", TIMEOUT, done);
     assert_eq!(fake.requests().len(), 1);
 }
 
+/// The panel says "press Enter to type one": with nothing typed too.
+#[test]
+fn enter_without_a_question_opens_the_key_dialog() {
+    let (mut t, fake) = key_app(vec![], true);
+    t.pump_for(Duration::from_millis(200));
+    assert!(t.screen().contains(&no_key()));
+    t.plain(KeyCode::Enter);
+    assert!(modal_is_key(&t.app), "{}", t.screen());
+    t.type_str("k");
+    t.plain(KeyCode::Enter);
+    // With a key there is nothing to send.
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    assert!(fake.requests().is_empty());
+}
+
 #[test]
 fn panel_says_no_key_once_the_keyring_found_nothing() {
     let (mut t, _fake) = key_app(vec![], true);
-    let no_key = tr(Msg::AiNoKey);
+    let no_key = no_key();
     for _ in 0..100 {
         t.pump_for(Duration::from_millis(20));
-        if t.screen().contains(no_key) {
+        if t.screen().contains(&no_key) {
             return;
         }
     }

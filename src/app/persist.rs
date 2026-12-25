@@ -294,6 +294,7 @@ impl App {
                 fullscreen: self.vis.fullscreen,
                 sizes: (self.sizes != PanelSizes::default()).then_some(self.sizes),
             },
+            ai: self.ai_choice(),
             tabs,
         }
     }
@@ -560,6 +561,7 @@ impl App {
     /// here: the others are opened empty and read after the first frame
     /// ([`App::finish_startup`]).
     fn apply_session(&mut self, s: SessionState) {
+        self.ai_restore_choice(s.ai);
         let mut missing = 0usize;
         let mut active = None;
         for (i, t) in s.tabs.into_iter().enumerate() {

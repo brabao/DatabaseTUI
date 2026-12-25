@@ -120,6 +120,7 @@ The names, by table (the list order decides between two of your keys):
 | `[keys]` | `show_javascript` | Show generated JavaScript |
 | `[keys]` | `toggle_ai` | AI: show, focus, hide |
 | `[keys]` | `set_ai_key` | AI: set the API key |
+| `[keys]` | `choose_ai_model` | AI: choose the model |
 | `[keys.files]` | `open` | Open file / expand folder |
 | `[keys.files]` | `new_file` | New file |
 | `[keys.files]` | `new_folder` | New folder |

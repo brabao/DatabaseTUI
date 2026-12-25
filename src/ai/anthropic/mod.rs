@@ -1,17 +1,24 @@
-//! The Anthropic Messages API adapter: request body construction and the
-//! streaming (SSE) reply reader, and the HTTP transport.
+//! The Anthropic Messages API: request body construction and the streaming
+//! reply reader. OpenRouter serves the same API for every company's models
+//! and Ollama for the local ones; what differs there is decided by
+//! [`ProviderSettings::kind`].
 
-pub mod http;
 pub mod sse;
 
 use serde_json::{json, Value};
 
 use super::provider::ChatRequest;
 use super::types::Turn;
-use crate::config::settings::ProviderSettings;
+use crate::config::settings::{ProviderKind, ProviderSettings};
 
-pub use http::AnthropicProvider;
 pub use sse::SseReader;
+
+/// The most a reply may take, on the Anthropic API.
+const MAX_TOKENS: u32 = 64_000;
+/// The same elsewhere: OpenRouter sets aside the cost of the longest reply
+/// allowed and refuses the request (402) when the credit left does not
+/// cover it; a local model that goes on and on is stopped sooner.
+const MAX_TOKENS_OTHERS: u32 = 16_000;
 
 /// Builds the JSON body of a streaming `POST /v1/messages` request.
 ///
@@ -31,18 +38,26 @@ pub fn request_body(req: &ChatRequest, cfg: &ProviderSettings) -> Value {
             })
         })
         .collect();
-    json!({
+    let max_tokens = match cfg.kind {
+        ProviderKind::Anthropic => MAX_TOKENS,
+        _ => MAX_TOKENS_OTHERS,
+    };
+    let mut body = json!({
         "model": cfg.model,
-        "max_tokens": 64000,
+        "max_tokens": max_tokens,
         "stream": true,
         "thinking": {"type": "adaptive", "display": "summarized"},
         "output_config": {"effort": cfg.effort.as_str()},
         "cache_control": {"type": "ephemeral"},
-        "fallbacks": "default",
         "system": [{"type": "text", "text": req.system}],
         "tools": tools,
         "messages": messages(&req.turns),
-    })
+    });
+    // OpenRouter takes a list of models here and refuses "default".
+    if cfg.kind == ProviderKind::Anthropic {
+        body["fallbacks"] = json!("default");
+    }
+    body
 }
 
 /// Maps turns to API messages, merging adjacent user-role ones.
@@ -144,6 +159,29 @@ mod tests {
             assert!(b.get(k).is_none(), "{k} must be absent");
         }
         assert!(!b.to_string().contains("budget_tokens"));
+    }
+
+    /// OpenRouter gets the same body but for the reply limit and the
+    /// fallback models, whose "default" it refuses.
+    #[test]
+    fn openrouter_body_differs_in_two_fields() {
+        let r = req(vec![Turn::User("hi".into())]);
+        let mut ours = request_body(&r, &cfg());
+        let b = request_body(
+            &r,
+            &ProviderSettings {
+                model: "x-ai/grok-4.7".into(),
+                ..ProviderSettings::of(ProviderKind::OpenRouter)
+            },
+        );
+        assert_eq!(b["model"], "x-ai/grok-4.7");
+        assert_eq!(b["max_tokens"], 16000);
+        assert!(b.get("fallbacks").is_none());
+        let fields = ours.as_object_mut().unwrap();
+        fields.remove("fallbacks");
+        fields.insert("model".into(), json!("x-ai/grok-4.7"));
+        fields.insert("max_tokens".into(), json!(16000));
+        assert_eq!(b, ours);
     }
 
     #[test]

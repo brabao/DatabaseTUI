@@ -119,6 +119,8 @@ pub enum Icon {
     ModeFree,
     /// The API key.
     ApiKey,
+    /// The AI model.
+    Model,
     /// Show or hide Files.
     PanelFiles,
     /// Show or hide Databases.
@@ -199,6 +201,7 @@ impl Icon {
         Icon::ModeReadOnly,
         Icon::ModeFree,
         Icon::ApiKey,
+        Icon::Model,
         Icon::PanelFiles,
         Icon::PanelDatabases,
         Icon::PanelResult,
@@ -251,6 +254,7 @@ fn unicode(icon: Icon) -> Option<&'static str> {
         Icon::NewConversation => "✚",
         Icon::ModeReadOnly | Icon::ModeFree => "◐",
         Icon::ApiKey => "⚿",
+        Icon::Model => "❖",
         Icon::PanelFiles => "▤",
         Icon::PanelDatabases => "⛁",
         Icon::PanelResult => "▦",
@@ -339,6 +343,7 @@ fn nerd(icon: Icon) -> &'static str {
         Icon::ModeReadOnly => "\u{f0341}",
         Icon::ModeFree => "\u{f0fc7}",
         Icon::ApiKey => "\u{f0dd6}",
+        Icon::Model => "\u{f06a9}",
         Icon::PanelFiles => "\u{f0256}",
         Icon::PanelDatabases => "\u{f1632}",
         Icon::PanelResult => "\u{f04eb}",

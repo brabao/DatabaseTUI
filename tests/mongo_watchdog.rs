@@ -29,6 +29,7 @@ fn config(host: &str) -> ConnectionConfig {
         production: false,
         transactions: TxDefault::Default,
         ai_notice_accepted: false,
+        ai_notice_accepted_for: Vec::new(),
         params: ConnectionParams::Network {
             host: host.into(),
             port: 27017,

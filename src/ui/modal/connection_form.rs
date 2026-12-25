@@ -962,6 +962,7 @@ impl ConnectionFormState {
             transactions: self.transactions,
             // Kept by the app when it saves an edit (see `save_connection`).
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params,
         };
         Ok((config, self.typed_password()))

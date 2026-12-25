@@ -22,6 +22,7 @@ use crate::app::keys::{
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::{AfterTx, TxTarget};
 use crate::config::connections::{display_order, sections, ConnectionConfig};
+use crate::config::settings::{ProviderKind, ProviderSettings};
 use crate::db::mongo::barrier::OpClass;
 use crate::db::worker::RunKind;
 use crate::export::job::{ExportRequest, ExportScope};
@@ -36,6 +37,7 @@ use crate::ui::button_bar::{Button, ButtonBar, ButtonId, Tone};
 use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::theme::{engine_color, Theme};
 
+mod ai_models;
 mod confirm_op;
 mod connection_form;
 mod form_docker;
@@ -44,6 +46,8 @@ mod params;
 mod run_part;
 mod ssh;
 
+pub use ai_models::{AiModelsState, CatalogState, ModelRow};
+use ai_models::{AI_MODELS_HEIGHT, AI_MODELS_WIDTH};
 pub use confirm_op::{AgentOp, OpNotes, OpWait, CONFIRM_OP_GRACE, CONFIRM_OP_Y_GRACE};
 use connection_form::{
     form_cursor, form_field_rows, form_height, form_key, form_view, list_rows, FORM_WIDTH,
@@ -244,19 +248,28 @@ pub enum Modal {
     /// Asks for the AI provider's API key. `Enter` saves it (in the
     /// keyring), `Ctrl+D` deletes the saved one, `Esc` closes.
     AiKey {
+        /// The provider the key is for.
+        provider: ProviderKind,
         /// The key typed so far; drawn as one `•` per character.
         input: PasswordInput,
-        /// `ANTHROPIC_API_KEY` is set, so it rules over the saved key.
+        /// The provider's environment variable is set, so it rules over the
+        /// saved key.
         from_env: bool,
         /// Why the last `Enter` did nothing, if it did.
         error: Option<String>,
     },
+    /// The AI models to choose from; the letters typed search.
+    AiModels(AiModelsState),
     /// The first-use notice of the AI agent for tab `conv_tab`'s connection:
     /// `Enter` accepts (and sends the question that waits), `Esc` drops
     /// the question.
     AiNotice {
         /// The editor tab whose question waits.
         conv_tab: u64,
+        /// The provider asked.
+        cfg: Box<ProviderSettings>,
+        /// Whether its Ollama server passes the data on to a cloud.
+        cloud: bool,
         /// The provider's label (who receives the data).
         provider_label: String,
     },
@@ -1140,6 +1153,9 @@ pub enum ModalOutcome {
     AiKeySave,
     /// Delete the saved API key ([`Modal::AiKey`]).
     AiKeyDelete,
+    /// Use the model highlighted in the [`Modal::AiModels`] (the app takes
+    /// it from the dialog).
+    AiModelPicked,
     /// Accept the [`Modal::AiNotice`] (the app takes it from the dialog).
     AiNoticeAccept,
     /// Whether the operation of the [`Modal::ConfirmOp`] (or of the agent's
@@ -1227,6 +1243,7 @@ impl Modal {
             } if i < v.len() => *selected = i,
             Modal::Palette(p) if i < p.matches.len() => p.selected = i,
             Modal::RunPart(st) if i < st.items.len() => st.selected = i,
+            Modal::AiModels(st) if i < st.len() => st.select(i),
             Modal::ConnectionForm(f) if f.docker_picker.is_some() && i < f.docker.list().len() => {
                 f.docker_picker = Some(i);
                 f.error = None;
@@ -1462,6 +1479,7 @@ impl Modal {
             // Handled by `confirm_op_key`.
             Modal::ConfirmOp { .. } => ModalOutcome::Stay,
             Modal::RunPart(st) => st.handle_key(&key),
+            Modal::AiModels(st) => st.handle_key(&key),
         }
     }
 
@@ -1475,6 +1493,7 @@ impl Modal {
                 p.query.extend(text.chars().filter(|c| !c.is_control()));
                 p.refresh();
             }
+            Modal::AiModels(st) => st.paste(text),
             Modal::ConnectionForm(form) => form.paste(text),
             Modal::Export(st) => st.paste(text),
             Modal::Password { input, .. } | Modal::AiKey { input, .. } => {
@@ -1625,6 +1644,7 @@ impl ModalView<'_> {
             Modal::DatabasePicker { .. } => {
                 vec![B::enter(Msg::BtnChoose), B::esc(Msg::BtnBack)]
             }
+            Modal::AiModels(_) => vec![B::enter(Msg::BtnChoose), cancel()],
             Modal::CopyAs(_) => vec![B::enter(Msg::BtnCopy), cancel()],
             Modal::Export(st) if st.connecting.is_some() => vec![cancel()],
             Modal::Export(_) => vec![B::enter(Msg::BtnExport), cancel()],
@@ -1894,6 +1914,7 @@ impl ModalView<'_> {
                 area.width.saturating_sub(4).min(70),
                 PALETTE_ITEMS as u16 + 3,
             ),
+            Modal::AiModels(_) => (AI_MODELS_WIDTH, AI_MODELS_HEIGHT),
             Modal::Password { error, .. } => {
                 // The field, then a blank line and the error; borders.
                 let error_rows = error.as_deref().map_or(0, |e| {
@@ -1905,6 +1926,7 @@ impl ModalView<'_> {
                 (PASSWORD_WIDTH, 3 + error_rows)
             }
             Modal::AiKey {
+                provider,
                 input,
                 from_env,
                 error,
@@ -1912,6 +1934,7 @@ impl ModalView<'_> {
                 let inner = AI_KEY_WIDTH.min(area.width).saturating_sub(4);
                 let rows = wrapped_rows(
                     &ai_key_lines(
+                        *provider,
                         input,
                         *from_env,
                         error.as_deref(),
@@ -1922,9 +1945,17 @@ impl ModalView<'_> {
                 );
                 (AI_KEY_WIDTH, rows.saturating_add(2))
             }
-            Modal::AiNotice { provider_label, .. } => {
+            Modal::AiNotice {
+                cfg,
+                cloud,
+                provider_label,
+                ..
+            } => {
                 let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
-                let rows = wrapped_rows(&ai_notice_lines(provider_label, self.theme), inner);
+                let rows = wrapped_rows(
+                    &ai_notice_lines(cfg, *cloud, provider_label, self.theme),
+                    inner,
+                );
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
             Modal::SshHostKey { hop, .. } => (
@@ -2004,6 +2035,15 @@ impl ModalView<'_> {
                 })
                 .collect();
         }
+        if let Modal::AiModels(st) = self.modal {
+            let (first, shown, skip) = st.window(h);
+            return (0..shown)
+                .map(|row| {
+                    let y = inner.y + u16::try_from(skip + row).unwrap_or(0);
+                    (first + row, Rect::new(inner.x, y, inner.width, 1))
+                })
+                .collect();
+        }
         let (len, selected, skip, shown) = match self.modal {
             Modal::RunPart(st) => (st.items.len(), st.selected, 0, h),
             Modal::DatabasePicker {
@@ -2045,11 +2085,15 @@ impl ModalView<'_> {
         let (dx, dy) = match self.modal {
             Modal::Prompt { input, .. } => (text_cols(input), 0),
             Modal::Palette(p) => (2 + text_cols(&p.query), 0),
+            Modal::AiModels(st) => (2 + text_cols(&st.query), 0),
             Modal::AiKey {
-                input, from_env, ..
+                provider,
+                input,
+                from_env,
+                ..
             } => {
                 let inner = r.width.saturating_sub(4);
-                let head = wrapped_rows(&ai_key_head(*from_env, self.theme), inner);
+                let head = wrapped_rows(&ai_key_head(*provider, *from_env, self.theme), inner);
                 let shown = password_shown_with(&ai_key_label(), input, usize::from(inner));
                 (
                     text_cols(&ai_key_label()).saturating_add(text_cols(&shown)),
@@ -2204,7 +2248,10 @@ impl Widget for ModalView<'_> {
             Modal::AiConfirm { .. } => {
                 op.map_or_else(|| tr(Msg::AiConfirmTitle).into(), |op| op.title(area))
             }
-            Modal::AiKey { .. } => tr(Msg::AiKeyTitle).into(),
+            Modal::AiKey { provider, .. } => {
+                crate::i18n::trf(Msg::AiKeyTitle, &[("provider", &provider.name())])
+            }
+            Modal::AiModels(_) => tr(Msg::AiModelsTitle).into(),
             Modal::AiNotice { .. } => tr(Msg::AiNoticeTitle).into(),
             Modal::ConfirmDestructive { .. } => tr(Msg::ProductionTitle).into(),
             Modal::ConfirmOp { .. } => op.map_or_else(String::new, |op| op.title(area)),
@@ -2242,6 +2289,7 @@ impl Widget for ModalView<'_> {
                 op.map_or_else(|| tr(Msg::ConfirmHint), |op| op.hint(area))
             }
             Modal::AiKey { .. } => tr(Msg::AiKeyHint),
+            Modal::AiModels(_) => tr(Msg::AiModelsHint),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyHint),
             Modal::SshPrompt { fields, .. } if fields.len() > 1 => tr(Msg::SshPromptFieldsHint),
             Modal::SshPrompt { .. } => tr(Msg::SshPromptHint),
@@ -2308,17 +2356,24 @@ impl Widget for ModalView<'_> {
                 ..
             } => ai_confirm_lines(*kind, connection, *back, sql, t),
             Modal::AiKey {
+                provider,
                 input,
                 from_env,
                 error,
             } => ai_key_lines(
+                *provider,
                 input,
                 *from_env,
                 error.as_deref(),
                 t,
                 usize::from(inner.width),
             ),
-            Modal::AiNotice { provider_label, .. } => ai_notice_lines(provider_label, t),
+            Modal::AiNotice {
+                cfg,
+                cloud,
+                provider_label,
+                ..
+            } => ai_notice_lines(cfg, *cloud, provider_label, t),
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
             Modal::ConfirmAnalyze {
                 items,
@@ -2465,6 +2520,7 @@ impl Widget for ModalView<'_> {
             ),
             Modal::Params(st) => st.lines(t, usize::from(inner.width)),
             Modal::RunPart(st) => st.lines(t, usize::from(inner.width)),
+            Modal::AiModels(st) => st.lines(t, usize::from(inner.width), usize::from(inner.height)),
             Modal::CopyAs(st) => {
                 let check = if st.headers { "[x]" } else { "[ ]" };
                 vec![
@@ -2585,14 +2641,17 @@ fn password_shown_with(label: &str, input: &PasswordInput, width: usize) -> Stri
 
 /// The lines above the API key dialog's field: what it asks and, when the
 /// environment variable is set, that it rules.
-fn ai_key_head(from_env: bool, t: &Theme) -> Vec<Line<'static>> {
+fn ai_key_head(provider: ProviderKind, from_env: bool, t: &Theme) -> Vec<Line<'static>> {
     let mut out = vec![Line::styled(
-        tr(Msg::AiKeyIntro).to_string(),
+        trf(Msg::AiKeyIntro, &[("provider", &provider.name())]),
         Style::default().fg(t.text),
     )];
     if from_env {
         out.push(Line::styled(
-            tr(Msg::AiKeyEnvWins).to_string(),
+            trf(
+                Msg::AiKeyEnvWins,
+                &[("var", &provider.key_var().unwrap_or_default())],
+            ),
             Style::default().fg(t.warning),
         ));
     }
@@ -2603,13 +2662,14 @@ fn ai_key_head(from_env: bool, t: &Theme) -> Vec<Line<'static>> {
 /// The lines of the [`Modal::AiKey`]: the head, the masked field and the
 /// error.
 fn ai_key_lines(
+    provider: ProviderKind,
     input: &PasswordInput,
     from_env: bool,
     error: Option<&str>,
     t: &Theme,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let mut out = ai_key_head(from_env, t);
+    let mut out = ai_key_head(provider, from_env, t);
     let label = ai_key_label();
     let shown = password_shown_with(&label, input, width);
     out.push(Line::styled(
@@ -2624,11 +2684,40 @@ fn ai_key_lines(
 }
 
 /// The lines of the [`Modal::AiNotice`].
-fn ai_notice_lines(provider: &str, t: &Theme) -> Vec<Line<'static>> {
-    vec![Line::styled(
-        crate::i18n::trf(Msg::AiNoticeBody, &[("provider", &provider)]),
-        Style::default().fg(t.text),
-    )]
+fn ai_notice_lines(
+    cfg: &ProviderSettings,
+    cloud: bool,
+    provider: &str,
+    t: &Theme,
+) -> Vec<Line<'static>> {
+    let text = Style::default().fg(t.text);
+    let mut out = vec![Line::styled(
+        trf(Msg::AiNoticeBody, &[("provider", &provider)]),
+        text,
+    )];
+    // Where else the data goes, or that it goes nowhere.
+    let url = [("url", &cfg.base_url as &dyn std::fmt::Display)];
+    let mut more = Vec::new();
+    match cfg.kind {
+        ProviderKind::OpenRouter => more.push(tr(Msg::AiNoticeRouter).to_string()),
+        ProviderKind::Ollama => {
+            if !cfg.on_this_machine() {
+                more.push(trf(Msg::AiNoticeServer, &url));
+            }
+            if cloud {
+                more.push(tr(Msg::AiNoticeCloud).to_string());
+            }
+            if more.is_empty() {
+                more.push(trf(Msg::AiNoticeLocal, &url));
+            }
+        }
+        ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::XAi => {}
+    }
+    for line in more {
+        out.push(Line::default());
+        out.push(Line::styled(line, text));
+    }
+    out
 }
 
 /// Width of the password dialog.
@@ -3326,6 +3415,7 @@ mod tests {
             production: false,
             transactions: TxDefault::Default,
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params: ConnectionParams::Sqlite { path: "/p".into() },
         };
         let f = ConnectionFormState::edit(&c);
@@ -3370,6 +3460,7 @@ mod tests {
             production: true,
             transactions,
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params: ConnectionParams::Network {
                 host: "db.example.com".into(),
                 port: 5433,
@@ -3433,6 +3524,7 @@ mod tests {
                 production: false,
                 transactions: TxDefault::Default,
                 ai_notice_accepted: false,
+                ai_notice_accepted_for: Vec::new(),
                 params: ConnectionParams::Sqlite { path: "/p".into() },
             }
         };
@@ -4206,6 +4298,7 @@ mod tests {
                 production: false,
                 transactions: TxDefault::Default,
                 ai_notice_accepted: false,
+                ai_notice_accepted_for: Vec::new(),
                 params: ConnectionParams::Sqlite { path: "/p".into() },
             })
             .collect();
@@ -4343,6 +4436,7 @@ mod tests {
                 production: false,
                 transactions: TxDefault::Default,
                 ai_notice_accepted: false,
+                ai_notice_accepted_for: Vec::new(),
                 params: ConnectionParams::Sqlite { path: "/p".into() },
             })
             .collect()
@@ -5557,6 +5651,7 @@ mod tests {
         );
         assert_eq!(
             summary(&Modal::AiKey {
+                provider: ProviderKind::Anthropic,
                 input: PasswordInput::default(),
                 from_env: false,
                 error: None
@@ -5589,6 +5684,8 @@ mod tests {
         assert_eq!(
             summary(&Modal::AiNotice {
                 conv_tab: 1,
+                cfg: Box::default(),
+                cloud: false,
                 provider_label: "p".into()
             }),
             [(BtnConfirm, "Enter", false), (BtnCancel, "Esc", false)]

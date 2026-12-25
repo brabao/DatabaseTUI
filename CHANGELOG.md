@@ -108,6 +108,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result to be released ran before that statement: it said that it had committed, and what
   the statement wrote stayed in an open transaction.
 
+## [0.18.0] - 2026-12-25
+
+### Added
+
+- The AI tab runs on the OpenAI and xAI APIs with your own key (`OPENAI_API_KEY`,
+  `XAI_API_KEY` or the system keyring): GPT and Grok without OpenRouter in between.
+- The AI tab runs on local models with [Ollama](https://ollama.com): no key, no cost, and
+  nothing leaves your machine. The model list shows the installed models that can call tools;
+  `base_url` in `[ai.providers.ollama]` points at a server elsewhere.
+- The notice of the AI tab says where the data goes with Ollama: nowhere with a local model,
+  or to another server or Ollama's cloud, which are asked about on their own.
+- The AI agent guide compares the five providers and covers local models: context, what to
+  expect from small ones and what to do when something goes wrong.
+
+### Changed
+
+- A search in the model list shows first the providers whose key is in use or in the
+  environment.
+
+### Fixed
+
+- In the AI tab, GPT-6.2 Sol went on as if in Read-only mode after you switched to Free: it is
+  now told that the mode it starts in can change.
+- An answer cut because the model's context is full says so.
+
+## [0.17.0] - 2026-12-25
+
+### Added
+
+- The AI tab runs on [OpenRouter](https://openrouter.ai) too, with a key of its own
+  (`OPENROUTER_API_KEY` or the system keyring): any of its models that can call tools (GPT,
+  Grok, Gemini, DeepSeek…) can be the agent. The Anthropic API stays the default.
+- "AI: choose the model" in the command palette, and a `❖` button in the AI tab: a list with
+  search, each model's context and price, and the ones that did well in our tests first.
+  The choice is kept for the next runs; changing it starts a new conversation. Remappable
+  as `choose_ai_model` under `[keys]`.
+- The first-use notice of the AI tab is asked per provider: accepting it for Anthropic does
+  not accept it for OpenRouter, which passes the data on to the company that runs the model.
+- When the provider account has no credit for an answer, the AI tab says so.
+- The AI agent guide has a quick start for each provider, a tour of the model list and a
+  table of what to do when something goes wrong; the FAQ covers models, cost and privacy.
+
+### Fixed
+
+- In the AI tab with no API key, `Enter` opens the key dialog with nothing typed too, as the
+  panel says.
+
 ## [0.16.0] - 2026-12-17
 
 ### Added

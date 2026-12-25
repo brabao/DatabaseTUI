@@ -20,7 +20,6 @@
 
 mod ai;
 mod buttons;
-pub use ai::AI_KEY_ID;
 pub mod completion;
 mod connect;
 mod dbpanel;
@@ -727,7 +726,11 @@ impl App {
             AppEvent::KeyringStoreFailed(e) => self.on_keyring_store_failed(&e),
             AppEvent::SshPrompt { id, request, reply } => self.on_ssh_prompt(id, request, reply),
             AppEvent::Agent(id, ev) => self.on_agent(id, ev),
-            AppEvent::AiKeyLoaded(found) => self.on_ai_key_loaded(found),
+            AppEvent::AiKeyLoaded(kind, found) => self.on_ai_key_loaded(kind, found),
+            AppEvent::AiModelsLoaded(models) => self.on_ai_models_loaded(models),
+            AppEvent::AiLocalModelsLoaded(entry, models) => {
+                self.on_ai_local_models_loaded(entry, models);
+            }
             AppEvent::AiKeyNotSaved(e) => self.on_ai_key_not_saved(&e),
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
@@ -1454,6 +1457,7 @@ impl App {
             Action::AiNewConversation => self.ai_new_conversation(),
             Action::AiToggleMode => self.ai_toggle_mode(),
             Action::AiSetKey => self.ai_set_key(),
+            Action::AiChooseModel => self.ai_choose_model(),
             Action::AiExpandCall => self.ai_expand_call(),
             Action::AiCopySql => self.ai_copy_sql(),
             Action::AiOpenInConsole => self.ai_open_in_console(),
@@ -1653,6 +1657,7 @@ impl App {
             ModalOutcome::AiKeySave => self.ai_key_save(),
             ModalOutcome::AiKeyDelete => self.ai_key_delete(),
             ModalOutcome::AiNoticeAccept => self.ai_notice_accepted(),
+            ModalOutcome::AiModelPicked => self.ai_model_picked(),
             ModalOutcome::TxCommit => return self.tx_close_chosen(true),
             ModalOutcome::TxRollback => return self.tx_close_chosen(false),
             ModalOutcome::Close => {

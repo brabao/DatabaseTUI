@@ -11,7 +11,9 @@ Schema search path: public
 The list of tables is not included here; call list_tables to see it.
 
 ## Mode
+The conversation starts in this mode:
 Read-only mode: you may only run queries (SELECT, SHOW, EXPLAIN and similar). Statements that change data or structure are refused and the session itself is read-only.
+The user can switch the mode at any time; a message then tells you the new one, which replaces this.
 
 ## Working rules
 - Investigate with small, aggregated queries (COUNT, MIN/MAX, GROUP BY) before pulling rows.
@@ -35,7 +37,9 @@ Tables and views:
 - public.items
 
 ## Mode
+The conversation starts in this mode:
 Read-only mode: you may only run queries (SELECT, SHOW, EXPLAIN and similar). Statements that change data or structure are refused and the session itself is read-only.
+The user can switch the mode at any time; a message then tells you the new one, which replaces this.
 
 ## Working rules
 - Investigate with small, aggregated queries (COUNT, MIN/MAX, GROUP BY) before pulling rows.
@@ -56,7 +60,9 @@ Current database: unknown
 The list of tables is not included here; call list_tables to see it.
 
 ## Mode
+The conversation starts in this mode:
 Read-only mode: you may only run queries (SELECT, SHOW, EXPLAIN and similar). Statements that change data or structure are refused and the session itself is read-only.
+The user can switch the mode at any time; a message then tells you the new one, which replaces this.
 
 ## Working rules
 - Investigate with small, aggregated queries (COUNT, MIN/MAX, GROUP BY) before pulling rows.

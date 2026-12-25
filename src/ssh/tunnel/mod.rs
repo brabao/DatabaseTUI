@@ -1034,6 +1034,7 @@ mod tests {
             production: false,
             transactions: TxDefault::Default,
             ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
             params: ConnectionParams::Network {
                 host: "fake://db".into(),
                 port: 5432,
