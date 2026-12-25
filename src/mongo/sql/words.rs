@@ -157,6 +157,11 @@ pub(crate) const FUNCTIONS: &[Builtin] = &[
         "(text, start, count)",
         Call::Plain(Function::Substring, 2, 3),
     ),
+    builtin(
+        "SUBSTR",
+        "(text, start, count)",
+        Call::Plain(Function::Substring, 2, 3),
+    ),
     builtin("CONCAT", "(text, …)", Call::Concat),
     builtin("ABS", "(number)", Call::Plain(Function::Abs, 1, 1)),
     builtin(

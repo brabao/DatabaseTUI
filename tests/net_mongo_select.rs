@@ -504,6 +504,7 @@ async fn every_function_of_the_list_runs() {
         ("TRIM(s)".into(), text("Ab"), Cell::Null),
         ("SUBSTRING(s, 2)".into(), text("Ab "), Cell::Null),
         ("SUBSTRING(s, 2, 1)".into(), text("A"), Cell::Null),
+        ("SUBSTR(s, 2, 1)".into(), text("A"), Cell::Null),
         ("CONCAT(s, '!')".into(), text(" Ab !"), Cell::Null),
         ("ABS(n)".into(), number(2.25), Cell::Null),
         ("ROUND(n)".into(), number(-2.0), Cell::Null),

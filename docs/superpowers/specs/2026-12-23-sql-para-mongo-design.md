@@ -278,7 +278,7 @@ sugestão de `CASE`, porque ali "não se sabe" precisaria virar `NULL`.
   decimais e perderia os últimos dígitos (medido); acima de 64 bits, é recusado. Um sinal repetido leva
   parênteses.
 - `+ - * / %`, `||`, `CASE`, `data ± INTERVAL '7 days'` (ou `INTERVAL 7 DAY`; de segundo a ano), e as
-  funções `COALESCE`, `IFNULL`, `NULLIF`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTRING`, `CONCAT`,
+  funções `COALESCE`, `IFNULL`, `NULLIF`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTRING` (ou `SUBSTR`), `CONCAT`,
   `ABS`, `ROUND`, `CEIL`, `FLOOR`, `YEAR`, `MONTH`, `DAY`, `HOUR`, `EXTRACT(… FROM …)`, `DATE(x)`,
   `DATE_TRUNC`, `NOW`, `CURRENT_DATE`, `CURRENT_TIMESTAMP` e `CAST`. Uma função fora da lista é um erro
   que mostra a lista.

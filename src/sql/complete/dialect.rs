@@ -397,6 +397,7 @@ mod tests {
             "length" => "length(a)",
             "trim" => "trim(a)",
             "substring" => "substring(a, 1, 2)",
+            "substr" => "substr(a, 1, 2)",
             "concat" => "concat(a, 'x')",
             "abs" => "abs(a)",
             "round" => "round(a, 2)",

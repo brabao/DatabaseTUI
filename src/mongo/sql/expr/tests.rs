@@ -118,6 +118,10 @@ fn a_function_of_a_null_is_null() {
             r#"{$cond: [{$gt: ["$a", null]}, {$substrCP: ["$a", 1, {$strLenCP: "$a"}]}, null]}"#,
         ),
         (
+            "SUBSTR(a, 2)",
+            r#"{$cond: [{$gt: ["$a", null]}, {$substrCP: ["$a", 1, {$strLenCP: "$a"}]}, null]}"#,
+        ),
+        (
             "SUBSTRING('abc', a, b)",
             r#"{$cond: [{$and: [{$gt: ["$a", null]}, {$gt: ["$b", null]}]}, {$substrCP: ["abc", {$subtract: ["$a", 1]}, "$b"]}, null]}"#,
         ),
@@ -294,6 +298,7 @@ fn a_substring_starts_at_one() {
     let refused = |part: &str, at| Err((SqlErrorKind::SubstringStart(part.into()), at));
     assert_eq!(start("SUBSTRING(a, 0)"), refused("0", 20));
     assert_eq!(start("SUBSTRING(a, -2, 2)"), refused("-2", 20));
+    assert_eq!(start("SUBSTR(a, 0)"), refused("0", 17));
 }
 
 /// In the same text however long it is, and with no more levels.
