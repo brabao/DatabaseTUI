@@ -266,8 +266,7 @@ fn keys<'e>(
         let no_group = || names.refusal(SqlErrorKind::NoGroup, by.span);
         let (column, name) = match &by.kind {
             ExprKind::Int(n) => (Some(columns.at_position(*n).ok_or_else(no_group)?), None),
-            ExprKind::Null => return Err(no_group()),
-            _ if written(by).is_some() => return Err(no_group()),
+            _ if is_constant(by) => return Err(no_group()),
             ExprKind::Field(path) if path.len() == 1 => match columns.named(&path[0]) {
                 Some(column) if is_field(column, &path[0], names) => (Some(column), None),
                 column => {
@@ -304,6 +303,11 @@ fn keys<'e>(
     }
     decide(doubtful, &mut keys, names)?;
     Ok(keys)
+}
+
+/// Whether `e` is a written value, which a `GROUP BY` does not take.
+pub(super) fn is_constant(e: &Expr) -> bool {
+    e.kind == ExprKind::Null || written(e).is_some()
 }
 
 /// Whether `column` is only the field called `name` of a document.
@@ -393,7 +397,10 @@ fn decide<'e>(
     if let Some(name) = refused {
         let span = keys[name.i].span;
         let field = names.qualified(name.name);
-        let refused = |name| SqlErrorKind::ColumnOrField(name, field);
+        let refused = |text| match is_constant(name.column) {
+            true => SqlErrorKind::ConstantInGroupBy(text, field),
+            false => SqlErrorKind::ColumnOrField(text, field),
+        };
         return Err(SqlError {
             what: refused(part(names.text(span))),
             at: span.start,

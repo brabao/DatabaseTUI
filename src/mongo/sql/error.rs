@@ -165,10 +165,15 @@ pub enum SqlErrorKind {
     /// either, and how it may be there.
     NoQualifierInGroup(String, String),
     /// The name of a column where it is not seen, in a `SELECT` with a `JOIN`, and its
-    /// expression.
-    ColumnNotSeen(String, String),
+    /// expression, when it can be shown as it is.
+    ColumnNotSeen(String, Option<String>),
     /// The same of a name that is a field too, and the field with its qualifier.
     ColumnNotSeenOrField(String, String, String),
+    /// A path that starts with the name of a column, in a `SELECT` with a `JOIN`: as a field, and
+    /// as a part of the column.
+    FieldOrColumnPart(String, String, String),
+    /// The name of a column that is a constant in a `GROUP BY`, and the field of that name.
+    ConstantInGroupBy(String, String),
     /// The same in a `WHERE` or an `ON`, when the expression is an aggregate.
     AggregateOrField(String, String, String),
     /// The qualifier of two collections.
@@ -263,11 +268,16 @@ pub(super) fn part(text: &str) -> String {
         let shown = word.chars().take(MAX_PART + 1);
         out.extend(shown.map(|c| if is_hidden(c) { '\u{fffd}' } else { c }));
     }
-    if let Some((cut, _)) = out.char_indices().nth(MAX_PART) {
-        out.truncate(cut);
-        out.push('…');
+    cut(out)
+}
+
+/// `text`, already in one line, cut when it is long, to show in a message.
+pub(super) fn cut(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(MAX_PART) {
+        text.truncate(end);
+        text.push('…');
     }
-    out
+    text
 }
 
 /// Whether `c` shows nothing, or changes the order the text around it is shown
@@ -387,11 +397,21 @@ impl SqlErrorKind {
             NoQualifierInGroup(p, field) => {
                 trf(Msg::SqlNoQualifierInGroup, &[("field", field), ("part", p)])
             }
-            ColumnNotSeen(p, e) => trf(Msg::SqlColumnNotSeen, &[("expression", e), ("part", p)]),
+            ColumnNotSeen(p, None) => with(Msg::SqlColumnNotShown, p),
+            ColumnNotSeen(p, Some(e)) => {
+                trf(Msg::SqlColumnNotSeen, &[("expression", e), ("part", p)])
+            }
             ColumnNotSeenOrField(p, e, field) => trf(
                 Msg::SqlColumnNotSeenOrField,
                 &[("expression", e), ("field", field), ("part", p)],
             ),
+            FieldOrColumnPart(p, field, e) => trf(
+                Msg::SqlFieldOrColumnPart,
+                &[("expression", e), ("field", field), ("part", p)],
+            ),
+            ConstantInGroupBy(p, field) => {
+                trf(Msg::SqlConstantInGroupBy, &[("field", field), ("part", p)])
+            }
             AggregateOrField(p, e, field) => trf(
                 Msg::SqlAggregateOrField,
                 &[("expression", e), ("field", field), ("part", p)],
@@ -523,7 +543,10 @@ mod tests {
             LaterCollection("regioes".into()),
             CollectionAsField("clientes".into(), "MAX(clientes._id)".into()),
             NoQualifierInGroup("total".into(), "MAX(p.total)".into()),
-            ColumnNotSeen("total".into(), "SUM(p.total)".into()),
+            ColumnNotSeen("total".into(), Some("SUM(p.total)".into())),
+            ColumnNotSeen("total".into(), None),
+            FieldOrColumnPart(p(), "p.cliente.nome".into(), "p.dono.nome".into()),
+            ConstantInGroupBy("tipo".into(), "p.tipo`, `c.tipo".into()),
             ColumnNotSeenOrField("uf".into(), "LOWER(c.uf)".into(), "c.uf".into()),
             AggregateOrField("total".into(), "SUM(p.total)".into(), "p.total".into()),
             NoQualifier("total".into(), "p.total`, `c.total".into()),

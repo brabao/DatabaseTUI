@@ -479,7 +479,7 @@ fn what_a_select_with_joins_may_not_have() {
         ),
         (
             "SELECT a.k AS n FROM a JOIN b ON {on} WHERE a.k = 1 AND ^n = 1",
-            two(ColumnNotSeen, "n", "a.k"),
+            ColumnNotSeen("n".into(), Some("a.k".into())),
         ),
         (
             "SELECT a.k FROM a JOIN b ON {on} GROUP BY a.k, ^w",
@@ -529,7 +529,7 @@ fn what_a_select_with_joins_may_not_have() {
         ),
         (
             "SELECT b.uf, COUNT(*) AS n FROM a JOIN b ON {on} GROUP BY uf HAVING ^n > 1",
-            two(ColumnNotSeen, "n", "COUNT(*)"),
+            ColumnNotSeen("n".into(), Some("COUNT(*)".into())),
         ),
         // What is before the first dot is not a collection.
         (

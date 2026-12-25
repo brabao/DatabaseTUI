@@ -120,7 +120,12 @@ mudam a divisão nem o realce.
   também um campo com esse nome, ela mostra os dois; quando a expressão é um agregado, num `WHERE` ou num `ON`,
   ela diz para usar o `HAVING`. O nome de uma coleção leva a um campo dela: `COUNT(c)` a `c._id`. Depois de um
   grupo só aparecem os campos que ele tem, ou um agregado (`MAX(p.total)`). Uma expressão com mais de 40
-  letras aparece cortada.
+  letras aparece cortada, e uma com um comentário, ou com uma quebra de linha dentro de um texto, não aparece: a
+  mensagem só diz para repeti-la.
+- O começo de um caminho pode ser um campo ou o nome de uma coluna, e nada diz qual: em `p.cliente.nome AS
+  cliente … WHERE cliente.uf = 'SP'`, a mensagem mostra os dois, `p.cliente.uf` e `p.cliente.nome.uf`.
+- Um `GROUP BY` não aceita um valor escrito, então `'x' AS tipo … GROUP BY tipo` manda tirar o nome dali, ou
+  escrever o campo (`p.tipo`).
 - Duas coleções com o mesmo apelido são um erro; apelidos que só diferem nas maiúsculas são duas
   coleções. O apelido pode ser qualquer nome que serve de campo, também `_id`, `v0` ou só dígitos.
 - Nomes diferenciam maiúsculas. Aspas servem para palavras reservadas, espaços e acentos. Um

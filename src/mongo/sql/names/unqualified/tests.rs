@@ -181,16 +181,100 @@ fn the_name_of_a_column() {
             "SELECT SUM(^total) AS total {from}",
             &["a.total", "b.total"],
         ),
-        // A part of a column that is a document.
+    ]);
+}
+
+/// The start of a path may be a field or the name of a column, and nothing says which: both are
+/// shown, first the field, of the collection that has it in a column.
+#[test]
+fn a_path_that_starts_with_the_name_of_a_column() {
+    let both: &[&str] = &["b.cliente.uf", "b.cliente.nome.uf"];
+    check(&[
+        ("SELECT b.cliente.nome AS cliente, b.cliente.uf {from} WHERE ^cliente.uf = 'SP'", both),
+        ("SELECT b.cliente.nome AS cliente {from} AND ^cliente.uf = 'SP'", both),
+        ("SELECT b.cliente.nome AS cliente, MAX(^cliente.uf) AS n {from} GROUP BY b.cliente.nome", both),
+        ("SELECT b.cliente.nome AS cliente {from} GROUP BY b.cliente.nome, ^cliente.uf", both),
         (
-            "SELECT b.endereco AS e {from} WHERE ^e.uf = 'SP'",
-            &["b.endereco.uf"],
+            "SELECT b.cliente.nome AS cliente {from} GROUP BY b.cliente.nome HAVING ^cliente.uf = 'SP'",
+            &["MAX(b.cliente.uf)", "b.cliente.nome.uf"],
         ),
+        ("SELECT b.endereco AS e {from} WHERE ^e.uf = 'SP'", &["a.e.uf", "b.endereco.uf"]),
         (
             "SELECT b.endereco AS e {from} GROUP BY b.endereco HAVING ^e.uf = 'SP'",
-            &["b.endereco.uf"],
+            &["MAX(a.e.uf)", "b.endereco.uf"],
+        ),
+        // Both are the same.
+        ("SELECT b.cliente {from} WHERE ^cliente.uf = 'SP'", &["b.cliente.uf"]),
+        ("SELECT b.cliente {from} GROUP BY b.cliente HAVING ^cliente.uf = 'SP'", &["b.cliente.uf"]),
+    ]);
+}
+
+/// An expression is shown as it is, in one line, or not at all.
+#[test]
+fn an_expression_is_shown_as_it_is() {
+    check(&[
+        (
+            "SELECT COALESCE(a.cod, '-  -') AS c {from} WHERE ^c = 'x'",
+            &["COALESCE(a.cod, '-  -')"],
+        ),
+        (
+            "SELECT COALESCE(\n  a.\"x  y\",\t0) AS c {from} WHERE ^c = 1",
+            &["COALESCE( a.\"x  y\", 0)"],
+        ),
+        (
+            "SELECT a.k {from} WHERE ^\"x  y\" = 1",
+            &["'…'", "a.\"x  y\"", "b.\"x  y\""],
+        ),
+        // There would be no line after the comment, nor in the text.
+        ("SELECT LOWER(a.s -- a.t\n) AS c {from} WHERE ^c = 'x'", &[]),
+        (
+            "SELECT LOWER(a.s /* a.t */) AS c {from} WHERE ^c = 'x'",
+            &[],
+        ),
+        (
+            "SELECT COALESCE(a.s, 'x\ny') AS c {from} WHERE ^c = 'x'",
+            &[],
+        ),
+        (
+            "SELECT LOWER(a.uf /* */) AS uf {from} WHERE ^uf = 'x'",
+            &["a.uf"],
+        ),
+        ("SELECT SUM(a.k /* */) AS k {from} WHERE ^k = 1", &["a.k"]),
+        (
+            "SELECT SUM(a.k /* */) AS total {from} WHERE ^total = 1",
+            &[],
         ),
     ]);
+    // Its expression is not to be repeated where it is not accepted.
+    let what = Said::of("SELECT SUM(a.k /* */) AS k FROM a JOIN b ON a.x = b.x WHERE k = 1");
+    let what = what.unwrap().what;
+    assert_eq!(what, SqlErrorKind::NoQualifier("k".into(), "a.k".into()));
+}
+
+/// A part of a column of a collection that is not joined yet cannot be written either.
+#[test]
+fn a_part_of_a_column_of_a_later_collection() {
+    let joins = "FROM a JOIN b ON a.x = b.x AND e.uf = 1 JOIN c ON c.x = a.x";
+    let said = Said::of(&format!("SELECT c.endereco AS e {joins}")).unwrap();
+    assert_eq!(said.what, SqlErrorKind::LaterCollection("c".into()));
+}
+
+/// A `GROUP BY` takes no constant: one is not what to write there.
+#[test]
+fn a_constant_in_a_group_by() {
+    for sql in [
+        "SELECT 'x' AS tipo, COUNT(a.tipo) AS n {from} GROUP BY ^tipo",
+        "SELECT 'x' AS tipo, COUNT(*) AS n {from} GROUP BY ^tipo",
+        "SELECT NULL AS tipo, COUNT(a.tipo) AS n {from} GROUP BY ^tipo",
+        "SELECT 5 AS tipo, COUNT(*) AS n {from} GROUP BY LOWER(^tipo)",
+    ] {
+        check(&[(sql, &["a.tipo", "b.tipo"])]);
+        let what = Said::of(&marked(sql).0).unwrap().what;
+        assert!(
+            matches!(what, SqlErrorKind::ConstantInGroupBy(..)),
+            "{what:?}"
+        );
+    }
 }
 
 /// In the expression of the column that is meant, a name comes first: with it as it is, the

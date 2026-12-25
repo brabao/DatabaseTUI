@@ -10,7 +10,7 @@ use super::js::Js;
 
 mod unqualified;
 
-use unqualified::written;
+use unqualified::in_message;
 pub(super) use unqualified::Within;
 
 /// The names that a part of a `SELECT` may use.
@@ -349,7 +349,7 @@ impl<'t> Names<'t> {
     /// The refusal of the name of a column at `span` in a `HAVING`, which `path` starts with.
     pub(super) fn column_in_having(&self, path: &[Name], span: Span) -> SqlError {
         let first = std::slice::from_ref(&self.collections.all[0].name);
-        let field = part(&written(&[first, path].concat()));
+        let field = in_message(&[first, path].concat());
         self.refusal(|name| SqlErrorKind::ColumnInHaving(name, field), span)
     }
 
@@ -525,7 +525,7 @@ fn is_position(name: &Name) -> bool {
 
 /// The name of a collection, for a message.
 fn shown(name: &Name) -> String {
-    part(&written(std::slice::from_ref(name)))
+    in_message(std::slice::from_ref(name))
 }
 
 /// `path` as MongoDB has it.

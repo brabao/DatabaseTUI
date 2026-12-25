@@ -2239,7 +2239,14 @@ pub enum Msg {
     /// SELECT on MongoDB: the name `{part}` of a column where it is not seen, and its
     /// `{expression}`.
     SqlColumnNotSeen,
-    /// SELECT on MongoDB: the same when there is a `{field}` too.
+    /// SELECT on MongoDB: the same with an expression that cannot be shown as it is.
+    SqlColumnNotShown,
+    /// SELECT on MongoDB: path `{part}`, as a `{field}` and as a part of a column.
+    SqlFieldOrColumnPart,
+    /// SELECT on MongoDB: `{part}` is a constant column in a `GROUP BY`; the field is `{field}`.
+    SqlConstantInGroupBy,
+    /// SELECT on MongoDB: the name of a column where it is not seen, when there is a `{field}`
+    /// too.
     SqlColumnNotSeenOrField,
     /// SELECT on MongoDB: the same where the `{expression}`, an aggregate, may not be.
     SqlAggregateOrField,
@@ -4894,6 +4901,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlNoQualifierInGroup) => "`{part}` precisa dizer a coleção e estar no GROUP BY ou num agregado, como em `{field}`.",
         (Locale::En, Msg::SqlColumnNotSeen) => "`{part}` is a column, which is not seen here: write its expression, `{expression}`.",
         (Locale::PtBr, Msg::SqlColumnNotSeen) => "`{part}` é uma coluna, que não é vista aqui: escreva a expressão dela, `{expression}`.",
+        (Locale::En, Msg::SqlColumnNotShown) => "`{part}` is a column, which is not seen here: repeat its expression.",
+        (Locale::PtBr, Msg::SqlColumnNotShown) => "`{part}` é uma coluna, que não é vista aqui: repita a expressão dela.",
+        (Locale::En, Msg::SqlFieldOrColumnPart) => "`{part}` may be the field `{field}` or, in the column, `{expression}`: write one of them.",
+        (Locale::PtBr, Msg::SqlFieldOrColumnPart) => "`{part}` pode ser o campo `{field}` ou, na coluna, `{expression}`: escreva um deles.",
+        (Locale::En, Msg::SqlConstantInGroupBy) => "`{part}` is a column with a single value: take it out of the GROUP BY, or write the field, `{field}`.",
+        (Locale::PtBr, Msg::SqlConstantInGroupBy) => "`{part}` é uma coluna de um valor só: tire do GROUP BY, ou escreva o campo, `{field}`.",
         (Locale::En, Msg::SqlColumnNotSeenOrField) => "`{part}` is a column, not seen here: write its expression, `{expression}`, or the field, `{field}`.",
         (Locale::PtBr, Msg::SqlColumnNotSeenOrField) => "`{part}` é uma coluna, não vista aqui: escreva a expressão dela, `{expression}`, ou o campo, `{field}`.",
         (Locale::En, Msg::SqlAggregateOrField) => "`{part}` is `{expression}`, not accepted here: use a HAVING, or write the field, `{field}`.",

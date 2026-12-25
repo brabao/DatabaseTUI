@@ -5,9 +5,12 @@
 //! field; and after a group there are only the fields that it has.
 
 use super::super::ast::{Expr, ExprKind, Name, Node, Span};
-use super::super::error::{part, SqlError, SqlErrorKind};
+use super::super::error::{cut, is_hidden, part, SqlError, SqlErrorKind};
+use super::super::group::is_constant;
 use super::super::words;
 use super::{dotted, is_position, Names};
+use crate::lang::token::TokenKind;
+use crate::sql::{self, Dialect};
 
 /// The part of a `SELECT` where a name is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,12 +72,8 @@ impl<'t> Names<'t> {
     /// called so.
     fn is_column(&self, text: String, name: &Name, column: &'t Expr) -> SqlErrorKind {
         use SqlErrorKind::*;
-        let later = self.fields(column).into_iter().find_map(|(path, ..)| {
-            let i = *self.collections.by_name.get(&path[0])?;
-            (i >= self.visible).then(|| part(path[0].as_str()))
-        });
-        if let Some(later) = later {
-            return LaterCollection(later);
+        if let Some(later) = self.later(column) {
+            return later;
         }
         let expression = self.expression(column);
         // The fields that there are for sure, and that have that name.
@@ -95,17 +94,36 @@ impl<'t> Names<'t> {
             Node::Cond(_) => false,
         };
         let refusal = refusal.filter(|_| Node::Expr(column).any(&mut |node| is_aggregate(node)));
+        let path = std::slice::from_ref(name);
         match (refusal, field) {
-            (Some(refusal), None) => refusal(expression),
-            (Some(_), Some(field)) if matches!(self.within, Within::Where | Within::On) => {
-                AggregateOrField(text, expression, field)
+            (None, None) if self.within == Within::GroupBy && is_constant(column) => {
+                ConstantInGroupBy(text, shown(&self.candidates(path)).unwrap_or_default())
             }
-            (Some(_), Some(field)) => NoQualifier(text, field),
+            (Some(refusal), None) => refusal(expression.unwrap_or(text)),
+            (Some(_), Some(field)) => {
+                let is_before = matches!(self.within, Within::Where | Within::On);
+                match expression.filter(|_| is_before) {
+                    Some(expression) => AggregateOrField(text, expression, field),
+                    None => NoQualifier(text, field),
+                }
+            }
             // A `GROUP BY` does see a column, when there is no such field.
             (None, Some(field)) if self.within == Within::GroupBy => NoQualifier(text, field),
-            (None, Some(field)) => ColumnNotSeenOrField(text, expression, field),
+            (None, Some(field)) => match expression {
+                Some(expression) => ColumnNotSeenOrField(text, expression, field),
+                None => ColumnOrField(text, field),
+            },
             (None, None) => ColumnNotSeen(text, expression),
         }
+    }
+
+    /// The refusal of `column` where a collection that it uses is not joined yet.
+    fn later(&self, column: &Expr) -> Option<SqlErrorKind> {
+        self.fields(column).into_iter().find_map(|(path, ..)| {
+            let i = *self.collections.by_name.get(&path[0])?;
+            let is_later = i >= self.visible;
+            is_later.then(|| SqlErrorKind::LaterCollection(part(path[0].as_str())))
+        })
     }
 
     /// The refusal of `name`, written `text`, which can only be a field, unless it is the name of
@@ -143,16 +161,23 @@ impl<'t> Names<'t> {
             let what = SqlErrorKind::LaterCollection(part(path[0].as_str()));
             return SqlError { what, at };
         }
-        if let Some(ExprKind::Field(column)) = column.map(|column| &column.kind) {
-            let inside = [column, &path[1..]].concat();
-            let text = part(self.text(span));
-            let what = SqlErrorKind::ColumnNotSeen(text, part(&written(&inside)));
-            return SqlError { what, at };
-        }
         if let Some(name) = path.iter().find(|name| is_position(name)) {
             let what = match path[0] == *name {
                 true => SqlErrorKind::ArrayIndex(part(name.as_str())),
                 false => SqlErrorKind::ArrayIndex(part(&dotted(path))),
+            };
+            return SqlError { what, at };
+        }
+        if let Some(what) = column.and_then(|column| self.later(column)) {
+            return SqlError { what, at };
+        }
+        if let Some(ExprKind::Field(column)) = column.map(|column| &column.kind) {
+            let text = part(self.text(span));
+            let field = self.example(path);
+            let inside = in_message(&[column, &path[1..]].concat());
+            let what = match field == inside {
+                true => SqlErrorKind::NoQualifier(text, field),
+                false => SqlErrorKind::FieldOrColumnPart(text, field, inside),
             };
             return SqlError { what, at };
         }
@@ -267,13 +292,20 @@ impl<'t> Names<'t> {
         self.qualifiers().map(of).collect()
     }
 
-    /// One way to write `path`: in an aggregate when a group does not have it.
+    /// One way to write `path`: of a collection where a column has the start of it, if there is
+    /// one, and in an aggregate when a group does not have it.
     fn example(&self, path: &[Name]) -> String {
-        match self.candidates(path).first() {
-            Some(path) => part(&written(path)),
+        let used = self.used(&path[..1], true);
+        let first = |mut all: Vec<Vec<Name>>| {
+            let is_used = |path: &Vec<Name>| used.iter().any(|used| path.starts_with(used));
+            let i = all.iter().position(is_used).unwrap_or(0);
+            (i < all.len()).then(|| all.swap_remove(i))
+        };
+        match first(self.candidates(path)) {
+            Some(path) => in_message(&path),
             None => {
-                let first = self.of_each(path).into_iter().next().unwrap_or_default();
-                part(&format!("MAX({})", written(&first)))
+                let path = first(self.of_each(path)).unwrap_or_default();
+                cut(format!("MAX({})", written(&path)))
             }
         }
     }
@@ -282,7 +314,7 @@ impl<'t> Names<'t> {
     fn field_of(&self, name: &Name) -> String {
         let id = [name.clone(), Name::internal("_id", None)];
         if self.grouped.is_some() && !self.is_there(&id) {
-            return part(&format!("MAX({})", written(&id)));
+            return cut(format!("MAX({})", written(&id)));
         }
         if self.within == Within::GroupBy {
             // One that gives the column where it is.
@@ -294,25 +326,35 @@ impl<'t> Names<'t> {
                 !is_in_aggregate && path.len() > 1 && path[0] == *name
             });
             if let Some((path, ..)) = columns.next() {
-                return part(&written(path));
+                return in_message(path);
             }
         }
-        part(&written(&id))
+        in_message(&id)
     }
 
-    /// The expression of `column`, to be written inside another one.
-    fn expression(&self, column: &Expr) -> String {
-        let text = self.text(column.span);
-        match column.kind {
+    /// The expression of `column`, to be written inside another one: as it is, in one line. There
+    /// is none when it cannot be, for a comment or for what is in a text.
+    fn expression(&self, column: &Expr) -> Option<String> {
+        let source = self.text(column.span);
+        let mut text = String::with_capacity(source.len());
+        for token in sql::tokenize(source, Dialect::Mongodb) {
+            match (token.kind, &source[token.start..token.end]) {
+                (TokenKind::Whitespace, _) => text.push(' '),
+                (TokenKind::Comment, _) => return None,
+                (_, written) if written.contains(is_hidden) => return None,
+                (_, written) => text.push_str(written),
+            }
+        }
+        Some(cut(match column.kind {
             ExprKind::Neg(_)
             | ExprKind::Add(_)
             | ExprKind::Mul(_)
             | ExprKind::Div(..)
             | ExprKind::Rem(..)
             | ExprKind::Concat(_)
-            | ExprKind::Shift { .. } => part(&format!("({text})")),
-            _ => part(text),
-        }
+            | ExprKind::Shift { .. } => format!("({text})"),
+            _ => text,
+        }))
     }
 
     /// `name` as a field of the collection, to show in a message: of each of the first ones,
@@ -338,7 +380,7 @@ fn shown(paths: &[Vec<Name>]) -> Option<String> {
     let mut all: Vec<_> = paths
         .iter()
         .take(MOST)
-        .map(|path| part(&written(path)))
+        .map(|path| in_message(path))
         .collect();
     if paths.len() > MOST {
         all.push("…".into());
@@ -346,8 +388,13 @@ fn shown(paths: &[Vec<Name>]) -> Option<String> {
     (!all.is_empty()).then(|| all.join("`, `"))
 }
 
+/// `path` as a person has to write it, to show in a message.
+pub(super) fn in_message(path: &[Name]) -> String {
+    cut(written(path).replace(is_hidden, "\u{fffd}"))
+}
+
 /// `path` as a person has to write it.
-pub(super) fn written(path: &[Name]) -> String {
+fn written(path: &[Name]) -> String {
     let names = path.iter().enumerate();
     // After a dot no word is reserved.
     let names = names.map(|(i, name)| {
