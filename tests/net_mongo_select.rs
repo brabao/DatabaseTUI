@@ -101,6 +101,9 @@ async fn an_aggregate_of_nothing_has_its_note() {
             "COALESCE(MAX(total), 0)",
             "COALESCE(SUM(total), 7)",
             "NULLIF(COUNT(*), 0)",
+            "SUM(total) / 100",
+            "COUNT(*) / 2",
+            "SUM(total) % 7",
         ] {
             let sql = |filter: &str| format!("SELECT {column} AS n FROM {c} WHERE {filter}");
             let nothing = sql("uf = '2026-01-01'");
@@ -119,6 +122,22 @@ async fn an_aggregate_of_nothing_has_its_note() {
             t.name
         );
         assert!(out.log.is_empty(), "{}: {:?}", t.name, out.log);
+        // Right answers that no column tells from nothing, or that are not zero.
+        for column in [
+            "SUM(total) / COUNT(*)",
+            "ROUND(SUM(total) / COUNT(*), 2)",
+            "SUM(total) / 100",
+            "COUNT(*) / 2",
+            "COUNT(*) + 1",
+            "SUM(total) % 7",
+            "CAST(COUNT(*) AS TEXT)",
+            "CASE WHEN COUNT(*) > 0 THEN 'y' ELSE 'n' END",
+        ] {
+            let sql = format!("SELECT {column} AS n FROM {c} WHERE uf <> '2026-01-01'");
+            let out = run(&mut s, &sql).await;
+            let out = out.unwrap_or_else(|e| panic!("{}: {sql}: {e}", t.name));
+            assert!(out.log.is_empty(), "{}: {sql}: {out:?}", t.name);
+        }
     }
 }
 

@@ -6,7 +6,8 @@ use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::split_statements;
 use crate::mongo::sql::{
-    kind, translate, Kind, Note, Nothing, SqlError, SqlErrorKind, Translation,
+    kind, may_be_sql, mistake, translate, Kind, Mistake, Note, Nothing, SqlError, SqlErrorKind,
+    Translation,
 };
 
 /// A `SELECT`, ready to run.
@@ -25,6 +26,9 @@ pub(super) struct Select {
 /// have the comments and the `;` around it that the AI agent sends. Any other statement of SQL
 /// is an error, and so is a `SELECT` that cannot be translated, with its position in `text`.
 pub(super) fn read(text: &str) -> Result<Option<Select>, DbError> {
+    if !may_be_sql(text) {
+        return Ok(None);
+    }
     // With more than one statement it is a script, which the engine refuses or not.
     let range = match split_statements(text).as_slice() {
         [one] => one.clone(),
@@ -74,8 +78,10 @@ impl Select {
     pub(super) fn notes(&self, rows: usize, first: Option<&[Value]>) -> Vec<String> {
         let found_nothing = match (rows, first, &self.nothing) {
             (0, ..) => true,
-            // Where no column tells, the note may help and does not say that nothing was found.
-            (1, Some(row), Some(nothing)) => nothing.iter().all(|&(i, n)| is(row.get(i), n)),
+            // Where no column tells, nothing is said: the row may be a right answer.
+            (1, Some(row), Some(nothing)) => {
+                !nothing.is_empty() && nothing.iter().all(|&(i, n)| is(row.get(i), n))
+            }
             _ => false,
         };
         let notes = self.notes.iter().filter(|_| found_nothing);
@@ -113,20 +119,34 @@ pub(super) fn not_a_cursor() -> DbError {
     })
 }
 
-/// The engine's `error` on a script, with what to do when it does not know the name `select`:
-/// a `SELECT` alone on its line is a name of JavaScript.
-pub(super) fn with_hint(error: DbError) -> DbError {
+/// The engine's `error` on `script`, with what to do when it was meant as SQL: a `SELECT` alone on
+/// its line is a name of JavaScript, and other forms of SQL are a syntax that it does not have.
+pub(super) fn with_hint(error: DbError, script: &str) -> DbError {
     match error {
-        DbError::Query { message, position } => {
-            let name = message.strip_prefix("ReferenceError: ");
-            let name = name.and_then(|rest| rest.strip_suffix(" is not defined"));
-            let is_select = name.is_some_and(|name| name.eq_ignore_ascii_case("select"));
-            let message = match is_select {
-                true => trf(Msg::SqlSelectAlone, &[("error", &message)]),
-                false => message,
-            };
-            DbError::Query { message, position }
-        }
+        DbError::Query { message, position } => DbError::Query {
+            message: hint(&message, script).unwrap_or(message),
+            position,
+        },
         other => other,
     }
+}
+
+/// The engine's `message` on `script` with a hint, or `None` when there is none to give.
+fn hint(message: &str, script: &str) -> Option<String> {
+    if let Some(rest) = message.strip_prefix("ReferenceError: ") {
+        let name = rest.strip_suffix(" is not defined")?;
+        return name
+            .eq_ignore_ascii_case("select")
+            .then(|| trf(Msg::SqlSelectAlone, &[("error", &message)]));
+    }
+    if !message.starts_with("SyntaxError: ") {
+        return None;
+    }
+    Some(match mistake(script)? {
+        Mistake::NoBlank => trf(Msg::SqlSelectSpace, &[("error", &message)]),
+        Mistake::NotSelect(word) => {
+            let hint = trf(Msg::SqlInsteadOfOther, &[("part", &word)]);
+            format!("{message}. {hint}")
+        }
+    })
 }

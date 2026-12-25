@@ -302,6 +302,8 @@ impl Widget for ResultPanel<'_> {
                 t,
                 hits,
             );
+            let key = self.bindings.key_hint(Action::ResultText);
+            draw_notes(&tab.rs, &tab.grid, inner, buf, t, &key);
         }
     }
 }
@@ -530,14 +532,50 @@ fn draw_result(
             )
         });
     }
-    // What there is to say about the rows takes the lines they leave.
-    let used = 1 + rows.len().saturating_sub(st.top).min(data_h);
+}
+
+/// Draws the notes of `rs` in the lines that its grid, drawn in `inner` with the state `st`,
+/// leaves below its rows. When they do not fit, the last line says that there are more, and that
+/// `key` shows them.
+fn draw_notes(rs: &ResultSet, st: &GridState, inner: Rect, buf: &mut Buffer, t: &Theme, key: &str) {
+    if rs.error.is_some() || rs.columns().is_empty() {
+        return;
+    }
+    let used = 1 + rs.rows().len().saturating_sub(st.top);
+    let room = (inner.height as usize).saturating_sub(used);
     let notes = rs.notes().iter();
-    let lines = notes.flat_map(|note| wrap(note, inner.width as usize));
-    for (i, line) in lines.enumerate().take(inner.height as usize - used) {
+    let mut lines = notes
+        .flat_map(|note| wrap(note, inner.width as usize))
+        .take(room + 1)
+        .collect::<Vec<_>>();
+    if lines.len() > room {
+        lines.truncate(room);
+        if let Some(last) = lines.last_mut() {
+            *last = with_more(last, inner.width, key);
+        }
+    }
+    for (i, line) in lines.iter().enumerate() {
         let y = inner.y + (used + i) as u16;
         buf.set_string(inner.x, y, line, Style::default().fg(t.warning));
     }
+}
+
+/// `line`, of up to `width` columns, with a sign at its end that there is more to read, and that
+/// `key` shows it where that leaves half of the width to the line.
+fn with_more(line: &str, width: u16, key: &str) -> String {
+    let more = format!(" {}", trf(Msg::ResultNotesMore, &[("key", &key)]));
+    let more = match text_width(&more) * 2 <= width as usize {
+        true => more.as_str(),
+        false => "…",
+    };
+    let room = (width as usize).saturating_sub(text_width(more));
+    let mut used = 0;
+    let fits = line.chars().take_while(|c| {
+        used += c.width().unwrap_or(0);
+        used <= room
+    });
+    let cut = fits.collect::<String>();
+    format!("{}{more}", cut.trim_end())
 }
 
 #[cfg(test)]
@@ -573,6 +611,27 @@ mod tests {
         })
         .unwrap();
         term
+    }
+
+    #[test]
+    fn the_last_note_that_fits_says_that_there_are_more() {
+        let hint = trf(Msg::ResultNotesMore, &[("key", &"t")]);
+        for line in [
+            "",
+            "a b",
+            "`cão` foi comparado com um texto",
+            "日本語日本語日本語日本語",
+        ] {
+            for width in 1..60 {
+                let line = wrap(line, width.into()).remove(0);
+                let out = with_more(&line, width, "t");
+                assert!(text_width(&out) <= width.into(), "{width}: {out:?}");
+                let has_room = 2 * (text_width(&hint) + 1) <= width.into();
+                let end = if has_room { hint.as_str() } else { "…" };
+                assert!(out.ends_with(end), "{width}: {out:?}");
+            }
+        }
+        assert_eq!(with_more("a b", 40, "t"), format!("a b {hint}"));
     }
 
     /// Draws `rs` (if any) as the only result tab, with the grid state `st`

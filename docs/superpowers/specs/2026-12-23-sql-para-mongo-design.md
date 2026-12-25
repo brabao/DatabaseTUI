@@ -88,7 +88,7 @@ seguida de espaço (ou comentário) e de algo que não faça dela um nome de Jav
 `select.x`, `select(x)` e `with (obj)` continuam JavaScript. `INSERT INTO`, `DELETE FROM`,
 `UPDATE <nome> SET`, `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `TRUNCATE TABLE` e `EXPLAIN SELECT`
 são reconhecidos só na hora de rodar, para dar o erro certo: nenhum deles é JavaScript válido. Eles não
-mudam a divisão nem o realce.
+mudam a divisão nem o realce. Um BOM é um espaço, como para o JavaScript.
 
 - **Um statement SQL vai até o `;`, uma linha em branco** ou o fim do texto, como em toda aba SQL. Uma
   quebra de linha sozinha não o termina, então JavaScript na linha seguinte precisa de um `;` antes.
@@ -445,16 +445,20 @@ Vai para a documentação, com exemplos:
 
 - **Resultado:** a mesma grade. Quando o `SELECT` diz as colunas, elas aparecem na ordem dele, também
   com zero linhas, e um campo ausente é `NULL`; hoje uma coluna só apareceria no primeiro documento que a
-  tem.
+  tem. Como as colunas saem antes das linhas, o tipo de uma cujo primeiro valor vem depois dos 100 primeiros
+  documentos é `null`.
 - **Avisos:** vão para o log depois das linhas, e só quando o `SELECT` não encontrou nada: com zero linhas,
   ou na linha única de um agregado sem `GROUP BY` quando cada coluna de `nothing` tem o valor de "nada
-  encontrado" (`COUNT` e `SUM` 0, os outros `NULL`, e o que se calcula deles). Sem nenhuma coluna que diga, o
-  aviso aparece. Na TUI, ficam abaixo das linhas da grade.
+  encontrado" (`COUNT` e `SUM` 0, os outros `NULL`, e o que se calcula deles). Sem nenhuma coluna que diga, não
+  há aviso: a linha pode ser uma resposta certa. Um `NULL` ou uma soma 0 de documentos encontrados é igual a
+  "nada encontrado", por isso o aviso diz "se". Na TUI, ficam abaixo das linhas da grade; quando não cabem, a
+  última linha termina com `…` e a tecla que mostra tudo.
 - **Variáveis da sessão:** o texto gerado não cria nem muda nenhuma, e não vê as que um script chamou de
   `ObjectId`, `ISODate`, `NumberLong`, `UUID` ou `Date`. Só o `db` é o da sessão, que `use` muda.
 - **Outro SQL:** `INSERT INTO`, `UPDATE`, `DELETE FROM`, `CREATE`/`DROP`/`ALTER`/`TRUNCATE TABLE` e
   `EXPLAIN SELECT` são um erro que diz o que usar, igual em toda parte, e nada vai ao servidor. `SELECT` sozinho
-  na linha é um nome do JavaScript; o erro do motor ganha uma dica.
+  na linha é um nome do JavaScript; o erro do motor ganha uma dica. Também ganha uma o erro de sintaxe de um
+  `SELECT` sem espaço depois (`SELECT(a) FROM b`) e o de outro SQL que §4 não lista (`TRUNCATE c`, `CREATE INDEX`).
 - **Mostrar o JavaScript gerado:** comando na paleta, para o statement sob o cursor. Abre uma aba nova
   na mesma conexão, com o texto traduzido, e não roda nada. Fora de um `SELECT`, diz por quê.
 - **Autocomplete:** o de SQL, com o que a tradução aceita: palavras, as funções de §5.4, coleções,

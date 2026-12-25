@@ -3185,6 +3185,33 @@ fn ctrl_e_and_alt_e_explain_a_select() {
     assert!(said.contains("`insertOne`"), "{said}");
 }
 
+/// The notes that do not fit below the grid leave a sign, and the key that shows them all.
+#[test]
+fn the_notes_that_do_not_fit_are_a_key_away() {
+    app_language();
+    let (mut t, _) = app_answering("mongo-flow-select-five-notes", vec![]);
+    let day = |c| format!("{c} = '2026-01-01'");
+    let filter = ["a", "b", "d", "e", "f"].map(day).join(" OR ");
+    run(&mut t, &format!("SELECT a FROM c WHERE {filter}"));
+    let log = TestApp::result(&t.app).unwrap().log.clone();
+    assert_eq!(log.len(), 5, "{log:?}");
+    t.plain(KeyCode::F(3));
+    let key = trf(Msg::ResultNotesMore, &[("key", &"t")]);
+    let flat = |s: &str| s.replace(|c: char| c == '│' || c.is_whitespace(), "");
+    // All of them have room.
+    let screen = t.screen_sized(160, 50);
+    assert!(flat(&screen).contains(&flat(&log[4])), "{screen}");
+    assert!(!screen.contains(&key), "{screen}");
+    let screen = without_timing(&t.screen_sized(80, 24));
+    assert!(!flat(&screen).contains(&flat(&log[4])), "{screen}");
+    insta::assert_snapshot!("select_five_notes_80x24", screen);
+    // The key does what it says.
+    t.plain(KeyCode::Char('t'));
+    assert!(text_view(&t).is_some());
+    let screen = t.screen_sized(160, 50);
+    assert!(flat(&screen).contains(&flat(&log[4])), "{screen}");
+}
+
 /// A grid without rows has room to say why.
 #[test]
 fn the_notes_of_a_select_show_below_its_grid() {

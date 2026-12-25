@@ -314,8 +314,8 @@ impl SqlErrorKind {
                     "DROP" => ("DROP TABLE", Msg::SqlInsteadOfDrop),
                     "ALTER" => ("ALTER TABLE", Msg::SqlInsteadOfAlter),
                     "TRUNCATE" => ("TRUNCATE TABLE", Msg::SqlInsteadOfTruncate),
-                    "EXPLAIN" => ("EXPLAIN", Msg::SqlInsteadOfExplain),
-                    other => (other, Msg::SqlInsteadOfOther),
+                    // `EXPLAIN`, the last one that `Kind::OtherSql` names.
+                    _ => ("EXPLAIN", Msg::SqlInsteadOfExplain),
                 };
                 with(instead, &statement)
             }
@@ -484,7 +484,6 @@ mod tests {
         use SqlErrorKind::*;
         let p = || "cliente.nome".to_string();
         let mut all = vec![
-            OtherStatement("OTHER"),
             Script("db.b.find()".into()),
             ClauseOrder("WHERE".into()),
             ReservedName("order".into()),

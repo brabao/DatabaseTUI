@@ -166,6 +166,9 @@ async fn a_select_between_comments_and_a_semicolon() {
         "// é a = 1;\n-- b\nSELECT a FROM c;",
         "  SELECT a FROM c ;  \n// fim\n",
         "/* x */ select a from c",
+        ";; -- b\n ; /* c */ ;SELECT a FROM c",
+        "\u{feff}SELECT a FROM c",
+        "\u{feff}// b\nSELECT a FROM c",
     ] {
         assert_eq!(runs(&mut s, text).await.columns, ["a"], "{text}");
         assert_eq!(last(&server).1, "c");
@@ -277,7 +280,23 @@ async fn the_notes_of_a_select_with_one_row() {
         ("ROUND(AVG(b), 2) AS m", doc! {"m": 1.5}, false),
         ("ROUND(AVG(b), 2) AS m", doc! {"m": null}, true),
         ("'x' AS k, COUNT(*) AS n", doc! {"k": "x", "n": 0}, true),
-        ("COALESCE(MAX(b), 7) AS m", doc! {"m": 7}, true),
+        ("SUM(b) / 100 AS m", doc! {"m": 0.0}, true),
+        ("SUM(b) / 100 AS m", doc! {"m": 0.5}, false),
+        ("COUNT(*) / 2 AS m", doc! {"m": 1.5}, false),
+        ("SUM(b) % 7 AS m", doc! {"m": 0}, true),
+        ("SUM(b) % 7 AS m", doc! {"m": 3}, false),
+        // No column tells, so nothing is said.
+        ("COALESCE(MAX(b), 7) AS m", doc! {"m": 7}, false),
+        ("SUM(b) / COUNT(*) AS m", doc! {"m": 2.5}, false),
+        ("SUM(b) / COUNT(*) AS m", doc! {"m": null}, false),
+        ("ROUND(SUM(b) / COUNT(*), 2) AS m", doc! {"m": 2.5}, false),
+        ("COUNT(*) + 1 AS m", doc! {"m": 4}, false),
+        ("CAST(COUNT(*) AS TEXT) AS m", doc! {"m": "3"}, false),
+        (
+            "CASE WHEN COUNT(*) > 0 THEN 'y' ELSE 'n' END AS m",
+            doc! {"m": "y"},
+            false,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -314,15 +333,17 @@ async fn other_statements_of_sql_say_what_to_use() {
     let server = register_fake_docs(FakeDocs::new(host));
     let mut s = open(host).await;
     for (sql, word, instead) in OTHERS {
-        let text = format!("-- é\n{sql};");
-        let (message, position) = error(run(&mut s, &text).await.1);
-        assert_eq!(message, SqlErrorKind::OtherStatement(word).message());
-        assert!(message.starts_with(&format!("`{word}")), "{message}");
-        assert!(message.contains(instead), "{message}");
-        assert_eq!(position, text.find(sql), "{sql}");
-        for analyze in [false, true] {
-            let explained = s.explain(&text, analyze).await;
-            assert_eq!(error(explained), (message.clone(), position), "{sql}");
+        // The comment above is no part of the statement; the one on its line is.
+        for text in [format!("-- é\n{sql};"), format!("/* é */ {sql}")] {
+            let (message, position) = error(run(&mut s, &text).await.1);
+            assert_eq!(message, SqlErrorKind::OtherStatement(word).message());
+            assert!(message.starts_with(&format!("`{word}")), "{message}");
+            assert!(message.contains(instead), "{message}");
+            assert_eq!(position, text.find(sql), "{text}");
+            for analyze in [false, true] {
+                let explained = s.explain(&text, analyze).await;
+                assert_eq!(error(explained), (message.clone(), position), "{text}");
+            }
         }
     }
     assert!(server.ops().is_empty(), "{:?}", server.ops());
@@ -500,6 +521,75 @@ async fn a_select_alone_has_a_hint() {
     // A name of the person's.
     let own = "var select = 5; select";
     assert_eq!(runs(&mut s, own).await.rows, [[Value::Int(5)]]);
+}
+
+/// SQL that the splitter reads as JavaScript: the engine's error is about the syntax.
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_that_is_bad_javascript_has_a_hint() {
+    let host = "fake://select-syntax";
+    let server = register_fake_docs(FakeDocs::new(host));
+    let mut s = open(host).await;
+    let engine = "SyntaxError: expecting ';'";
+    let star = "SyntaxError: unexpected token in expression: '*'";
+    for (script, engine) in [
+        ("SELECT(a) FROM b", engine),
+        ("/* é */ select(COUNT(*)) from c", star),
+        ("SELECT*FROM c", engine),
+        ("Select\"a\"FROM c", engine),
+    ] {
+        let (message, position) = error(run(&mut s, script).await.1);
+        let hint = trf(Msg::SqlSelectSpace, &[("error", &engine)]);
+        assert_eq!(message, hint, "{script}");
+        assert!(position.is_some(), "{script}");
+        assert_eq!(error(s.explain(script, false).await), (message, position));
+    }
+    for (script, word) in [
+        ("TRUNCATE c", "TRUNCATE"),
+        ("create unique index i ON c (a)", "CREATE"),
+        ("ALTER VIEW v AS x", "ALTER"),
+        ("/* é */ DROP /* x */ INDEX i", "DROP"),
+        ("SHOW TABLES", "SHOW"),
+        ("EXPLAIN ANALYZE SELECT a FROM c", "EXPLAIN"),
+        ("INSERT IGNORE INTO c VALUES (1)", "INSERT"),
+        ("GRANT ALL ON c", "GRANT"),
+        ("Revoke ALL ON c", "REVOKE"),
+    ] {
+        let (message, position) = error(run(&mut s, script).await.1);
+        let hint = trf(Msg::SqlInsteadOfOther, &[("part", &word)]);
+        assert_eq!(message, format!("{engine}. {hint}"), "{script}");
+        assert!(position.is_some(), "{script}");
+        assert_eq!(error(s.explain(script, false).await), (message, position));
+    }
+    // JavaScript, or what may be: the engine's message as it is.
+    for (script, want) in [
+        ("db.c.find({a: 1)", "SyntaxError: Unexpected token ')'"),
+        (
+            "let a = ;",
+            "SyntaxError: unexpected token in expression: ';'",
+        ),
+        ("x SELECT(a)", "SyntaxError: expecting ';'"),
+        ("selected x", "SyntaxError: expecting ';'"),
+        (
+            "select = = 1",
+            "SyntaxError: unexpected token in expression: '='",
+        ),
+        ("select in o p", "SyntaxError: expecting ';'"),
+        ("create(a b)", "SyntaxError: Unexpected identifier 'b'"),
+        (
+            "drop = = 1",
+            "SyntaxError: unexpected token in expression: '='",
+        ),
+        ("show in o p", "SyntaxError: expecting ';'"),
+        ("grant 1", "SyntaxError: expecting ';'"),
+        ("delete a.b c", "SyntaxError: expecting ';'"),
+        ("DELETE c WHERE a = 1", "SyntaxError: expecting ';'"),
+        ("create", "ReferenceError: create is not defined"),
+        ("throw new Error('SELECT')", "Error: SELECT"),
+    ] {
+        let (message, _) = error(run(&mut s, script).await.1);
+        assert_eq!(message, want, "{script}");
+    }
+    assert!(server.ops().is_empty(), "{:?}", server.ops());
 }
 
 #[tokio::test(flavor = "multi_thread")]

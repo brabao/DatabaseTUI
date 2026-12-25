@@ -2295,6 +2295,12 @@ pub enum Msg {
     SqlDbReplaced,
     /// MongoDB shell: the engine's `{error}` is about a name `select` that is not defined.
     SqlSelectAlone,
+    /// MongoDB shell: the engine's `{error}` is about the syntax of a text that starts with
+    /// `SELECT` and no blank after it.
+    SqlSelectSpace,
+    /// Result grid: the end of the last note that fits, when there are more; arg `key` (the key
+    /// of the text view).
+    ResultNotesMore,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -4977,6 +4983,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlDbReplaced) => "um script deu outro valor a `db`.",
         (Locale::En, Msg::SqlSelectAlone) => "{error}. To use SQL, write the columns on the same line as SELECT.",
         (Locale::PtBr, Msg::SqlSelectAlone) => "{error}. Para usar SQL, escreva as colunas na mesma linha do SELECT.",
+        (Locale::En, Msg::SqlSelectSpace) => "{error}. To use SQL, write a space after SELECT.",
+        (Locale::PtBr, Msg::SqlSelectSpace) => "{error}. Para usar SQL, escreva um espaço depois do SELECT.",
+        (Locale::En, Msg::ResultNotesMore) => "… {key} shows all",
+        (Locale::PtBr, Msg::ResultNotesMore) => "… {key} mostra tudo",
     }
 }
 

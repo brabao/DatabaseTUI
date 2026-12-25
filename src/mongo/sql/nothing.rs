@@ -63,6 +63,15 @@ pub(super) fn of(column: &Expr) -> Option<Nothing> {
             let are_known = parts.iter().all(|e| is_zero(e) || is_number(e));
             (are_known && parts.iter().any(is_zero)).then_some(Zero)
         }
+        // By a zero it is `NULL` or an error, and by a value of the documents nobody knows.
+        ExprKind::Div(e, by) | ExprKind::Rem(e, by) => {
+            let is_zero = match by.kind {
+                ExprKind::Int(n) => n == 0,
+                ExprKind::Double(n) => n == 0.0,
+                _ => return None,
+            };
+            of(e).filter(|_| !is_zero)
+        }
         _ => None,
     }
 }
@@ -88,6 +97,7 @@ mod tests {
             ("-SUM(a)", Some(Zero)),
             ("CAST(SUM(a) AS DOUBLE)", Some(Zero)),
             ("CAST(SUM(a) AS TEXT)", None),
+            ("CAST(COUNT(*) AS TEXT)", None),
             ("SUM(a) + COUNT(*)", Some(Zero)),
             ("SUM(a) + 1", None),
             ("MAX(a) - MIN(a)", Some(Null)),
@@ -95,6 +105,17 @@ mod tests {
             ("SUM(a) * 100", Some(Zero)),
             ("SUM(a) * AVG(a)", Some(Null)),
             ("SUM(a) / COUNT(*)", None),
+            ("ROUND(SUM(a) / COUNT(*), 2)", None),
+            ("SUM(a) / 100", Some(Zero)),
+            ("ROUND(COUNT(*) / 2.5, 2)", Some(Zero)),
+            ("SUM(a) / -4", Some(Zero)),
+            ("SUM(a) % 7", Some(Zero)),
+            ("MAX(a) / 100", Some(Null)),
+            ("SUM(a) / 0", None),
+            ("SUM(a) / 0.0", None),
+            ("SUM(a) % 0", None),
+            ("100 / SUM(a)", None),
+            ("100 / 7", None),
             ("LOWER(MAX(a))", Some(Null)),
             ("CONCAT('x', MAX(a))", Some(Null)),
             ("COALESCE(MAX(a), 0)", Some(Zero)),

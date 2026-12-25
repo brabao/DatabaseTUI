@@ -16,7 +16,7 @@
 use crate::lang::token::TokenKind;
 use crate::sql::{self, Dialect};
 
-use super::lexer::{dash_comment_len, is_ident_part, is_ident_start, slash_comment_len};
+use super::lexer::{dash_comment_len, is_blank, is_ident_part, is_ident_start, slash_comment_len};
 
 pub(crate) mod ast;
 mod cond;
@@ -70,9 +70,58 @@ pub fn kind(statement: &str) -> Kind {
     other_sql(code).map_or(Kind::Script, Kind::OtherSql)
 }
 
+/// Whether `text`, of any number of statements, may have a [`Kind`] other than a script when it
+/// has only one: by its first word, so that a long script is not split to know that it is one.
+pub(crate) fn may_be_sql(text: &str) -> bool {
+    let mut code = skip_comments(text);
+    // Nothing is between two `;`.
+    while let Some(after) = code.strip_prefix(';') {
+        code = skip_comments(after);
+    }
+    let first = first_word(code);
+    let mut words = ["SELECT", "WITH"]
+        .into_iter()
+        .chain(STATEMENTS.iter().map(|(word, _)| *word));
+    words.any(|word| first.eq_ignore_ascii_case(word))
+}
+
 /// Where the first word of `statement` starts, after the comments before it.
 pub(crate) fn start_of_code(statement: &str) -> usize {
     statement.len() - skip_comments(statement).len()
+}
+
+/// The word that starts `code`: empty when something else does.
+fn first_word(code: &str) -> &str {
+    let end = code.find(|c| !is_ident_part(c)).unwrap_or(code.len());
+    &code[..end]
+}
+
+/// What the engine's error about the syntax of a script does not say, when the script is SQL
+/// that the splitter reads as JavaScript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mistake {
+    /// `SELECT` with no blank after it: `SELECT(a) FROM b`.
+    NoBlank,
+    /// A statement that is not a `SELECT`, by its first word in uppercase: `TRUNCATE c`.
+    NotSelect(&'static str),
+}
+
+/// The [`Mistake`] in `script`, whose syntax the engine refused, by its first words.
+pub(crate) fn mistake(script: &str) -> Option<Mistake> {
+    // No JavaScript has a name after one of these on the same line. (`delete a` is JavaScript.)
+    const WORDS: &[&str] = &[
+        "TRUNCATE", "CREATE", "ALTER", "DROP", "SHOW", "EXPLAIN", "INSERT", "GRANT", "REVOKE",
+    ];
+    let code = skip_comments(script);
+    let first = first_word(code);
+    let after = &code[first.len()..];
+    if first.eq_ignore_ascii_case("SELECT") {
+        return (!is_separated(after)).then_some(Mistake::NoBlank);
+    }
+    let word = WORDS.iter().find(|word| first.eq_ignore_ascii_case(word))?;
+    let next = skip_blanks_in_line(after);
+    let named = is_separated(after) && next.starts_with(is_ident_start) && !is_operator_word(next);
+    named.then_some(Mistake::NotSelect(word))
 }
 
 /// The tokens of code of `text`, read as SQL, with what each reads.
@@ -186,7 +235,7 @@ fn skip_blanks_in_line(text: &str) -> &str {
 fn skip_comments(text: &str) -> &str {
     let mut rest = text;
     loop {
-        rest = rest.trim_start();
+        rest = rest.trim_start_matches(is_blank);
         let end = if rest.starts_with("//") {
             Some(slash_comment_len(rest))
         } else if starts_dash_comment(rest) {
@@ -217,11 +266,11 @@ const STATEMENTS: &[(&str, &str)] = &[
 /// than a `SELECT`. None of them is JavaScript that runs, but for a template
 /// with a tag and a blank between them (``update `x` ``).
 fn other_sql(code: &str) -> Option<&'static str> {
-    let end = code.find(|c| !is_ident_part(c)).unwrap_or(code.len());
+    let first = first_word(code);
     let &(word, second) = STATEMENTS
         .iter()
-        .find(|(word, _)| code[..end].eq_ignore_ascii_case(word))?;
-    let mut rest = code_tokens(&code[end..]);
+        .find(|(word, _)| first.eq_ignore_ascii_case(word))?;
+    let mut rest = code_tokens(&code[first.len()..]);
     let mut next = || rest.next().unwrap_or((TokenKind::Unknown, ""));
     let is_name = |kind| {
         matches!(
@@ -241,7 +290,7 @@ fn other_sql(code: &str) -> Option<&'static str> {
                 named = is_name(next().0);
                 after = next();
             }
-            let ended = after.1.is_empty() && is_separated(&code[end..]);
+            let ended = after.1.is_empty() && is_separated(&code[first.len()..]);
             named && (ended || after.1.eq_ignore_ascii_case("SET"))
         }
         // `delete from.x` and `delete from in o` are JavaScript.

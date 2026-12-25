@@ -926,6 +926,37 @@ mod tests {
         assert_eq!(err.trim_end(), log[0].as_str().unwrap());
     }
 
+    /// `query --file` with a file that starts with a byte order mark.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_select_in_a_file_with_a_byte_order_mark() {
+        let host = "fake://cli-select-mark";
+        let docs = vec![bson::doc! {"a": 1}];
+        register_fake_docs(FakeDocs::new(host).answer_aggregate("loja", "c", docs));
+        let target = mongo_target(host, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.sql");
+        let query = async |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let script = read_sql(&SqlSource::File(path.clone())).unwrap();
+            mongo_query(&target, WriteFlags::default(), &script).await
+        };
+        let (code, v) = query("\u{feff}SELECT a FROM c;\n").await;
+        assert_eq!(
+            (code, v["rows"].to_string()),
+            (0, r#"[{"a":1}]"#.into()),
+            "{v}"
+        );
+        // The mark counts in the column, as any character before the statement.
+        let sql = "SELECT a FROM c WHERE COUNT(*) > 1";
+        let column = sql.find("COUNT").unwrap() + 1;
+        for (text, column) in [(sql.into(), column), (format!("\u{feff}{sql}"), column + 1)] {
+            let (code, v) = query(&text).await;
+            let message = v["error"]["message"].as_str().unwrap();
+            let end = format!("(line 1, column {column})");
+            assert!(code == 1 && message.ends_with(&end), "{text:?}: {v}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn mongo_sql_that_is_not_a_select_is_refused() {
         let host = "fake://cli-other-sql";

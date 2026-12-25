@@ -368,7 +368,7 @@ impl MongoSession {
         for line in log {
             out.send(SinkMsg::Log(line)).await;
         }
-        let docs = match result.map_err(select::with_hint)? {
+        let docs = match result.map_err(|e| select::with_hint(e, sql))? {
             Final::Nothing => return Ok(summary(StatementKind::Other)),
             Final::Cursor(cursor) => self.open(cursor, stop, generation).await?,
             Final::Docs(docs) => Docs::new(docs),
@@ -437,7 +437,7 @@ impl MongoSession {
         let evaluated = self.eval(js, policy, &mut out, &stop, generation).await?;
         let result = evaluated.result.map_err(|error| match select {
             Some(_) => select::not_run(error),
-            None => select::with_hint(error),
+            None => select::with_hint(error, sql),
         })?;
         let Final::Cursor(PendingCursor {
             source: CursorSource::Unopened(req),

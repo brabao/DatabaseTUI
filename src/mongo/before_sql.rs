@@ -806,7 +806,8 @@ mod properties {
     #[test]
     fn a_script_without_sql_is_read_as_before() {
         let check = |src: &str| {
-            let old = with_line_breaks(src);
+            // A byte order mark is now a blank, as this one, which is as long.
+            let old = with_line_breaks(&src.replace('\u{feff}', "\u{3000}"));
             let (tokens, statements) = (tokenize(&old), split_statements(&old));
             let sql = statements
                 .iter()
@@ -964,7 +965,13 @@ mod properties {
                 let word = first_code(&tokenize(statement), &(0..statement.len()));
                 let sql = crate::sql::tokenize(&statement[word..], Dialect::Mongodb);
                 let alone = sql.iter().filter(|t| is_code(t)).count() == 1;
-                let is_select = sql::kind(statement) == Kind::Select;
+                let kind = sql::kind(statement);
+                let is_select = kind == Kind::Select;
+                let is_script = kind == Kind::Script;
+                assert!(
+                    is_script || ranges.len() > 1 || sql::may_be_sql(&src),
+                    "{src:?}"
+                );
                 assert_eq!(is_select, select && !alone, "{statement:?} of {src:?}");
             }
         }

@@ -195,6 +195,11 @@ fn char_at(src: &str, i: usize) -> char {
     src[i..].chars().next().unwrap_or('\0')
 }
 
+/// Whether `c` is a blank of JavaScript, which a byte order mark is too.
+pub(super) fn is_blank(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
 /// Whether `c` can start a JavaScript identifier.
 pub(crate) fn is_ident_start(c: char) -> bool {
     c == '$' || c == '_' || c.is_alphabetic()
@@ -447,7 +452,7 @@ fn read(src: &str, state: LexState) -> Read {
                 end -= 1;
                 if toks[end].kind == TokenKind::Whitespace {
                     let rest = &src[i..];
-                    i += rest.len() - rest.trim_start().len();
+                    i += rest.len() - rest.trim_start_matches(is_blank).len();
                     toks[end].end = i;
                 }
             }
@@ -509,9 +514,9 @@ fn read(src: &str, state: LexState) -> Read {
             Mode::Normal => {
                 let c = char_at(src, i);
                 let rest = &b[i..];
-                if c.is_whitespace() {
+                if is_blank(c) {
                     kind = TokenKind::Whitespace;
-                    while i < b.len() && char_at(src, i).is_whitespace() {
+                    while i < b.len() && is_blank(char_at(src, i)) {
                         i += char_at(src, i).len_utf8();
                     }
                 } else if rest.starts_with(b"//") {
@@ -802,6 +807,35 @@ mod tests {
         );
         assert_eq!(kinds("select = 1")[0], (Identifier, "select"));
         assert_eq!(kinds("f(\nselect 1)")[2], (Identifier, "select"));
+    }
+
+    /// A file may start with a byte order mark.
+    #[test]
+    fn a_byte_order_mark_is_a_blank() {
+        let kinds = |src: &str| -> Vec<_> {
+            let tokens = tokenize(src).into_iter();
+            tokens.map(|t| (t.kind, t.start, t.end)).collect()
+        };
+        for (src, len) in [("\u{feff}", 3), ("\u{feff} \n", 5), ("\n\u{feff}", 4)] {
+            assert_eq!(kinds(src), [(Whitespace, 0, len)], "{src:?}");
+            // As any other blank there, for JavaScript and for SQL.
+            for code in [
+                "SELECT 'é' FROM a",
+                "-- select 1",
+                "use loja",
+                "/x/.test(a)",
+            ] {
+                let mut want = vec![(Whitespace, 0, len)];
+                want.extend(
+                    kinds(code)
+                        .into_iter()
+                        .map(|(k, s, e)| (k, s + len, e + len)),
+                );
+                assert_eq!(kinds(&format!("{src}{code}")), want, "{src:?} {code}");
+            }
+        }
+        // It is text in a string.
+        assert_eq!(kinds("'\u{feff}'"), [(String, 0, 5)]);
     }
 
     #[test]
