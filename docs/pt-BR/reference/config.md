@@ -121,7 +121,7 @@ seus); a paleta de 256 cores usa índices próprios.
 ## `[ai]`
 
 O provedor da aba IA e os limites do agente (veja o [guia do agente de IA](../guides/ai-agent.md)). A chave de API nunca fica no
-arquivo: vem de `ANTHROPIC_API_KEY` ou `OPENROUTER_API_KEY`, ou do chaveiro do sistema. Um valor inválido gera um aviso e
+arquivo: vem da [variável de ambiente do provedor](../guides/ai-agent.md#configurar-a-chave-de-api) ou do chaveiro do sistema. Um valor inválido gera um aviso e
 fica com o padrão.
 
 | Chave | Tipo | Padrão | Valores | Significado |
@@ -130,13 +130,14 @@ fica com o padrão.
 
 ## `[ai.providers.<nome>]`
 
-Uma tabela por provedor; `anthropic` e `openrouter` existem sem precisar ser escritos. Qualquer nome serve.
+Uma tabela por provedor; `anthropic`, `openai`, `xai`, `openrouter` e `ollama` existem sem precisar ser escritos. Qualquer nome serve.
 
 | Chave | Tipo | Padrão | Valores | Significado |
 |---|---|---|---|---|
-| `kind` | texto | `"anthropic"` (`"openrouter"` na entrada `openrouter`) | `"anthropic"`, `"openrouter"` (`"openai-compatible"` é reconhecido, mas ainda não é suportado) | Com qual serviço a entrada conversa |
-| `model` | texto | `"claude-opus-5-5"` (`"anthropic/claude-opus-5.5"` no OpenRouter) | um id de modelo | O modelo |
-| `effort` | texto | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | Quanto esforço de raciocínio o modelo gasta |
+| `kind` | texto | o próprio nome da entrada nas cinco acima, `"anthropic"` nas outras | `"anthropic"`, `"openai"`, `"xai"`, `"openrouter"`, `"ollama"` (`"openai-compatible"` é reconhecido, mas ainda não é suportado) | Com qual serviço a entrada conversa |
+| `model` | texto | `"claude-opus-5-5"`; `"gpt-6.2-sol"` na OpenAI, `"grok-4.7"` na xAI, `"anthropic/claude-opus-5.5"` no OpenRouter, nenhum no Ollama | um id de modelo | O modelo. Sem nenhum, a aba IA pede para escolher um |
+| `base_url` | texto | `"http://localhost:11434"` | um endereço `http://` ou `https://` | Onde está o servidor Ollama. Só para `kind = "ollama"`: uma chave só é enviada ao provedor dela |
+| `effort` | texto | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | Quanto esforço de raciocínio o modelo gasta (`"max"` vira `"xhigh"` na xAI) |
 
 ## `[ai.agent]`
 
@@ -223,6 +224,10 @@ effort = "medium"
 
 [ai.providers.openrouter]
 model = "x-ai/grok-4.7"
+
+[ai.providers.ollama]
+model = "qwen3"
+base_url = "http://localhost:11434"
 
 [ai.agent]
 max_rows = 100

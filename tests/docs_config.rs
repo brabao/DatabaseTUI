@@ -41,7 +41,10 @@ fn expected_keys() -> Keys {
     // here; `ai.providers.<name>` stands for any provider entry.
     for (section, names) in [
         ("ai", &["provider"][..]),
-        ("ai.providers.<name>", &["kind", "model", "effort"]),
+        (
+            "ai.providers.<name>",
+            &["kind", "model", "effort", "base_url"],
+        ),
         ("ai.agent", &["max_rows", "max_steps", "query_timeout"]),
     ] {
         for k in names {
@@ -190,9 +193,10 @@ fn complete_example_is_valid() {
             let table = if section.is_empty() {
                 Some(&value)
             } else if section == "ai.providers.<name>" {
+                // Each entry shows what matters to its kind.
                 value["ai"]["providers"]
                     .as_table()
-                    .and_then(|t| t.values().next())
+                    .and_then(|t| t.values().find(|entry| entry.get(&key).is_some()))
             } else {
                 section.split('.').try_fold(&value, |v, part| v.get(part))
             };

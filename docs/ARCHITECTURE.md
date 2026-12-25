@@ -15,7 +15,7 @@ section numbers below refer to it.
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`) and the transaction tracker (`db::tx`) |
-| `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls; Anthropic and OpenRouter), `ai::openrouter` (the model catalog), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the keys and notice, the model list) |
+| `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::http` (the transport of every provider: keys, retries and errors, over rustls), `ai::sse` (the framing of the streamed replies), `ai::anthropic` (the Messages API: Anthropic, OpenRouter and Ollama), `ai::responses` (the Responses API: OpenAI and xAI), `ai::openrouter` and `ai::ollama` (their model lists), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the keys and notice, the model list) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys), with generations and per-schema load state, and the indexed read-only `Catalog` view autocomplete queries |
@@ -320,8 +320,8 @@ future channels are in [RELEASING.md](RELEASING.md).
 
 `ai` has no I/O of its own besides the HTTP call and never touches the UI. The loop
 (`ai::agent`) runs as one tokio task per question, started by `spawn_turn(rt, id, spec,
-events)`. It asks the `Provider` (the Messages API over streaming HTTP, at Anthropic or
-OpenRouter as `ProviderKind` says; a scripted fake in tests),
+events)`. It asks the `Provider` (the Messages or the Responses API over streaming
+HTTP, as `ProviderKind` says; a scripted fake in tests),
 and reports back through `AppEvent::Agent(ConversationId, AgentEvent)` on the same channel
 as every other event: `Delta`s of the reply, the complete `Assistant` message, `ToolCall`,
 `ToolResults`, and the end (`Finished`, `StepLimit` or `Failed`, with the token usage).
@@ -338,9 +338,11 @@ waits for (a cancelled question, a closed tab, a changed connection).
 The next conversation uses the model picked in the list (`Modal::AiModels`, kept in
 `session.toml`), else the `[ai]` provider (`app::ai::models`). A conversation records its
 entry with its first question and keeps it: the history holds the model's own opaque blocks
-(`AssistantTurn::raw`), which another model cannot take. The API keys, their keyring lookups
-and the first-use notice are per `ProviderKind`. OpenRouter's catalog is fetched through
-`ProviderFactory::openrouter_models` when the list opens, so tests script it too.
+(`AssistantTurn::raw`), which another model cannot take. The API keys and their keyring lookups
+are per `ProviderKind` (Ollama has none); the first-use notice is per
+`ProviderSettings::notice_id`, whoever gets the data. OpenRouter's catalog and the models of
+an Ollama server are fetched through the `ProviderFactory` when the list opens, so tests
+script them too.
 
 `run_sql` runs on the agent's own session: a second `spawn_session` with the tab's
 `ConnectionConfig` and database, opened by the first call, kept per conversation and

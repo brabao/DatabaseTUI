@@ -68,10 +68,18 @@ On Linux, settings and connections are in `~/.config/databasetui/`, your SQL fil
 
 ## Can the AI tab use GPT, Grok or Gemini?
 
-Yes, with a key from [OpenRouter](https://openrouter.ai): open the AI tab (`Alt+5`), run "AI:
-choose the model" in the command palette (`Ctrl+P`) and pick one. The keys of OpenAI, xAI and
-Google themselves are not supported yet, nor are local models (Ollama, LM Studio). See
+Yes. With a key of OpenAI or xAI you use GPT or Grok directly; with one from
+[OpenRouter](https://openrouter.ai), any of them and hundreds more. Open the AI tab (`Alt+5`),
+run "AI: choose the model" in the command palette (`Ctrl+P`) and pick one. Google's own key is
+not supported: use Gemini through OpenRouter. See
 [Choose the model](guides/ai-agent.md#choose-the-model).
+
+## Can the AI tab use a local model?
+
+Yes, with [Ollama](https://ollama.com): no key, no cost, and your data stays on your machine.
+Small models make more mistakes than the big companies' ones. LM Studio and other local servers
+are not supported yet. See
+[Local models with Ollama](guides/ai-agent.md#local-models-with-ollama).
 
 ## Can I use my ChatGPT or Claude subscription in the AI tab?
 
@@ -83,11 +91,12 @@ subscription, such as Claude Code or Codex, to your databases with `databasetui 
 ## How much does the AI tab cost?
 
 databasetui charges nothing; the provider bills your account for the tokens used, which show
-after each answer. The model list has the price of each OpenRouter model. See
+after each answer. The model list has the price of each OpenRouter model, and local models of
+Ollama cost nothing. See
 [Limits and cost](guides/ai-agent.md#limits-and-cost).
 
 ## Does the AI tab send my data somewhere?
 
 Only after you ask a question and accept the notice of that connection. Then your question, the
 structure the agent reads and the rows its queries return go to the provider. With no question
-nothing is sent. See [What goes to the provider](guides/ai-agent.md#what-goes-to-the-provider).
+nothing is sent, and with a local model of Ollama nothing leaves your machine. See [What goes to the provider](guides/ai-agent.md#what-goes-to-the-provider).

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The AI tab runs on the OpenAI and xAI APIs with your own key (`OPENAI_API_KEY`,
+  `XAI_API_KEY` or the system keyring): GPT and Grok without OpenRouter in between.
+- The AI tab runs on local models with [Ollama](https://ollama.com): no key, no cost, and
+  nothing leaves your machine. The model list shows the installed models that can call tools;
+  `base_url` in `[ai.providers.ollama]` points at a server elsewhere.
+- The notice of the AI tab says where the data goes with Ollama: nowhere with a local model,
+  or to another server or Ollama's cloud, which are asked about on their own.
+- The AI agent guide compares the five providers and covers local models: context, what to
+  expect from small ones and what to do when something goes wrong.
+
+### Changed
+
+- A search in the model list shows first the providers whose key you have.
+
+### Fixed
+
+- In the AI tab, GPT-6.2 Sol went on as if in Read-only mode after you switched to Free: it is
+  now told that the mode it starts in can change.
+- An answer cut because the model's context is full says so.
+
 ## [0.17.0] - 2026-12-25
 
 ### Added

@@ -95,9 +95,9 @@ Things databasetui does not do, or does differently from what you might expect, 
 - A Free-mode transaction left idle for 10 minutes is rolled back by the server on
   PostgreSQL and MariaDB. MySQL has no such setting: there, pending changes hold their
   row locks until you commit or roll back.
-- The Anthropic API and OpenRouter are supported (not yet the OpenAI and xAI APIs directly, nor
-  local models); there is no masking of columns, and the rows the
-  agent reads are sent to the provider. Conversations are not saved between runs, and the
+- The Anthropic, OpenAI and xAI APIs, OpenRouter and Ollama are supported (not Google's API
+  directly, nor LM Studio and other local servers); there is no masking of columns, and the rows the
+  agent reads are sent to the provider (with a local model, a program on your machine). Conversations are not saved between runs, and the
   mode always starts in Read-only. See the [AI agent guide](../guides/ai-agent.md).
 
 ## Formatter and plans

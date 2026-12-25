@@ -7,40 +7,45 @@ The AI tab is an agent that talks with you about the database of the editor tab 
 
 ![Asking the AI agent why a query is slow and letting it add an index](../../media/ai.gif)
 
-It runs on the Anthropic API, or on any model of [OpenRouter](https://openrouter.ai) that can call tools (GPT, Grok, Gemini, DeepSeek and many others): see [Choose the model](#choose-the-model). Your questions, the structure of the database and the rows of the queries the agent runs leave your machine (see [What goes to the provider](#what-goes-to-the-provider)).
+It runs on the Anthropic, OpenAI or xAI API with your own key, on any model of [OpenRouter](https://openrouter.ai) that can call tools (GPT, Grok, Gemini, DeepSeek and many others), or on a [local model with Ollama](#local-models-with-ollama), with no key: see [Choose the model](#choose-the-model). Unless the model is local, your questions, the structure of the database and the rows of the queries the agent runs leave your machine (see [What goes to the provider](#what-goes-to-the-provider)).
 
 ## Quick start
 
-You need a saved [connection](connections.md) and an API key from **one** of the two providers:
+You need a saved [connection](connections.md) and **one** of these providers:
 
-| | OpenRouter | Anthropic (default) |
-|---|---|---|
-| Models | hundreds, of many companies (GPT, Grok, Gemini, Claude, DeepSeek…), with one key | the Claude models, directly |
-| Pick it if | you want to choose or compare models | you already have an Anthropic API key |
-| Get a key at | [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) | [platform.claude.com](https://platform.claude.com) |
-| Who gets your data | OpenRouter and the company that runs the model | Anthropic |
+| Provider | Models | Pick it if | You need | Who gets your data |
+|---|---|---|---|---|
+| Anthropic (default) | Claude | you have an Anthropic key | a key from [platform.claude.com](https://platform.claude.com) | Anthropic |
+| OpenAI | GPT | you have an OpenAI key | a key from [platform.openai.com](https://platform.openai.com/api-keys) | OpenAI |
+| xAI | Grok | you have an xAI key | a key from [console.x.ai](https://console.x.ai) | xAI |
+| OpenRouter | hundreds, of many companies, with one key | you want to choose or compare models | a key from [openrouter.ai](https://openrouter.ai/settings/keys) | OpenRouter and the company that runs the model |
+| Ollama | the ones you install | your data cannot leave your machine | [Ollama](https://ollama.com) running, and a good GPU or patience | nobody |
 
-Both charge per use, on an account with credit there. A ChatGPT, Claude or Grok subscription is not an API key and does not work here (see the [FAQ](../faq.md#can-i-use-my-chatgpt-or-claude-subscription-in-the-ai-tab)).
+All but Ollama charge per use, on an account with credit there. A ChatGPT, Claude or Grok subscription is not an API key and does not work here (see the [FAQ](../faq.md#can-i-use-my-chatgpt-or-claude-subscription-in-the-ai-tab)).
 
-**With OpenRouter:**
+**With OpenAI, xAI or OpenRouter:**
 
-1. Create a key at OpenRouter and add some credit to the account.
+1. Create a key at the provider and add some credit to the account.
 2. In databasetui, choose the tab's connection with `F6` and open the AI tab with `Alt+5`.
-3. Press `Ctrl+P`, run "AI: choose the model", pick one marked `★` and press `Enter`.
+3. Press `Ctrl+P`, run "AI: choose the model", pick a model of that provider and press `Enter`. On OpenRouter, pick one marked `★`.
 4. The key dialog opens: paste the key and press `Enter`. It is asked only once.
 5. Type a question and press `Enter`. The first one on each connection shows a notice about what is sent; `Enter` accepts it.
 
 **With Anthropic:** do steps 2, 4 and 5 (send the question first and the key dialog opens by itself). There is nothing to choose: it is the default.
 
+**With Ollama:** see [Local models with Ollama](#local-models-with-ollama).
+
 The agent starts in [Read-only mode](#the-two-modes): it cannot change your data until you switch the mode yourself.
 
 ## Set the API key
 
-Each provider has its own key, and only the one you use needs it:
+Each provider has its own key, and only the one you use needs it (Ollama has none):
 
 | Provider | Environment variable | Id in the system keyring |
 |---|---|---|
 | Anthropic | `ANTHROPIC_API_KEY` | `ai-provider:anthropic` |
+| OpenAI | `OPENAI_API_KEY` | `ai-provider:openai` |
+| xAI | `XAI_API_KEY` | `ai-provider:xai` |
 | OpenRouter | `OPENROUTER_API_KEY` | `ai-provider:openrouter` |
 
 The environment variable wins when it is set: a key saved in the dialog is not used while it exists. The system keyring, where the passwords of connections are too, is looked up the first time the AI tab is shown with that provider.
@@ -68,13 +73,15 @@ The models and prices above are an example; the list always shows the current on
 | In the list | What it is |
 |---|---|
 | `Anthropic · …` | The model of your `config.toml`, on the Anthropic API, with your Anthropic key |
+| `OpenAI · …`, `xAI · …` | A GPT or Grok model, straight from the company, with your key there (`own key` in the price column). Only the ones that did well in our tests are listed; [any other](#use-another-model-of-openai-or-xai) goes in `config.toml` |
+| `Ollama · …` | A model installed in your Ollama that can call tools |
 | `company/model` | An OpenRouter model, with your OpenRouter key. Only the ones that can call tools are listed, since the agent works through them |
 | `●` | The model the current conversation uses |
 | `★` | Recommended: in our tests it explored a small database and found why a sum came out wrong |
 | `context` | How many tokens the model can read at once (`262k`, `1M`) |
-| `in / out` | US dollars per million tokens sent / received; `free`, or `—` when it varies or is not known |
+| `in / out` | US dollars per million tokens sent / received; `free`, or `—` when it varies or is not known. `own key`: see the price at the company. `local`: free, it runs on your Ollama |
 
-Type to search (part of the name is enough), `↑`/`↓` and `PgUp`/`PgDn` move, `Enter` chooses and `Esc` changes nothing.
+Type to search (part of the name is enough), `↑`/`↓` and `PgUp`/`PgDn` move, `Enter` chooses and `Esc` changes nothing. The same model can be there twice (`xAI · grok-4.7` with your xAI key and `x-ai/grok-4.7` through OpenRouter); a search shows the one whose key you have first.
 
 > **Models without `★` need care.** Many of them, the small and cheap ones above all, use the tools correctly and then answer wrongly with confidence. Read the SQL the agent shows before you trust the number.
 
@@ -84,7 +91,7 @@ What happens when you choose:
 - **The conversation starts over** in the current editor tab, because a model cannot continue another one's reasoning. If the agent has a transaction open, you are asked to commit or roll back first, and `Esc` keeps the conversation with its model. The other editor tabs go on with theirs until you start a new conversation in them.
 - **The key is asked for** if that provider has none yet.
 
-The list comes from OpenRouter when you open it, without your key, and is kept until you quit. With no network it says so and still offers the models of your `config.toml`.
+OpenRouter's models come from its site when you open the list, without your key, and are kept until you quit; Ollama's are asked every time. With no network it says so and still offers the others.
 
 To set OpenRouter in a file instead (for example, to share your settings between machines), use `config.toml`; the model id is the one the list shows:
 
@@ -98,6 +105,59 @@ effort = "medium"
 ```
 
 A choice made on the screen still wins over this file.
+
+### Use another model of OpenAI or xAI
+
+Write its id, as the company names it, in `config.toml`. It then appears in the list too:
+
+```toml
+[ai]
+provider = "openai"
+
+[ai.providers.openai]
+model = "gpt-6.1-terra"
+```
+
+For Grok, use `provider = "xai"` and `[ai.providers.xai]`. The model has to be one that calls tools through the company's Responses API; if it is not, the provider's error says why.
+
+## Local models with Ollama
+
+[Ollama](https://ollama.com) runs models on your own computer. There is no key and no cost, and nothing you ask or read from the database leaves the machine.
+
+1. Install Ollama and a model that can call tools:
+
+   ```sh
+   ollama pull qwen3
+   ```
+
+2. Give the models more context. The agent reads schemas and rows, and the usual 4,096 tokens are full after a question or two. Close Ollama and start it with:
+
+   ```sh
+   OLLAMA_CONTEXT_LENGTH=32768 ollama serve
+   ```
+
+   If Ollama runs as a service, set the variable there. More context takes more memory.
+3. In databasetui, open the AI tab (`Alt+5`), press `Ctrl+P`, run "AI: choose the model" and pick an `Ollama · …` one.
+
+What to expect:
+
+- **The model decides the quality.** In our tests, one of 4 billion parameters used the tools and answered simple questions right, but at times wrote the query without running it (asking it to run it was enough). Prefer the largest model that fits in your GPU's memory, and check the SQL.
+- **It can be slow.** Without a GPU, an answer takes from seconds to minutes. databasetui waits up to 10 minutes for a model that is silent while it loads or reads; `F9` cancels.
+- **Only models that can call tools are listed.** If yours is missing, `ollama show <model>` tells its capabilities.
+- **Cloud models are not local.** The ones whose name ends in `cloud` go through your Ollama to the servers of Ollama, the company. The list marks them `Ollama account`, and they have a notice of their own.
+
+To use Ollama on another machine of your network, give its address:
+
+```toml
+[ai]
+provider = "ollama"
+
+[ai.providers.ollama]
+model = "qwen3:14b"
+base_url = "http://192.168.0.10:11434"
+```
+
+Then the data goes to that machine, over plain HTTP with an `http://` address, and the notice names it. LM Studio and other local servers are not supported yet.
 
 ## The AI tab
 
@@ -180,9 +240,13 @@ Each question sends to the provider:
 - The **results of its tools**: schemas and tables (from the metadata cache); for each table it describes, its columns, primary key, indexes (names and columns), foreign keys and the foreign keys of other tables that point at it; and the rows of each `run_sql`, cut as described [below](#limits-and-cost). These are real rows of your database.
 - The **editor context**, only when the agent asks for it (`get_editor_context`): the statement under the cursor or the selection, and the last one run in the tab, with a summary of its result.
 
-The API key is sent as the request's credential and nowhere else. There is no masking of columns and no per-connection restriction: what the connection's user can read, the agent can send. The first time you ask a question on a connection, a notice names the provider and the model and asks to accept (`Enter`). The acceptance is saved with the connection in `connections.toml` (`ai_notice_accepted = true` for Anthropic, `ai_notice_accepted_for = ["openrouter"]` for OpenRouter) and is not asked again for that provider; declining (`Esc`) sends nothing and keeps the text you typed.
+The API key is sent as the request's credential and nowhere else. There is no masking of columns and no per-connection restriction: what the connection's user can read, the agent can send. The first time you ask a question on a connection, a notice names the provider and the model and asks to accept (`Enter`). The acceptance is saved with the connection in `connections.toml` (`ai_notice_accepted = true` for Anthropic, the names of the others in `ai_notice_accepted_for`) and is not asked again for that provider; declining (`Esc`) sends nothing and keeps the text you typed.
 
 With OpenRouter, all of this goes to OpenRouter **and** to the company that runs the model you choose, now or later. Which companies may keep or train on your data is set in the privacy settings of your OpenRouter account; databasetui sends nothing about it.
+
+With OpenAI and xAI, each request asks the company not to store the answer (`store: false`), and the whole conversation goes again with every question; what they still keep, and for how long, is in the terms of your account.
+
+With a local model of Ollama nothing leaves your machine: "the provider" above is a program on it.
 
 The agent's statements go to the Output history marked `[AI]`, with their results, like yours.
 
@@ -200,7 +264,7 @@ A result sent to the model also has fixed limits: at most 32 KB of text, and eac
 
 The provider and model are in `[ai]` and `[ai.providers.<name>]`, unless you [chose another](#choose-the-model) on the screen: by default `claude-opus-5-5` with the `high` effort. `effort` is used with any model you choose on the same provider. The tokens of each question (in, out and read from the cache) show after the answer; there is no conversion to money, because prices change: multiply them by the prices of the [model list](#choose-the-model), or see the exact cost in your account at the provider.
 
-One answer has at most 64,000 tokens on the Anthropic API and 16,000 on OpenRouter. OpenRouter sets aside the cost of the longest answer possible before it starts, so an expensive model can be refused for lack of credit while a cheap one still works.
+One answer has at most 64,000 tokens on the Anthropic API, 32,000 on OpenAI and xAI, and 16,000 on OpenRouter and Ollama. xAI has no `max` effort: it becomes `xhigh`. OpenRouter sets aside the cost of the longest answer possible before it starts, so an expensive model can be refused for lack of credit while a cheap one still works.
 
 A long investigation with many calls costs more: use "new conversation" (`Ctrl+N`) when you change subject, and a lower `effort` or `max_steps` to spend less.
 
@@ -211,7 +275,10 @@ A long investigation with many calls costs more: use "new conversation" (`Ctrl+N
 | "No … API key" | That provider has no key saved and its variable is not set | `Enter` in the AI tab to type it, or choose a model of the provider whose key you have |
 | "Invalid API key" | The provider rejected the key (wrong, deleted or expired) | "AI: set the API key" in the palette. If the dialog says that the environment variable rules, fix the variable |
 | "Not enough credit at the provider" | The account cannot cover the longest answer possible, even if it still has some credit | Add credit at the provider ([OpenRouter](https://openrouter.ai/settings/credits)) or choose a cheaper model |
-| "The provider rejected the request: …" | The provider's own reason follows: a model that no longer exists, or a rule of your account | On OpenRouter, choose another model, or check the [privacy settings](https://openrouter.ai/settings/privacy), which can leave a model with nobody to run it |
+| "The provider rejected the request: …" | The provider's own reason follows: a model that no longer exists, or a rule of your account | On OpenRouter, choose another model, or check the [privacy settings](https://openrouter.ai/settings/privacy), which can leave a model with nobody to run it. On OpenAI, some models may ask you to verify the organization first |
+| "Ollama does not answer at …" | Nothing runs at that address | Open Ollama or run `ollama serve`; if it is elsewhere, set [`base_url`](#local-models-with-ollama) |
+| "… exceeds the available context size" | The conversation no longer fits in the local model | Start a new one (`Ctrl+N`) and [raise the context](#local-models-with-ollama) |
+| "Ollama: no installed model can call tools" | Ollama runs, but none of its models can be the agent | Install one that can, such as `qwen3` |
 | "Rate limited" or "overloaded" | The provider is busy; databasetui already tried again twice | Wait a little and ask again |
 | "OpenRouter: …" in the model list | The list did not come (usually no network) | Open the list again: it retries. The models of your `config.toml` still work |
 | "… names no [ai.providers] entry" | The name in `config.toml` is wrong | Fix the file, or choose a model in the list |

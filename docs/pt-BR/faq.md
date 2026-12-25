@@ -69,10 +69,18 @@ No Linux, configurações e conexões ficam em `~/.config/databasetui/`, seus ar
 
 ## A aba IA funciona com o GPT, o Grok ou o Gemini?
 
-Funciona, com uma chave do [OpenRouter](https://openrouter.ai): abra a aba IA (`Alt+5`), execute
-"IA: escolher o modelo" na paleta de comandos (`Ctrl+P`) e escolha um. As chaves da própria
-OpenAI, da xAI e do Google ainda não são suportadas, nem modelos locais (Ollama, LM Studio).
-Veja [Escolher o modelo](guides/ai-agent.md#escolher-o-modelo).
+Funciona. Com uma chave da OpenAI ou da xAI você usa o GPT ou o Grok diretamente; com uma do
+[OpenRouter](https://openrouter.ai), qualquer um deles e centenas de outros. Abra a aba IA
+(`Alt+5`), execute "IA: escolher o modelo" na paleta de comandos (`Ctrl+P`) e escolha um. A chave
+do próprio Google não é suportada: use o Gemini pelo OpenRouter. Veja
+[Escolher o modelo](guides/ai-agent.md#escolher-o-modelo).
+
+## A aba IA funciona com um modelo local?
+
+Funciona, com o [Ollama](https://ollama.com): sem chave, sem custo e com os dados na sua máquina.
+Modelos pequenos erram mais que os das grandes empresas. O LM Studio e outros servidores locais
+ainda não são suportados. Veja
+[Modelos locais com o Ollama](guides/ai-agent.md#modelos-locais-com-o-ollama).
 
 ## Posso usar a minha assinatura do ChatGPT ou do Claude na aba IA?
 
@@ -84,11 +92,12 @@ Claude Code ou o Codex, aos seus bancos com o `databasetui mcp`. Veja
 ## Quanto custa a aba IA?
 
 O databasetui não cobra nada; o provedor cobra da sua conta os tokens usados, que aparecem depois
-de cada resposta. A lista de modelos traz o preço de cada modelo do OpenRouter. Veja
+de cada resposta. A lista de modelos traz o preço de cada modelo do OpenRouter, e os modelos
+locais do Ollama não custam nada. Veja
 [Limites e custo](guides/ai-agent.md#limites-e-custo).
 
 ## A aba IA envia os meus dados para algum lugar?
 
 Só depois que você faz uma pergunta e aceita o aviso daquela conexão. Aí a pergunta, a estrutura
 que o agente lê e as linhas que as consultas dele devolvem vão para o provedor. Sem pergunta,
-nada é enviado. Veja [O que vai para o provedor](guides/ai-agent.md#o-que-vai-para-o-provedor).
+nada é enviado, e com um modelo local do Ollama nada sai da sua máquina. Veja [O que vai para o provedor](guides/ai-agent.md#o-que-vai-para-o-provedor).

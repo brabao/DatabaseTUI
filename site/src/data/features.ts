@@ -293,14 +293,14 @@ claude mcp add databasetui -- \\
     },
     points: {
       en: [
-        'Runs on the Anthropic API or on any OpenRouter model that can call tools (GPT, Grok, Gemini…), chosen from a list with context and price',
+        'Runs on Anthropic, OpenAI or xAI with your own key, on any OpenRouter model that can call tools, or on a local model with Ollama, chosen from one list',
         'The API keys come from the environment or the system keyring, never from a file',
         'One conversation per editor tab; its statements go to the Output history marked `[AI]`',
         'Rows sent to the model are capped by `max_rows`; a notice about what leaves your machine is accepted once per connection and provider',
         'Use a database user that only has `SELECT` for a full guarantee',
       ],
       'pt-br': [
-        'Roda na API da Anthropic ou em qualquer modelo do OpenRouter que use ferramentas (GPT, Grok, Gemini…), escolhido numa lista com contexto e preço',
+        'Roda na Anthropic, na OpenAI ou na xAI com a sua chave, em qualquer modelo do OpenRouter que use ferramentas ou num modelo local com o Ollama, escolhido numa lista só',
         'As chaves de API vêm do ambiente ou do chaveiro do sistema, nunca de um arquivo',
         'Uma conversa por aba do editor; os comandos dela entram no histórico da Saída marcados com `[IA]`',
         'As linhas enviadas ao modelo são limitadas por `max_rows`; um aviso sobre o que sai da sua máquina é aceito uma vez por conexão e provedor',
