@@ -568,10 +568,6 @@ async fn sql_that_is_bad_javascript_has_a_hint() {
         ("create unique index i ON c (a)", "CREATE"),
         ("ALTER VIEW v AS x", "ALTER"),
         ("/* é */ DROP /* x */ INDEX i", "DROP"),
-        ("SHOW TABLES", "SHOW"),
-        ("show columns from c", "SHOW"),
-        ("SHOW INDEX FROM c", "SHOW"),
-        ("SHOW /* x */ Indexes FROM c", "SHOW"),
         ("SHOW CREATE TABLE c", "SHOW"),
         ("EXPLAIN ANALYZE SELECT a FROM c", "EXPLAIN"),
         ("INSERT IGNORE INTO c VALUES (1)", "INSERT"),
@@ -618,6 +614,106 @@ async fn sql_that_is_bad_javascript_has_a_hint() {
         assert_eq!(message, want, "{script}");
     }
     assert!(server.ops().is_empty(), "{:?}", server.ops());
+}
+
+/// SQL of other databases, and parts of a `SELECT` cut by a blank line.
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_that_is_not_a_select_says_what_to_write() {
+    let host = "fake://select-other-sql";
+    let server = register_fake_docs(FakeDocs::new(host));
+    let mut s = open(host).await;
+    let part = |msg, part: &str| trf(msg, &[("part", &part)]);
+    let command = |command: &str| trf(Msg::SqlShellCommand, &[("command", &command)]);
+    for (script, hint) in [
+        ("WHERE _id > 38", part(Msg::SqlAfterBlankLine, "WHERE")),
+        ("from c", part(Msg::SqlAfterBlankLine, "FROM")),
+        ("ORDER BY a", part(Msg::SqlAfterBlankLine, "ORDER")),
+        ("LIMIT 5", part(Msg::SqlAfterBlankLine, "LIMIT")),
+        ("AND a = 1", part(Msg::SqlAfterBlankLine, "AND")),
+        (
+            "LEFT JOIN d ON d.a = c.a",
+            part(Msg::SqlAfterBlankLine, "LEFT"),
+        ),
+        (
+            "SELECT\u{a0}a FROM c",
+            SqlErrorKind::OddCharacter("SELECT".into(), '\u{a0}').message(),
+        ),
+        ("SHOW TABLES;", command("show tables")),
+        ("USE Loja;", command("use Loja")),
+        ("DESCRIBE c", part(Msg::SqlInsteadOfDescribe, "DESCRIBE")),
+        ("desc c", part(Msg::SqlInsteadOfDescribe, "DESC")),
+        (
+            "show columns from c",
+            part(Msg::SqlInsteadOfDescribe, "SHOW"),
+        ),
+        ("SHOW INDEX FROM c", part(Msg::SqlInsteadOfIndexes, "SHOW")),
+        (
+            "SHOW /* x */ Indexes FROM c",
+            part(Msg::SqlInsteadOfIndexes, "SHOW"),
+        ),
+        ("START TRANSACTION", part(Msg::SqlInsteadOfOther, "START")),
+        ("CALL p()", part(Msg::SqlInsteadOfOther, "CALL")),
+        (
+            "REPLACE INTO c VALUES (1)",
+            part(Msg::SqlInsteadOfOther, "REPLACE"),
+        ),
+        ("SELEC * FROM c", part(Msg::SqlInsteadOfOther, "SELEC")),
+        ("SELCET a FROM c", part(Msg::SqlInsteadOfOther, "SELCET")),
+        ("(SELECT a FROM c)", tr(Msg::SqlParentheses).to_owned()),
+        (
+            "# note\nSELECT a FROM c",
+            tr(Msg::SqlHashComment).to_owned(),
+        ),
+    ] {
+        let (message, position) = error(run(&mut s, script).await.1);
+        assert!(message.starts_with("SyntaxError: "), "{script}: {message}");
+        assert!(
+            message.ends_with(&format!(". {hint}")),
+            "{script}: {message}"
+        );
+        assert_eq!(error(s.explain(script, false).await), (message, position));
+    }
+    // JavaScript, or what may be.
+    for script in [
+        "selector x",
+        "from = = 1",
+        "desc 1",
+        "start(a b)",
+        "(a b)",
+        "use(a b)",
+    ] {
+        let (message, _) = error(run(&mut s, script).await.1);
+        let engine = message.split_once(". ").is_none();
+        assert!(engine && message.starts_with("SyntaxError: "), "{message}");
+    }
+    assert!(server.ops().is_empty(), "{:?}", server.ops());
+}
+
+/// The server's error for a number where a text goes, by its code and not by what it says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_of_texts_says_to_cast() {
+    let boom = || DbError::Query {
+        message: "boom".into(),
+        position: None,
+    };
+    for (code, want) in [
+        (Some(16702), format!("boom. {}", tr(Msg::SqlOnlyTexts))),
+        (Some(2), "boom".to_owned()),
+        (None, "boom".to_owned()),
+    ] {
+        let host = format!("fake://select-code-{}", code.unwrap_or_default());
+        let mut docs = FakeDocs::new(&host).fail_aggregate("test", "c", boom());
+        if let Some(code) = code {
+            docs = docs.cursor_error_code(code);
+        }
+        register_fake_docs(docs);
+        let mut s = open(&host).await;
+        let (message, _) = error(run(&mut s, "SELECT * FROM c").await.1);
+        assert_eq!(message, want);
+        // Not for JavaScript, where nothing is a `CONCAT`.
+        let (message, _) = error(run(&mut s, "db.c.aggregate([])").await.1);
+        assert_eq!(message, "boom");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

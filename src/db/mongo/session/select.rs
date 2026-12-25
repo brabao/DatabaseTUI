@@ -4,7 +4,7 @@
 use crate::db::types::Value;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
-use crate::mongo::sql::{self, mistake, Mistake, Note, Nothing, Translation};
+use crate::mongo::sql::{self, mistake, Note, Nothing, Translation};
 
 /// A `SELECT`, ready to run.
 pub(super) struct Select {
@@ -96,6 +96,25 @@ pub(super) fn not_run(error: DbError) -> DbError {
     }
 }
 
+/// The server's codes for a function that takes only texts and got another type: `$concat`,
+/// `$strLenCP` and `$trim`, some with another one in the engine that runs a `$group`. Measured on
+/// 6.0 and 8.0.
+const ONLY_TEXTS: &[i32] = &[16702, 7158201, 34471, 50699, 5156302];
+
+/// The server's `error` on a `SELECT`, with what to write when its `code` says that a function
+/// got a number or a date where it takes a text, which other databases accept.
+pub(super) fn failed(error: DbError, code: Option<i32>) -> DbError {
+    match error {
+        DbError::Query { message, position } if code.is_some_and(|c| ONLY_TEXTS.contains(&c)) => {
+            DbError::Query {
+                message: format!("{message}. {}", tr(Msg::SqlOnlyTexts)),
+                position,
+            }
+        }
+        other => other,
+    }
+}
+
 /// The error of a `SELECT` whose text gave no cursor: a script put something else in `db`.
 pub(super) fn not_a_cursor() -> DbError {
     not_run(DbError::Query {
@@ -127,9 +146,5 @@ fn hint(message: &str, script: &str) -> Option<String> {
     if !message.starts_with("SyntaxError: ") {
         return None;
     }
-    let hint = match mistake(script)? {
-        Mistake::NoBlank => tr(Msg::SqlSelectSpace).to_owned(),
-        Mistake::NotSelect(word) => trf(Msg::SqlInsteadOfOther, &[("part", &word)]),
-    };
-    Some(format!("{message}. {hint}"))
+    Some(format!("{message}. {}", mistake(script)?))
 }

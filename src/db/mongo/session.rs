@@ -408,12 +408,15 @@ impl MongoSession {
         let Final::Cursor(cursor) = evaluated.result.map_err(select::not_run)? else {
             return Err(select::not_a_cursor());
         };
-        let docs = self.open(cursor, stop, generation).await?;
         let columns = match &select.columns {
             Some(names) => Columns::Known(names),
             None => Columns::OfDocs("_id"),
         };
-        let sent = send_docs(out, docs, columns, stop, generation).await?;
+        let sent = match self.open(cursor, stop, generation).await {
+            Ok(docs) => send_docs(out, docs, columns, stop, generation).await,
+            Err(e) => Err(e),
+        };
+        let sent = sent.map_err(|e| select::failed(e, self.backend.cursor_error_code()))?;
         for line in select.notes(sent.rows, sent.first.as_deref()) {
             out.send(SinkMsg::Log(line)).await;
         }

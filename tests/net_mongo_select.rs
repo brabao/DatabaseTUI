@@ -19,7 +19,7 @@ use sqlx::Row;
 use common::mongo::{assert_no_transaction_left, long_life, seed, targets, Scratch, DB};
 use common::mongo_session::*;
 use common::mongo_sql::{date, moment, on_sqlite, sqlite, text, through, Cell};
-use common::net::{config, Target};
+use common::net::{config, Target, MONGO_RS};
 
 /// A collection with three documents, the first of which has no `total`.
 async fn sales(t: &Target, test: &str) -> Scratch {
@@ -297,6 +297,63 @@ async fn a_select_sees_the_writes_of_its_transaction() {
     assert!(hint.ends_with(tr(Msg::SqlSelectAlone)), "{hint}");
     drop(tab);
     assert_no_transaction_left(&t, c).await;
+}
+
+/// A function of texts that gets a number: each server's codes, in a cursor and in a transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_of_texts_says_to_cast() {
+    for t in targets() {
+        let scratch = Scratch::new(&t, "select_texts");
+        let c = scratch.name();
+        seed(&t, DB, c, vec![doc! {"_id": 1, "s": "a", "n": 5}]).await;
+        let mut tab = open_with(&config(&t), Some(DB), &attended(), false).await;
+        let in_tx = t.name == MONGO_RS;
+        if in_tx {
+            tab.set_tx_mode(TxMode::Manual).await.unwrap();
+        }
+        for call in ["CONCAT(s, n)", "s || n", "LENGTH(n)", "TRIM(n)"] {
+            let (one, all) = (
+                format!("SELECT {call} AS x"),
+                format!("SELECT MAX({call}) AS x"),
+            );
+            for sql in [
+                format!("{one} FROM {c}"),
+                format!("SELECT _id FROM {c} WHERE {call} = 'a'"),
+                format!("SELECT s FROM {c} GROUP BY s HAVING MAX({call}) = 'a'"),
+                format!("{all} FROM {c}"),
+            ] {
+                if in_tx {
+                    run(&mut tab, &format!("db.{c}.insertOne({{s: 'b', n: 1}})"))
+                        .await
+                        .unwrap();
+                }
+                let said = message(run(&mut tab, &sql).await.unwrap_err());
+                assert!(
+                    said.ends_with(tr(Msg::SqlOnlyTexts)),
+                    "{}: {sql}: {said}",
+                    t.name
+                );
+                if in_tx {
+                    tab.rollback().await.unwrap();
+                }
+            }
+            let cast = sql_with_casts(call);
+            let sql = format!("SELECT {cast} AS x FROM {c}");
+            run(&mut tab, &sql).await.unwrap();
+        }
+        // Another error of the server has no such hint.
+        let said = message(
+            run(&mut tab, &format!("SELECT CAST(s AS INT) FROM {c}"))
+                .await
+                .unwrap_err(),
+        );
+        assert!(!said.contains(tr(Msg::SqlOnlyTexts)), "{said}");
+    }
+}
+
+/// `call` with its `n` as a text.
+fn sql_with_casts(call: &str) -> String {
+    call.replace('n', "CAST(n AS TEXT)")
 }
 
 /// Every value called `name` in a plan.

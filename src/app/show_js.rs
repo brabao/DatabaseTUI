@@ -7,7 +7,7 @@ use crate::config::settings::InsideStatement;
 use crate::editor::Pos;
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::Language;
-use crate::mongo::sql::{self, Mistake};
+use crate::mongo::sql;
 use crate::ui::statusbar::MessageLevel;
 
 /// What to say of `script`, a statement of a MongoDB tab that is not one of SQL: what to write
@@ -17,11 +17,8 @@ fn no_generated_javascript(script: &str) -> String {
     if code.trim_end().eq_ignore_ascii_case("select") {
         return tr(Msg::SqlSelectAlone).to_owned();
     }
-    match sql::mistake(script) {
-        Some(Mistake::NoBlank) => tr(Msg::SqlSelectSpace).to_owned(),
-        Some(Mistake::NotSelect(word)) => trf(Msg::SqlInsteadOfOther, &[("part", &word)]),
-        None => trf(Msg::AlreadyJavaScript, &[("part", &sql::part(code))]),
-    }
+    let already = || trf(Msg::AlreadyJavaScript, &[("part", &sql::part(code))]);
+    sql::mistake(script).unwrap_or_else(already)
 }
 
 impl App {

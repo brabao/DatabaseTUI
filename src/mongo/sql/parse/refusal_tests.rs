@@ -253,10 +253,7 @@ fn conditions_and_values_that_are_refused() {
         ),
         ("SELECT a FROM t WHERE a LIKE ^b", LikePattern(s("b"))),
         ("SELECT a FROM t WHERE a LIKE 'x!%' ^ESCAPE '!'", Escape),
-        (
-            "SELECT a FROM t WHERE a ^REGEXP 'x'",
-            Unexpected(s("REGEXP"), Wanted::Comparison),
-        ),
+        ("SELECT a FROM t WHERE a ^REGEXP 'x'", Regexp(s("REGEXP"))),
         (
             "SELECT a FROM t WHERE a ^== 1",
             Operator(s("=="), Some("=")),
@@ -265,7 +262,7 @@ fn conditions_and_values_that_are_refused() {
             "SELECT a FROM t WHERE a = 1 ^&& b = 2",
             Operator(s("&&"), Some("AND")),
         ),
-        ("SELECT a FROM t WHERE a ^~ 'x'", Operator(s("~"), None)),
+        ("SELECT a FROM t WHERE a ^~ 'x'", Regexp(s("~"))),
         ("SELECT ^5n FROM t", Number(s("5n"))),
         ("SELECT ^0x1F FROM t", Number(s("0x1F"))),
         ("SELECT ^1_000 FROM t", Number(s("1_000"))),
@@ -377,6 +374,132 @@ fn a_parameter_is_refused_by_its_name() {
             // The lexer reads `=@` and `=?` in two parts, and `=:` in one.
             assert_eq!(refused(&text), SqlError { what, at }, "{text}");
         }
+    }
+}
+
+/// What other databases have, with what to write here instead of it.
+#[test]
+fn what_other_databases_have_says_what_to_write() {
+    use SqlErrorKind::*;
+    let instead = |part: &str, other: &str| Instead(part.into(), other.into());
+    check_refused(vec![
+        ("SELECT ^TOP 10 * FROM t", instead("TOP 10", "LIMIT 10")),
+        ("SELECT ^top (10) a FROM t", instead("top", "LIMIT 10")),
+        ("SELECT a FROM t WHERE a ^rlike 'x'", Regexp(s("rlike"))),
+        (
+            "SELECT a FROM t WHERE a NOT ^REGEXP 'x'",
+            Regexp(s("REGEXP")),
+        ),
+        (
+            "SELECT a FROM t WHERE a ^SIMILAR TO 'x'",
+            Regexp(s("SIMILAR")),
+        ),
+        ("SELECT a FROM t WHERE a ^!~ 'x'", Regexp(s("!~"))),
+        (
+            "SELECT ^ISNULL(a, 0) FROM t",
+            instead("ISNULL", "COALESCE(a, b)`, `a IS NULL"),
+        ),
+        ("SELECT ^nvl(a, 0) FROM t", instead("nvl", "COALESCE(a, b)")),
+        ("SELECT ^CEILING(a) FROM t", instead("CEILING", "CEIL(a)")),
+        (
+            "SELECT ^CHAR_LENGTH(a) FROM t",
+            instead("CHAR_LENGTH", "LENGTH(a)"),
+        ),
+        (
+            "SELECT ^LEFT(a, 3) FROM t",
+            instead("LEFT", "SUBSTRING(a, 1, 3)"),
+        ),
+        (
+            "SELECT a FROM t WHERE a > ^CURDATE()",
+            instead("CURDATE", "CURRENT_DATE"),
+        ),
+        (
+            "SELECT ^IF(a = 1, b, c) FROM t",
+            instead("IF", "CASE WHEN a = 1 THEN b ELSE c END"),
+        ),
+        (
+            "SELECT ^DATE_ADD(a, INTERVAL 7 DAY) FROM t",
+            instead("DATE_ADD", "a + INTERVAL '7 days'"),
+        ),
+        (
+            "SELECT a FROM t WHERE a = ^ANY (1, 2)",
+            instead("ANY", "a IN (1, 2)"),
+        ),
+        (
+            "SELECT a FROM t WHERE a ^<=> b",
+            instead("<=>", "a = b OR a IS NULL AND b IS NULL"),
+        ),
+        ("SELECT a^->>'$.b' FROM t", instead("->>", "a.b")),
+        (
+            "SELECT ^DISTINCT ON (a) a, b FROM t",
+            instead("DISTINCT ON", "GROUP BY a"),
+        ),
+        (
+            "SELECT COUNT(*) ^FILTER (WHERE a = 1) FROM t",
+            instead("FILTER", "SUM(CASE WHEN a = 1 THEN b END)"),
+        ),
+        (
+            "SELECT a FROM t WHERE a ^NOTNULL",
+            instead("NOTNULL", "IS NOT NULL"),
+        ),
+        ("SELECT a AS ^'Nome do''s' FROM t", {
+            instead("'Nome do''s'", "\"Nome do's\"")
+        }),
+        (
+            "SELECT ^COUNT(DISTINCT a, b) FROM t",
+            CountDistinctMany(s("COUNT(DISTINCT a, b)")),
+        ),
+        ("SELECT a FROM t ^LIMIT ALL", Needless(s("LIMIT ALL"))),
+        ("SELECT ^ALL a FROM t", Needless(s("ALL"))),
+        ("SELECT a FROM t WHERE a IN ^()", EmptyList(s("()"))),
+        ("SELECT a FROM t WHERE a = ^'D\\'Avila'", {
+            EscapedQuote(s("'D\\'"))
+        }),
+    ]);
+    // Names, as they were.
+    for text in [
+        "SELECT top, filter, notnull, regexp FROM t",
+        "SELECT top a, all_a FROM t WHERE top = 1 AND filter > 2",
+        "SELECT SUM(a) filter FROM t ORDER BY filter",
+        "SELECT a isnull FROM t WHERE regexp LIKE 'x%'",
+    ] {
+        parse(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    }
+}
+
+/// What a message says to write is accepted.
+#[test]
+fn each_suggestion_is_translated() {
+    let translate = |sql: &str| {
+        if let Err(e) = super::super::translate(sql) {
+            panic!("{sql}: {}", e.message());
+        }
+    };
+    for (word, others) in words::ELSEWHERE {
+        for other in others.split("`, `") {
+            let (clauses, conditions) = (["LIMIT", "GROUP"], [" IN ", " IS NULL"]);
+            translate(&if clauses.iter().any(|c| other.starts_with(c)) {
+                format!("SELECT a FROM t {other}")
+            } else if other.starts_with("IS ") {
+                format!("SELECT * FROM t WHERE a {other}")
+            } else if conditions.iter().any(|c| other.contains(c)) {
+                format!("SELECT * FROM t WHERE {other}")
+            } else {
+                format!("SELECT {other} FROM t")
+            });
+        }
+        assert!(words::elsewhere(&word.to_lowercase()).is_some(), "{word}");
+    }
+    for sql in [
+        "SELECT a FROM t WHERE a LIKE '%a%'",
+        "SELECT a FROM t WHERE a = 'D''Avila'",
+        "SELECT a AS \"Nome\" FROM t",
+        "SELECT a, b, COUNT(*) FROM t GROUP BY a, b",
+        "SELECT CONCAT(a, CAST(b AS TEXT)), LENGTH(CAST(b AS TEXT)) FROM t",
+        "SELECT \"SQL_NO_CACHE\" FROM t",
+        "SELECT a.b FROM t",
+    ] {
+        translate(sql);
     }
 }
 

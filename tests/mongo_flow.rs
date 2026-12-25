@@ -3614,12 +3614,17 @@ fn what_is_not_a_select_has_no_javascript_to_show() {
             already("db.c.find( {a: 1})"),
         ),
         ("use loja", already("use loja")),
+        ("show tables;", already("show tables;")),
         // Meant as SQL: only what to write for it.
         ("SELECT(a) FROM c", tr(Msg::SqlSelectSpace).to_owned()),
         ("select", tr(Msg::SqlSelectAlone).to_owned()),
         (
             "TRUNCATE c",
             trf(Msg::SqlInsteadOfOther, &[("part", &"TRUNCATE")]),
+        ),
+        (
+            "SHOW TABLES",
+            trf(Msg::SqlShellCommand, &[("command", &"show tables")]),
         ),
     ] {
         paste(&mut t, script);

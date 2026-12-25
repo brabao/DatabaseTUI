@@ -194,6 +194,8 @@ pub struct FakeDocs {
     oversample: bool,
     /// What `explain` answers.
     explained: Document,
+    /// The server's code of every cursor's error.
+    cursor_error_code: Option<i32>,
 }
 
 impl FakeDocs {
@@ -231,6 +233,7 @@ impl FakeDocs {
             list_indexes_failures: Vec::new(),
             oversample: false,
             explained: doc! {"queryPlanner": {}, "ok": 1.0},
+            cursor_error_code: None,
         }
     }
 
@@ -523,6 +526,12 @@ impl FakeDocs {
     pub fn fail_aggregate(mut self, db: &str, coll: &str, error: DbError) -> Self {
         self.aggregate_failures
             .push((db.to_owned(), coll.to_owned(), error));
+        self
+    }
+
+    /// Makes the server's code of every cursor's error `code`.
+    pub fn cursor_error_code(mut self, code: i32) -> Self {
+        self.cursor_error_code = Some(code);
         self
     }
 
@@ -1365,6 +1374,10 @@ impl MongoBackend for FakeDocsBackend {
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError> {
         in_tx(&self.tx, tx, self.cursor(req, tx, comment)).await
+    }
+
+    fn cursor_error_code(&self) -> Option<i32> {
+        self.state.spec.cursor_error_code
     }
 
     async fn explain(

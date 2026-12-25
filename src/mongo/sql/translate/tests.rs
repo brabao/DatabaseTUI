@@ -434,6 +434,31 @@ fn an_alias_and_a_quoted_name_have_a_note() {
     );
 }
 
+/// The catalogs of other databases are collections here, which are not there.
+#[test]
+fn a_catalog_of_another_database_has_a_note() {
+    let catalog = |name: &str| Note::Catalog { name: name.into() };
+    for (sql, name) in [
+        (
+            "SELECT * FROM information_schema.tables WHERE a = 'x'",
+            "information_schema.tables",
+        ),
+        (
+            "SELECT tablename FROM PG_CATALOG.pg_tables",
+            "PG_CATALOG.pg_tables",
+        ),
+        (
+            "SELECT t.a FROM t JOIN pg_catalog.pg_class c ON c.a = t.a",
+            "pg_catalog.pg_class",
+        ),
+    ] {
+        assert_eq!(notes(sql), [catalog(name)], "{sql}");
+        // The collection may be there.
+        assert_eq!(read(sql).notes_with_rows, [], "{sql}");
+    }
+    assert_eq!(notes("SELECT * FROM information_schemas"), []);
+}
+
 /// `"SP"` is a mistake where a field is compared with it, and a field where a value is.
 #[test]
 fn a_quoted_name_compared_with_a_value_has_no_note() {
@@ -595,6 +620,10 @@ fn a_note_is_in_the_language_of_the_interface() {
                 Msg::SqlQuotedName,
                 &[("name", &"\"a_id\""), ("text", &"'a_id'")],
             ),
+        ),
+        (
+            Note::Catalog { name: field() },
+            trf(Msg::SqlCatalog, &[("name", &"a_id")]),
         ),
     ] {
         assert_eq!(note.message(), want);

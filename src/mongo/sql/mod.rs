@@ -15,12 +15,14 @@
 
 use std::ops::Range;
 
+use crate::i18n::{tr, trf, Msg};
 use crate::lang::token::{Token, TokenKind};
 use crate::sql::{self, tokenize_statement, Dialect, OpenStatement};
 
 use super::lexer::{
     dash_comment_len, is_blank, is_ident_part, is_ident_start, read_all, slash_comment_len,
 };
+use super::shell;
 
 pub(crate) mod ast;
 mod cond;
@@ -191,40 +193,103 @@ fn tokens_of_statement(text: &str, from: usize) -> Vec<Token> {
     tokens
 }
 
-/// What the engine's error about the syntax of a script does not say, when the script is SQL
-/// that the splitter reads as JavaScript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mistake {
-    /// `SELECT` with no blank after it: `SELECT(a) FROM b`.
-    NoBlank,
-    /// A statement that is not a `SELECT`, by its first word in uppercase: `TRUNCATE c`.
-    NotSelect(&'static str),
-}
-
-/// The [`Mistake`] in `script`, whose syntax the engine refused, by its first words.
-pub(crate) fn mistake(script: &str) -> Option<Mistake> {
+/// What to write instead of `script`, whose syntax the engine refused, when its first words say
+/// that it is meant as SQL and the splitter reads it as JavaScript.
+pub(crate) fn mistake(script: &str) -> Option<String> {
     // No JavaScript has a name after one of these on the same line. (`delete a` is JavaScript.)
     const WORDS: &[&str] = &[
-        "TRUNCATE", "CREATE", "ALTER", "DROP", "SHOW", "EXPLAIN", "INSERT", "GRANT", "REVOKE",
+        "TRUNCATE", "CREATE", "ALTER", "DROP", "EXPLAIN", "INSERT", "GRANT", "REVOKE", "CALL",
+        "REPLACE", "START", "USE",
     ];
     // `show users`, `show profile`, `show log` are commands of mongosh.
     const SHOWN: &[&str] = &["TABLES", "COLUMNS", "INDEX", "INDEXES", "CREATE"];
+    const CONTINUES: &[&str] = &[
+        "FROM", "JOIN", "INNER", "LEFT", "ON", "WHERE", "AND", "OR", "GROUP", "HAVING", "ORDER",
+        "LIMIT", "OFFSET", "UNION",
+    ];
+    let is_in = |list: &[&str], word: &str| list.iter().any(|w| w.eq_ignore_ascii_case(word));
     let code = skip_comments(script);
+    if code.starts_with('#') {
+        return Some(tr(Msg::SqlHashComment).to_owned());
+    }
+    let inside = code.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    if code.starts_with('(') && opens_select(inside, 0) {
+        return Some(tr(Msg::SqlParentheses).to_owned());
+    }
     let first = first_word(code);
     let after = &code[first.len()..];
     if first.eq_ignore_ascii_case("SELECT") {
-        return (!is_separated(after)).then_some(Mistake::NoBlank);
-    }
-    let word = WORDS.iter().find(|word| first.eq_ignore_ascii_case(word))?;
-    let next = skip_blanks_in_line(after);
-    let named = is_separated(after)
-        && match *word {
-            "SHOW" => SHOWN
-                .iter()
-                .any(|w| first_word(next).eq_ignore_ascii_case(w)),
-            _ => next.starts_with(is_ident_start) && !is_operator_word(next),
+        return match after.chars().next().filter(|c| error::is_hidden(*c)) {
+            _ if is_separated(after) => None,
+            // A no-break space is a blank on the screen.
+            Some(odd) => Some(SqlErrorKind::OddCharacter(first.to_owned(), odd).message()),
+            None => Some(tr(Msg::SqlSelectSpace).to_owned()),
         };
-    named.then_some(Mistake::NotSelect(word))
+    }
+    let next = skip_blanks_in_line(after);
+    if !is_separated(after) || is_operator_word(next) || shell::parse(code).is_some() {
+        return None;
+    }
+    if let Some(command) = shell_command(code) {
+        return Some(trf(Msg::SqlShellCommand, &[("command", &command)]));
+    }
+    let second = first_word(next);
+    let is_named = next.starts_with(is_ident_start);
+    let is_show = first.eq_ignore_ascii_case("SHOW");
+    let word = first.to_ascii_uppercase();
+    let instead = |msg| Some(trf(msg, &[("part", &word)]));
+    if is_named && is_in(&["DESCRIBE", "DESC"], first) || is_show && is_in(&["COLUMNS"], second) {
+        return instead(Msg::SqlInsteadOfDescribe);
+    }
+    if is_show && is_in(&["INDEX", "INDEXES"], second) {
+        return instead(Msg::SqlInsteadOfIndexes);
+    }
+    if is_named && is_in(WORDS, first) || is_show && is_in(SHOWN, second) {
+        return instead(Msg::SqlInsteadOfOther);
+    }
+    let is_value = next.starts_with(|c: char| is_ident_part(c) || matches!(c, '"' | '`' | '\''));
+    if is_value && is_in(CONTINUES, first) {
+        return instead(Msg::SqlAfterBlankLine);
+    }
+    let is_select = is_almost(&word, "SELECT") && (is_value || next.starts_with('*'));
+    is_select.then(|| instead(Msg::SqlInsteadOfOther))?
+}
+
+/// The [command of the shell](super::shell) that `code`, which is none, is in lowercase:
+/// `USE shop`, `SHOW TABLES`.
+fn shell_command(code: &str) -> Option<String> {
+    let code = code.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    let first = first_word(code);
+    let command = match first.to_ascii_lowercase().as_str() {
+        // The case of the name is the person's.
+        word @ "use" => format!("{word}{}", &code[first.len()..]),
+        "show" => code.to_ascii_lowercase(),
+        _ => return None,
+    };
+    shell::parse(&command).map(|_| part(&command))
+}
+
+/// Whether `word` is `other` but for one letter: missing, one more, another one, or two that
+/// changed places.
+fn is_almost(word: &str, other: &str) -> bool {
+    let (mut a, mut b) = (word.as_bytes(), other.as_bytes());
+    while let ([x, rest_a @ ..], [y, rest_b @ ..]) = (a, b) {
+        if x != y {
+            break;
+        }
+        (a, b) = (rest_a, rest_b);
+    }
+    while let ([rest_a @ .., x], [rest_b @ .., y]) = (a, b) {
+        if x != y {
+            break;
+        }
+        (a, b) = (rest_a, rest_b);
+    }
+    match (a, b) {
+        ([_], [_] | []) | ([], [_]) => true,
+        ([a, b], [c, d]) => a == d && b == c,
+        _ => false,
+    }
 }
 
 /// The tokens of code of `text`, read as SQL, with what each reads.

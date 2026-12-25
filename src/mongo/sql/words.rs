@@ -192,6 +192,36 @@ pub(super) fn function(name: &str) -> Option<&'static Builtin> {
     FUNCTIONS.iter().find(|f| f.name.eq_ignore_ascii_case(name))
 }
 
+/// What other databases have, and what to write here: functions, with `()` after the name, and
+/// words and signs. More than one thing to write has a "`, `" between them.
+pub(super) const ELSEWHERE: &[(&str, &str)] = &[
+    ("ANY()", "a IN (1, 2)"),
+    ("CEILING()", "CEIL(a)"),
+    ("CHAR_LENGTH()", "LENGTH(a)"),
+    ("CURDATE()", "CURRENT_DATE"),
+    ("DATE_ADD()", "a + INTERVAL '7 days'"),
+    ("DATE_SUB()", "a - INTERVAL '7 days'"),
+    ("IF()", "CASE WHEN a = 1 THEN b ELSE c END"),
+    ("ISNULL()", "COALESCE(a, b)`, `a IS NULL"),
+    ("LEFT()", "SUBSTRING(a, 1, 3)"),
+    ("NVL()", "COALESCE(a, b)"),
+    ("TOP()", "LIMIT 10"),
+    ("TOP", "LIMIT 10"),
+    ("DISTINCT ON", "GROUP BY a"),
+    ("FILTER", "SUM(CASE WHEN a = 1 THEN b END)"),
+    ("ISNULL", "IS NULL"),
+    ("NOTNULL", "IS NOT NULL"),
+    ("<=>", "a = b OR a IS NULL AND b IS NULL"),
+    ("->", "a.b"),
+    ("->>", "a.b"),
+];
+
+/// What to write here for `word` of another database, as [`ELSEWHERE`] has it and in any case.
+pub(super) fn elsewhere(word: &str) -> Option<&'static str> {
+    let found = ELSEWHERE.iter().find(|(w, _)| w.eq_ignore_ascii_case(word));
+    found.map(|&(_, other)| other)
+}
+
 /// The function that `word`, in any case, calls with no `()` after it.
 pub(super) fn bare_function(word: &str) -> Option<Function> {
     match function(word)?.call {

@@ -475,7 +475,13 @@ Vai para a documentação, com exemplos:
 - **Outro SQL:** `INSERT INTO`, `UPDATE`, `DELETE FROM`, `CREATE`/`DROP`/`ALTER`/`TRUNCATE TABLE` e
   `EXPLAIN SELECT` são um erro que diz o que usar, igual em toda parte, e nada vai ao servidor. `SELECT` sozinho
   na linha é um nome do JavaScript; o erro do motor ganha uma dica. Também ganha uma o erro de sintaxe de um
-  `SELECT` sem espaço depois (`SELECT(a) FROM b`) e o de outro SQL que §4 não lista (`TRUNCATE c`, `CREATE INDEX`).
+  `SELECT` sem espaço depois (`SELECT(a) FROM b`) e o de outro SQL que §4 não lista (`TRUNCATE c`, `CREATE INDEX`,
+  `DESCRIBE c`, `USE loja`, `SHOW TABLES`), de uma parte que uma linha em branco separou do seu `SELECT`
+  (`WHERE a = 1`), de um `SELECT` entre parênteses e de um comentário com `#`.
+- **SQL de outros bancos:** uma função, uma palavra ou um sinal que outros bancos têm (`ISNULL`, `TOP 10`,
+  `REGEXP`, `->>`) é um erro que diz o que escrever aqui. A tabela está em `words.rs` (`ELSEWHERE`), e um teste
+  traduz cada sugestão. `information_schema` e `pg_catalog` num `FROM` são coleções; sem linhas, um aviso diz
+  como listar as coleções.
 - **Mostrar o JavaScript gerado:** comando na paleta, para o statement sob o cursor. Abre uma aba nova
   na mesma conexão, com o texto traduzido, e não roda nada. Fora de um `SELECT`, diz por quê.
 - **Autocomplete:** o de SQL, com o que a tradução aceita: palavras, as funções de §5.4, coleções,
@@ -483,7 +489,9 @@ Vai para a documentação, com exemplos:
   conexão, só coleções da lista). Sem sugestões de `JOIN` por chave estrangeira.
 - **Explain:** o plano do pipeline gerado, pelo caminho de um `aggregate` digitado.
 - **Erro:** a mensagem diz a parte que não foi aceita e o cursor vai até ela. Um erro do servidor fica como
-  o servidor o escreveu; um do motor sobre o texto gerado diz que o `SELECT` não pôde ser rodado, sem posição.
+  o servidor o escreveu, e só o de uma função de textos que recebeu outro tipo, reconhecido pelo código dele,
+  ganha uma dica (`CAST(… AS TEXT)`); um do motor sobre o texto gerado diz que o `SELECT` não pôde ser
+  executado, sem posição.
 - **CLI, MCP e agente:** nada a ligar. A descrição da ferramenta do MCP e a ajuda do CLI dizem que
   `SELECT` funciona. O prompt do agente não muda: ele escreve JavaScript melhor do que SQL traduzido.
 

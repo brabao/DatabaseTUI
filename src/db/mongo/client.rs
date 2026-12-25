@@ -35,7 +35,7 @@
 //! ends its transaction. So it runs in a task of its own, which holds the transaction until the
 //! server answers; only an abort and the end of the backend stop it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -185,6 +185,19 @@ impl Drop for Check {
     }
 }
 
+/// The server's code of a cursor's error, shared by the backend and its cursors: 0 for none.
+#[derive(Clone, Default)]
+struct CursorCode(Arc<AtomicI32>);
+
+impl CursorCode {
+    /// Keeps the code of `e`.
+    fn of(&self, e: &Error) {
+        if let ErrorKind::Command(c) = e.kind.as_ref() {
+            self.0.store(c.code, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A connected official driver (see the module documentation).
 pub(crate) struct DriverBackend {
     client: Client,
@@ -198,6 +211,8 @@ pub(crate) struct DriverBackend {
     begun: AtomicU64,
     /// The last check of the open transaction.
     check: std::sync::Mutex<Option<Check>>,
+    /// The code of the last cursor's error ([`MongoBackend::cursor_error_code`]).
+    cursor_code: CursorCode,
     /// What the server's `hello` said of transactions, once asked.
     tx_support: OnceCell<TxSupport>,
     /// The SOCKS5 front the driver reaches the server through over an SSH tunnel. It closes
@@ -269,6 +284,7 @@ impl DriverBackend {
             tx: TxSlot::default(),
             begun: AtomicU64::new(0),
             check: std::sync::Mutex::default(),
+            cursor_code: CursorCode::default(),
             tx_support: OnceCell::new(),
             _front: front,
         })
@@ -364,7 +380,10 @@ impl DriverBackend {
                 }
             }
         }
-        .map_err(|e| self.tx_err(&e))
+        .map_err(|e| {
+            self.cursor_code.of(&e);
+            self.tx_err(&e)
+        })
     }
 
     /// Sends a write, in the transaction `session` is in when it is one of its operations
@@ -614,6 +633,7 @@ impl DriverBackend {
             .await
             .map_err(|e| self.err(e))?;
         let mut stream = DriverCursor {
+            code: CursorCode::default(),
             cursor,
             secret: self.secret.clone(),
         };
@@ -1265,6 +1285,7 @@ impl MongoBackend for DriverBackend {
         tx: bool,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError> {
+        self.cursor_code.0.store(0, Ordering::Relaxed);
         if tx {
             let ns = match req {
                 CursorRequest::Find { db, coll, .. } => Some(ns_of(db, coll)),
@@ -1275,6 +1296,7 @@ impl MongoBackend for DriverBackend {
             open.leave(cursor.as_ref().err());
             return Ok(Box::new(TxCursor {
                 cursor: cursor?,
+                code: self.cursor_code.clone(),
                 tx: self.tx.clone(),
                 number: open.number,
                 secret: self.secret.clone(),
@@ -1309,11 +1331,19 @@ impl MongoBackend for DriverBackend {
                     .await
             }
         }
-        .map_err(|e| self.err(e))?;
+        .map_err(|e| {
+            self.cursor_code.of(&e);
+            self.err(e)
+        })?;
         Ok(Box::new(DriverCursor {
             cursor,
+            code: self.cursor_code.clone(),
             secret: self.secret.clone(),
         }))
+    }
+
+    fn cursor_error_code(&self) -> Option<i32> {
+        Some(self.cursor_code.0.load(Ordering::Relaxed)).filter(|code| *code != 0)
     }
 
     async fn explain(
@@ -1459,6 +1489,7 @@ impl MongoBackend for DriverBackend {
             found => found.map_err(|e| self.err(e))?,
         };
         let mut found = DriverCursor {
+            code: CursorCode::default(),
             cursor,
             secret: self.secret.clone(),
         };
@@ -1575,6 +1606,7 @@ impl MongoBackend for DriverBackend {
         ];
         let cursor = admin.aggregate(pipeline).await.map_err(refused)?;
         let ops = DriverCursor {
+            code: CursorCode::default(),
             cursor,
             secret: self.secret.clone(),
         }
@@ -1596,6 +1628,7 @@ impl MongoBackend for DriverBackend {
 /// needing a runtime (see the module documentation).
 struct DriverCursor {
     cursor: Cursor<Document>,
+    code: CursorCode,
     secret: Arc<Option<Secret>>,
 }
 
@@ -1604,11 +1637,10 @@ impl DocStream for DriverCursor {
     async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
         let mut out = Vec::new();
         while out.len() < max {
-            let more = self
-                .cursor
-                .advance()
-                .await
-                .map_err(|e| op_error(&e, &self.secret))?;
+            let more = self.cursor.advance().await.map_err(|e| {
+                self.code.of(&e);
+                op_error(&e, &self.secret)
+            })?;
             if !more {
                 break;
             }
@@ -1626,6 +1658,7 @@ impl DocStream for DriverCursor {
 /// is open, holding it for each batch.
 struct TxCursor {
     cursor: SessionCursor<Document>,
+    code: CursorCode,
     tx: TxSlot,
     /// The transaction it was opened in ([`OpenTx::number`]).
     number: u64,
@@ -1652,7 +1685,10 @@ impl DocStream for TxCursor {
             Ok::<_, Error>(())
         }
         .await
-        .map_err(|e| tx_error(&e, &self.secret));
+        .map_err(|e| {
+            self.code.of(&e);
+            tx_error(&e, &self.secret)
+        });
         open.leave(read.as_ref().err());
         read.map(|()| out)
     }

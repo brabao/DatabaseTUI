@@ -11,6 +11,9 @@ const OPERATORS: &[&str] = &[
     "=", "<>", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%", "||",
 ];
 
+/// The words and the signs that test a text with a regular expression.
+const REGEXPS: &[&str] = &["REGEXP", "RLIKE", "SIMILAR", "~", "~*"];
+
 impl Parser<'_> {
     /// The refusal of the next token, or of the end of the text, where `wanted`
     /// goes.
@@ -40,6 +43,11 @@ impl Parser<'_> {
         let after_value = before.is_some_and(|t| self.ends_a_value(t));
         let after_name = before.is_some_and(|t| t.kind != TokenKind::Number) && after_value;
         let is_open = || literal::unquote(text).is_none();
+        // `'D\'Avila'`.
+        let quote = before.filter(|b| b.kind == TokenKind::String && b.end == t.start);
+        if let Some(cut) = quote.filter(|b| self.text(*b).ends_with("\\'")) {
+            return self.refusal(SqlErrorKind::EscapedQuote, span(cut));
+        }
         let kind: fn(String) -> SqlErrorKind = match t.kind {
             TokenKind::Parameter => SqlErrorKind::Parameter,
             TokenKind::String if is_open() => SqlErrorKind::UnclosedText,
@@ -83,6 +91,18 @@ impl Parser<'_> {
         if OPERATORS.contains(&text) {
             return self.unexpected(t, wanted);
         }
+        // `!~` is two signs for the lexer.
+        let after = self.peek_at(1).filter(|_| text == "!");
+        let end = match after.filter(|next| next.start == t.end && self.text(*next) == "~") {
+            Some(tilde) => tilde.end,
+            None => t.end,
+        };
+        if REGEXPS.contains(&text) || end > t.end {
+            return self.refusal(SqlErrorKind::Regexp, Span { end, ..span(t) });
+        }
+        if let Some(other) = words::elsewhere(text) {
+            return self.instead(other, span(t));
+        }
         let instead = match text {
             "==" => Some("="),
             "&&" => Some("AND"),
@@ -94,10 +114,24 @@ impl Parser<'_> {
         self.refusal(|p| SqlErrorKind::Operator(p, instead), span(t))
     }
 
+    /// The refusal of `span`, which other databases have, with the `other` to write here.
+    pub(super) fn instead(&self, other: &str, span: Span) -> Refusal {
+        self.refusal(|p| SqlErrorKind::Instead(p, other.into()), span)
+    }
+
     /// The refusal of the word `t`, the next token.
     fn refuse_word(&self, t: Token, wanted: Wanted) -> Refusal {
         if let Err(odd) = self.check_word(t) {
             return odd;
+        }
+        // Here a word is no name.
+        if matches!(wanted, Wanted::Comparison | Wanted::Either("IN", _)) {
+            if self.at_any(REGEXPS) {
+                return self.refusal(SqlErrorKind::Regexp, span(t));
+            }
+            if let Some(other) = words::elsewhere(self.text(t)) {
+                return self.instead(other, span(t));
+            }
         }
         let ends_select = wanted == Wanted::Clause;
         let locks = ["UPDATE", "SHARE", "NO", "KEY"].iter();

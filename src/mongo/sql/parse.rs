@@ -236,6 +236,12 @@ impl<'s> Parser<'s> {
         }
         self.expect_word("SELECT")?;
         let distinct = self.eat_word("DISTINCT");
+        if distinct && self.at_any(&["ON"]) && self.sign_at(1, "(") {
+            let start = self.last_end() - "DISTINCT".len();
+            self.next();
+            let other = words::elsewhere("DISTINCT ON").unwrap_or_default();
+            return Err(self.instead(other, self.since(start)));
+        }
         self.no_hint()?;
         let items = self.list(|p| p.item(distinct))?;
         self.from()?;
@@ -289,8 +295,8 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Refuses a word that tells another database how to run the `SELECT`. With
-    /// what goes after a column, it is one.
+    /// Refuses a word that tells another database how to run the `SELECT`, or how many rows
+    /// it has. With what goes after a column, it is one.
     fn no_hint(&self) -> Parsed<()> {
         let is_column = self.peek_at(1).is_none_or(|t| {
             let after = self.text(t).to_ascii_uppercase();
@@ -299,6 +305,19 @@ impl<'s> Parser<'s> {
         match self.peek() {
             Some(t) if words::is_hint(self.text(t)) && !is_column => {
                 Err(self.refusal(SqlErrorKind::Hint, span(t)))
+            }
+            Some(t) if self.at_any(&["ALL"]) && !is_column => {
+                Err(self.refusal(SqlErrorKind::Needless, span(t)))
+            }
+            Some(t) if self.at_any(&["TOP"]) => {
+                let rows = self.peek_at(1).filter(|t| t.kind == TokenKind::Number);
+                match rows.zip(words::elsewhere("TOP")) {
+                    Some((rows, other)) => {
+                        let (start, end) = (t.start, rows.end);
+                        Err(self.instead(other, Span { start, end }))
+                    }
+                    None => Ok(()),
+                }
             }
             _ => Ok(()),
         }
@@ -348,6 +367,14 @@ impl<'s> Parser<'s> {
             return Ok(None);
         }
         let at = At(self.here());
+        // `AS 'Nome'`.
+        if let Some(t) = self.peek().filter(|t| t.kind == TokenKind::String) {
+            let text = literal::unquote(self.text(t));
+            if let Some(name) = text.filter(|text| Name::new(text, t.start).is_ok()) {
+                let other = part(&format!("\"{}\"", name.replace('"', "\"\"")));
+                return Err(self.instead(&other, span(t)));
+            }
+        }
         let name = self.name(Wanted::Name)?;
         Ok(Some(Alias { name, at }))
     }
@@ -515,7 +542,11 @@ impl<'s> Parser<'s> {
     fn limit(&mut self) -> Parsed<(Option<u64>, Option<u64>)> {
         let (mut limit, mut offset) = (None, None);
         loop {
+            let start = self.here();
             if limit.is_none() && self.eat_word("LIMIT") {
+                if self.eat_word("ALL") {
+                    return Err(self.refusal(SqlErrorKind::Needless, self.since(start)));
+                }
                 limit = Some(self.count()?);
                 if offset.is_none() && self.eat_sign(",") {
                     offset = limit;

@@ -2209,6 +2209,16 @@ pub enum Msg {
     SqlOperator,
     /// SELECT on MongoDB: operator `{part}`, with `{other}` to use instead.
     SqlOperatorUse,
+    /// SELECT on MongoDB: `{part}` tests a text with a regular expression.
+    SqlRegexp,
+    /// SELECT on MongoDB: `{part}` is of other databases and changes nothing.
+    SqlNeedless,
+    /// SELECT on MongoDB: `{part}`, the list of an IN, has no values.
+    SqlEmptyList,
+    /// SELECT on MongoDB: the text `{part}` ends at a quote with a `\` before it.
+    SqlEscapedQuote,
+    /// SELECT on MongoDB: `{part}` counts more than one value.
+    SqlCountDistinctMany,
     /// SELECT on MongoDB: `{part}` is not one of the functions in `{list}`.
     SqlUnknownFunction,
     /// SELECT on MongoDB: function `{part}` with other arguments than `{usage}`.
@@ -2293,6 +2303,8 @@ pub enum Msg {
     /// Note about a SELECT on MongoDB: `{name}` is a name between double
     /// quotes, and `{text}` the same as a text.
     SqlQuotedName,
+    /// Note about a SELECT on MongoDB with no rows: `{name}` is the catalog of another database.
+    SqlCatalog,
     /// SQL on MongoDB that is not a SELECT (`{part}`): what to use for an `INSERT`.
     SqlInsteadOfInsert,
     /// The same for an `UPDATE`.
@@ -2311,6 +2323,20 @@ pub enum Msg {
     SqlInsteadOfExplain,
     /// The same for any other statement.
     SqlInsteadOfOther,
+    /// The same for a `DESCRIBE`.
+    SqlInsteadOfDescribe,
+    /// The same for a `SHOW INDEX`.
+    SqlInsteadOfIndexes,
+    /// MongoDB shell: `{command}` is a command, written in uppercase.
+    SqlShellCommand,
+    /// MongoDB shell: a statement starts with `{part}`, which goes on with a SELECT.
+    SqlAfterBlankLine,
+    /// MongoDB shell: a SELECT is between parentheses.
+    SqlParentheses,
+    /// MongoDB shell: a statement starts with a `#`.
+    SqlHashComment,
+    /// SELECT on MongoDB: after the server's error of a function that takes only texts.
+    SqlOnlyTexts,
     /// SELECT on MongoDB: the engine failed with `{error}` on what it was translated to.
     SqlNotRun,
     /// SELECT on MongoDB: why it was not run, in [`Msg::SqlNotRun`], when `db` is another value.
@@ -4830,10 +4856,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlReservedName) => "`{part}` é uma palavra do SQL: para usar como nome, escreva \"{part}\", com as aspas.",
         (Locale::En, Msg::SqlNameEmpty) => "A name cannot be empty.",
         (Locale::PtBr, Msg::SqlNameEmpty) => "Um nome não pode ser vazio.",
-        (Locale::En, Msg::SqlNameDollar) => "`{part}` cannot be a name: `$` starts an operator. Use another name after AS, or JavaScript.",
-        (Locale::PtBr, Msg::SqlNameDollar) => "`{part}` não pode ser um nome: `$` começa um operador. Use outro nome no AS, ou JavaScript.",
-        (Locale::En, Msg::SqlNameDot) => "`{part}` cannot be a name, with a dot: write a path as a.b, with no quotes, or use another name after AS.",
-        (Locale::PtBr, Msg::SqlNameDot) => "`{part}` não pode ser um nome, com ponto: escreva um caminho como a.b, sem aspas, ou outro nome no AS.",
+        (Locale::En, Msg::SqlNameDollar) => "`{part}` cannot be a name: `$` starts an operator. Use another name, or JavaScript.",
+        (Locale::PtBr, Msg::SqlNameDollar) => "`{part}` não pode ser um nome: `$` começa um operador. Use outro nome, ou JavaScript.",
+        (Locale::En, Msg::SqlNameDot) => "`{part}` cannot be a name, with a dot: a path is a.b, with no quotes, and a text goes between `'`.",
+        (Locale::PtBr, Msg::SqlNameDot) => "`{part}` não pode ser um nome, com ponto: um caminho é a.b, sem aspas, e um texto vai entre `'`.",
         (Locale::En, Msg::SqlNameNul) => "`{part}` cannot be a name: it has the character NUL.",
         (Locale::PtBr, Msg::SqlNameNul) => "`{part}` não pode ser um nome: tem o caractere NUL.",
         (Locale::En, Msg::SqlOddCharacter) => "`{part}` has the character {code}, not of SQL: use plain blanks, and `'` around a text.",
@@ -4856,8 +4882,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlSubquery) => "Um SELECT dentro de outro não é aceito: use um JOIN, ou JavaScript (`db.c.aggregate([…])`).",
         (Locale::En, Msg::SqlWindow) => "A window function (`OVER`) is not accepted: use GROUP BY, or `$setWindowFields` in JavaScript.",
         (Locale::PtBr, Msg::SqlWindow) => "Uma função de janela (`OVER`) não é aceita: use GROUP BY, ou `$setWindowFields` em JavaScript.",
-        (Locale::En, Msg::SqlNoFrom) => "A SELECT needs a FROM with a collection; for a value alone, write it in JavaScript.",
-        (Locale::PtBr, Msg::SqlNoFrom) => "Um SELECT precisa de um FROM com uma coleção; para um valor só, escreva em JavaScript.",
+        (Locale::En, Msg::SqlNoFrom) => "A SELECT needs a FROM with a collection, and no blank line before it; for a value alone, use JavaScript.",
+        (Locale::PtBr, Msg::SqlNoFrom) => "Um SELECT precisa de um FROM com uma coleção, sem linha em branco antes; para um valor só, use JavaScript.",
         (Locale::En, Msg::SqlCommaJoin) => "`,` between collections is not accepted: use `JOIN … ON a.x = b.y`.",
         (Locale::PtBr, Msg::SqlCommaJoin) => "`,` entre coleções não é aceita: use `JOIN … ON a.x = b.y`.",
         (Locale::En, Msg::SqlRightJoin) => "`RIGHT JOIN` is not accepted: swap the two collections and use `LEFT JOIN`.",
@@ -4928,12 +4954,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlFetch) => "`FETCH` não é aceito: use `LIMIT`.",
         (Locale::En, Msg::SqlLock) => "`{part}` is not accepted: MongoDB does not lock what a SELECT reads. Take it out.",
         (Locale::PtBr, Msg::SqlLock) => "`{part}` não é aceito: o MongoDB não trava o que um SELECT lê. Tire essa parte.",
-        (Locale::En, Msg::SqlHint) => "`{part}` is not accepted: MongoDB has nothing like it. Take it out (a name goes between `\"`).",
-        (Locale::PtBr, Msg::SqlHint) => "`{part}` não é aceito: o MongoDB não tem nada assim. Tire (um nome vai entre `\"`).",
+        (Locale::En, Msg::SqlHint) => "`{part}` is not accepted: take it out. If it is a name, put `\"` around it.",
+        (Locale::PtBr, Msg::SqlHint) => "`{part}` não é aceito: tire essa parte. Se for um nome, ponha `\"` em volta.",
         (Locale::En, Msg::SqlOperator) => "`{part}` is not accepted; the operators are `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `||`.",
         (Locale::PtBr, Msg::SqlOperator) => "`{part}` não é aceito; os operadores são `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `||`.",
         (Locale::En, Msg::SqlOperatorUse) => "`{part}` is not accepted: use `{other}`.",
         (Locale::PtBr, Msg::SqlOperatorUse) => "`{part}` não é aceito: use `{other}`.",
+        (Locale::En, Msg::SqlRegexp) => "`{part}` is not accepted: use `LIKE '%a%'`, or `$regex` in JavaScript.",
+        (Locale::PtBr, Msg::SqlRegexp) => "`{part}` não é aceito: use `LIKE '%a%'`, ou `$regex` em JavaScript.",
+        (Locale::En, Msg::SqlNeedless) => "`{part}` is not accepted, and changes nothing: take it out.",
+        (Locale::PtBr, Msg::SqlNeedless) => "`{part}` não é aceito, e não muda nada: tire essa parte.",
+        (Locale::En, Msg::SqlEmptyList) => "`{part}` has no values: an IN needs at least one.",
+        (Locale::PtBr, Msg::SqlEmptyList) => "`{part}` não tem valores: um IN precisa de pelo menos um.",
+        (Locale::En, Msg::SqlEscapedQuote) => "`{part}` ends at its `\\'`: for a `'` inside a text, write `''`.",
+        (Locale::PtBr, Msg::SqlEscapedQuote) => "`{part}` termina no `\\'`: para um `'` dentro de um texto, escreva `''`.",
+        (Locale::En, Msg::SqlCountDistinctMany) => "`{part}` is not accepted: COUNT takes one value. Use a GROUP BY of them, or JavaScript.",
+        (Locale::PtBr, Msg::SqlCountDistinctMany) => "`{part}` não é aceito: o COUNT aceita um valor. Use um GROUP BY deles, ou JavaScript.",
         (Locale::En, Msg::SqlUnknownFunction) => "`{part}` is not a function of a SELECT on MongoDB. There are: {list}.",
         (Locale::PtBr, Msg::SqlUnknownFunction) => "`{part}` não é uma função de um SELECT no MongoDB. Há: {list}.",
         (Locale::En, Msg::SqlArguments) => "`{part}` does not take these arguments: write `{part}{usage}`.",
@@ -5012,6 +5048,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlAliasInWhere) => "`{alias}`, num WHERE ou num agregado, é um campo, não a coluna: repita a expressão ali.",
         (Locale::En, Msg::SqlQuotedName) => "`{name}`, between double quotes, is a field. For a text, write `{text}`.",
         (Locale::PtBr, Msg::SqlQuotedName) => "`{name}`, entre aspas duplas, é um campo. Para um texto, escreva `{text}`.",
+        (Locale::En, Msg::SqlCatalog) => "`{name}` is read as a collection here. To list the collections, run `show collections`.",
+        (Locale::PtBr, Msg::SqlCatalog) => "`{name}` é lido como uma coleção aqui. Para listar as coleções, rode `show collections`.",
         (Locale::En, Msg::SqlInsteadOfInsert) => "`{part}` is not run here, only SELECT: to add documents use `insertOne` or `insertMany`.",
         (Locale::PtBr, Msg::SqlInsteadOfInsert) => "`{part}` não roda aqui, só SELECT: para incluir documentos use `insertOne` ou `insertMany`.",
         (Locale::En, Msg::SqlInsteadOfUpdate) => "`{part}` is not run here, only SELECT: to change documents use `updateOne` or `updateMany`.",
@@ -5030,8 +5068,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlInsteadOfExplain) => "`{part}` não roda aqui: peça o plano só do SELECT no app, ou use `explain` num `aggregate`.",
         (Locale::En, Msg::SqlInsteadOfOther) => "`{part}` is not run here: of SQL, only SELECT is.",
         (Locale::PtBr, Msg::SqlInsteadOfOther) => "`{part}` não roda aqui: de SQL, só SELECT.",
+        (Locale::En, Msg::SqlInsteadOfDescribe) => "`{part}` is not run here: for the fields of a collection, see a document with `findOne`.",
+        (Locale::PtBr, Msg::SqlInsteadOfDescribe) => "`{part}` não roda aqui: para os campos de uma coleção, veja um documento com `findOne`.",
+        (Locale::En, Msg::SqlInsteadOfIndexes) => "`{part}` is not run here: for the indexes of a collection, use its method `getIndexes`.",
+        (Locale::PtBr, Msg::SqlInsteadOfIndexes) => "`{part}` não roda aqui: para os índices de uma coleção, use o método `getIndexes` dela.",
+        (Locale::En, Msg::SqlShellCommand) => "The commands of the shell are in lowercase: write `{command}`.",
+        (Locale::PtBr, Msg::SqlShellCommand) => "Os comandos do shell são em minúsculas: escreva `{command}`.",
+        (Locale::En, Msg::SqlAfterBlankLine) => "`{part}` is a part of a SELECT, which ends at a blank line or a `;`: take out the one before it.",
+        (Locale::PtBr, Msg::SqlAfterBlankLine) => "`{part}` é uma parte de um SELECT, que termina numa linha em branco ou num `;`: tire o que vem antes.",
+        (Locale::En, Msg::SqlParentheses) => "To use SQL, take out the parentheses around the SELECT.",
+        (Locale::PtBr, Msg::SqlParentheses) => "Para usar SQL, tire os parênteses em volta do SELECT.",
+        (Locale::En, Msg::SqlHashComment) => "A comment starts with `--` or `//`, and not with `#`.",
+        (Locale::PtBr, Msg::SqlHashComment) => "Um comentário começa com `--` ou `//`, e não com `#`.",
+        (Locale::En, Msg::SqlOnlyTexts) => "CONCAT, LENGTH and TRIM take only texts: for a number or a date, write `CAST(… AS TEXT)`.",
+        (Locale::PtBr, Msg::SqlOnlyTexts) => "CONCAT, LENGTH e TRIM só aceitam textos: para um número ou uma data, escreva `CAST(… AS TEXT)`.",
         (Locale::En, Msg::SqlNotRun) => "The SELECT could not be run: {error}",
-        (Locale::PtBr, Msg::SqlNotRun) => "O SELECT não pôde ser rodado: {error}",
+        (Locale::PtBr, Msg::SqlNotRun) => "O SELECT não pôde ser executado: {error}",
         (Locale::En, Msg::SqlDbReplaced) => "a script gave `db` another value.",
         (Locale::PtBr, Msg::SqlDbReplaced) => "um script deu outro valor a `db`.",
         (Locale::En, Msg::SqlSelectAlone) => "To use SQL, write the columns on the same line as SELECT.",

@@ -284,7 +284,11 @@ impl Parser<'_> {
         if self.subquery_at(0) {
             return Err(self.refuse(Wanted::Value));
         }
+        let start = self.here();
         self.expect_sign("(")?;
+        if self.eat_sign(")") {
+            return Err(self.refusal(SqlErrorKind::EmptyList, self.since(start)));
+        }
         let all = self.list(|p| p.nested(Self::tall_value))?;
         // `NOT (a NOT IN (1, NULL))` is the same as `a IN (1, NULL)`.
         let has_to_be_false = negated != self.negated;

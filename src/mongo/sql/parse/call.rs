@@ -29,7 +29,7 @@ impl Parser<'_> {
         self.next();
         let (kind, height) = self.nested(|p| p.call(name, function))?;
         self.expect_sign(")")?;
-        self.no_window()?;
+        self.no_more()?;
         self.expr(kind, height, name.start)
     }
 
@@ -44,9 +44,12 @@ impl Parser<'_> {
         }
         // Of `RANK() OVER (…)`, the window is what to say.
         self.skip_parentheses();
-        match self.no_window() {
+        match self.no_more() {
             Err(window) => window,
-            Ok(()) => self.refusal(SqlErrorKind::UnknownFunction, span(name)),
+            Ok(()) => match words::elsewhere(&format!("{}()", self.text(name))) {
+                Some(other) => self.instead(other, span(name)),
+                None => self.refusal(SqlErrorKind::UnknownFunction, span(name)),
+            },
         }
     }
 
@@ -66,10 +69,16 @@ impl Parser<'_> {
         }
     }
 
-    /// Refuses an `OVER` after a function.
-    fn no_window(&self) -> Parsed<()> {
+    /// Refuses an `OVER` or a `FILTER` after a function.
+    fn no_more(&self) -> Parsed<()> {
         if self.at_any(&["OVER"]) && (self.sign_at(1, "(") || self.is_name(1)) {
             return Err(refusal_at(SqlErrorKind::Window, self.here()));
+        }
+        if let Some(filter) = self.peek().filter(|_| self.at_any(&["FILTER"])) {
+            let other = words::elsewhere("FILTER").filter(|_| self.sign_at(1, "("));
+            if let Some(other) = other {
+                return Err(self.instead(other, span(filter)));
+            }
         }
         Ok(())
     }
@@ -120,6 +129,11 @@ impl Parser<'_> {
             self.next();
             let call = self.since(name.start);
             return Err(self.refusal(SqlErrorKind::DistinctAggregate, call));
+        }
+        if distinct && args.len() > 1 {
+            self.next();
+            let call = self.since(name.start);
+            return Err(self.refusal(SqlErrorKind::CountDistinctMany, call));
         }
         if !(least..=most).contains(&args.len()) {
             let refused = |p| SqlErrorKind::Arguments(p, function.args);

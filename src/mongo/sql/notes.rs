@@ -34,6 +34,11 @@ pub enum Note {
         /// The name, without the quotes.
         name: String,
     },
+    /// The catalog of another database in a `FROM`, where it is a collection.
+    Catalog {
+        /// The name, as in the `FROM`.
+        name: String,
+    },
 }
 
 impl Note {
@@ -42,6 +47,7 @@ impl Note {
         match self {
             Note::TextForObjectId { field } => trf(Msg::SqlTextForObjectId, &[("field", field)]),
             Note::TextForDate { field } => trf(Msg::SqlTextForDate, &[("field", field)]),
+            Note::Catalog { name } => trf(Msg::SqlCatalog, &[("name", name)]),
             Note::AliasInWhere { alias } => trf(Msg::SqlAliasInWhere, &[("alias", alias)]),
             Note::QuotedName { name } => {
                 // As SQL writes each one, with its quote doubled inside.
@@ -88,6 +94,15 @@ pub(super) fn of(select: &Select, names: &Names<'_>) -> Notes {
         names,
         notes: Notes::default(),
     };
+    let joined = select.joins.iter().map(|join| &join.source);
+    for source in std::iter::once(&select.from).chain(joined) {
+        let name = part(&source.collection);
+        let first = name.split('.').next().unwrap_or_default();
+        let catalogs = ["information_schema", "pg_catalog"];
+        if catalogs.iter().any(|c| c.eq_ignore_ascii_case(first)) {
+            found.add(Note::Catalog { name }, false);
+        }
+    }
     if let Some(filter) = &select.filter {
         found.look(Node::Cond(filter), At::Proved);
     }

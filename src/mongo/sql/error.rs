@@ -143,6 +143,18 @@ pub enum SqlErrorKind {
     Hint(String),
     /// An operator that is not accepted, with the one to use when there is one.
     Operator(String, Option<&'static str>),
+    /// A function, a word or a sign of other databases, and what to write here.
+    Instead(String, String),
+    /// A test with a regular expression (`REGEXP`, `~`).
+    Regexp(String),
+    /// A word that changes nothing (`LIMIT ALL`).
+    Needless(String),
+    /// An `IN` with no values.
+    EmptyList(String),
+    /// A text that ends at a `\'`, which other databases read as a quote inside it.
+    EscapedQuote(String),
+    /// A `COUNT(DISTINCT a, b)`.
+    CountDistinctMany(String),
     /// A function that is not in the list.
     UnknownFunction(String),
     /// A function with fewer or more arguments than it takes, and how it is
@@ -388,6 +400,12 @@ impl SqlErrorKind {
             Hint(p) => with(Msg::SqlHint, p),
             Operator(p, None) => with(Msg::SqlOperator, p),
             Operator(p, Some(other)) => trf(Msg::SqlOperatorUse, &[("other", other), ("part", p)]),
+            Instead(p, other) => trf(Msg::SqlOperatorUse, &[("other", other), ("part", p)]),
+            Regexp(p) => with(Msg::SqlRegexp, p),
+            Needless(p) => with(Msg::SqlNeedless, p),
+            EmptyList(p) => with(Msg::SqlEmptyList, p),
+            EscapedQuote(p) => with(Msg::SqlEscapedQuote, p),
+            CountDistinctMany(p) => with(Msg::SqlCountDistinctMany, p),
             UnknownFunction(p) => {
                 let names: Vec<_> = words::FUNCTIONS.iter().map(|f| f.name).collect();
                 trf(
@@ -536,6 +554,11 @@ mod tests {
             Lock("FOR UPDATE".into()),
             Operator("~".into(), None),
             Operator("==".into(), Some("=")),
+            Regexp("REGEXP".into()),
+            Needless("LIMIT ALL".into()),
+            EmptyList("()".into()),
+            EscapedQuote("'D\\'".into()),
+            CountDistinctMany("COUNT(DISTINCT cliente, uf)".into()),
             Arguments("SUBSTRING".into(), "(text, start, count)"),
             TooDeep,
             Qualifier("pedidos".into(), "p".into()),
@@ -583,6 +606,8 @@ mod tests {
             Wanted::Clause,
         ];
         all.extend(super::super::STATEMENTS.iter().map(|s| OtherStatement(s.0)));
+        let elsewhere = words::ELSEWHERE.iter();
+        all.extend(elsewhere.map(|&(word, other)| Instead(word.into(), other.into())));
         all.extend(wanted.map(Unfinished));
         all.extend(wanted.map(|w| Unexpected(p(), w)));
         for (text, fault) in [

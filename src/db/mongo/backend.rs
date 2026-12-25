@@ -333,6 +333,11 @@ pub trait MongoBackend: Send + Sync {
         tx: bool,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError>;
+    /// The server's code of the error that the last cursor opened or read with, when it is the
+    /// server's and has one: the [`DbError`] has only its text.
+    fn cursor_error_code(&self) -> Option<i32> {
+        None
+    }
     /// The server's plan for the cursor of `req`, which is not opened: the reply of `explain`,
     /// as it came. With a [`Verbosity`] that measures, a query that fails halfway is still an
     /// `Ok`, whose `executionStats` says so. A pipeline that writes is a [`DbError::Query`].
