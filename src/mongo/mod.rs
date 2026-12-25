@@ -6,12 +6,12 @@
 //! included ([`complete`], over the lists of [`methods`] and [`operators`]).
 //! [`sql`] recognises the statements written in SQL.
 
-#[cfg(test)]
-mod before_sql;
 pub mod complete;
 pub mod lexer;
 pub mod methods;
 pub mod operators;
+#[cfg(test)]
+mod script_tests;
 pub mod shell;
 pub mod split;
 pub mod sql;

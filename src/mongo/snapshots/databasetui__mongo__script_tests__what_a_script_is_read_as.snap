@@ -1,0 +1,280 @@
+---
+source: src/mongo/script_tests.rs
+expression: all
+---
+"db.c.find({a: 1})"
+  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "find"  Punct "("  Punct "{"  Identifier "a"  Punct ":"  " "  Number "1"  Punct "}"  Punct ")"
+  = "db.c.find({a: 1})"
+
+"x = `a${b}c`"
+  Identifier "x"  " "  Operator "="  " "  String "`a"  Punct "${"  Identifier "b"  Punct "}"  String "c`"
+  = "x = `a${b}c`"
+
+"/* open"
+  Comment "/* open"
+
+"'open\nnext"
+  String "'open"  "\n"  Identifier "next"
+  = "'open"
+  = "next"
+
+"é = 1"
+  Identifier "é"  " "  Operator "="  " "  Number "1"
+  = "é = 1"
+
+""
+
+
+"a / b / c"
+  Identifier "a"  " "  Operator "/"  " "  Identifier "b"  " "  Operator "/"  " "  Identifier "c"
+  = "a / b / c"
+
+"x = /a\\/b[/]c/gi.test(s)"
+  Identifier "x"  " "  Operator "="  " "  String "/a\\/b[/]c/gi"  Punct "."  Identifier "test"  Punct "("  Identifier "s"  Punct ")"
+  = "x = /a\\/b[/]c/gi.test(s)"
+
+"f(/x/)\nreturn /x/\n(a) / 2; a[0] / 2; this / 2"
+  Identifier "f"  Punct "("  String "/x/"  Punct ")"  "\n"  Keyword "return"  " "  String "/x/"  "\n"  Punct "("  Identifier "a"  Punct ")"  " "  Operator "/"  " "  Number "2"  Semicolon ";"  " "  Identifier "a"  Punct "["  Number "0"  Punct "]"  " "  Operator "/"  " "  Number "2"  Semicolon ";"  " "  Keyword "this"  " "  Operator "/"  " "  Number "2"
+  = "f(/x/)"
+  = "return /x/"
+  = "(a) / 2"
+  = "a[0] / 2"
+  = "this / 2"
+
+"`a ${ `b ${c}` } d`\n`${ {a: 1}.a }`"
+  String "`a "  Punct "${"  " "  String "`b "  Punct "${"  Identifier "c"  Punct "}"  String "`"  " "  Punct "}"  String " d`"  "\n"  String "`"  Punct "${"  " "  Punct "{"  Identifier "a"  Punct ":"  " "  Number "1"  Punct "}"  Punct "."  Identifier "a"  " "  Punct "}"  String "`"
+  = "`a ${ `b ${c}` } d`"
+  = "`${ {a: 1}.a }`"
+
+"const x = 0x1F + 1_000n + .5e-3 // c"
+  Keyword "const"  " "  Identifier "x"  " "  Operator "="  " "  Number "0x1F"  " "  Operator "+"  " "  Number "1_000n"  " "  Operator "+"  " "  Number ".5e-3"  " "  Comment "// c"
+  = "const x = 0x1F + 1_000n + .5e-3 // c"
+
+"a?.b ?? 'x\\'y'; $c\n/* a */ null"
+  Identifier "a"  Operator "?."  Identifier "b"  " "  Operator "??"  " "  String "'x\\'y'"  Semicolon ";"  " "  Identifier "$c"  "\n"  Comment "/* a */"  " "  Keyword "null"
+  = "a?.b ?? 'x\\'y'"
+  = "$c"
+  = "/* a */ null"
+
+"x = Infinity / 2; db.c.find(); NaN / 2"
+  Identifier "x"  " "  Operator "="  " "  Keyword "Infinity"  " "  Operator "/"  " "  Number "2"  Semicolon ";"  " "  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "find"  Punct "("  Punct ")"  Semicolon ";"  " "  Keyword "NaN"  " "  Operator "/"  " "  Number "2"
+  = "x = Infinity / 2"
+  = "db.c.find()"
+  = "NaN / 2"
+
+"doc.default / 2; a.in; x?.delete\nx.\n  null\nx. /* c */ new\na.b new"
+  Identifier "doc"  Punct "."  Identifier "default"  " "  Operator "/"  " "  Number "2"  Semicolon ";"  " "  Identifier "a"  Punct "."  Identifier "in"  Semicolon ";"  " "  Identifier "x"  Operator "?."  Identifier "delete"  "\n"  Identifier "x"  Punct "."  "\n  "  Identifier "null"  "\n"  Identifier "x"  Punct "."  " "  Comment "/* c */"  " "  Identifier "new"  "\n"  Identifier "a"  Punct "."  Identifier "b"  " "  Keyword "new"
+  = "doc.default / 2"
+  = "a.in"
+  = "x?.delete"
+  = "x.\n  null"
+  = "x. /* c */ new"
+  = "a.b new"
+
+"x?.\n  delete\n/2\na.\n/* c\n*/ in"
+  Identifier "x"  Operator "?."  "\n  "  Identifier "delete"  "\n"  Operator "/"  Number "2"  "\n"  Identifier "a"  Punct "."  "\n"  Comment "/* c\n*/"  " "  Identifier "in"
+  = "x?.\n  delete\n/2"
+  = "a.\n/* c\n*/ in"
+
+"db.c.find({nome: \"São Paulo 🚀\"}) // ação"
+  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "find"  Punct "("  Punct "{"  Identifier "nome"  Punct ":"  " "  String "\"São Paulo 🚀\""  Punct "}"  Punct ")"  " "  Comment "// ação"
+  = "db.c.find({nome: \"São Paulo 🚀\"}) // ação"
+
+"`${ \"}\" } é ${a}`\nx = /ç+/u.test('é')"
+  String "`"  Punct "${"  " "  String "\"}\""  " "  Punct "}"  String " é "  Punct "${"  Identifier "a"  Punct "}"  String "`"  "\n"  Identifier "x"  " "  Operator "="  " "  String "/ç+/u"  Punct "."  Identifier "test"  Punct "("  String "'é'"  Punct ")"
+  = "`${ \"}\" } é ${a}`"
+  = "x = /ç+/u.test('é')"
+
+"a = 1\r\nb = 'x\\\r\ny'\r\n/* é\r\n*/ `ü\r\n${é}`"
+  Identifier "a"  " "  Operator "="  " "  Number "1"  "\r\n"  Identifier "b"  " "  Operator "="  " "  String "'x\\\r\ny'"  "\r\n"  Comment "/* é\r\n*/"  " "  String "`ü\r\n"  Punct "${"  Identifier "é"  Punct "}"  String "`"
+  = "a = 1"
+  = "b = 'x\\\r\ny'"
+  = "/* é\r\n*/ `ü\r\n${é}`"
+
+"'a\\é' + `\\🚀` + 0x1é + 1.5e+é"
+  String "'a\\é'"  " "  Operator "+"  " "  String "`\\🚀`"  " "  Operator "+"  " "  Number "0x1"  Identifier "é"  " "  Operator "+"  " "  Number "1.5"  Identifier "e"  Operator "+"  Identifier "é"
+  = "'a\\é' + `\\🚀` + 0x1é + 1.5e+é"
+
+"a /* x\ny */ b\n`one\ntwo ${x\n} three`\ns = 'a\\\nb'\nx = 1\n/2\nf(\n  /x/\n)"
+  Identifier "a"  " "  Comment "/* x\ny */"  " "  Identifier "b"  "\n"  String "`one\ntwo "  Punct "${"  Identifier "x"  "\n"  Punct "}"  String " three`"  "\n"  Identifier "s"  " "  Operator "="  " "  String "'a\\\nb'"  "\n"  Identifier "x"  " "  Operator "="  " "  Number "1"  "\n"  Operator "/"  Number "2"  "\n"  Identifier "f"  Punct "("  "\n  "  String "/x/"  "\n"  Punct ")"
+  = "a /* x\ny */ b"
+  = "`one\ntwo ${x\n} three`"
+  = "s = 'a\\\nb'"
+  = "x = 1\n/2"
+  = "f(\n  /x/\n)"
+
+"db.c\n  .find({\n a: `x`\n })"
+  Identifier "db"  Punct "."  Identifier "c"  "\n  "  Punct "."  Identifier "find"  Punct "("  Punct "{"  "\n "  Identifier "a"  Punct ":"  " "  String "`x`"  "\n "  Punct "}"  Punct ")"
+  = "db.c\n  .find({\n a: `x`\n })"
+
+"x = 1; y = 2\n\nz"
+  Identifier "x"  " "  Operator "="  " "  Number "1"  Semicolon ";"  " "  Identifier "y"  " "  Operator "="  " "  Number "2"  "\n\n"  Identifier "z"
+  = "x = 1"
+  = "y = 2"
+  = "z"
+
+"const x =\n  db.c.countDocuments()\nx\na\n  + b\na?.\nb\nx = c\n  ? 1\n  : 2"
+  Keyword "const"  " "  Identifier "x"  " "  Operator "="  "\n  "  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "countDocuments"  Punct "("  Punct ")"  "\n"  Identifier "x"  "\n"  Identifier "a"  "\n  "  Operator "+"  " "  Identifier "b"  "\n"  Identifier "a"  Operator "?."  "\n"  Identifier "b"  "\n"  Identifier "x"  " "  Operator "="  " "  Identifier "c"  "\n  "  Operator "?"  " "  Number "1"  "\n  "  Punct ":"  " "  Number "2"
+  = "const x =\n  db.c.countDocuments()"
+  = "x"
+  = "a\n  + b"
+  = "a?.\nb"
+  = "x = c\n  ? 1\n  : 2"
+
+"if (a) {\n  b()\n}\nelse {\n  c()\n}\ntry {\n f()\n}\ncatch (e) {\n}\nfinally {\n}"
+  Keyword "if"  " "  Punct "("  Identifier "a"  Punct ")"  " "  Punct "{"  "\n  "  Identifier "b"  Punct "("  Punct ")"  "\n"  Punct "}"  "\n"  Keyword "else"  " "  Punct "{"  "\n  "  Identifier "c"  Punct "("  Punct ")"  "\n"  Punct "}"  "\n"  Keyword "try"  " "  Punct "{"  "\n "  Identifier "f"  Punct "("  Punct ")"  "\n"  Punct "}"  "\n"  Keyword "catch"  " "  Punct "("  Identifier "e"  Punct ")"  " "  Punct "{"  "\n"  Punct "}"  "\n"  Keyword "finally"  " "  Punct "{"  "\n"  Punct "}"
+  = "if (a) {\n  b()\n}\nelse {\n  c()\n}"
+  = "try {\n f()\n}\ncatch (e) {\n}\nfinally {\n}"
+
+"if (x) print(1);\n// two\nelse print(2)\ntry { f() }; finally { g() }; elsewhere()"
+  Keyword "if"  " "  Punct "("  Identifier "x"  Punct ")"  " "  Identifier "print"  Punct "("  Number "1"  Punct ")"  Semicolon ";"  "\n"  Comment "// two"  "\n"  Keyword "else"  " "  Identifier "print"  Punct "("  Number "2"  Punct ")"  "\n"  Keyword "try"  " "  Punct "{"  " "  Identifier "f"  Punct "("  Punct ")"  " "  Punct "}"  Semicolon ";"  " "  Keyword "finally"  " "  Punct "{"  " "  Identifier "g"  Punct "("  Punct ")"  " "  Punct "}"  Semicolon ";"  " "  Identifier "elsewhere"  Punct "("  Punct ")"
+  = "if (x) print(1);\n// two\nelse print(2)"
+  = "try { f() }; finally { g() }"
+  = "elsewhere()"
+
+"do f(); while (x)\ndo { a(); while (z) {} } while (x); while (y) {}\na.do(); while (x) {}"
+  Keyword "do"  " "  Identifier "f"  Punct "("  Punct ")"  Semicolon ";"  " "  Keyword "while"  " "  Punct "("  Identifier "x"  Punct ")"  "\n"  Keyword "do"  " "  Punct "{"  " "  Identifier "a"  Punct "("  Punct ")"  Semicolon ";"  " "  Keyword "while"  " "  Punct "("  Identifier "z"  Punct ")"  " "  Punct "{"  Punct "}"  " "  Punct "}"  " "  Keyword "while"  " "  Punct "("  Identifier "x"  Punct ")"  Semicolon ";"  " "  Keyword "while"  " "  Punct "("  Identifier "y"  Punct ")"  " "  Punct "{"  Punct "}"  "\n"  Identifier "a"  Punct "."  Identifier "do"  Punct "("  Punct ")"  Semicolon ";"  " "  Keyword "while"  " "  Punct "("  Identifier "x"  Punct ")"  " "  Punct "{"  Punct "}"
+  = "do f(); while (x)"
+  = "do { a(); while (z) {} } while (x)"
+  = "while (y) {}"
+  = "a.do()"
+  = "while (x) {}"
+
+"print('a;b')\n// c; d\nprint(`x\n;y`)\n/a;b/.test(s)\n/* x;\n y */ f()"
+  Identifier "print"  Punct "("  String "'a;b'"  Punct ")"  "\n"  Comment "// c; d"  "\n"  Identifier "print"  Punct "("  String "`x\n;y`"  Punct ")"  "\n"  Operator "/"  Identifier "a"  Semicolon ";"  Identifier "b"  Operator "/"  Punct "."  Identifier "test"  Punct "("  Identifier "s"  Punct ")"  "\n"  Comment "/* x;\n y */"  " "  Identifier "f"  Punct "("  Punct ")"
+  = "print('a;b')"
+  = "print(`x\n;y`)\n/a"
+  = "b/.test(s)"
+  = "/* x;\n y */ f()"
+
+"x = `a ${b)\nc}`\nd\n`${f(]\n;g}` ; h"
+  Identifier "x"  " "  Operator "="  " "  String "`a "  Punct "${"  Identifier "b"  Punct ")"  "\n"  Identifier "c"  Punct "}"  String "`"  "\n"  Identifier "d"  "\n"  String "`"  Punct "${"  Identifier "f"  Punct "("  Punct "]"  "\n"  Semicolon ";"  Identifier "g"  Punct "}"  String "`"  " "  Semicolon ";"  " "  Identifier "h"
+  = "x = `a ${b)\nc}`"
+  = "d"
+  = "`${f(]\n;g}`"
+  = "h"
+
+"db.c.find({s: `${'x'}`})"
+  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "find"  Punct "("  Punct "{"  Identifier "s"  Punct ":"  " "  String "`"  Punct "${"  String "'x'"  Punct "}"  String "`"  Punct "}"  Punct ")"
+  = "db.c.find({s: `${'x'}`})"
+
+"{ db.c.insertOne({_id: 1000}); db.c.find() }"
+  Punct "{"  " "  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "insertOne"  Punct "("  Punct "{"  Identifier "_id"  Punct ":"  " "  Number "1000"  Punct "}"  Punct ")"  Semicolon ";"  " "  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "find"  Punct "("  Punct ")"  " "  Punct "}"
+  = "{ db.c.insertOne({_id: 1000}); db.c.find() }"
+
+"for (let i = 0; i < 3; i++) db.c.insertOne({_id: i})"
+  Keyword "for"  " "  Punct "("  Keyword "let"  " "  Identifier "i"  " "  Operator "="  " "  Number "0"  Semicolon ";"  " "  Identifier "i"  " "  Operator "<"  " "  Number "3"  Semicolon ";"  " "  Identifier "i"  Operator "++"  Punct ")"  " "  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "insertOne"  Punct "("  Punct "{"  Identifier "_id"  Punct ":"  " "  Identifier "i"  Punct "}"  Punct ")"
+  = "for (let i = 0; i < 3; i++) db.c.insertOne({_id: i})"
+
+"db.d.insertMany([{_id: 1}, {_id: 2}])\ndb.c.countDocuments()"
+  Identifier "db"  Punct "."  Identifier "d"  Punct "."  Identifier "insertMany"  Punct "("  Punct "["  Punct "{"  Identifier "_id"  Punct ":"  " "  Number "1"  Punct "}"  Punct ","  " "  Punct "{"  Identifier "_id"  Punct ":"  " "  Number "2"  Punct "}"  Punct "]"  Punct ")"  "\n"  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "countDocuments"  Punct "("  Punct ")"
+  = "db.d.insertMany([{_id: 1}, {_id: 2}])"
+  = "db.c.countDocuments()"
+
+"{ for (let i = 0; i < 99; i++) print('n' + i); db.c.insertOne({}); throw 1 }"
+  Punct "{"  " "  Keyword "for"  " "  Punct "("  Keyword "let"  " "  Identifier "i"  " "  Operator "="  " "  Number "0"  Semicolon ";"  " "  Identifier "i"  " "  Operator "<"  " "  Number "99"  Semicolon ";"  " "  Identifier "i"  Operator "++"  Punct ")"  " "  Identifier "print"  Punct "("  String "'n'"  " "  Operator "+"  " "  Identifier "i"  Punct ")"  Semicolon ";"  " "  Identifier "db"  Punct "."  Identifier "c"  Punct "."  Identifier "insertOne"  Punct "("  Punct "{"  Punct "}"  Punct ")"  Semicolon ";"  " "  Keyword "throw"  " "  Number "1"  " "  Punct "}"
+  = "{ for (let i = 0; i < 99; i++) print('n' + i); db.c.insertOne({}); throw 1 }"
+
+"use loja; show dbs\nit"
+  Identifier "use"  " "  Identifier "loja"  Semicolon ";"  " "  Identifier "show"  " "  Identifier "dbs"  "\n"  Identifier "it"
+  = "use loja"
+  = "show dbs"
+  = "it"
+
+"const s = select\nFROM"
+  Keyword "const"  " "  Identifier "s"  " "  Operator "="  " "  Identifier "select"  "\n"  Identifier "FROM"
+  = "const s = select"
+  = "FROM"
+
+"f(\nselect 1\n)"
+  Identifier "f"  Punct "("  "\n"  Identifier "select"  " "  Number "1"  "\n"  Punct ")"
+  = "f(\nselect 1\n)"
+
+"a +\nselect b"
+  Identifier "a"  " "  Operator "+"  "\n"  Identifier "select"  " "  Identifier "b"
+  = "a +\nselect b"
+
+"`${\nselect 1}`; x = [\nselect b\n]"
+  String "`"  Punct "${"  "\n"  Identifier "select"  " "  Number "1"  Punct "}"  String "`"  Semicolon ";"  " "  Identifier "x"  " "  Operator "="  " "  Punct "["  "\n"  Identifier "select"  " "  Identifier "b"  "\n"  Punct "]"
+  = "`${\nselect 1}`"
+  = "x = [\nselect b\n]"
+
+"select = 1; select.x\nselect(x); select => 1\nselect, b\nselect ? a : b"
+  Identifier "select"  " "  Operator "="  " "  Number "1"  Semicolon ";"  " "  Identifier "select"  Punct "."  Identifier "x"  "\n"  Identifier "select"  Punct "("  Identifier "x"  Punct ")"  Semicolon ";"  " "  Identifier "select"  " "  Operator "=>"  " "  Number "1"  "\n"  Identifier "select"  Punct ","  " "  Identifier "b"  "\n"  Identifier "select"  " "  Operator "?"  " "  Identifier "a"  " "  Punct ":"  " "  Identifier "b"
+  = "select = 1"
+  = "select.x"
+  = "select(x)"
+  = "select => 1"
+  = "select, b"
+  = "select ? a : b"
+
+"with (o) {}; with(o) { f() }\nwith\n(o) {}"
+  Keyword "with"  " "  Punct "("  Identifier "o"  Punct ")"  " "  Punct "{"  Punct "}"  Semicolon ";"  " "  Keyword "with"  Punct "("  Identifier "o"  Punct ")"  " "  Punct "{"  " "  Identifier "f"  Punct "("  Punct ")"  " "  Punct "}"  "\n"  Keyword "with"  "\n"  Punct "("  Identifier "o"  Punct ")"  " "  Punct "{"  Punct "}"
+  = "with (o) {}"
+  = "with(o) { f() }"
+  = "with"
+  = "(o) {}"
+
+"select in o; select instanceof O\nselect [0]; select + 1; select++"
+  Identifier "select"  " "  Keyword "in"  " "  Identifier "o"  Semicolon ";"  " "  Identifier "select"  " "  Keyword "instanceof"  " "  Identifier "O"  "\n"  Identifier "select"  " "  Punct "["  Number "0"  Punct "]"  Semicolon ";"  " "  Identifier "select"  " "  Operator "+"  " "  Number "1"  Semicolon ";"  " "  Identifier "select"  Operator "++"
+  = "select in o"
+  = "select instanceof O"
+  = "select [0]"
+  = "select + 1"
+  = "select++"
+
+"db.select\nx.with; {select: 1}; selected x"
+  Identifier "db"  Punct "."  Identifier "select"  "\n"  Identifier "x"  Punct "."  Identifier "with"  Semicolon ";"  " "  Punct "{"  Identifier "select"  Punct ":"  " "  Number "1"  Punct "}"  Semicolon ";"  " "  Identifier "selected"  " "  Identifier "x"
+  = "db.select"
+  = "x.with"
+  = "{select: 1}"
+  = "selected x"
+
+"null / 2 / 3; x = null / y\ntrue /"
+  Keyword "null"  " "  Operator "/"  " "  Number "2"  " "  Operator "/"  " "  Number "3"  Semicolon ";"  " "  Identifier "x"  " "  Operator "="  " "  Keyword "null"  " "  Operator "/"  " "  Identifier "y"  "\n"  Keyword "true"  " "  Operator "/"
+  = "null / 2 / 3"
+  = "x = null / y"
+  = "true /"
+
+"a()\rb()\r\rc()"
+  Identifier "a"  Punct "("  Punct ")"  "\r"  Identifier "b"  Punct "("  Punct ")"  "\r\r"  Identifier "c"  Punct "("  Punct ")"
+  = "a()\rb()\r\rc()"
+
+"// c\rb(); /x/\r/ y // d\r\n'e\rf'"
+  Comment "// c"  "\r"  Identifier "b"  Punct "("  Punct ")"  Semicolon ";"  " "  String "/x/"  "\r"  Operator "/"  " "  Identifier "y"  " "  Comment "// d"  "\r\n"  String "'e"  "\r"  Identifier "f"  String "'"
+  = "// c\rb()"
+  = "/x/\r/ y // d"
+  = "'e\rf'"
+
+"a\u{a0}+\u{3000}b\u{2028}c()\n\u{feff}d()\u{2003}\n\u{a0}.e()"
+  Identifier "a"  "\u{a0}"  Operator "+"  "\u{3000}"  Identifier "b"  "\u{2028}"  Identifier "c"  Punct "("  Punct ")"  "\n\u{feff}"  Identifier "d"  Punct "("  Punct ")"  "\u{2003}\n\u{a0}"  Punct "."  Identifier "e"  Punct "("  Punct ")"
+  = "a\u{a0}+\u{3000}b\u{2028}c()"
+  = "d()\u{2003}\n\u{a0}.e()"
+
+"select\u{a0}* 2; select \u{a0}= 1\nselect\u{2028}(x)"
+  Identifier "select"  "\u{a0}"  Operator "*"  " "  Number "2"  Semicolon ";"  " "  Identifier "select"  " \u{a0}"  Operator "="  " "  Number "1"  "\n"  Identifier "select"  "\u{2028}"  Punct "("  Identifier "x"  Punct ")"
+  = "select\u{a0}* 2"
+  = "select \u{a0}= 1"
+  = "select\u{2028}(x)"
+
+"i--\n--i; --i\n--(i)"
+  Identifier "i"  Operator "--"  "\n"  Operator "--"  Identifier "i"  Semicolon ";"  " "  Operator "--"  Identifier "i"  "\n"  Operator "--"  Punct "("  Identifier "i"  Punct ")"
+  = "i--\n--i"
+  = "--i\n--(i)"
+
+"f(\n-- i\n); [\n--\ni]; `${\n-- i}`"
+  Identifier "f"  Punct "("  "\n"  Operator "--"  " "  Identifier "i"  "\n"  Punct ")"  Semicolon ";"  " "  Punct "["  "\n"  Operator "--"  "\n"  Identifier "i"  Punct "]"  Semicolon ";"  " "  String "`"  Punct "${"  "\n"  Operator "--"  " "  Identifier "i"  Punct "}"  String "`"
+  = "f(\n-- i\n)"
+  = "[\n--\ni]"
+  = "`${\n-- i}`"
+
+"a =\n-- i\nb,\n--\ni"
+  Identifier "a"  " "  Operator "="  "\n"  Operator "--"  " "  Identifier "i"  "\n"  Identifier "b"  Punct ","  "\n"  Operator "--"  "\n"  Identifier "i"
+  = "a =\n-- i"
+  = "b,\n--"
+  = "i"
+
+"a() -- b\nc() /* d */ -- e"
+  Identifier "a"  Punct "("  Punct ")"  " "  Operator "--"  " "  Identifier "b"  "\n"  Identifier "c"  Punct "("  Punct ")"  " "  Comment "/* d */"  " "  Operator "--"  " "  Identifier "e"
+  = "a() -- b"
+  = "c() /* d */ -- e"
