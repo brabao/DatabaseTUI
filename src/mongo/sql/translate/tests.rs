@@ -116,7 +116,7 @@ fn no_sort_has_a_key_that_is_a_number() {
 
 #[test]
 fn what_has_no_safe_translation_is_refused_with_its_place() {
-    use SqlErrorKind::{DuplicateColumn, NoOrder, NotYet, Qualifier, SecondAll, SubstringStart};
+    use SqlErrorKind::{DuplicateColumn, NoOrder, Qualifier, SecondAll, SubstringStart};
     let two = |a: &str, b: &str| Qualifier(a.into(), b.into());
     for (sql, what, at) in [
         (
@@ -167,11 +167,6 @@ fn what_has_no_safe_translation_is_refused_with_its_place() {
     ] {
         assert_eq!(refusal(sql), (what, at), "{sql}");
     }
-    // For the next task.
-    assert!(matches!(
-        refusal("SELECT * FROM t JOIN u ON t.a = u.a").0,
-        NotYet(part) if part == "JOIN"
-    ));
 }
 
 /// The names of §5.1 of the spec: none of them becomes an operator.

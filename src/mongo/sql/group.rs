@@ -247,8 +247,9 @@ pub(super) fn distinct<'t>(
 /// name.
 ///
 /// A name is the field, as in SQL, where the column of that name is one only if there
-/// is no such field; and nothing here says which fields there are. When a column has
-/// the field in it, there is one. The other names are [`Doubtful`].
+/// is no such field; and nothing here says which fields there are. When a column is only
+/// the field, both are the same. When one has the field in it, there is one. The other
+/// names are [`Doubtful`].
 fn keys<'e>(
     select: &'e Select,
     columns: &Columns<'e>,
@@ -265,9 +266,13 @@ fn keys<'e>(
             ExprKind::Int(n) => (Some(columns.at_position(*n).ok_or_else(no_group)?), None),
             ExprKind::Null => return Err(no_group()),
             _ if written(by).is_some() => return Err(no_group()),
-            ExprKind::Field(path) if path.len() == 1 && !fields.contains(&path[0]) => {
-                (columns.named(&path[0]), Some(&path[0]))
-            }
+            ExprKind::Field(path) if path.len() == 1 => match columns.named(&path[0]) {
+                Some(column) if is_field(column, &path[0], names) => (Some(column), None),
+                column => {
+                    let column = column.filter(|_| !fields.contains(&path[0]));
+                    (column, Some(&path[0]))
+                }
+            },
             _ => (None, None),
         };
         let Some(column) = column else {
@@ -292,6 +297,14 @@ fn keys<'e>(
     Ok(keys)
 }
 
+/// Whether `column` is only the field called `name` of a document.
+fn is_field(column: &Expr, name: &Name, names: &Names<'_>) -> bool {
+    match &column.kind {
+        ExprKind::Field(path) => names.inside(path) == std::slice::from_ref(name),
+        _ => false,
+    }
+}
+
 /// A name in a `GROUP BY` that is a column and may be a field too.
 struct Doubtful<'e> {
     /// Its index among the keys.
@@ -312,6 +325,9 @@ struct Doubtful<'e> {
 /// With more names as fields, less can be calculated. So the names that can be fields
 /// are the ones that can be the only one, if they can all be at once: when they cannot,
 /// as `x` and `y` of `a AS x, a AS y`, the answer depends on which of them there is.
+///
+/// With a `JOIN`, nothing says of which collection the field would be: a name that can be
+/// one is refused.
 fn decide<'e>(
     doubtful: Vec<Doubtful<'e>>,
     keys: &mut [&'e Expr],
@@ -357,10 +373,16 @@ fn decide<'e>(
     let has = |names: &Names<'_>, name: &Doubtful<'_>| value(name.column, names).is_ok();
     let is_field = |name: &&Doubtful<'e>| has(&with_fields(&[*name]), name);
     let fields: Vec<_> = doubtful.iter().filter(is_field).collect();
-    let after = with_fields(&fields);
-    if let Some(name) = fields.iter().rev().find(|name| !has(&after, name)) {
+    let refused = match names.is_joined() {
+        true => fields.first(),
+        false => {
+            let after = with_fields(&fields);
+            fields.iter().rev().find(|name| !has(&after, name))
+        }
+    };
+    if let Some(name) = refused {
         let span = keys[name.i].span;
-        let field = part(&names.qualified(span));
+        let field = names.qualified(span);
         let refused = |name| SqlErrorKind::ColumnOrField(name, field);
         return Err(SqlError {
             what: refused(part(names.text(span))),
@@ -374,15 +396,16 @@ fn decide<'e>(
     Ok(())
 }
 
-/// The fields of the document that `columns` have, by the first part of their paths.
+/// The fields of the documents that `columns` have, by the first part of their paths
+/// inside the document.
 pub(super) fn fields_of(columns: &Columns<'_>, names: &Names<'_>) -> HashSet<Name> {
     let mut fields = HashSet::new();
     for (_, column) in &columns.values {
         Node::Expr(column).walk(&mut |node| {
             if let Node::Expr(e) = node {
                 if let ExprKind::Field(path) = &e.kind {
-                    if let Ok(Place::Field(path)) = names.place(path, e.span) {
-                        fields.extend(path.into_iter().next());
+                    if names.place(path, e.span).is_ok() {
+                        fields.extend(names.inside(path).first().cloned());
                     }
                 }
             }

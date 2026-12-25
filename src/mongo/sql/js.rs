@@ -61,6 +61,15 @@ impl Js {
         Js::op(name, Js::Array(of))
     }
 
+    /// `body` with `variables`, or alone when there is none.
+    pub(crate) fn with(variables: Vec<(Key, Js)>, body: Js) -> Js {
+        if variables.is_empty() {
+            return body;
+        }
+        let vars = (Key::Op("vars"), Js::Object(variables));
+        Js::op("$let", Js::Object(vec![vars, (Key::Op("in"), body)]))
+    }
+
     /// How many objects and arrays it has, one inside another. The engine takes
     /// 100 of them.
     pub(crate) fn levels(&self) -> usize {

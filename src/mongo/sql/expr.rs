@@ -193,11 +193,7 @@ pub(super) fn bind(
         variable(n, Vec::new())
     };
     let body = body(values.into_iter().map(&mut bound).collect());
-    if variables.is_empty() {
-        return body;
-    }
-    let vars = (Key::Op("vars"), Js::Object(variables));
-    Js::op("$let", Js::Object(vec![vars, (Key::Op("in"), body)]))
+    Js::with(variables, body)
 }
 
 /// What `body` makes of the values of `args`, or `null` when one of them is.

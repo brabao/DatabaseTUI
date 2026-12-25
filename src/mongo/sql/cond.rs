@@ -159,10 +159,19 @@ pub(crate) fn filter(c: &Cond, truth: bool, names: &Names<'_>) -> Result<Js, Sql
     })
 }
 
+/// A document of query for the documents where all of `parts` are true.
+pub(super) fn filter_all(parts: &[&Cond], names: &Names<'_>) -> Result<Js, SqlError> {
+    if let [part] = parts {
+        return filter(part, true, names);
+    }
+    let parts = parts.iter().map(|part| filter(part, true, names));
+    Ok(every(parts.collect::<Result<_, _>>()?))
+}
+
 /// The documents that all of `parts` find: one document when no key is in two of
 /// them, as the second would take the place of the first. The expressions are all
 /// in one.
-fn every(parts: Vec<Js>) -> Js {
+pub(super) fn every(parts: Vec<Js>) -> Js {
     let (mut tests, mut expressions) = (Vec::new(), Vec::new());
     for part in opened("$and", parts) {
         let Js::Object(mut entries) = part else {

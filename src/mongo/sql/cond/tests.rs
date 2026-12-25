@@ -9,7 +9,7 @@ use super::*;
 fn with<T>(c: &str, read: impl FnOnce(&Cond, &Names<'_>) -> T) -> T {
     let text = format!("SELECT * FROM t WHERE {c}");
     let select: Select = parse(&text).unwrap_or_else(|e| panic!("{c}: {e:?}"));
-    let names = Names::new(&text, &select.from);
+    let names = Names::new(&text, &select).unwrap();
     read(select.filter.as_ref().unwrap(), &names)
 }
 

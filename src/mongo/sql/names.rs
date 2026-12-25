@@ -1,10 +1,10 @@
-//! What a name of a `SELECT` is: a field of the document, a column, or what a
-//! group has of it.
+//! What a name of a `SELECT` is: a field of a collection, which is somewhere in the
+//! document or in a variable, a column, or what a group has of it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use super::ast::{Expr, Name, Source, Span};
+use super::ast::{Expr, Name, Select, Source, Span};
 use super::error::{part, SqlError, SqlErrorKind};
 use super::js::Js;
 
@@ -12,7 +12,10 @@ use super::js::Js;
 #[derive(Clone)]
 pub(crate) struct Names<'t> {
     statement: &'t str,
-    source: &'t Source,
+    collections: Rc<Collections<'t>>,
+    /// How many of them there are here: an `ON` has the ones up to its own.
+    visible: usize,
+    documents: Documents,
     /// The columns, which only an `ORDER BY` knows. One goes before a field of
     /// the same name.
     columns: Vec<Column>,
@@ -26,6 +29,23 @@ pub(crate) struct Names<'t> {
     grouped: Option<Rc<Grouped<'t>>>,
     /// The number of the next variable.
     next: std::cell::Cell<usize>,
+}
+
+/// The collections of a `SELECT`, in order: more than one with a `JOIN`.
+struct Collections<'t> {
+    all: Vec<&'t Source>,
+    /// The index of each one, by what qualifies its fields.
+    by_name: HashMap<&'t Name, usize>,
+}
+
+/// Where the documents of the collections are.
+#[derive(Clone)]
+enum Documents {
+    /// The document has each one under the name of its collection, as the `JOIN`s leave it.
+    ByName,
+    /// The document is the one of the collection `of`, and the ones of `others` are in
+    /// variables, whose numbers are their indexes there.
+    Of { of: usize, others: Rc<[usize]> },
 }
 
 /// A column that an expression names.
@@ -152,17 +172,58 @@ pub(super) fn variable(n: usize, path: Vec<Name>) -> Js {
 }
 
 impl<'t> Names<'t> {
-    /// The names of a `SELECT`, the text `statement`, that reads only `source`.
-    pub(crate) fn new(statement: &'t str, source: &'t Source) -> Names<'t> {
-        Names {
+    /// The names of `select`, the text `statement`, after its `JOIN`s.
+    pub(crate) fn new(statement: &'t str, select: &'t Select) -> Result<Names<'t>, SqlError> {
+        let joined = select.joins.iter().map(|join| &join.source);
+        let all: Vec<_> = std::iter::once(&select.from).chain(joined).collect();
+        let mut by_name = HashMap::with_capacity(all.len());
+        for (i, source) in all.iter().enumerate() {
+            if by_name.insert(&source.name, i).is_some() {
+                let what = SqlErrorKind::DuplicateAlias(part(source.name.as_str()));
+                let at = source.name_at.0;
+                return Err(SqlError { what, at });
+            }
+        }
+        let visible = all.len();
+        let names = Names {
             statement,
-            source,
+            collections: Rc::new(Collections { all, by_name }),
+            visible,
+            documents: Documents::ByName,
             columns: Vec::new(),
             expressions: Rc::default(),
             unseen: None,
             grouped: None,
             next: std::cell::Cell::new(0),
+        };
+        Ok(match names.is_joined() {
+            true => names,
+            false => names.of_first(),
+        })
+    }
+
+    /// The same names before the `JOIN`s, where the only document is the one of the first
+    /// collection.
+    pub(super) fn of_first(&self) -> Names<'t> {
+        self.of(0, Rc::default())
+    }
+
+    /// The same names with the first `visible` collections only.
+    pub(super) fn with_first(&self, visible: usize) -> Names<'t> {
+        Names {
+            visible,
+            ..self.clone()
         }
+    }
+
+    /// The same names where the document is the one of the collection `of`, and each one of
+    /// `others` is in the variable of its index there.
+    pub(super) fn of(&self, of: usize, others: Rc<[usize]>) -> Names<'t> {
+        Names {
+            documents: Documents::Of { of, others },
+            ..self.clone()
+        }
+        .afresh()
     }
 
     /// The same names, and `columns`.
@@ -227,19 +288,15 @@ impl<'t> Names<'t> {
         self.grouped.as_deref()
     }
 
-    /// The names of the documents of the collection.
-    pub(super) fn of_documents(&self) -> &Names<'t> {
-        match &self.grouped {
-            Some(grouped) => grouped.before.of_documents(),
-            None => self,
-        }
-    }
-
-    /// The same names with no variables yet. Two expressions that mean the same are
-    /// then the same JavaScript.
+    /// The same names with no variables yet but the ones of the documents. Two expressions
+    /// that mean the same are then the same JavaScript.
     pub(super) fn afresh(&self) -> Names<'t> {
+        let given = match &self.documents {
+            Documents::ByName => 0,
+            Documents::Of { others, .. } => others.len(),
+        };
         Names {
-            next: std::cell::Cell::new(0),
+            next: std::cell::Cell::new(given),
             ..self.clone()
         }
     }
@@ -263,7 +320,7 @@ impl<'t> Names<'t> {
 
     /// The refusal of the name of a column at `span` in a `HAVING`.
     pub(super) fn column_in_having(&self, span: Span) -> SqlError {
-        let field = part(&self.qualified(span));
+        let field = self.qualified(span);
         self.refusal(|name| SqlErrorKind::ColumnInHaving(name, field), span)
     }
 
@@ -272,32 +329,124 @@ impl<'t> Names<'t> {
         self.next.replace(self.next.get() + 1)
     }
 
-    /// Whether `path` starts with what qualifies the fields of the collection.
-    /// One name alone is a field, also when it is the name of the collection.
+    /// Whether there is more than one collection. A field then has to say which one is its
+    /// own, as nothing here knows which fields each one has.
+    pub(super) fn is_joined(&self) -> bool {
+        self.collections.all.len() > 1
+    }
+
+    /// The index of the collection whose qualifier `path` starts with. One name alone is
+    /// never one, also when it is the name of a collection.
+    pub(super) fn collection_of(&self, path: &[Name]) -> Option<usize> {
+        self.collection_called(path.first().filter(|_| path.len() > 1)?)
+    }
+
+    fn collection_called(&self, name: &Name) -> Option<usize> {
+        let found = self.collections.by_name.get(name).copied();
+        found.filter(|i| *i < self.visible)
+    }
+
+    /// Whether `path` starts with what qualifies the fields of a collection.
     pub(crate) fn is_qualified(&self, path: &[Name]) -> bool {
-        path.len() > 1 && path[0] == self.source.name
+        self.collection_of(path).is_some()
     }
 
-    /// The name at `span`, with what qualifies it as a field.
+    /// `path` inside its document, without what qualifies it.
+    pub(super) fn inside<'p>(&self, path: &'p [Name]) -> &'p [Name] {
+        &path[usize::from(self.is_qualified(path))..]
+    }
+
+    /// The collections there are here.
+    fn sources(&self) -> &[&'t Source] {
+        &self.collections.all[..self.visible]
+    }
+
+    /// What qualifies the fields of each collection there is here.
+    pub(super) fn qualifiers(&self) -> impl Iterator<Item = &'t Name> + '_ {
+        self.sources().iter().map(|source| &source.name)
+    }
+
+    /// The name at `span` as a field of the collection, to show in a message: of each of
+    /// the first ones, when there are many.
     pub(super) fn qualified(&self, span: Span) -> String {
-        let (name, field) = (self.source.name.as_str(), self.text(span));
-        match name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            true => format!("{name}.{field}"),
-            false => format!("\"{}\".{field}", name.replace('"', "\"\"")),
+        const MOST: usize = 3;
+        let field = self.text(span);
+        let of = |source: &&Source| {
+            let name = source.name.as_str();
+            part(
+                &match name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    true => format!("{name}.{field}"),
+                    false => format!("\"{}\".{field}", name.replace('"', "\"\"")),
+                },
+            )
+        };
+        let mut all: Vec<_> = self.sources().iter().take(MOST).map(of).collect();
+        if self.sources().len() > MOST {
+            all.push("…".into());
         }
+        all.join("`, `")
     }
 
-    /// The refusal of `name` as a qualifier, unless it is the one there is.
+    /// The refusal of `name` as a qualifier, unless it is one.
     pub(crate) fn check_qualifier(&self, name: &Name, at: usize) -> Result<(), SqlError> {
-        match *name == self.source.name {
-            true => Ok(()),
-            false => Err(self.not_the_qualifier(name.as_str(), at)),
+        match self.collection_called(name) {
+            Some(_) => Ok(()),
+            // As a path that starts with it.
+            None => Err(self.not_a_qualifier(&[name.clone(), name.clone()], at)),
         }
     }
 
-    fn not_the_qualifier(&self, written: &str, at: usize) -> SqlError {
-        let what = SqlErrorKind::Qualifier(part(written), part(self.source.name.as_str()));
+    /// The refusal of the start of `path` as a qualifier.
+    fn not_a_qualifier(&self, path: &[Name], at: usize) -> SqlError {
+        let what = match self.wrong_qualifier(path) {
+            Some((written, name)) => SqlErrorKind::Qualifier(part(&written), part(name.as_str())),
+            None => {
+                let written = part(path[0].as_str());
+                match self.sources() {
+                    [source] => SqlErrorKind::Qualifier(written, part(source.name.as_str())),
+                    _ => {
+                        // No message shows more of them.
+                        let names = self.qualifiers().map(Name::as_str).take(50);
+                        let names: Vec<_> = names.collect();
+                        SqlErrorKind::NotACollection(written, part(&names.join(", ")))
+                    }
+                }
+            }
+        };
         SqlError { what, at }
+    }
+
+    /// The refusal of the field `path`, at `span`, that does not say its collection.
+    fn no_qualifier(&self, path: &[Name], span: Span) -> SqlError {
+        if path.len() > 1 {
+            return self.not_a_qualifier(path, span.start);
+        }
+        let what = match path[0].is_in_double_quotes() {
+            true => SqlErrorKind::QuotedNoQualifier,
+            false => SqlErrorKind::NoQualifier,
+        };
+        self.refusal(|name| what(name, self.qualified(span)), span)
+    }
+
+    /// An equality that an `ON` of the collection of index `i` could have, as an example.
+    pub(super) fn equality_of(&self, i: usize) -> String {
+        let name = |i: usize| self.collections.all[i].name.as_str();
+        format!("{}.x = {}.y", name(i), name(0))
+    }
+
+    /// Where the document of the collection of index `i` is, if it is anywhere here.
+    pub(super) fn document(&self, i: usize) -> Option<Place> {
+        match &self.documents {
+            Documents::ByName => {
+                let name = self.collections.all[i].name.clone();
+                Some(Place::Field(vec![name]))
+            }
+            Documents::Of { of, .. } if *of == i => Some(Place::Field(Vec::new())),
+            Documents::Of { others, .. } => {
+                let n = others.iter().position(|other| *other == i)?;
+                Some(Place::Variable(n, Vec::new()))
+            }
+        }
     }
 
     /// Where the value of `path`, written at `span`, is.
@@ -318,10 +467,14 @@ impl<'t> Names<'t> {
                 }
                 _ => self.refusal(grouped.refusal, span),
             });
-        } else if is_qualified {
-            (Place::Field(Vec::new()), &path[1..])
-        } else if let Some(written) = self.wrong_qualifier(path) {
-            return Err(self.not_the_qualifier(&written, span.start));
+        } else if let Some(i) = self.collection_of(path) {
+            let document = self.document(i);
+            let nowhere = || self.not_a_qualifier(path, span.start);
+            (document.ok_or_else(nowhere)?, &path[1..])
+        } else if self.is_joined() {
+            return Err(self.no_qualifier(path, span));
+        } else if self.wrong_qualifier(path).is_some() {
+            return Err(self.not_a_qualifier(path, span.start));
         } else {
             (Place::Field(Vec::new()), path)
         };
@@ -338,26 +491,29 @@ impl<'t> Names<'t> {
         Ok(place.inside(inside))
     }
 
-    /// The start of `path` when it is meant as the qualifier and is not: it only
-    /// differs from it in the case of the letters, or it is the collection, which
-    /// has an alias. As a field, it would give no rows and no reason.
-    fn wrong_qualifier(&self, path: &[Name]) -> Option<String> {
-        let collection = &self.source.collection;
+    /// The start of `path` when it is meant as the qualifier of one collection, and that
+    /// qualifier: it only differs from it in the case of the letters, or it is the
+    /// collection, which has an alias. As a field, it would give no rows and no reason.
+    fn wrong_qualifier(&self, path: &[Name]) -> Option<(String, &'t Name)> {
         let first = path.first().filter(|_| path.len() > 1)?.as_str();
-        let last_part = collection.rsplit('.').next();
-        if first.to_lowercase() == self.source.name.as_str().to_lowercase()
-            || Some(first) == last_part
-        {
-            return Some(first.to_string());
-        }
-        let parts = collection.split('.').count();
-        let whole = dotted(path.get(..parts).filter(|_| path.len() > parts)?);
-        (whole == *collection).then_some(whole)
+        let lower = first.to_lowercase();
+        let mut meant = self.sources().iter().filter_map(|source| {
+            let collection = &source.collection;
+            let last_part = collection.rsplit('.').next();
+            if lower == source.name.as_str().to_lowercase() || Some(first) == last_part {
+                return Some((first.to_string(), &source.name));
+            }
+            let parts = collection.split('.').count();
+            let whole = dotted(path.get(..parts).filter(|_| path.len() > parts)?);
+            (whole == *collection).then_some((whole, &source.name))
+        });
+        let found = meant.next()?;
+        meant.next().is_none().then_some(found)
     }
 }
 
-/// `path` as a person writes it.
-fn dotted(path: &[Name]) -> String {
+/// `path` as a person writes it, and as MongoDB has it.
+pub(super) fn dotted(path: &[Name]) -> String {
     let names: Vec<_> = path.iter().map(Name::as_str).collect();
     names.join(".")
 }

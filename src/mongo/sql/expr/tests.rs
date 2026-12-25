@@ -9,7 +9,7 @@ use crate::mongo::sql::translate;
 fn text(e: &str) -> Result<String, SqlError> {
     let text = format!("SELECT {e} FROM t");
     let select = parse(&text).unwrap_or_else(|err| panic!("{e}: {err:?}"));
-    let names = Names::new(&text, &select.from);
+    let names = Names::new(&text, &select).unwrap();
     let Item::Value(column, _) = &select.items[0] else {
         panic!("{e}");
     };

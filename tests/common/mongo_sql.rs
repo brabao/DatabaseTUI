@@ -55,8 +55,12 @@ pub fn shown(date: DateTime) -> String {
 
 /// What `sql`, a `SELECT` from `t`, answers on MongoDB, where `t` is the collection `name`.
 pub async fn on_mongo(s: &mut Box<dyn Session>, name: &str, sql: &str) -> Answer {
-    let sql = sql.replace("FROM t", &format!("FROM {name} t"));
-    let translated = translate(&sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
+    answer(s, &sql.replace("FROM t", &format!("FROM {name} t"))).await
+}
+
+/// What `sql` answers on MongoDB.
+pub async fn answer(s: &mut Box<dyn Session>, sql: &str) -> Answer {
+    let translated = translate(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
     let out = run(s, &translated.js).await;
     let out = out.unwrap_or_else(|e| panic!("{sql}\n{}\n{e}", translated.js));
     let columns = translated.columns.unwrap_or_else(|| out.columns.clone());
@@ -114,6 +118,12 @@ pub async fn sqlite(docs: &[Document]) -> SqliteConnection {
     let mut c = SqliteConnection::connect("sqlite::memory:").await.unwrap();
     // As in the standard, and in MongoDB.
     execute(&mut c, "PRAGMA case_sensitive_like = ON").await;
+    add_table(&mut c, "t", docs).await;
+    c
+}
+
+/// Adds `docs` to `c` as the table `table`, whose columns have no type.
+pub async fn add_table(c: &mut SqliteConnection, table: &str, docs: &[Document]) {
     let mut columns: Vec<&String> = Vec::new();
     for doc in docs {
         columns.extend(
@@ -123,7 +133,7 @@ pub async fn sqlite(docs: &[Document]) -> SqliteConnection {
         );
     }
     let names: Vec<_> = columns.iter().map(|name| format!("\"{name}\"")).collect();
-    execute(&mut c, &format!("CREATE TABLE t ({})", names.join(", "))).await;
+    execute(c, &format!("CREATE TABLE {table} ({})", names.join(", "))).await;
     for doc in docs {
         let value = |name: &&String| match doc.get(name.as_str()) {
             None | Some(Bson::Null) => "NULL".into(),
@@ -135,13 +145,9 @@ pub async fn sqlite(docs: &[Document]) -> SqliteConnection {
             Some(other) => panic!("{other:?}"),
         };
         let values: Vec<String> = columns.iter().map(value).collect();
-        execute(
-            &mut c,
-            &format!("INSERT INTO t VALUES ({})", values.join(", ")),
-        )
-        .await;
+        let values = values.join(", ");
+        execute(c, &format!("INSERT INTO {table} VALUES ({values})")).await;
     }
-    c
 }
 
 pub async fn execute(c: &mut SqliteConnection, sql: &str) {
@@ -207,8 +213,20 @@ pub async fn check_select(
     (sql, other): (&str, &str),
     what: &str,
 ) -> usize {
+    let sql = sql.replace("FROM t", &format!("FROM {name} t"));
+    check_same(mongo, lite, (&sql, other), what).await
+}
+
+/// Checks that `sql` answers on MongoDB what `other` answers on SQLite, as [`check_select`]
+/// does.
+pub async fn check_same(
+    mongo: &mut Box<dyn Session>,
+    lite: &mut SqliteConnection,
+    (sql, other): (&str, &str),
+    what: &str,
+) -> usize {
     // SQLite has no `OFFSET` alone.
-    let (columns, mut got) = on_mongo(mongo, name, &sql.replace("LIMIT -1 ", "")).await;
+    let (columns, mut got) = answer(mongo, &sql.replace("LIMIT -1 ", "")).await;
     let other = for_sqlite(other);
     let (names, mut want) = on_sqlite(lite, &other).await;
     if !want.is_empty() {

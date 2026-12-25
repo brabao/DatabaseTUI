@@ -112,7 +112,10 @@ mudam a divisão nem o realce.
   qualificador é a última parte do nome.
 - `cliente.endereco.cidade` é um caminho. Se a primeira parte é um apelido da consulta, ela é o
   qualificador; senão, é um campo. Com `JOIN`, todo campo precisa de qualificador: não há esquema
-  para decidir, e o erro diz isso.
+  para decidir, e o erro mostra como escrever (`p.total`). Um nome sozinho só é aceito num `ORDER BY` ou num
+  `GROUP BY`, quando é o de uma coluna.
+- Duas coleções com o mesmo apelido são um erro; apelidos que só diferem nas maiúsculas são duas
+  coleções. O apelido pode ser qualquer nome que serve de campo, também `_id`, `v0` ou só dígitos.
 - Nomes diferenciam maiúsculas. Aspas servem para palavras reservadas, espaços e acentos. Um
   qualificador que só difere de um apelido nas maiúsculas é um erro que mostra o apelido: lido como um
   campo, daria zero linhas sem explicação. O nome da coleção como qualificador, quando ela tem um
@@ -154,12 +157,18 @@ mudam a divisão nem o realce.
   caso o SQL recusaria o campo, e o nome é a coluna (`YEAR(d) AS ano … GROUP BY ano`). Quando dois nomes
   poderiam ser o campo, mas não os dois (`b AS x, b AS c … GROUP BY c, x`), a resposta depende de qual deles
   existe: é um erro que sugere `t.x`, que é sempre o campo, ou repetir a expressão da coluna.
+- Com `JOIN`, o `x` de um `GROUP BY x` seria o campo de alguma das coleções, e não se sabe de qual. Ele é a
+  coluna quando ela é esse campo (`c.uf … GROUP BY uf`), ou quando o SQL recusaria o campo. Quando uma
+  coluna usa o campo numa expressão (`LOWER(c.uf) AS uf … GROUP BY uf`), falta o qualificador; quando a coluna
+  pode ser calculada a partir das outras chaves, é o erro dos dois nomes. O mesmo nome num `HAVING` é sempre um
+  erro.
 
 ### 5.2 Ordem dos estágios
 
 | SQL | Estágio |
 |---|---|
-| a parte do `WHERE` só da primeira coleção | `$match` |
+| `LIMIT 0`, também com `JOIN` ou grupos | `$match` que não acha nada, e nenhuma coleção é lida |
+| a parte do `WHERE` só da primeira coleção, ou sem nenhum campo | `$match` |
 | com `JOIN`, quando todo `ORDER BY` é por campos da primeira coleção, sem `GROUP BY` nem `DISTINCT` | `$sort` |
 | com `JOIN`: guarda o documento sob o apelido | `$replaceWith: {p: "$$ROOT"}` |
 | cada `JOIN` | `$lookup` (campos iguais, mais um `pipeline`) e `$unwind` |
@@ -171,7 +180,10 @@ mudam a divisão nem o realce.
 | `ORDER BY` por campos | `$sort` |
 | `ORDER BY` por expressão | `$replaceWith: {d: "$$ROOT", k0: …}`, `$sort`, `$replaceWith: "$d"` |
 | `OFFSET`, `LIMIT` | `$skip`, `$limit` |
-| colunas | `$project`, por último, para um `$sort` por campo poder usar índice |
+| colunas | `$project`, por último, para um `$sort` por campo poder usar índice; `$replaceWith` para `p.*`; nada para o `*` de um `JOIN` |
+
+A parte do `WHERE` que vai antes do `JOIN` é a que o `AND` liga ao resto, com ou sem parênteses:
+`p.a = 1 AND (p.b = 2 AND c.d = 3)` são três partes, e as duas primeiras vão antes.
 
 Medido em 6.0 e 8.0: o `$match` antes do `$replaceWith` usa o índice (200 documentos lidos); depois
 dele, lê a coleção inteira (20.000). "Os 20 últimos pedidos com o nome do cliente", em 200 mil
@@ -307,16 +319,31 @@ só aparecem quando não há linhas.
 ### 5.6 `JOIN`
 
 `[INNER] JOIN` e `LEFT [OUTER] JOIN`, com uma igualdade no `ON` entre um campo da coleção nova e um de
-uma anterior. As outras condições do `ON`, ligadas por `AND`, vão no `pipeline` do `$lookup`: as que são
-só da coleção nova, como um filtro; as que citam uma anterior, com `let` e `$expr` (medido em 6.0 e
-8.0, junto com `localField`). O sentido é o mesmo no `INNER` e no `LEFT`.
+uma anterior, em qualquer ordem. A primeira igualdade assim é o `localField` e o `foreignField`; sem nenhuma
+(só com uma expressão, ou dentro de um `OR`), é um erro que mostra uma. Um `ON` só vê as coleções até a sua,
+e não aceita agregado. As outras condições do `ON`, ligadas por `AND`, vão no `pipeline` do `$lookup`: as que
+são só da coleção nova, como um filtro; as que citam uma anterior, com `let` e `$expr` (medido em 6.0 e
+8.0, junto com `localField`). O sentido é o mesmo no `INNER` e no `LEFT`: elas dizem o que casa, e nunca
+tiram uma linha da esquerda de um `LEFT`.
+
+O `let` tem uma variável por coleção citada (`v0`, `v1`…), com o documento inteiro: custa o mesmo que uma por
+campo (medido com documentos de 5 KB). O servidor põe o valor dela no lugar do nome e calcula antes tudo o que
+só tem constantes, também o que um `$cond` não alcançaria: `LENGTH(p.s)` de um pedido sem `s` derrubava a
+consulta (medido em 6.0 e 8.0). Por isso uma expressão com algo que pode falhar vai num `{$let: {vars: {v0:
+"$$v0"}, in: …}}`, que ele não calcula antes. Uma comparação simples vai sem ele, porque só assim usa o índice:
+com um índice nos dois campos de `a.k = b.k AND a.n = b.n`, 31 ms em vez de 774 (medido).
+
+O `$unwind` vem logo depois do seu `$lookup`. Só assim o servidor não monta o array inteiro, que teria de
+caber em 16 MB: uma linha que casa com 20 MB de documentos funciona (medido em 6.0 e 8.0).
 
 O `pipeline` sempre exclui o `null` do lado de lá: sem isso o servidor junta quem não tem o campo com
 quem também não tem (medido). O `$lookup` dessa forma usa o índice do campo (medido, 6.0 e 8.0). Sem
 índice, ele lê a coleção inteira a cada linha: a documentação diz isso.
 
 `SELECT *` com `JOIN` mostra uma coluna por coleção, com o documento dentro: juntar os campos
-esconderia um `_id` atrás do outro. `SELECT p.*, c.nome` abre um deles; dois `x.*` são recusados.
+esconderia um `_id` atrás do outro. São colunas conhecidas, com o nome dos apelidos, no lugar do `*`, e a do
+lado sem par de um `LEFT` é `NULL`; outra coluna com o nome de um apelido é o erro de duas colunas iguais.
+`SELECT p.*, c.nome` abre um deles; dois `x.*` são recusados.
 
 ### 5.7 `ORDER BY`, `LIMIT`
 
@@ -339,8 +366,9 @@ Vai para a documentação, com exemplos:
 - **Arrays.** No `WHERE`, um campo com um valor vale quando algum elemento vale: `tags = 'x'` é "contém
   `x`", e `a < 5` e `NOT (a < 5)` podem valer para o mesmo documento. Entre dois campos, contra uma
   expressão (`tags = LOWER('X')`), numa função e num `CASE`, o array é comparado inteiro. Num `ON`, um
-  campo dentro de um array de documentos junta por qualquer elemento, menos quando algum elemento não
-  tem o campo. `tags <> 'x'` e `NOT IN` pedem que nenhum elemento seja `'x'`; um `null` dentro do array
+  campo dentro de um array de documentos junta por qualquer elemento, menos quando, na coleção nova, algum
+  elemento não tem o campo ou é `null`. Isso vale para a igualdade que faz o `JOIN`; outra condição do `ON` que
+  cita uma coleção anterior compara o array inteiro (`p.tags = 'x'` num `ON` não é "contém `x`"). `tags <> 'x'` e `NOT IN` pedem que nenhum elemento seja `'x'`; um `null` dentro do array
   conta como `NULL`; as duas pontas de um `BETWEEN` podem valer por elementos diferentes; e um `ORDER
   BY` olha o menor elemento, ou o maior no `DESC`. Num `GROUP BY`, num `DISTINCT`, em `COUNT`, `MIN` e
   `MAX`, o array é um valor só: `[1, 2]` e `[2, 1]` são dois grupos. `SUM` e `AVG` ignoram um array, então
@@ -369,7 +397,8 @@ Vai para a documentação, com exemplos:
 - Um `NaN` não passa em `WHERE a < 5`; num `CASE`, entre dois campos, contra uma expressão (`a < 10 / 2`) e
   num `MIN` ou `MAX`, é menor que qualquer número.
 - `19.9` não é igual a um `Decimal128` de 19.9: use `CAST(19.9 AS DECIMAL)`.
-- Uma função que recebe um valor do tipo errado faz a consulta falhar, e não só aquela linha.
+- Uma função que recebe um valor do tipo errado faz a consulta falhar, e não só aquela linha. Com `JOIN`,
+  também numa linha que não teria par: a parte do `WHERE` da primeira coleção é calculada antes.
 - `SUM` de nenhum número é 0, e não `NULL`: `SUM(a) IS NULL` nunca vale, e `SUM(a) / COUNT(*)` de nenhuma
   linha é uma divisão por zero (`AVG(a)` dá `NULL`). `SUM` e `AVG` ignoram o que não é número, também `'10'`
   e `TRUE`.

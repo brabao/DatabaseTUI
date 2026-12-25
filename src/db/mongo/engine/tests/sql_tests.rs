@@ -199,7 +199,7 @@ const STAGES: &[&str] = &[
 ];
 
 /// The pipeline that the engine makes of the translation of `sql`, checked to be a read
-/// for the barrier and to have only [`STAGES`].
+/// for the barrier and to have only [`STAGES`], in a `$lookup` too.
 async fn pipeline(e: &Engine, sql: &str, js: &str, generation: u64) -> Vec<bson::Document> {
     let cursor = match e.eval(js, generation).await.result {
         Ok(Final::Cursor(cursor)) => cursor,
@@ -211,7 +211,12 @@ async fn pipeline(e: &Engine, sql: &str, js: &str, generation: u64) -> Vec<bson:
     };
     let class = class_of(Op::Aggregate(&pipeline));
     assert_eq!(class, OpClass::Read, "{sql}\n{js}");
-    for stage in &pipeline {
+    let inside = pipeline.iter().filter_map(|stage| {
+        let lookup = stage.get_document("$lookup").ok()?;
+        Some(lookup.get_array("pipeline").unwrap())
+    });
+    let inside = inside.flatten().map(|stage| stage.as_document().unwrap());
+    for stage in pipeline.iter().chain(inside) {
         let names: Vec<_> = stage.keys().map(String::as_str).collect();
         assert!(
             names.len() == 1 && STAGES.contains(&names[0]),
@@ -237,13 +242,17 @@ impl Random {
     }
 }
 
-/// Random texts of the language of the translation: `$` is a value and `?` a condition, to
-/// choose again.
+/// The fields of the random texts, and the ones of a `SELECT` with a `JOIN`.
+const FIELDS: &[&str] = &["a", "b.c", "t.\"x y\"", "\"x$\\\""];
+const JOINED_FIELDS: &[&str] = &["t.a", "u.a", "u.b.c", "t.\"x y\"", "u.\"x$\\\""];
+
+/// Random texts of the language of the translation: `@` is a field, `$` a value and `?` a
+/// condition, to choose again.
 const VALUES: &[&str] = &[
-    "a",
-    "b.c",
-    "t.\"x y\"",
-    "\"x$\\\"",
+    "@",
+    "@",
+    "@",
+    "@",
     "1",
     "-2.5e3",
     "9007199254740993",
@@ -317,11 +326,25 @@ const GROUPED: &[&str] = &[
     "SELECT $ AS x, $ AS y, COUNT(*) AS n FROM t| GROUP BY x, y ORDER BY COALESCE(x, y), n",
 ];
 
+/// Random texts of a `SELECT` with `JOIN`s.
+const JOINED: &[&str] = &[
+    "SELECT $ AS x, $ AS \"2\" FROM t JOIN u ON t.a = u.a AND (?)| ORDER BY @, x DESC LIMIT 5",
+    "SELECT *, $ AS x FROM t LEFT JOIN u ON (?) AND (u.b.c = t.\"x y\" AND (?))| ORDER BY $, x + 1",
+    "SELECT * FROM app.logs t JOIN u ON t.a = u.a LEFT JOIN u AS \"x v\" ON t.a = u.a AND (?) AND \
+     $ < \"x v\".a AND u.a = \"x v\".b| ORDER BY t.a, t.b.c DESC LIMIT 0",
+    "SELECT t.*, $ AS x FROM t JOIN u ON t.a = u.a| ORDER BY x OFFSET 3",
+    "SELECT u.* FROM t LEFT JOIN u ON t.a = u.a AND (?)|",
+    "SELECT ~ AS x, # AS _id FROM t JOIN u ON t.a = u.a AND (?)| HAVING ~ > #",
+    "SELECT ~ AS x, $ AS \"2\", u.a FROM t LEFT JOIN u ON t.a = u.a| GROUP BY t.a, u.a, \
+     u.b.c, t.\"x y\", u.\"x$\\\" HAVING ? AND ~ < ~ ORDER BY x + 1, #, $ LIMIT 5",
+    "SELECT DISTINCT $ AS x, $ AS y FROM t JOIN u ON t.a = u.a| ORDER BY y, LOWER(x)",
+];
+
 const AGGREGATES: &[&str] = &[
     "COUNT(*)",
     "COUNT($)",
     "COUNT(DISTINCT $)",
-    "SUM(a * ($))",
+    "SUM(@ * ($))",
     "AVG(-($))",
     "MIN($)",
     "MAX($)",
@@ -339,9 +362,10 @@ const OF_AGGREGATES: &[&str] = &[
 ];
 
 /// `text` with something of [`VALUES`], [`CONDITIONS`], [`AGGREGATES`] and [`OF_AGGREGATES`]
-/// in the place of its `$`, `?`, `#` and `~`, with at most `depth` levels of them. A name or
-/// a text has its `$` before a quote or a letter, which is no place.
-fn filled(text: &str, random: &mut Random, depth: usize) -> String {
+/// in the place of its `$`, `?`, `#` and `~`, with at most `depth` levels of them, and one of
+/// `fields` in the place of its `@`. A name or a text has its `$` before a quote or a letter,
+/// which is no place.
+fn filled(text: &str, random: &mut Random, fields: &[&str], depth: usize) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -350,6 +374,7 @@ fn filled(text: &str, random: &mut Random, depth: usize) -> String {
             '?' => CONDITIONS,
             '#' => AGGREGATES,
             '~' => OF_AGGREGATES,
+            '@' => fields,
             c => {
                 out.push(c);
                 continue;
@@ -358,11 +383,11 @@ fn filled(text: &str, random: &mut Random, depth: usize) -> String {
         let chosen = match (depth, c) {
             (0, '$') => random.of(&VALUES[..16]),
             (0, '~') => "#",
-            (0, '#') => random.of(&["COUNT(*)", "COUNT(DISTINCT a)", "SUM(b.c)"]),
-            (0, _) => "a = 1",
+            (0, '#') => random.of(&["COUNT(*)", "COUNT(DISTINCT @)", "SUM(@)"]),
+            (0, '?') => "@ = 1",
             _ => random.of(list),
         };
-        out.push_str(&filled(chosen, random, depth.saturating_sub(1)));
+        out.push_str(&filled(chosen, random, fields, depth.saturating_sub(1)));
     }
     out
 }
@@ -404,15 +429,17 @@ const FILTERS: &[&str] = &["", " WHERE ?", " WHERE ? AND ? OR ?"];
 async fn what_is_generated_is_a_read() {
     let e = engine("fake://engine-sql-read", Policy::ReadOnly);
     let random = &mut Random(0x2026_1225);
-    let mut accepted = [0; 2];
-    for generation in 1..=6_000 {
-        let is_grouped = generation % 2 == 0;
-        let sql = match is_grouped {
-            true => random.of(GROUPED).replace('|', random.of(FILTERS)),
-            false => random_select(random),
+    let mut accepted = [0; 3];
+    for generation in 1..=9_000 {
+        let kind = (generation % 3) as usize;
+        let sql = match kind {
+            0 => random.of(JOINED).replace('|', random.of(FILTERS)),
+            1 => random.of(GROUPED).replace('|', random.of(FILTERS)),
+            _ => random_select(random),
         };
         let depth = random.below(4);
-        let sql = filled(&sql, random, depth);
+        let fields = if kind == 0 { JOINED_FIELDS } else { FIELDS };
+        let sql = filled(&sql, random, fields, depth);
         let translated = match translate(&sql) {
             Ok(translated) => translated,
             Err(err) => {
@@ -436,12 +463,15 @@ async fn what_is_generated_is_a_read() {
                 continue;
             }
         };
-        accepted[usize::from(is_grouped)] += 1;
+        accepted[kind] += 1;
         let stages = pipeline(&e, &sql, &translated.js, generation).await;
         let project = stages
             .last()
             .and_then(|stage| stage.get_document("$project").ok());
-        assert_eq!(project.is_some(), translated.columns.is_some(), "{sql}");
+        // The columns of `*` with a `JOIN` are the fields that the documents have by then.
+        let is_star = kind == 0 && sql.starts_with("SELECT *");
+        let has_columns = translated.columns.is_some();
+        assert_eq!(project.is_some() || is_star, has_columns, "{sql}");
         if let (Some(project), Some(columns)) = (project, translated.columns) {
             for column in &columns {
                 assert!(project.contains_key(column), "{sql}\n{column}");
@@ -557,7 +587,40 @@ const PLACES: &[(&str, &str, &str)] = &[
         "MAX(a)",
         " AS k FROM t GROUP BY a, b, c, d, e, f, g, h, i ORDER BY k",
     ),
+    // In the pipeline of a `$lookup`, of each side.
+    (
+        "SELECT * FROM t JOIN u ON t.x = u.x AND ",
+        "a",
+        " < LOWER(u.y)",
+    ),
+    (
+        "SELECT * FROM t LEFT JOIN u ON (u.y = 1 OR u.y < a AND NOT (u.y = 1 AND b IN (c, ",
+        "u.y",
+        "))) AND t.x = u.x",
+    ),
+    // After it.
+    (
+        "SELECT * FROM t JOIN u ON t.x = u.x WHERE u.y = 1 OR b < c AND NOT (a = 1 AND b IN (c, ",
+        "u.y",
+        "))",
+    ),
+    (
+        "SELECT t.*, ",
+        "u.y",
+        " AS k FROM t LEFT JOIN u ON t.x = u.x ORDER BY k + 1",
+    ),
+    (
+        "SELECT MAX(",
+        "u.y",
+        ") + 1 AS k FROM t LEFT JOIN u ON t.x = u.x",
+    ),
 ];
+
+/// `sql` with each field called by one letter as one of `t`, which a `JOIN` needs.
+fn qualified(sql: &str) -> String {
+    let bare = regex::Regex::new(r"(^|[^.\w])([a-i])\b").unwrap();
+    bare.replace_all(sql, "${1}t.$2").into_owned()
+}
 
 /// `place` with as many of `levels` in it, in turns, as the translation takes: with more, it
 /// is too deep. Nothing when they add a number to a date.
@@ -568,7 +631,10 @@ fn deepest(place: (&str, &str, &str), levels: &[(&str, &str)]) -> Option<String>
         let (open, mut close): (Vec<_>, Vec<_>) = around.unzip();
         close.reverse();
         let (open, close) = (open.concat(), close.concat());
-        let text = format!("{before}{open}{core}{close}{after}");
+        let mut text = format!("{before}{open}{core}{close}{after}");
+        if text.contains(" JOIN ") {
+            text = qualified(&text);
+        }
         match translate(&text).map_err(|err| err.what) {
             Ok(_) => return Some(text),
             Err(SqlErrorKind::TooDeep) => {}
@@ -624,6 +690,11 @@ async fn a_long_select_runs() {
             "SELECT DISTINCT a + 1 AS k FROM t GROUP BY {} HAVING {}",
             long(", ", "a + 1"),
             long(" OR ", "a + 1 < MAX(b)")
+        ),
+        format!(
+            "SELECT * FROM t JOIN u ON {} WHERE {}",
+            long(" AND ", "t.a = u.a"),
+            long(" AND ", "t.a < u.a")
         ),
     ]) {
         let js = translate(&sql).unwrap().js;

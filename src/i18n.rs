@@ -2227,8 +2227,18 @@ pub enum Msg {
     SqlNoGroup,
     /// SELECT on MongoDB: `{part}` orders a `SELECT DISTINCT` and is not a column.
     SqlDistinctOrder,
-    /// SELECT on MongoDB: `{part}` has no translation yet.
-    SqlNotYet,
+    /// SELECT on MongoDB: `{part}` starts a path and is none of the collections `{list}`.
+    SqlNotACollection,
+    /// SELECT on MongoDB: field `{part}` with no collection, and `{field}` with one.
+    SqlNoQualifier,
+    /// SELECT on MongoDB: the same of a `{part}` between double quotes.
+    SqlQuotedNoQualifier,
+    /// SELECT on MongoDB: two collections are called `{part}`.
+    SqlDuplicateAlias,
+    /// SELECT on MongoDB: the condition `{part}` of an `ON`, with no equality as `{on}`.
+    SqlNoJoinEquality,
+    /// SELECT on MongoDB: `{part}` is an aggregate in an `ON`.
+    SqlAggregateInOn,
     /// Note about a SELECT on MongoDB with no rows: `{field}` is compared with a text
     /// that looks like an ObjectId.
     SqlTextForObjectId,
@@ -4860,8 +4870,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlNoGroup) => "`{part}` não é a posição de uma coluna deste SELECT: agrupe por um campo ou uma expressão.",
         (Locale::En, Msg::SqlDistinctOrder) => "`{part}` is not a column of this SELECT DISTINCT: add it there, or order by one that is.",
         (Locale::PtBr, Msg::SqlDistinctOrder) => "`{part}` não é uma coluna deste SELECT DISTINCT: ponha lá, ou ordene por uma que seja.",
-        (Locale::En, Msg::SqlNotYet) => "`{part}` is not translated yet: use JavaScript (`db.c.aggregate([…])`).",
-        (Locale::PtBr, Msg::SqlNotYet) => "`{part}` ainda não é traduzido: use JavaScript (`db.c.aggregate([…])`).",
+        (Locale::En, Msg::SqlNotACollection) => "`{part}` is none of the collections ({list}): with a JOIN, a field starts with one of them.",
+        (Locale::PtBr, Msg::SqlNotACollection) => "`{part}` não é uma das coleções ({list}): com um JOIN, todo campo começa por uma delas.",
+        (Locale::En, Msg::SqlNoQualifier) => "`{part}` does not say which collection it is of, and there is a JOIN: write `{field}`.",
+        (Locale::PtBr, Msg::SqlNoQualifier) => "`{part}` não diz de qual coleção é, e há um JOIN: escreva `{field}`.",
+        (Locale::En, Msg::SqlQuotedNoQualifier) => "`{part}` is a name. For a text, use single quotes: `'…'`; for a field, `{field}`.",
+        (Locale::PtBr, Msg::SqlQuotedNoQualifier) => "`{part}` é um nome. Para um texto, use aspas simples: `'…'`; para um campo, `{field}`.",
+        (Locale::En, Msg::SqlDuplicateAlias) => "`{part}` is what this SELECT calls two collections: give one of them another alias.",
+        (Locale::PtBr, Msg::SqlDuplicateAlias) => "`{part}` é como este SELECT chama duas coleções: dê outro apelido a uma delas.",
+        (Locale::En, Msg::SqlNoJoinEquality) => "`{part}` has no equality of a field of each collection, as `{on}`, joined to the rest by AND.",
+        (Locale::PtBr, Msg::SqlNoJoinEquality) => "`{part}` não tem uma igualdade de um campo de cada coleção, como `{on}`, ligada por AND ao resto.",
+        (Locale::En, Msg::SqlAggregateInOn) => "`{part}` is not accepted in an ON, which comes before the groups: use a HAVING.",
+        (Locale::PtBr, Msg::SqlAggregateInOn) => "`{part}` não é aceito num ON, que vem antes dos grupos: use um HAVING.",
         (Locale::En, Msg::SqlTextForObjectId) => "`{field}` was compared with a text. If it is an ObjectId, write `ObjectId('…')`.",
         (Locale::PtBr, Msg::SqlTextForObjectId) => "`{field}` foi comparado com um texto. Se é um ObjectId, escreva `ObjectId('…')`.",
         (Locale::En, Msg::SqlTextForDate) => "`{field}` was compared with a text. If it is a date, write `DATE '…'` or `TIMESTAMP '…'`.",

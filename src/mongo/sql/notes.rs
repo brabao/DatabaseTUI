@@ -57,8 +57,8 @@ impl Note {
 /// The most notes of a statement: with more, nobody would read them.
 const MAX_NOTES: usize = 5;
 
-/// The notes about the `WHERE` and the aggregates of `select`, each one once, up to
-/// [`MAX_NOTES`].
+/// The notes about the `WHERE`, each `ON` and the aggregates of `select`, each one once, up
+/// to [`MAX_NOTES`].
 pub(super) fn of(select: &Select, names: &Names<'_>) -> Vec<Note> {
     let aliases = select.items.iter().filter_map(|item| match item {
         Item::Value(value, Some(alias)) => Some((&alias.name, value)),
@@ -72,6 +72,9 @@ pub(super) fn of(select: &Select, names: &Names<'_>) -> Vec<Note> {
     };
     if let Some(filter) = &select.filter {
         found.look(Node::Cond(filter));
+    }
+    for join in &select.joins {
+        found.look(Node::Cond(&join.on));
     }
     let columns = select.items.iter().filter_map(|item| match item {
         Item::Value(column, _) => Some(Node::Expr(column)),
@@ -167,8 +170,7 @@ impl Found<'_> {
     /// Whether `column` has the field of the document called `name` in it.
     fn uses(&self, column: &Expr, name: &Name) -> bool {
         Node::Expr(column).any(&mut |node| {
-            let place = as_field(node).map(|(e, path)| self.names.place(path, e.span));
-            matches!(place, Some(Ok(Place::Field(path))) if path.first() == Some(name))
+            as_field(node).is_some_and(|(_, path)| self.names.inside(path).first() == Some(name))
         })
     }
 

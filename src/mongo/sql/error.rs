@@ -150,6 +150,17 @@ pub enum SqlErrorKind {
     TooDeep,
     /// A qualifier that is not the one of the collection, and the one that is.
     Qualifier(String, String),
+    /// The start of a path that is none of the collections of a `JOIN`, and the ones there
+    /// are.
+    NotACollection(String, String),
+    /// A field with no qualifier in a `SELECT` with a `JOIN`, and the same with one.
+    NoQualifier(String, String),
+    /// The same of a name between `"`, which may be meant as a text.
+    QuotedNoQualifier(String, String),
+    /// The qualifier of two collections.
+    DuplicateAlias(String),
+    /// An `ON` with no equality of a field of each side, and one for example.
+    NoJoinEquality(String, String),
     /// A name that two columns have.
     DuplicateColumn(String),
     /// A second `*`.
@@ -169,6 +180,8 @@ pub enum SqlErrorKind {
     ColumnInHaving(String, String),
     /// An aggregate in a `WHERE`.
     AggregateInWhere(String),
+    /// An aggregate in an `ON`.
+    AggregateInOn(String),
     /// An aggregate in a `GROUP BY`.
     AggregateInGroupBy(String),
     /// An aggregate inside another.
@@ -184,8 +197,6 @@ pub enum SqlErrorKind {
     ColumnOrField(String, String),
     /// What a `SELECT DISTINCT` is sorted by and is not one of its columns.
     DistinctOrder(String),
-    /// A part of a `SELECT` that is read and has no translation yet.
-    NotYet(String),
 }
 
 /// What was expected in a place of the `SELECT`.
@@ -347,6 +358,14 @@ impl SqlErrorKind {
             Arguments(p, usage) => trf(Msg::SqlArguments, &[("usage", usage), ("part", p)]),
             TooDeep => trf(Msg::SqlTooDeep, &[("n", &super::ast::MAX_DEPTH)]),
             Qualifier(p, name) => trf(Msg::SqlQualifier, &[("name", name), ("part", p)]),
+            NotACollection(p, list) => trf(Msg::SqlNotACollection, &[("list", list), ("part", p)]),
+            NoQualifier(p, field) => trf(Msg::SqlNoQualifier, &[("field", field), ("part", p)]),
+            QuotedNoQualifier(p, field) => {
+                trf(Msg::SqlQuotedNoQualifier, &[("field", field), ("part", p)])
+            }
+            DuplicateAlias(p) => with(Msg::SqlDuplicateAlias, p),
+            NoJoinEquality(p, on) => trf(Msg::SqlNoJoinEquality, &[("on", on), ("part", p)]),
+            AggregateInOn(p) => with(Msg::SqlAggregateInOn, p),
             DuplicateColumn(p) => with(Msg::SqlDuplicateColumn, p),
             SecondAll(p) => with(Msg::SqlSecondAll, p),
             NoOrder(p) => with(Msg::SqlNoOrder, p),
@@ -365,7 +384,6 @@ impl SqlErrorKind {
             NoGroup(p) => with(Msg::SqlNoGroup, p),
             ColumnOrField(p, field) => trf(Msg::SqlColumnOrField, &[("field", field), ("part", p)]),
             DistinctOrder(p) => with(Msg::SqlDistinctOrder, p),
-            NotYet(p) => with(Msg::SqlNotYet, p),
         }
     }
 }
@@ -468,7 +486,12 @@ mod tests {
             AllWithGroup("p.*".into()),
             NoGroup("9".into()),
             DistinctOrder(p()),
-            NotYet("JOIN".into()),
+            NotACollection("cliente".into(), "p, c, regioes".into()),
+            NoQualifier("total".into(), "p.total`, `c.total".into()),
+            QuotedNoQualifier("\"SP\"".into(), "p.\"SP\"`, `c.\"SP\"".into()),
+            DuplicateAlias("p".into()),
+            NoJoinEquality("p.total > 5".into(), "c.x = p.y".into()),
+            AggregateInOn("SUM(p.total)".into()),
         ];
         let wanted = [
             Wanted::Value,
