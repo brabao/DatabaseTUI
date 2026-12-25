@@ -251,8 +251,8 @@ esconderia um `_id` atrás do outro. `SELECT p.*, c.nome` abre um deles; dois `x
 Por coluna, apelido, posição (`ORDER BY 2`) ou expressão, `ASC` ou `DESC`. `NULLS FIRST` e `NULLS LAST`
 só são aceitos quando pedem o que o servidor faz: `null` antes no crescente, depois no decrescente. Uma
 chave repetida (`ORDER BY a DESC, a`) vale na primeira vez. Com `DISTINCT`, só por colunas da
-lista. `LIMIT n`, `LIMIT n OFFSET m`, `LIMIT m, n` e `OFFSET m`; `LIMIT 0` traz as colunas sem linhas
-(o `$limit` do servidor não aceita 0). Mais de uma chave de ordenação em que uma é um número inteiro
+lista. `LIMIT n`, `OFFSET m`, os dois em qualquer ordem, uma vez cada, e `LIMIT m, n`; `LIMIT 0` traz as
+colunas sem linhas (o `$limit` do servidor não aceita 0). Mais de uma chave de ordenação em que uma é um número inteiro
 como nome é recusada: um objeto JavaScript mudaria a ordem delas (medido).
 
 ## 6. O que continua diferente do SQL

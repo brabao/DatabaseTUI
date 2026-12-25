@@ -46,6 +46,8 @@ pub enum SqlErrorKind {
     /// A word with a blank or a quote that is not one of SQL's (a no-break
     /// space, `’`), as text pasted from a document has.
     OddCharacter(String, char),
+    /// A word with a character that a name has only between quotes (`preço€`).
+    NameCharacter(String, char),
     /// A text with no closing `'`.
     UnclosedText(String),
     /// A quoted name with no closing quote.
@@ -68,7 +70,7 @@ pub enum SqlErrorKind {
     CommaJoin,
     /// `RIGHT JOIN`.
     RightJoin,
-    /// `FULL JOIN` or `CROSS JOIN`.
+    /// `FULL JOIN`, `CROSS JOIN`, `ANTI JOIN` and the like.
     OtherJoin(String),
     /// `NATURAL` or `USING`.
     JoinByName(String),
@@ -84,6 +86,8 @@ pub enum SqlErrorKind {
     CastType(String),
     /// A comparison with a written `NULL`.
     NullComparison(String),
+    /// A `BETWEEN` with one limit that is a written `NULL`.
+    NullLimit(String),
     /// A written `NULL` in a `NOT IN`.
     NullInNotIn,
     /// A condition where a value goes.
@@ -94,6 +98,8 @@ pub enum SqlErrorKind {
     IsTruth(String),
     /// `SELECT DISTINCT *`.
     DistinctAll(String),
+    /// `* EXCEPT (a)`.
+    AllExcept(String),
     /// `DISTINCT` in an aggregate that is not `COUNT`.
     DistinctAggregate(String),
     /// A `LIKE` with a pattern that is not a written text.
@@ -104,8 +110,12 @@ pub enum SqlErrorKind {
     Number(String),
     /// A number that does not fit in 64 bits.
     NumberSize(String),
+    /// More rows than the server counts, in `LIMIT` or `OFFSET`.
+    CountSize(String),
     /// A text that is not a date.
     Date(String),
+    /// A time with a part smaller than a millisecond.
+    DatePrecision(String),
     /// A text that is not an `ObjectId`.
     ObjectId(String),
     /// A text that is not a UUID.
@@ -120,6 +130,9 @@ pub enum SqlErrorKind {
     Fetch,
     /// `FOR UPDATE` or `FOR SHARE`.
     Lock(String),
+    /// A word of another database that changes how a `SELECT` runs (`ONLY`,
+    /// `SQL_NO_CACHE`).
+    Hint(String),
     /// An operator that is not accepted, with the one to use when there is one.
     Operator(String, Option<&'static str>),
     /// A function that is not in the list.
@@ -168,7 +181,7 @@ pub enum NameFault {
 }
 
 /// The longest part that a message shows, in characters.
-const MAX_PART: usize = 32;
+const MAX_PART: usize = 40;
 
 /// `text` in one line, cut when it is long, to show in a message.
 pub(super) fn part(text: &str) -> String {
@@ -229,6 +242,7 @@ impl SqlErrorKind {
                 let code = format!("U+{:04X}", u32::from(*c));
                 trf(Msg::SqlOddCharacter, &[("code", &code), ("part", p)])
             }
+            NameCharacter(p, c) => trf(Msg::SqlNameCharacter, &[("char", c), ("part", p)]),
             UnclosedText(p) => with(Msg::SqlUnclosedText, p),
             UnclosedName(p) => with(Msg::SqlUnclosedName, p),
             UnclosedComment => tr(Msg::SqlUnclosedComment).into(),
@@ -251,17 +265,21 @@ impl SqlErrorKind {
                 &[("list", &words::TYPE_LIST), ("part", p)],
             ),
             NullComparison(p) => with(Msg::SqlNullComparison, p),
+            NullLimit(p) => with(Msg::SqlNullLimit, p),
             NullInNotIn => tr(Msg::SqlNullInNotIn).into(),
             ConditionAsValue(p) => with(Msg::SqlConditionAsValue, p),
             ValueAsCondition(p) => with(Msg::SqlValueAsCondition, p),
             IsTruth(p) => with(Msg::SqlIsTruth, p),
             DistinctAll(p) => with(Msg::SqlDistinctAll, p),
+            AllExcept(p) => with(Msg::SqlAllExcept, p),
             DistinctAggregate(p) => with(Msg::SqlDistinctAggregate, p),
             LikePattern(p) => with(Msg::SqlLikePattern, p),
             Escape => tr(Msg::SqlEscape).into(),
             Number(p) => with(Msg::SqlNumber, p),
             NumberSize(p) => with(Msg::SqlNumberSize, p),
+            CountSize(p) => trf(Msg::SqlCountSize, &[("n", &i64::MAX), ("part", p)]),
             Date(p) => with(Msg::SqlDate, p),
+            DatePrecision(p) => with(Msg::SqlDatePrecision, p),
             ObjectId(p) => with(Msg::SqlObjectId, p),
             Uuid(p) => with(Msg::SqlUuid, p),
             Interval(p) => with(Msg::SqlInterval, p),
@@ -269,6 +287,7 @@ impl SqlErrorKind {
             NullsOrder(p) => with(Msg::SqlNullsOrder, p),
             Fetch => tr(Msg::SqlFetch).into(),
             Lock(p) => with(Msg::SqlLock, p),
+            Hint(p) => with(Msg::SqlHint, p),
             Operator(p, None) => with(Msg::SqlOperator, p),
             Operator(p, Some(other)) => trf(Msg::SqlOperatorUse, &[("other", other), ("part", p)]),
             UnknownFunction(p) => {
@@ -315,6 +334,12 @@ mod tests {
             ClauseOrder("WHERE".into()),
             ReservedName("order".into()),
             OddCharacter("‘pago’".into(), '‘'),
+            NameCharacter("preço€".into(), '€'),
+            NullLimit("total BETWEEN 1 AND NULL".into()),
+            AllExcept("* EXCEPT".into()),
+            CountSize("9223372036854775808".into()),
+            DatePrecision("'2026-01-31 10:30:15.123456'".into()),
+            Hint("SQL_CALC_FOUND_ROWS".into()),
             UnclosedText("'abc".into()),
             UnclosedName("\"abc".into()),
             UnclosedComment,
@@ -432,6 +457,38 @@ mod tests {
         let long = part(&"é".repeat(1_000_000));
         assert_eq!(long, format!("{}…", "é".repeat(MAX_PART)));
         assert_eq!(part(&"ab ".repeat(1_000_000)).chars().count(), MAX_PART + 1);
+    }
+
+    /// However long the part is, the message stays a line.
+    #[test]
+    fn a_long_part_does_not_make_a_long_message() {
+        use SqlErrorKind::*;
+        let long = || part(&"nome_do_cliente ".repeat(1_000));
+        for locale in [Locale::En, Locale::PtBr] {
+            with_locale(locale, || {
+                for kind in [
+                    Script(long()),
+                    Unexpected(long(), Wanted::Name),
+                    Name(long(), NameFault::Dot),
+                    OddCharacter(long(), '‘'),
+                    NameCharacter(long(), '€'),
+                    UnclosedText(long()),
+                    NullComparison(long()),
+                    NullLimit(long()),
+                    ConditionAsValue(long()),
+                    ValueAsCondition(long()),
+                    LikePattern(long()),
+                    NumberSize(long()),
+                    Date(long()),
+                    Interval(long()),
+                ] {
+                    let said = kind.message();
+                    let width = crate::result::text_width(&said);
+                    assert!(width <= 140, "{width}: {said}");
+                    assert_eq!(said.matches("nome_do_cliente nome").count(), 1, "{said}");
+                }
+            });
+        }
     }
 
     /// What a person wrote is never read as a placeholder of the message.

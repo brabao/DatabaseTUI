@@ -69,9 +69,10 @@ As do spec (§9) valem. Estas são só de implementação.
 3. **`Dialect::Mongodb`:** uma variante nova, para o SQL destas abas: aspas `"` e `` ` `` para nomes,
    maiúsculas sem aspas, e as listas de palavras e funções do que é traduzido.
    `Language::for_kind(Mongodb)` continua `MongoShell`. Custo: mais um braço nos `match` de dialeto.
-4. **A árvore guarda a posição de cada parte**, e todo erro tem uma. `AND`, `OR`, `+`, `*` e `||` em
-   sequência são uma lista plana, não uma árvore funda. A profundidade da árvore vai até 32 níveis,
-   verificada na leitura, para o texto gerado caber no limite de 100 do motor.
+4. **A árvore guarda a posição de cada parte**, e todo erro tem uma. `AND`, `OR`, `+` com `-`, `*` e `||`
+   em sequência são uma lista plana, não uma árvore funda. A profundidade da árvore vai até 16 níveis,
+   verificada na leitura, para o texto gerado caber no limite de 100 do motor (uma comparação ou um
+   `CASE` custa uns 4 níveis de JavaScript) e a leitura caber na pilha de um worker.
 5. **As colunas conhecidas vão ao resultado antes das linhas** (`Shape` com nomes dados), e nelas um
    campo ausente é `Value::Null`. Sem elas, vale a regra de hoje.
 6. **O módulo `parse` nasce antes de quem o usa** (Task 2 antes da 3), com

@@ -2,9 +2,9 @@
 
 use crate::lang::token::{Token, TokenKind};
 
-use super::super::error::{NameFault, SqlError, SqlErrorKind, Wanted};
+use super::super::error::{NameFault, SqlErrorKind, Wanted};
 use super::super::{ast::Span, literal, words};
-use super::{is_word, span, Parser};
+use super::{is_word, refusal_at, span, Parser, Refusal};
 
 /// The operators of a `SELECT`.
 const OPERATORS: &[&str] = &[
@@ -14,13 +14,12 @@ const OPERATORS: &[&str] = &[
 impl Parser<'_> {
     /// The refusal of the next token, or of the end of the text, where `wanted`
     /// goes.
-    pub(super) fn refuse(&self, wanted: Wanted) -> SqlError {
+    pub(super) fn refuse(&self, wanted: Wanted) -> Refusal {
         let Some(t) = self.peek() else {
-            let (what, at) = match self.open_comment {
-                Some(at) => (SqlErrorKind::UnclosedComment, at),
-                None => (SqlErrorKind::Unfinished(wanted), self.last_end()),
+            return match self.open_comment {
+                Some(at) => refusal_at(SqlErrorKind::UnclosedComment, at),
+                None => refusal_at(SqlErrorKind::Unfinished(wanted), self.last_end()),
             };
-            return SqlError { what, at };
         };
         let refusal = self.refuse_token(t, wanted);
         let Some((script, select_may_end)) = self.script() else {
@@ -39,7 +38,7 @@ impl Parser<'_> {
     }
 
     /// The refusal of `t`, the next token, by what it is.
-    fn refuse_token(&self, t: Token, wanted: Wanted) -> SqlError {
+    fn refuse_token(&self, t: Token, wanted: Wanted) -> Refusal {
         let text = self.text(t);
         let to = |end: usize| Span { end, ..span(t) };
         // The word glued to the token, as in `@x`.
@@ -61,8 +60,8 @@ impl Parser<'_> {
                 return self.refusal(SqlErrorKind::ArrayIndex, index);
             }
             TokenKind::Punct if self.subquery_at(0) => {
-                let (what, at) = (SqlErrorKind::Subquery, next.map_or(t.start, |n| n.start));
-                return SqlError { what, at };
+                let select = next.map_or(t.start, |next| next.start);
+                return refusal_at(SqlErrorKind::Subquery, select);
             }
             TokenKind::Operator if text == "::" => |_| SqlErrorKind::CastOperator,
             TokenKind::Operator => match glued {
@@ -83,11 +82,11 @@ impl Parser<'_> {
         self.refusal(kind, span(t))
     }
 
-    fn unexpected(&self, t: Token, wanted: Wanted) -> SqlError {
+    fn unexpected(&self, t: Token, wanted: Wanted) -> Refusal {
         self.refusal(|p| SqlErrorKind::Unexpected(p, wanted), span(t))
     }
 
-    fn refuse_operator(&self, t: Token, wanted: Wanted) -> SqlError {
+    fn refuse_operator(&self, t: Token, wanted: Wanted) -> Refusal {
         let text = self.text(t);
         if OPERATORS.contains(&text) {
             return self.unexpected(t, wanted);
@@ -104,7 +103,7 @@ impl Parser<'_> {
     }
 
     /// The refusal of the word `t`, the next token.
-    fn refuse_word(&self, t: Token, wanted: Wanted) -> SqlError {
+    fn refuse_word(&self, t: Token, wanted: Wanted) -> Refusal {
         if let Err(odd) = self.check_word(t) {
             return odd;
         }
@@ -112,6 +111,9 @@ impl Parser<'_> {
         let locks = ["UPDATE", "SHARE", "NO", "KEY"].iter();
         let next = self.word_at(1);
         let kind: fn(String) -> SqlErrorKind = match self.text(t).to_ascii_uppercase().as_str() {
+            word if words::is_reserved(word) && self.is_meant_as_a_name(wanted) => {
+                SqlErrorKind::ReservedName
+            }
             "UNION" | "INTERSECT" | "EXCEPT" => SqlErrorKind::SetOperation,
             "FETCH" if ends_select => |_| SqlErrorKind::Fetch,
             "FOR" if locks.clone().any(|w| w.eq_ignore_ascii_case(next)) => {
@@ -123,9 +125,6 @@ impl Parser<'_> {
                 if ends_select =>
             {
                 SqlErrorKind::ClauseOrder
-            }
-            word if words::is_reserved(word) && self.is_meant_as_a_name(wanted) => {
-                SqlErrorKind::ReservedName
             }
             _ => return self.unexpected(t, wanted),
         };
@@ -151,12 +150,8 @@ impl Parser<'_> {
     /// The refusal of the line of the next token when it does not start as SQL
     /// does, and seems to be JavaScript after a `SELECT` with no `;`. With it,
     /// whether the `SELECT` may have ended before that line.
-    fn script(&self) -> Option<(SqlError, bool)> {
-        let starts_line = |i: usize| {
-            let before = self.tokens[i - 1].end;
-            self.src[before..self.tokens[i].start].contains('\n')
-        };
-        let first = (1..=self.pos).rev().find(|&i| starts_line(i))?;
+    pub(super) fn script(&self) -> Option<(Refusal, bool)> {
+        let first = (1..=self.pos).rev().find(|&i| self.starts_line(i))?;
         let (before, rest) = self.tokens.split_at(first);
         // Inside parentheses or a `CASE`, the `SELECT` cannot have ended.
         let (mut open, mut from, mut after_dot) = (0usize, false, false);
@@ -179,17 +174,22 @@ impl Parser<'_> {
         if open > 0 || (!from && from_ahead) {
             return None;
         }
+        let may_end = before.last().is_some_and(|t| self.ends_a_value(*t));
         let t = rest[0];
         let text = self.text(t);
-        let calls = rest.get(1).is_some_and(|t| self.text(*t) == "(");
         let is_sql = match t.kind {
-            TokenKind::Punct => matches!(text, "," | ")"),
+            TokenKind::Punct => matches!(text, "," | ")") || text == "(" && !may_end,
             // `/` starts a regular expression, and `!` a negation.
             TokenKind::Operator => !text.starts_with(['/', '!']),
             TokenKind::Semicolon => true,
-            // `for (…)` is a loop.
-            _ if is_word(t) && text.eq_ignore_ascii_case("FOR") => !calls,
-            _ => is_word(t) && words::continues_a_select(text),
+            _ if is_word(t) && words::continues_a_select(text) => {
+                // `last = 3`, `first.x`, `desc(1)`, `for (…)`.
+                let after = rest.get(1).map_or("", |t| self.text(*t));
+                let is_code = after.starts_with(['=', '.', '['])
+                    || after == "(" && !words::may_go_before_parenthesis(text);
+                !(is_code && may_end)
+            }
+            _ => false,
         };
         if is_sql {
             return None;
@@ -200,7 +200,7 @@ impl Parser<'_> {
             end: line_end.map_or(self.src.len(), |end| t.start + end),
         };
         let script = self.refusal(SqlErrorKind::Script, line);
-        Some((script, before.last().is_some_and(|t| self.ends_a_value(*t))))
+        Some((script, may_end))
     }
 
     /// Whether a value, a name or a clause may end with `t`.

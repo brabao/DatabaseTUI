@@ -90,6 +90,63 @@ fn what_a_select_does_not_have() {
             "SELECT a FROM t WHERE a = 1 ^JOIN u ON a = b",
             ClauseOrder(s("JOIN")),
         ),
+        ("SELECT a FROM t LIMIT 5 ^LIMIT 6", ClauseOrder(s("LIMIT"))),
+        (
+            "SELECT a FROM t OFFSET 5 LIMIT 5 ^OFFSET 6",
+            ClauseOrder(s("OFFSET")),
+        ),
+        (
+            "SELECT a FROM t OFFSET 5 ^OFFSET 6",
+            ClauseOrder(s("OFFSET")),
+        ),
+        (
+            "SELECT a FROM t LIMIT 5, 6 ^OFFSET 7",
+            ClauseOrder(s("OFFSET")),
+        ),
+        (
+            "SELECT a FROM t OFFSET 7 LIMIT 5^, 6",
+            Unexpected(s(","), Wanted::Clause),
+        ),
+        (
+            "SELECT a FROM t ^ANTI JOIN u ON a = b",
+            OtherJoin(s("ANTI JOIN")),
+        ),
+        (
+            "SELECT a FROM t x ^semi join u ON a = b",
+            OtherJoin(s("semi join")),
+        ),
+        (
+            "SELECT a FROM t ^LEFT ANTI JOIN u ON a = b",
+            OtherJoin(s("LEFT ANTI JOIN")),
+        ),
+        (
+            "SELECT a FROM t ^RIGHT ANTI JOIN u ON a = b",
+            OtherJoin(s("RIGHT ANTI JOIN")),
+        ),
+        ("SELECT a FROM ^ONLY t", Hint(s("ONLY"))),
+        ("SELECT a FROM ^only (t)", Hint(s("only"))),
+        ("SELECT a FROM t JOIN ^ONLY u ON a = b", Hint(s("ONLY"))),
+        ("SELECT ^SQL_NO_CACHE a FROM t", Hint(s("SQL_NO_CACHE"))),
+        (
+            "SELECT ^SQL_CALC_FOUND_ROWS * FROM t",
+            Hint(s("SQL_CALC_FOUND_ROWS")),
+        ),
+        (
+            "SELECT DISTINCT ^sql_no_cache a FROM t",
+            Hint(s("sql_no_cache")),
+        ),
+        ("SELECT ^STRAIGHT_JOIN (a) FROM t", Hint(s("STRAIGHT_JOIN"))),
+        ("SELECT ^* EXCEPT (a) FROM t", AllExcept(s("* EXCEPT"))),
+        (
+            "SELECT ^p.* except (a) FROM t p",
+            AllExcept(s("p.* except")),
+        ),
+        (
+            "SELECT * ^EXCEPT SELECT a FROM t",
+            SetOperation(s("EXCEPT")),
+        ),
+        ("SELECT ^union FROM t", ReservedName(s("union"))),
+        ("SELECT a AS ^except, b FROM t", ReservedName(s("except"))),
         ("SELECT ^SOUNDEX(a) FROM t", UnknownFunction(s("SOUNDEX"))),
         ("SELECT ^LOWER() FROM t", Arguments(s("LOWER"), "(text)")),
         ("SELECT ^SUM(a, b) FROM t", Arguments(s("SUM"), "(number)")),
@@ -126,8 +183,25 @@ fn conditions_and_values_that_are_refused() {
         ),
         (
             "SELECT a FROM t WHERE ^a BETWEEN 1 AND NULL",
-            NullComparison(s("a BETWEEN 1 AND NULL")),
+            NullLimit(s("a BETWEEN 1 AND NULL")),
         ),
+        (
+            "SELECT a FROM t WHERE ^a NOT BETWEEN 1 AND NULL",
+            NullLimit(s("a NOT BETWEEN 1 AND NULL")),
+        ),
+        (
+            "SELECT a FROM t WHERE ^a BETWEEN (NULL) AND 1",
+            NullLimit(s("a BETWEEN (NULL) AND 1")),
+        ),
+        (
+            "SELECT a FROM t WHERE ^a BETWEEN NULL AND NULL",
+            NullComparison(s("a BETWEEN NULL AND NULL")),
+        ),
+        (
+            "SELECT a FROM t WHERE ^NULL BETWEEN 1 AND 2",
+            NullComparison(s("NULL BETWEEN 1 AND 2")),
+        ),
+        ("SELECT +^(a = 1) FROM t", ConditionAsValue(s("(a = 1)"))),
         (
             "SELECT CASE a WHEN ^NULL THEN 1 END FROM t",
             NullComparison(s("NULL")),
@@ -190,7 +264,7 @@ fn conditions_and_values_that_are_refused() {
         ),
         (
             "SELECT a FROM t LIMIT ^9223372036854775808",
-            NumberSize(s("9223372036854775808")),
+            CountSize(s("9223372036854775808")),
         ),
         (
             "SELECT a FROM t LIMIT ^1.5",
@@ -202,6 +276,21 @@ fn conditions_and_values_that_are_refused() {
         ),
         ("SELECT DATE ^'2026-13-01' FROM t", Date(s("'2026-13-01'"))),
         ("SELECT ISODate(^'x') FROM t", Date(s("'x'"))),
+        (
+            "SELECT TIMESTAMP ^'2026-01-01 10:30:00.123456' FROM t",
+            DatePrecision(s("'2026-01-01 10:30:00.123456'")),
+        ),
+        (
+            "SELECT ISODate(^'2026-01-01T10:30:00.1234Z') FROM t",
+            DatePrecision(s("'2026-01-01T10:30:00.1234Z'")),
+        ),
+        (
+            "SELECT TIMESTAMP ^'2026-01-01 10:30:00.123456 BRT' FROM t",
+            Date(s("'2026-01-01 10:30:00.123456 BRT'")),
+        ),
+        ("SELECT ^preço€ FROM t", NameCharacter(s("preço€"), '€')),
+        ("SELECT a.^b™ FROM t", NameCharacter(s("b™"), '™')),
+        ("SELECT a ^– 1 FROM t", Operator(s("–"), Some("-"))),
         ("SELECT ObjectId(^'x') FROM t", ObjectId(s("'x'"))),
         ("SELECT UUID(^'x') FROM t", Uuid(s("'x'"))),
         (
@@ -350,6 +439,16 @@ fn javascript_after_a_select_says_to_end_it() {
     for (before, line) in [
         (select, "db.b.find()"),
         (select, "ids"),
+        (select, "last = 3"),
+        (select, "first.x"),
+        (select, "first[0]"),
+        (select, "desc (1)"),
+        (select, "limit = 5"),
+        (select, "left.x = 1"),
+        (select, "over = 1"),
+        ("SELECT * FROM a ORDER BY b", "last = db.b.findOne()"),
+        ("SELECT * FROM a WHERE b = c", "(function () { f() })()"),
+        ("SELECT * FROM a WHERE b = c", "(1)"),
         ("SELECT * FROM a x", "ids"),
         ("SELECT * FROM a LIMIT 5", "const x = 1"),
         ("SELECT * FROM a WHERE a = 1", "db.b.find()"),
@@ -375,11 +474,22 @@ fn javascript_after_a_select_says_to_end_it() {
         ("SELECT * FROM t WHERE (\n a = 1 b\n)", "b"),
         ("SELECT * FROM t\nWHERE a = 1 b", "b"),
         ("SELECT * FROM t\nLIMIT x", "x"),
+        ("SELECT * FROM t ORDER\nBY (a) b", "b"),
+        ("SELECT * FROM t WHERE\n(a = 1) b", "b"),
+        ("SELECT a FROM t WHERE a = 1\nAND (b = 1) c", "c"),
     ] {
         let SqlErrorKind::Unexpected(part, _) = refused(text).what else {
             panic!("{text}: {:?}", refused(text));
         };
         assert_eq!(part, what);
+    }
+    // The `(` of a function may be on another line, inside what is still open.
+    for text in [
+        "SELECT soundex\n(a) FROM t",
+        "SELECT * FROM t WHERE (soundex\n(a) = 1)",
+    ] {
+        let what = SqlErrorKind::UnknownFunction(s("soundex"));
+        assert_eq!(refused(text).what, what, "{text}");
     }
     let cast = refused("SELECT * FROM t WHERE\n  a::date = b");
     assert_eq!(cast.what, SqlErrorKind::CastOperator);

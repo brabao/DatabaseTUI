@@ -1,13 +1,14 @@
 //! Reads a `SELECT` into its [tree](super::ast).
 //!
 //! A recursive descent over the tokens of the SQL lexer: the clauses and the
-//! names here, conditions and expressions in [`expr`], and in [`refuse`] what
-//! to say of a token that does not fit. The kind of a token is only a hint:
-//! what a number, a word or a quoted text is comes from its characters.
+//! names here, conditions and expressions in [`expr`], functions in [`call`],
+//! and in [`refuse`] what to say of a token that does not fit. The kind of a
+//! token is only a hint: what a number, a word or a quoted text is comes from
+//! its characters.
 //!
 //! No text overflows the stack. Whatever recurses goes through
 //! [`Parser::nested`], and every node of the tree through [`tall`]; both stop
-//! at [`MAX_DEPTH`] levels. `a + b + c…`, and the same with `*`, `||`, `AND`
+//! at [`MAX_DEPTH`] levels. `a + b - c…`, and the same with `*`, `||`, `AND`
 //! and `OR`, is one level however long it is.
 
 use crate::lang::token::{Token, TokenKind};
@@ -19,6 +20,9 @@ use super::ast::{
 use super::error::{is_hidden, part, SqlError, SqlErrorKind, Wanted};
 use super::{literal, skip_comments, words};
 
+mod call;
+#[cfg(test)]
+mod depth_tests;
 mod expr;
 #[cfg(test)]
 mod refusal_tests;
@@ -30,10 +34,14 @@ mod tests;
 /// [`split_statements`](crate::mongo::split_statements) gives it: comments may
 /// come before it, and one `;` after it.
 pub(crate) fn parse(statement: &str) -> Result<Select, SqlError> {
-    Parser::new(statement).select()
+    Parser::new(statement).select().map_err(|refusal| *refusal)
 }
 
-type Parsed<T> = Result<T, SqlError>;
+/// What the reading ends with when it stops. In a box, as the nodes are: the
+/// stack holds one of each for every level.
+type Refusal = Box<SqlError>;
+
+type Parsed<T> = Result<T, Refusal>;
 
 struct Parser<'s> {
     src: &'s str,
@@ -51,7 +59,7 @@ struct Parser<'s> {
 
 /// A node and how many levels it has.
 struct Tall<T> {
-    node: T,
+    node: Box<T>,
     height: usize,
 }
 
@@ -59,11 +67,14 @@ struct Tall<T> {
 /// not too deep.
 fn tall<T>(node: T, height: usize, at: usize) -> Parsed<Tall<T>> {
     if height >= MAX_DEPTH {
-        let what = SqlErrorKind::TooDeep;
-        return Err(SqlError { what, at });
+        return Err(refusal_at(SqlErrorKind::TooDeep, at));
     }
-    let height = height + 1;
+    let (node, height) = (Box::new(node), height + 1);
     Ok(Tall { node, height })
+}
+
+fn refusal_at(what: SqlErrorKind, at: usize) -> Refusal {
+    Box::new(SqlError { what, at })
 }
 
 /// Whether `t` is a word with no quotes.
@@ -181,6 +192,13 @@ impl<'s> Parser<'s> {
         self.peek().map_or_else(|| self.last_end(), |t| t.start)
     }
 
+    /// Whether the token of index `i` is on a later line than the one before it.
+    fn starts_line(&self, i: usize) -> bool {
+        let before = i.checked_sub(1).and_then(|i| self.tokens.get(i));
+        let gap = before.zip(self.tokens.get(i));
+        gap.is_some_and(|(before, t)| self.src[before.end..t.start].contains('\n'))
+    }
+
     /// Where the token before the next one ends.
     fn last_end(&self) -> usize {
         let last = self.pos.checked_sub(1).and_then(|i| self.tokens.get(i));
@@ -194,18 +212,15 @@ impl<'s> Parser<'s> {
     }
 
     /// The refusal of `span`, with its text.
-    fn refusal(&self, what: impl FnOnce(String) -> SqlErrorKind, span: Span) -> SqlError {
-        SqlError {
-            what: what(part(&self.src[span.start..span.end])),
-            at: span.start,
-        }
+    fn refusal(&self, what: impl FnOnce(String) -> SqlErrorKind, span: Span) -> Refusal {
+        let text = part(&self.src[span.start..span.end]);
+        refusal_at(what(text), span.start)
     }
 
     /// Reads with `read` one level deeper.
     fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
         if self.level >= MAX_DEPTH {
-            let (what, at) = (SqlErrorKind::TooDeep, self.here());
-            return Err(SqlError { what, at });
+            return Err(refusal_at(SqlErrorKind::TooDeep, self.here()));
         }
         self.level += 1;
         let out = read(self);
@@ -217,11 +232,11 @@ impl<'s> Parser<'s> {
 
     fn select(mut self) -> Parsed<Select> {
         if self.at_any(&["WITH"]) {
-            let (what, at) = (SqlErrorKind::With, self.here());
-            return Err(SqlError { what, at });
+            return Err(refusal_at(SqlErrorKind::With, self.here()));
         }
         self.expect_word("SELECT")?;
         let distinct = self.eat_word("DISTINCT");
+        self.no_hint()?;
         let items = self.list(|p| p.item(distinct))?;
         self.from()?;
         let from = self.source()?;
@@ -274,6 +289,21 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// Refuses a word that tells another database how to run the `SELECT`. With
+    /// what goes after a column, it is one.
+    fn no_hint(&self) -> Parsed<()> {
+        let is_column = self.peek_at(1).is_none_or(|t| {
+            let after = self.text(t).to_ascii_uppercase();
+            matches!(after.as_str(), "," | "." | "AS" | "FROM")
+        });
+        match self.peek() {
+            Some(t) if words::is_hint(self.text(t)) && !is_column => {
+                Err(self.refusal(SqlErrorKind::Hint, span(t)))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn item(&mut self, distinct: bool) -> Parsed<Item> {
         let start = self.here();
         let all = if self.eat_sign("*") {
@@ -286,6 +316,11 @@ impl<'s> Parser<'s> {
             let value = self.value()?;
             return Ok(Item::Value(value, self.alias()?));
         };
+        let excepts = self.at_any(&["EXCEPT", "EXCLUDE"]);
+        if excepts && self.sign_at(1, "(") && !self.subquery_at(1) {
+            self.next();
+            return Err(self.refusal(SqlErrorKind::AllExcept, self.since(start)));
+        }
         match distinct {
             true => Err(self.refusal(SqlErrorKind::DistinctAll, self.since(start))),
             false => Ok(all),
@@ -300,8 +335,7 @@ impl<'s> Parser<'s> {
         let ends = self.peek().is_none() && self.open_comment.is_none();
         let clauses = ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET"];
         if ends || self.sign_at(0, ";") || self.at_any(&clauses) {
-            let (what, at) = (SqlErrorKind::NoFrom, self.here());
-            return Err(SqlError { what, at });
+            return Err(refusal_at(SqlErrorKind::NoFrom, self.here()));
         }
         Err(self.refuse(Wanted::Either(",", "FROM")))
     }
@@ -309,11 +343,9 @@ impl<'s> Parser<'s> {
     /// The name after `AS`, or alone on the line of what it names: a word on
     /// the next line may be JavaScript.
     fn alias(&mut self) -> Parsed<Option<Alias>> {
-        if !self.eat_word("AS") {
-            let new_line = self.src[self.last_end()..self.here()].contains('\n');
-            if new_line || !self.is_name(0) {
-                return Ok(None);
-            }
+        let has_as = self.eat_word("AS");
+        if !has_as && (self.starts_line(self.pos) || !self.is_name(0)) {
+            return Ok(None);
         }
         let at = At(self.here());
         let name = self.name(Wanted::Name)?;
@@ -325,6 +357,13 @@ impl<'s> Parser<'s> {
         let start = self.here();
         if !self.is_name(0) {
             return Err(self.refuse(Wanted::Collection));
+        }
+        // `FROM ONLY t`.
+        let more = self.is_name(1) || self.sign_at(1, "(");
+        if let Some(t) = self.peek().filter(|_| self.at_any(&["ONLY"])) {
+            if more && !self.starts_line(self.pos + 1) {
+                return Err(self.refusal(SqlErrorKind::Hint, span(t)));
+            }
         }
         let mut collection = self.collection_part()?;
         loop {
@@ -345,18 +384,24 @@ impl<'s> Parser<'s> {
         if collection.starts_with('$') {
             Name::new(&collection, start)?;
         }
-        let name = match self.alias()? {
-            Some(alias) => alias.name,
+        let at = At(start);
+        // `t ANTI JOIN u` has no alias.
+        let alias = match self.at_kind_of_join() {
+            true => None,
+            false => self.alias()?,
+        };
+        let (name, name_at) = match alias {
+            Some(alias) => (alias.name, alias.at),
             None => {
                 let last = collection.rsplit('.').next().unwrap_or_default();
-                Name::new(last, start)?
+                (Name::new(last, start)?, at)
             }
         };
-        let at = At(start);
         Ok(Source {
             collection,
             name,
             at,
+            name_at,
         })
     }
 
@@ -387,33 +432,43 @@ impl<'s> Parser<'s> {
         found.then_some(text)
     }
 
+    /// Whether the next words are a join that is not of the standard.
+    fn at_kind_of_join(&self) -> bool {
+        let is_kind = self.at_any(&["ANTI", "SEMI", "ASOF"]);
+        is_kind && self.word_at(1).eq_ignore_ascii_case("JOIN")
+    }
+
     fn joins(&mut self) -> Parsed<Vec<Join>> {
         let mut joins = Vec::new();
         loop {
             let start = self.here();
-            let kind = if self.at_any(&["JOIN"]) || self.eat_word("INNER") {
-                JoinKind::Inner
-            } else if self.eat_word("LEFT") {
+            let is_left = self.eat_word("LEFT");
+            if is_left {
                 self.eat_word("OUTER");
-                JoinKind::Left
-            } else if self.at_any(&["RIGHT", "FULL", "CROSS"]) {
-                let right = self.at_any(&["RIGHT"]);
+            }
+            let is_right = self.at_any(&["RIGHT"]);
+            if is_right || self.at_any(&["FULL", "CROSS"]) || self.at_kind_of_join() {
                 self.next();
                 self.eat_word("OUTER");
+                // `RIGHT ANTI JOIN`.
+                let is_kind = self.at_kind_of_join();
+                self.pos += usize::from(is_kind);
                 self.expect_word("JOIN")?;
-                let mut refusal = self.refusal(SqlErrorKind::OtherJoin, self.since(start));
-                if right {
-                    refusal.what = SqlErrorKind::RightJoin;
-                }
-                return Err(refusal);
-            } else if self.at_any(&["NATURAL"]) {
+                let refusal = self.refusal(SqlErrorKind::OtherJoin, self.since(start));
+                return Err(match is_right && !is_kind {
+                    true => refusal_at(SqlErrorKind::RightJoin, start),
+                    false => refusal,
+                });
+            }
+            if self.at_any(&["NATURAL"]) {
                 return Err(self.join_by_name());
-            } else if self.sign_at(0, ",") {
-                let (what, at) = (SqlErrorKind::CommaJoin, start);
-                return Err(SqlError { what, at });
-            } else {
+            }
+            if self.sign_at(0, ",") && !is_left {
+                return Err(refusal_at(SqlErrorKind::CommaJoin, start));
+            }
+            if !is_left && !self.eat_word("INNER") && !self.at_any(&["JOIN"]) {
                 return Ok(joins);
-            };
+            }
             self.expect_word("JOIN")?;
             let source = self.source()?;
             if self.at_any(&["USING"]) {
@@ -421,12 +476,16 @@ impl<'s> Parser<'s> {
             }
             self.expect_word("ON")?;
             let on = self.condition()?;
+            let kind = match is_left {
+                true => JoinKind::Left,
+                false => JoinKind::Inner,
+            };
             joins.push(Join { kind, source, on });
         }
     }
 
     /// The refusal of the next word, `NATURAL` or `USING`.
-    fn join_by_name(&mut self) -> SqlError {
+    fn join_by_name(&mut self) -> Refusal {
         let start = self.here();
         self.next();
         self.refusal(SqlErrorKind::JoinByName, self.since(start))
@@ -452,21 +511,22 @@ impl<'s> Parser<'s> {
         Ok(Order { by, descending })
     }
 
-    /// The rows of `LIMIT` and the ones of `OFFSET`.
+    /// The rows of `LIMIT` and the ones of `OFFSET`, which go in any order.
     fn limit(&mut self) -> Parsed<(Option<u64>, Option<u64>)> {
-        let mut limit = None;
-        if self.eat_word("LIMIT") {
-            let first = self.count()?;
-            if self.eat_sign(",") {
-                return Ok((Some(self.count()?), Some(first)));
+        let (mut limit, mut offset) = (None, None);
+        loop {
+            if limit.is_none() && self.eat_word("LIMIT") {
+                limit = Some(self.count()?);
+                if offset.is_none() && self.eat_sign(",") {
+                    offset = limit;
+                    limit = Some(self.count()?);
+                }
+            } else if offset.is_none() && self.eat_word("OFFSET") {
+                offset = Some(self.count()?);
+            } else {
+                return Ok((limit, offset));
             }
-            limit = Some(first);
         }
-        let offset = match self.eat_word("OFFSET") {
-            true => Some(self.count()?),
-            false => None,
-        };
-        Ok((limit, offset))
     }
 
     fn count(&mut self) -> Parsed<u64> {
@@ -476,7 +536,7 @@ impl<'s> Parser<'s> {
         };
         // The server counts rows in 64 bits with a sign.
         let Ok(rows) = self.text(t).parse::<i64>() else {
-            return Err(self.refusal(SqlErrorKind::NumberSize, span(t)));
+            return Err(self.refusal(SqlErrorKind::CountSize, span(t)));
         };
         self.next();
         Ok(rows.unsigned_abs())
@@ -522,25 +582,42 @@ impl<'s> Parser<'s> {
         let text = self.text(t);
         // A mark that goes over a letter has no width.
         let is_mark = |c| unicode_width::UnicodeWidthChar::width(c) == Some(0);
-        let is_odd = |c: &char| {
-            is_hidden(*c) || !(c.is_alphanumeric() || matches!(c, '_' | '$') || is_mark(*c))
+        let is_odd = |c: char| {
+            is_hidden(c) || !(c.is_alphanumeric() || matches!(c, '_' | '$') || is_mark(c))
         };
-        match text.chars().find(is_odd) {
-            Some(c) => Err(SqlError {
-                what: SqlErrorKind::OddCharacter(part(text), c),
-                at: t.start,
-            }),
-            None => Ok(()),
-        }
+        let Some((at, c)) = text.char_indices().find(|&(_, c)| is_odd(c)) else {
+            return Ok(());
+        };
+        let quotes = "‘’‚‛“”„‟´′″«»‹›＇＂";
+        Err(match c {
+            c if is_hidden(c) || quotes.contains(c) => {
+                self.refusal(|p| SqlErrorKind::OddCharacter(p, c), span(t))
+            }
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => {
+                let what = SqlErrorKind::Operator(c.to_string(), Some("-"));
+                refusal_at(what, t.start + at)
+            }
+            c => self.refusal(|p| SqlErrorKind::NameCharacter(p, c), span(t)),
+        })
     }
 
     /// The next token as a name.
     fn name(&mut self, wanted: Wanted) -> Parsed<Name> {
-        if !self.is_name(0) {
-            return Err(self.refuse(wanted));
+        match self.is_name(0) {
+            true => self.any_name(),
+            false => Err(self.refuse(wanted)),
+        }
+    }
+
+    /// The next token as a name after a dot, where no word is reserved.
+    fn any_name(&mut self) -> Parsed<Name> {
+        if !self.is_any_name(0) {
+            return Err(self.refuse(Wanted::Name));
         }
         let at = self.here();
-        Name::new(&self.name_text()?, at)
+        let quoted = self.src[at..].starts_with('"');
+        let name = Name::new(&self.name_text()?, at)?;
+        Ok(name.written_in_double_quotes(quoted))
     }
 
     /// A path: names with dots between them, of which only the first cannot be
@@ -548,16 +625,12 @@ impl<'s> Parser<'s> {
     fn path(&mut self) -> Parsed<Vec<Name>> {
         let mut path = vec![self.name(Wanted::Value)?];
         while self.eat_sign(".") {
-            if !self.is_any_name(0) {
-                return Err(self.refuse(Wanted::Name));
-            }
-            let at = self.here();
-            path.push(Name::new(&self.name_text()?, at)?);
+            path.push(self.any_name()?);
         }
         Ok(path)
     }
 
     fn value(&mut self) -> Parsed<Expr> {
-        Ok(self.tall_value()?.node)
+        Ok(*self.tall_value()?.node)
     }
 }

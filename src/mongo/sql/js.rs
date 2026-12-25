@@ -38,6 +38,8 @@ pub(crate) enum Js {
     Field(Vec<Name>),
     /// The same inside a variable: `"$$ROOT.a.b"`.
     Var(&'static str, Vec<Name>),
+    /// The same inside a variable of [`Key::Internal`]: `"$$v0.a.b"`.
+    InternalVar(&'static str, usize, Vec<Name>),
     /// A constructor of the shell: `ISODate("…")`.
     Call(&'static str, Vec<Js>),
     /// The keys are written in this order, but JavaScript puts the ones that are
@@ -108,14 +110,8 @@ fn inline(js: &Js, f: &mut Formatter<'_>) -> fmt::Result {
             path_inside(path, f)?;
             f.write_char('"')
         }
-        Js::Var(name, path) => {
-            write!(f, "\"$${name}")?;
-            if !path.is_empty() {
-                f.write_char('.')?;
-            }
-            path_inside(path, f)?;
-            f.write_char('"')
-        }
+        Js::Var(name, path) => variable(format_args!("{name}"), path, f),
+        Js::InternalVar(name, n, path) => variable(format_args!("{name}{n}"), path, f),
         Js::Call(name, args) => {
             write!(f, "{name}(")?;
             list(args, f, inline)?;
@@ -136,6 +132,16 @@ fn inline(js: &Js, f: &mut Formatter<'_>) -> fmt::Result {
             f.write_char('}')
         }
     }
+}
+
+/// Writes the value of `path` inside the variable `name`.
+fn variable(name: fmt::Arguments<'_>, path: &[Name], f: &mut Formatter<'_>) -> fmt::Result {
+    write!(f, "\"$${name}")?;
+    if !path.is_empty() {
+        f.write_char('.')?;
+    }
+    path_inside(path, f)?;
+    f.write_char('"')
 }
 
 /// Writes `items` with `write`, and `, ` between them.
@@ -335,6 +341,8 @@ mod tests {
             (Js::Field(path(&["a", "b c", "d\"e"])), r#""$a.b c.d\"e""#),
             (Js::Var("ROOT", vec![]), "\"$$ROOT\""),
             (Js::Var("ROOT", path(&["a", "b"])), "\"$$ROOT.a.b\""),
+            (Js::InternalVar("v", 0, vec![]), "\"$$v0\""),
+            (Js::InternalVar("v", 12, path(&["a", "b"])), "\"$$v12.a.b\""),
             (
                 Js::Call("ObjectId", vec![Js::Str("65".into())]),
                 "ObjectId(\"65\")",

@@ -52,6 +52,17 @@ pub(crate) const RESERVED: &[&str] = &[
     "WITH",
 ];
 
+/// The words after `SELECT` that tell another database how to run it.
+const HINTS: &[&str] = &[
+    "HIGH_PRIORITY",
+    "SQL_BIG_RESULT",
+    "SQL_BUFFER_RESULT",
+    "SQL_CALC_FOUND_ROWS",
+    "SQL_NO_CACHE",
+    "SQL_SMALL_RESULT",
+    "STRAIGHT_JOIN",
+];
+
 /// The words that may start a line of a `SELECT`, besides the reserved ones.
 const STARTS_A_LINE: &[&str] = &[
     "ASC", "BY", "DESC", "ESCAPE", "FIRST", "LAST", "NULLS", "OVER",
@@ -66,9 +77,23 @@ pub(crate) fn is_reserved(word: &str) -> bool {
     is_in(RESERVED, word)
 }
 
+/// Whether `word`, in any case, is one of [`HINTS`].
+pub(super) fn is_hint(word: &str) -> bool {
+    is_in(HINTS, word)
+}
+
 /// Whether a line that starts with `word` goes on with a `SELECT`.
 pub(super) fn continues_a_select(word: &str) -> bool {
     is_reserved(word) || is_in(STARTS_A_LINE, word)
+}
+
+/// Whether a `(` may come after `word` in a `SELECT`, when it is one of the
+/// words that [continue](continues_a_select) one.
+pub(super) fn may_go_before_parenthesis(word: &str) -> bool {
+    let never = [
+        "ASC", "DESC", "FIRST", "FOR", "LAST", "LIMIT", "NULLS", "OFFSET",
+    ];
+    !is_in(&never, word)
 }
 
 /// A function of [`FUNCTIONS`].

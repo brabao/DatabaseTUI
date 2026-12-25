@@ -2090,6 +2090,8 @@ pub enum Msg {
     SqlNameNul,
     /// SELECT on MongoDB: `{part}` has a character (`{code}`) that looks like one of SQL.
     SqlOddCharacter,
+    /// SELECT on MongoDB: word `{part}` has `{char}`, which only a quoted name has.
+    SqlNameCharacter,
     /// SELECT on MongoDB: text `{part}` has no closing quote.
     SqlUnclosedText,
     /// SELECT on MongoDB: name `{part}` has no closing quote.
@@ -2128,6 +2130,8 @@ pub enum Msg {
     SqlCastType,
     /// SELECT on MongoDB: `{part}` compares with `NULL`.
     SqlNullComparison,
+    /// SELECT on MongoDB: `{part}` is a `BETWEEN` with a `NULL` limit.
+    SqlNullLimit,
     /// SELECT on MongoDB: `NULL` in a `NOT IN`.
     SqlNullInNotIn,
     /// SELECT on MongoDB: condition `{part}` used as a value.
@@ -2138,6 +2142,8 @@ pub enum Msg {
     SqlIsTruth,
     /// SELECT on MongoDB: `{part}` in a `SELECT DISTINCT`.
     SqlDistinctAll,
+    /// SELECT on MongoDB: `{part}` is `* EXCEPT`.
+    SqlAllExcept,
     /// SELECT on MongoDB: aggregate `{part}` has a `DISTINCT`.
     SqlDistinctAggregate,
     /// SELECT on MongoDB: `{part}` is the pattern of a `LIKE` and not a text.
@@ -2148,8 +2154,12 @@ pub enum Msg {
     SqlNumber,
     /// SELECT on MongoDB: number `{part}` does not fit.
     SqlNumberSize,
+    /// SELECT on MongoDB: `{part}` rows are more than `{n}`.
+    SqlCountSize,
     /// SELECT on MongoDB: `{part}` is not a date.
     SqlDate,
+    /// SELECT on MongoDB: time `{part}` has more than milliseconds.
+    SqlDatePrecision,
     /// SELECT on MongoDB: `{part}` is not an ObjectId.
     SqlObjectId,
     /// SELECT on MongoDB: `{part}` is not a UUID.
@@ -2164,6 +2174,8 @@ pub enum Msg {
     SqlFetch,
     /// SELECT on MongoDB: `{part}` is `FOR UPDATE` or another of its kind.
     SqlLock,
+    /// SELECT on MongoDB: `{part}` is a word that changes how other databases run a SELECT.
+    SqlHint,
     /// SELECT on MongoDB: operator `{part}`, with nothing to use instead.
     SqlOperator,
     /// SELECT on MongoDB: operator `{part}`, with `{other}` to use instead.
@@ -4644,8 +4656,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlWantedEither) => "`{a}` ou `{b}`",
         (Locale::En, Msg::SqlWantedClause) => "another clause, or `;` to end the SELECT",
         (Locale::PtBr, Msg::SqlWantedClause) => "outra cláusula, ou `;` para terminar o SELECT",
-        (Locale::En, Msg::SqlClauseOrder) => "`{part}` is out of order: FROM, JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.",
-        (Locale::PtBr, Msg::SqlClauseOrder) => "`{part}` está fora de ordem: FROM, JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.",
+        (Locale::En, Msg::SqlClauseOrder) => "`{part}` is repeated or out of order: FROM, JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.",
+        (Locale::PtBr, Msg::SqlClauseOrder) => "`{part}` está repetido ou fora de ordem: FROM, JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.",
         (Locale::En, Msg::SqlReservedName) => "`{part}` is a word of SQL: to use it as a name, write \"{part}\", with the quotes.",
         (Locale::PtBr, Msg::SqlReservedName) => "`{part}` é uma palavra do SQL: para usar como nome, escreva \"{part}\", com as aspas.",
         (Locale::En, Msg::SqlNameEmpty) => "A name cannot be empty.",
@@ -4658,6 +4670,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlNameNul) => "`{part}` não pode ser um nome: tem o caractere NUL.",
         (Locale::En, Msg::SqlOddCharacter) => "`{part}` has the character {code}, not of SQL: use plain blanks, and `'` around a text.",
         (Locale::PtBr, Msg::SqlOddCharacter) => "`{part}` tem o caractere {code}, que não é do SQL: use espaços comuns, e `'` em volta de um texto.",
+        (Locale::En, Msg::SqlNameCharacter) => "`{part}` has `{char}`, which a name has only between quotes: put `\"` around it.",
+        (Locale::PtBr, Msg::SqlNameCharacter) => "`{part}` tem `{char}`, que um nome só tem entre aspas: ponha `\"` em volta dele.",
         (Locale::En, Msg::SqlUnclosedText) => "`{part}` starts a text that does not end: close it with `'`.",
         (Locale::PtBr, Msg::SqlUnclosedText) => "`{part}` começa um texto que não termina: feche com `'`.",
         (Locale::En, Msg::SqlUnclosedName) => "`{part}` starts a name that does not end: close it with the same quote.",
@@ -4696,16 +4710,20 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlCastType) => "`{part}` não é um tipo do CAST aqui: use {list}.",
         (Locale::En, Msg::SqlNullComparison) => "`{part}` is never true, as nothing equals NULL: use `IS NULL` or `IS NOT NULL`.",
         (Locale::PtBr, Msg::SqlNullComparison) => "`{part}` nunca é verdadeiro, pois nada é igual a NULL: use `IS NULL` ou `IS NOT NULL`.",
+        (Locale::En, Msg::SqlNullLimit) => "`{part}` has a NULL limit, which compares with nothing: compare with the other one alone.",
+        (Locale::PtBr, Msg::SqlNullLimit) => "`{part}` tem um limite NULL, que não se compara com nada: compare só com o outro.",
         (Locale::En, Msg::SqlNullInNotIn) => "`NULL` in the list makes NOT IN never true: take it out and add `AND … IS NOT NULL`.",
         (Locale::PtBr, Msg::SqlNullInNotIn) => "`NULL` na lista faz o NOT IN nunca ser verdadeiro: tire-o e acrescente `AND … IS NOT NULL`.",
         (Locale::En, Msg::SqlConditionAsValue) => "`{part}` is a condition, not a value: use `CASE WHEN … THEN TRUE ELSE FALSE END`.",
         (Locale::PtBr, Msg::SqlConditionAsValue) => "`{part}` é uma condição, não um valor: use `CASE WHEN … THEN TRUE ELSE FALSE END`.",
-        (Locale::En, Msg::SqlValueAsCondition) => "`{part}` alone is not a condition: compare it, as in `{part} = TRUE`.",
-        (Locale::PtBr, Msg::SqlValueAsCondition) => "`{part}` sozinho não é uma condição: compare, como em `{part} = TRUE`.",
+        (Locale::En, Msg::SqlValueAsCondition) => "`{part}` alone is not a condition: compare it, as in `a = TRUE`.",
+        (Locale::PtBr, Msg::SqlValueAsCondition) => "`{part}` sozinho não é uma condição: compare, como em `a = TRUE`.",
         (Locale::En, Msg::SqlIsTruth) => "`{part}` is not accepted: use `= TRUE` or `= FALSE`, with `OR … IS NULL` to keep the empty ones.",
         (Locale::PtBr, Msg::SqlIsTruth) => "`{part}` não é aceito: use `= TRUE` ou `= FALSE`, com `OR … IS NULL` para manter os vazios.",
         (Locale::En, Msg::SqlDistinctAll) => "`{part}` is not accepted in a SELECT DISTINCT: name the columns.",
         (Locale::PtBr, Msg::SqlDistinctAll) => "`{part}` não é aceito num SELECT DISTINCT: diga as colunas.",
+        (Locale::En, Msg::SqlAllExcept) => "`{part}` is not accepted: name the columns, or use JavaScript (`$unset`).",
+        (Locale::PtBr, Msg::SqlAllExcept) => "`{part}` não é aceito: diga as colunas, ou use JavaScript (`$unset`).",
         (Locale::En, Msg::SqlDistinctAggregate) => "`{part}` is not accepted: only COUNT takes a DISTINCT.",
         (Locale::PtBr, Msg::SqlDistinctAggregate) => "`{part}` não é aceito: só o COUNT aceita um DISTINCT.",
         (Locale::En, Msg::SqlLikePattern) => "`{part}` is not accepted after LIKE: the pattern is a text written there, as in `LIKE 'a%'`.",
@@ -4716,8 +4734,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlNumber) => "`{part}` não é um número do SQL: use dígitos, com ponto e expoente se preciso (`1.5e3`).",
         (Locale::En, Msg::SqlNumberSize) => "`{part}` does not fit in 64 bits: use `CAST('…' AS DECIMAL)`.",
         (Locale::PtBr, Msg::SqlNumberSize) => "`{part}` não cabe em 64 bits: use `CAST('…' AS DECIMAL)`.",
+        (Locale::En, Msg::SqlCountSize) => "`{part}` is too many rows: the most is {n}.",
+        (Locale::PtBr, Msg::SqlCountSize) => "`{part}` são linhas demais: o máximo é {n}.",
         (Locale::En, Msg::SqlDate) => "`{part}` is not a date here: write `DATE '2026-01-31'` or `TIMESTAMP '2026-01-31 10:30:00'`.",
         (Locale::PtBr, Msg::SqlDate) => "`{part}` não é uma data aqui: escreva `DATE '2026-01-31'` ou `TIMESTAMP '2026-01-31 10:30:00'`.",
+        (Locale::En, Msg::SqlDatePrecision) => "`{part}` is too precise: a date of MongoDB has at most milliseconds.",
+        (Locale::PtBr, Msg::SqlDatePrecision) => "`{part}` é preciso demais: uma data do MongoDB tem no máximo milissegundos.",
         (Locale::En, Msg::SqlObjectId) => "`{part}` is not an ObjectId, which has 24 hexadecimal digits.",
         (Locale::PtBr, Msg::SqlObjectId) => "`{part}` não é um ObjectId, que tem 24 dígitos hexadecimais.",
         (Locale::En, Msg::SqlUuid) => "`{part}` is not a UUID, such as `'123e4567-e89b-12d3-a456-426614174000'`.",
@@ -4732,6 +4754,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SqlFetch) => "`FETCH` não é aceito: use `LIMIT`.",
         (Locale::En, Msg::SqlLock) => "`{part}` is not accepted: MongoDB does not lock what a SELECT reads. Take it out.",
         (Locale::PtBr, Msg::SqlLock) => "`{part}` não é aceito: o MongoDB não trava o que um SELECT lê. Tire essa parte.",
+        (Locale::En, Msg::SqlHint) => "`{part}` is not accepted: MongoDB has nothing like it. Take it out (a name goes between `\"`).",
+        (Locale::PtBr, Msg::SqlHint) => "`{part}` não é aceito: o MongoDB não tem nada assim. Tire (um nome vai entre `\"`).",
         (Locale::En, Msg::SqlOperator) => "`{part}` is not accepted; the operators are `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `||`.",
         (Locale::PtBr, Msg::SqlOperator) => "`{part}` não é aceito; os operadores são `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `||`.",
         (Locale::En, Msg::SqlOperatorUse) => "`{part}` is not accepted: use `{other}`.",

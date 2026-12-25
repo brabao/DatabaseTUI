@@ -94,25 +94,37 @@ fn day(text: &str) -> Option<(Date, &str)> {
     Some((Date::new(year, month as i8, day as i8).ok()?, rest))
 }
 
-/// `10:30`, `10:30:00` or `10:30:00.123` at the start of `text`, and the rest.
-fn time(text: &str) -> Option<(Time, &str)> {
+/// Why a text is not a date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DateFault {
+    /// It has another form, or is a day or an hour that does not exist.
+    Form,
+    /// It has a part smaller than a millisecond, which a date of MongoDB does
+    /// not hold.
+    Precision,
+}
+
+/// `10:30`, `10:30:00` or `10:30:00.123` at the start of `text`, whether it is
+/// more than whole milliseconds, and the rest.
+fn time(text: &str) -> Option<(Time, bool, &str)> {
     let (hour, rest) = field(text, 2)?;
     let (minute, mut rest) = field(rest.strip_prefix(':')?, 2)?;
-    let (mut second, mut nanos) = (0, 0);
+    let (mut second, mut millis, mut is_finer) = (0, 0, false);
     if let Some(after) = rest.strip_prefix(':') {
         (second, rest) = field(after, 2)?;
         if let Some(after) = rest.strip_prefix('.') {
             let (fraction, after) = digits(after);
-            // A date of MongoDB has milliseconds and nothing below them.
-            if fraction.is_empty() || fraction.len() > 3 {
+            if fraction.is_empty() {
                 return None;
             }
-            nanos = format!("{fraction:0<9}").parse().ok()?;
+            let (kept, finer) = fraction.split_at(fraction.len().min(3));
+            millis = format!("{kept:0<3}").parse::<i32>().ok()?;
+            is_finer = finer.bytes().any(|b| b != b'0');
             rest = after;
         }
     }
-    let time = Time::new(hour as i8, minute as i8, second as i8, nanos).ok()?;
-    Some((time, rest))
+    let time = Time::new(hour as i8, minute as i8, second as i8, millis * 1_000_000).ok()?;
+    Some((time, is_finer, rest))
 }
 
 /// The offset `text` is: nothing or `Z` (UTC), `-03`, `-03:00` or `-0300`.
@@ -141,25 +153,35 @@ fn offset(text: &str) -> Option<Offset> {
 }
 
 /// The date of `DATE 'text'`: a day alone, at midnight UTC.
-pub(super) fn date(text: &str) -> Option<Timestamp> {
-    let (day, rest) = day(text)?;
-    if !rest.is_empty() {
-        return None;
-    }
-    Offset::UTC.to_timestamp(DateTime::from(day)).ok()
+pub(super) fn date(text: &str) -> Result<Timestamp, DateFault> {
+    let whole = day(text).filter(|(_, rest)| rest.is_empty());
+    let (day, _) = whole.ok_or(DateFault::Form)?;
+    let midnight = Offset::UTC.to_timestamp(DateTime::from(day));
+    midnight.map_err(|_| DateFault::Form)
 }
 
 /// The date of `TIMESTAMP 'text'` and `ISODate('text')`: a day, with a time
 /// after a `T` or a blank and an offset after it, both optional.
-pub(super) fn timestamp(text: &str) -> Option<Timestamp> {
-    let (day, rest) = day(text)?;
-    if rest.is_empty() {
-        return date(text);
+pub(super) fn timestamp(text: &str) -> Result<Timestamp, DateFault> {
+    let day_alone = date(text);
+    if day_alone.is_ok() {
+        return day_alone;
     }
-    let (time, rest) = time(rest.strip_prefix(['T', 't', ' '])?)?;
-    offset(rest.strip_prefix(' ').unwrap_or(rest))?
-        .to_timestamp(day.to_datetime(time))
-        .ok()
+    match moment(text) {
+        Some((_, true)) => Err(DateFault::Precision),
+        Some((moment, false)) => Ok(moment),
+        None => Err(DateFault::Form),
+    }
+}
+
+/// The date `text` is, a day and a time, and whether it is more than whole
+/// milliseconds.
+fn moment(text: &str) -> Option<(Timestamp, bool)> {
+    let (day, rest) = day(text)?;
+    let (time, is_finer, rest) = time(rest.strip_prefix(['T', 't', ' '])?)?;
+    let offset = offset(rest.strip_prefix(' ').unwrap_or(rest))?;
+    let moment = offset.to_timestamp(day.to_datetime(time)).ok()?;
+    Some((moment, is_finer))
 }
 
 /// The id `text` is, in lowercase: 24 hexadecimal digits.
@@ -255,7 +277,7 @@ mod tests {
 
     #[test]
     fn dates_have_one_form() {
-        let is = |found: Option<Timestamp>| found.map(|t| t.to_string());
+        let is = |found: Result<Timestamp, DateFault>| found.map(|t| t.to_string()).ok();
         assert_eq!(
             is(date("2024-02-29")).as_deref(),
             Some("2024-02-29T00:00:00Z")
@@ -274,7 +296,7 @@ mod tests {
             "2026-01-0é",
             "٢٠٢٦-01-01",
         ] {
-            assert_eq!(date(text), None, "{text}");
+            assert_eq!(date(text), Err(DateFault::Form), "{text}");
         }
         for (text, want) in [
             ("2026-01-31", "2026-01-31T00:00:00Z"),
@@ -282,6 +304,7 @@ mod tests {
             ("2026-01-31T10:30:15Z", "2026-01-31T10:30:15Z"),
             ("2026-01-31t10:30:15.5z", "2026-01-31T10:30:15.5Z"),
             ("2026-01-31 10:30:15.123-03", "2026-01-31T13:30:15.123Z"),
+            ("2026-01-31 10:30:15.120000000Z", "2026-01-31T10:30:15.12Z"),
             ("2026-01-31 23:30:00 -03:00", "2026-02-01T02:30:00Z"),
             ("2026-01-31T10:30:00+0530", "2026-01-31T05:00:00Z"),
         ] {
@@ -295,7 +318,7 @@ mod tests {
             "2026-01-31 10:60",
             "2026-01-31 10:30:60",
             "2026-01-31 10:30:15.",
-            "2026-01-31 10:30:15.1234",
+            "2026-01-31 10:30:15.1234 BRT",
             "2026-01-31 10:30 BRT",
             "2026-01-31 10:30+3",
             "2026-01-31 10:30+24:00",
@@ -303,7 +326,10 @@ mod tests {
             "2026-01-31[America/Sao_Paulo]",
             "2026-01-31 10:30-é",
         ] {
-            assert_eq!(timestamp(text), None, "{text}");
+            assert_eq!(timestamp(text), Err(DateFault::Form), "{text}");
+        }
+        for text in ["2026-01-31 10:30:15.1234", "2026-01-31 10:30:15.0000001Z"] {
+            assert_eq!(timestamp(text), Err(DateFault::Precision), "{text}");
         }
     }
 

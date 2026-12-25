@@ -15,12 +15,14 @@
 //! may walk it by recursion.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use super::error::{NameFault, SqlError, SqlErrorKind};
 
 /// How many levels an expression or a condition may have, one inside another.
-/// The `JavaScript` of a deeper one would pass the depth the engine converts.
-pub(crate) const MAX_DEPTH: usize = 32;
+/// Each one becomes up to a handful of levels of JavaScript, and all of them
+/// have to fit in the 100 that the engine converts.
+pub(crate) const MAX_DEPTH: usize = 16;
 
 /// A `SELECT`.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,8 +58,13 @@ pub(crate) struct Span {
 
 /// A part of a path, an alias or a qualifier: a text that MongoDB cannot take
 /// for an operator, a variable or another path.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Name(String);
+///
+/// Two names are equal when their texts are, with quotes or without.
+#[derive(Clone)]
+pub(crate) struct Name {
+    text: String,
+    in_double_quotes: bool,
+}
 
 impl Name {
     /// The name `text`, which is at byte `at` of the statement. A name is not
@@ -72,21 +79,52 @@ impl Name {
         } else if text.contains('.') {
             NameFault::Dot
         } else {
-            return Ok(Name(text.to_string()));
+            return Ok(Name {
+                text: text.to_string(),
+                in_double_quotes: false,
+            });
         };
         let what = SqlErrorKind::name(text, fault);
         Err(SqlError { what, at })
     }
 
+    /// The same name, as one written between `"` or not.
+    pub(super) fn written_in_double_quotes(self, in_double_quotes: bool) -> Name {
+        Name {
+            in_double_quotes,
+            ..self
+        }
+    }
+
+    /// Whether the person wrote it between `"`, which other databases take for a
+    /// text: `uf = "SP"`. Between `` ` ``, it is only a name.
+    pub(crate) fn is_in_double_quotes(&self) -> bool {
+        self.in_double_quotes
+    }
+
     /// The text of the name.
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        &self.text
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Name) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Name {}
+
+impl Hash for Name {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
     }
 }
 
 impl fmt::Debug for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.text.fmt(f)
     }
 }
 
@@ -139,7 +177,10 @@ pub(crate) struct Source {
     pub(crate) collection: String,
     /// What qualifies its fields: the alias, or else the last part of the name.
     pub(crate) name: Name,
+    /// Where the collection starts.
     pub(crate) at: At,
+    /// Where the alias starts, or the collection when it has none.
+    pub(crate) name_at: At,
 }
 
 /// A `JOIN` with a collection.
@@ -196,9 +237,9 @@ pub(crate) enum ExprKind {
     Field(Vec<Name>),
     /// `-a`, of what is not a number.
     Neg(Box<Expr>),
-    /// `a + b + c`: two parts or more, from left to right.
-    Add(Vec<Expr>),
-    Sub(Box<Expr>, Box<Expr>),
+    /// `a + b - c`: two terms or more, from left to right. The first one is
+    /// always a [`Term::Plus`].
+    Add(Vec<Term>),
     /// `a * b * c`: two parts or more, from left to right.
     Mul(Vec<Expr>),
     Div(Box<Expr>, Box<Expr>),
@@ -235,6 +276,22 @@ pub(crate) enum ExprKind {
     /// Any other function, with as many arguments as it takes.
     Call(Function, Vec<Expr>),
     Aggregate(Aggregate),
+}
+
+/// A part of a sum, with the sign before it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Term {
+    Plus(Expr),
+    Minus(Expr),
+}
+
+impl Term {
+    /// The expression, without the sign.
+    pub(crate) fn of(&self) -> &Expr {
+        match self {
+            Term::Plus(of) | Term::Minus(of) => of,
+        }
+    }
 }
 
 /// A function of one row that has no node of its own in [`ExprKind`].
@@ -348,6 +405,99 @@ pub(crate) enum Comparison {
     LessOrEqual,
     Greater,
     GreaterOrEqual,
+}
+
+/// A node of the tree, to go down it with [`children`](Node::children).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Node<'t> {
+    Expr(&'t Expr),
+    Cond(&'t Cond),
+}
+
+impl<'t> Node<'t> {
+    /// The nodes right inside this one, in the order of the text. This is the
+    /// one place that knows where every kind keeps them.
+    pub(crate) fn children(self) -> Vec<Node<'t>> {
+        match self {
+            Node::Expr(e) => e.kind.children(),
+            Node::Cond(c) => c.kind.children(),
+        }
+    }
+
+    /// Whether `test` holds for this node or for any inside it.
+    pub(crate) fn any(self, test: &mut dyn FnMut(Node<'t>) -> bool) -> bool {
+        test(self) || self.children().into_iter().any(|child| child.any(test))
+    }
+}
+
+/// The nodes of `all`, expressions.
+fn exprs<'t>(all: impl IntoIterator<Item = &'t Expr>) -> Vec<Node<'t>> {
+    all.into_iter().map(Node::Expr).collect()
+}
+
+impl ExprKind {
+    /// The nodes right inside it, in the order of the text; the argument of an
+    /// aggregate too.
+    pub(crate) fn children(&self) -> Vec<Node<'_>> {
+        use Aggregate::{Avg, Count, CountDistinct, CountRows, Max, Min, Sum};
+        match self {
+            ExprKind::Null
+            | ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Double(_)
+            | ExprKind::Text(_)
+            | ExprKind::Date(_)
+            | ExprKind::ObjectId(_)
+            | ExprKind::Uuid(_)
+            | ExprKind::Field(_)
+            | ExprKind::Aggregate(CountRows) => Vec::new(),
+            ExprKind::Neg(of)
+            | ExprKind::Shift { date: of, .. }
+            | ExprKind::Cast(of, _)
+            | ExprKind::Extract(_, of)
+            | ExprKind::DateTrunc(_, of)
+            | ExprKind::Aggregate(
+                Count(of) | CountDistinct(of) | Sum(of) | Avg(of) | Min(of) | Max(of),
+            ) => vec![Node::Expr(of)],
+            ExprKind::Add(terms) => exprs(terms.iter().map(Term::of)),
+            ExprKind::Mul(all) | ExprKind::Concat(all) | ExprKind::Call(_, all) => exprs(all),
+            ExprKind::Div(a, b) | ExprKind::Rem(a, b) => vec![Node::Expr(a), Node::Expr(b)],
+            ExprKind::Case {
+                branches,
+                otherwise,
+            } => {
+                let pairs = branches.iter();
+                let mut all: Vec<_> = pairs
+                    .flat_map(|(when, then)| [Node::Cond(when), Node::Expr(then)])
+                    .collect();
+                all.extend(otherwise.as_deref().map(Node::Expr));
+                all
+            }
+            ExprKind::CaseOf {
+                of,
+                branches,
+                otherwise,
+            } => {
+                let pairs = branches.iter().flat_map(|(when, then)| [when, then]);
+                let first = std::iter::once(&**of);
+                exprs(first.chain(pairs).chain(otherwise.as_deref()))
+            }
+        }
+    }
+}
+
+impl CondKind {
+    /// The nodes right inside it, in the order of the text.
+    pub(crate) fn children(&self) -> Vec<Node<'_>> {
+        match self {
+            CondKind::And(all) | CondKind::Or(all) => all.iter().map(Node::Cond).collect(),
+            CondKind::Not(of) => vec![Node::Cond(of)],
+            CondKind::Compare(a, _, b) => exprs([a, b]),
+            CondKind::Between { of, low, high } => exprs([of, low, high]),
+            CondKind::In(of, list) => exprs(std::iter::once(of).chain(list)),
+            CondKind::IsNull(of) | CondKind::Like { of, .. } => exprs([of]),
+        }
+    }
 }
 
 impl PartialEq for Expr {

@@ -1,13 +1,11 @@
 //! Tests of the reading: trees, and texts that try to break it.
 
-use std::time::{Duration, Instant};
-
-use super::super::ast::{CondKind, ExprKind};
+use super::super::ast::{CondKind, ExprKind, Node};
 use super::super::{kind, Kind};
 use super::*;
 
 /// The tree of `text`, which has to be accepted.
-fn read(text: &str) -> Select {
+pub(super) fn read(text: &str) -> Select {
     parse(text).unwrap_or_else(|e| panic!("{text:?}: {e:?}"))
 }
 
@@ -58,8 +56,8 @@ fn a_whole_query() {
         r#"Value(Field(["p", "status"]), None), "#,
         r#"Value(Aggregate(CountRows), Some("pedidos")), "#,
         r#"Value(Aggregate(Sum(Field(["p", "total"]))), Some("total"))], "#,
-        r#"from: Source { collection: "pedidos", name: "p", at: _ }, "#,
-        r#"joins: [Join { kind: Inner, source: Source { collection: "clientes", name: "c", at: _ }, "#,
+        r#"from: Source { collection: "pedidos", name: "p", at: _, name_at: _ }, "#,
+        r#"joins: [Join { kind: Inner, source: Source { collection: "clientes", name: "c", at: _, name_at: _ }, "#,
         r#"on: Compare(Field(["c", "_id"]), Equal, Field(["p", "cliente_id"])) }], "#,
         r#"filter: Some(And([Compare(Field(["c", "uf"]), Equal, Text("SP")), "#,
         r#"Compare(Field(["p", "criado_em"]), GreaterOrEqual, Date(2026-01-01T00:00:00Z))])), "#,
@@ -230,7 +228,15 @@ fn conditions() {
             ("a<=-1", r#"Compare(Field(["a"]), LessOrEqual, Int(-1))"#),
             (
                 "(a + 1) * 2 > b",
-                r#"Compare(Mul([Add([Field(["a"]), Int(1)]), Int(2)]), Greater, Field(["b"]))"#,
+                r#"Compare(Mul([Add([Plus(Field(["a"])), Plus(Int(1))]), Int(2)]), Greater, Field(["b"]))"#,
+            ),
+            (
+                "(a = 1 AND b = 2) AND (c = 3 AND (d = 4))",
+                r#"And([Compare(Field(["a"]), Equal, Int(1)), Compare(Field(["b"]), Equal, Int(2)), Compare(Field(["c"]), Equal, Int(3)), Compare(Field(["d"]), Equal, Int(4))])"#,
+            ),
+            (
+                "a = 1 OR (b = 2 OR c = 3)",
+                r#"Or([Compare(Field(["a"]), Equal, Int(1)), Compare(Field(["b"]), Equal, Int(2)), Compare(Field(["c"]), Equal, Int(3))])"#,
             ),
             (
                 "((a = TRUE))",
@@ -250,28 +256,69 @@ fn expressions() {
     check(
         expr,
         &[
-            ("1 + 2 * 3", "Add([Int(1), Mul([Int(2), Int(3)])])"),
-            ("(1 + 2) * 3", "Mul([Add([Int(1), Int(2)]), Int(3)])"),
-            ("1 - 2 - 3", "Sub(Sub(Int(1), Int(2)), Int(3))"),
+            (
+                "1 + 2 * 3",
+                "Add([Plus(Int(1)), Plus(Mul([Int(2), Int(3)]))])",
+            ),
+            (
+                "(1 + 2) * 3",
+                "Mul([Add([Plus(Int(1)), Plus(Int(2))]), Int(3)])",
+            ),
+            (
+                "1 - 2 - 3",
+                "Add([Plus(Int(1)), Minus(Int(2)), Minus(Int(3))])",
+            ),
             (
                 "1 - 2 + 3 + 4",
-                "Add([Sub(Int(1), Int(2)), Int(3), Int(4)])",
+                "Add([Plus(Int(1)), Minus(Int(2)), Plus(Int(3)), Plus(Int(4))])",
             ),
-            ("1 + (2 + 3)", "Add([Int(1), Add([Int(2), Int(3)])])"),
-            ("(1 + 2) + 3", "Add([Add([Int(1), Int(2)]), Int(3)])"),
+            (
+                "1 + (2 + 3)",
+                "Add([Plus(Int(1)), Plus(Add([Plus(Int(2)), Plus(Int(3))]))])",
+            ),
+            (
+                "(1 + 2) + 3",
+                "Add([Plus(Int(1)), Plus(Int(2)), Plus(Int(3))])",
+            ),
             (
                 "8 / 4 * 2 % 3",
                 "Rem(Mul([Div(Int(8), Int(4)), Int(2)]), Int(3))",
             ),
             ("-a", r#"Neg(Field(["a"]))"#),
             ("-a * b", r#"Mul([Neg(Field(["a"])), Field(["b"])])"#),
-            ("1 - -2", "Sub(Int(1), Int(-2))"),
+            ("1 - -2", "Add([Plus(Int(1)), Minus(Int(-2))])"),
             ("-(-5)", "Int(5)"),
+            (
+                "a - (b - 1)",
+                r#"Add([Plus(Field(["a"])), Minus(Add([Plus(Field(["b"])), Minus(Int(1))]))])"#,
+            ),
+            (
+                "a + INTERVAL '1 day' - b",
+                r#"Add([Plus(Shift { date: Field(["a"]), back: false, count: 1, unit: Day }), Minus(Field(["b"]))])"#,
+            ),
+            (
+                "(a * b) * c",
+                r#"Mul([Field(["a"]), Field(["b"]), Field(["c"])])"#,
+            ),
+            (
+                "(a || b) || c",
+                r#"Concat([Field(["a"]), Field(["b"]), Field(["c"])])"#,
+            ),
+            ("+1", "Int(1)"),
+            ("+a", r#"Field(["a"])"#),
+            ("+ + a * + 2", r#"Mul([Field(["a"]), Int(2)])"#),
+            ("1 + +2", "Add([Plus(Int(1)), Plus(Int(2))])"),
+            ("+-1", "Int(-1)"),
+            ("- +1", "Int(-1)"),
+            (
+                "TIMESTAMP '2026-01-01 10:30:00.123000'",
+                "Date(2026-01-01T10:30:00.123Z)",
+            ),
             ("- 1.5", "Double(-1.5)"),
             ("a || b", r#"Concat([Field(["a"]), Field(["b"])])"#),
             (
                 "'n' || a + 1 || b",
-                r#"Concat([Text("n"), Add([Field(["a"]), Int(1)]), Field(["b"])])"#,
+                r#"Concat([Text("n"), Add([Plus(Field(["a"])), Plus(Int(1))]), Field(["b"])])"#,
             ),
             ("CONCAT(a, 'x')", r#"Concat([Field(["a"]), Text("x")])"#),
             ("1", "Int(1)"),
@@ -294,7 +341,7 @@ fn expressions() {
             ),
             (
                 "AVG(a) + 1",
-                r#"Add([Aggregate(Avg(Field(["a"]))), Int(1)])"#,
+                r#"Add([Plus(Aggregate(Avg(Field(["a"])))), Plus(Int(1))])"#,
             ),
             (
                 "CASE WHEN a = 1 THEN 'x' WHEN b IS NULL THEN 'y' ELSE 'z' END",
@@ -334,7 +381,7 @@ fn expressions() {
             ),
             (
                 "a + interval - 7",
-                r#"Sub(Add([Field(["a"]), Field(["interval"])]), Int(7))"#,
+                r#"Add([Plus(Field(["a"])), Plus(Field(["interval"])), Minus(Int(7))])"#,
             ),
             ("EXTRACT(YEAR FROM a)", r#"Extract(Year, Field(["a"]))"#),
             ("YEAR(a)", r#"Extract(Year, Field(["a"]))"#),
@@ -368,6 +415,7 @@ fn the_last_clauses() {
     assert_eq!(of("LIMIT 5, 10"), (vec![], Some(10), Some(5)));
     assert_eq!(of("LIMIT 10 OFFSET 5"), (vec![], Some(10), Some(5)));
     assert_eq!(of("OFFSET 5"), (vec![], None, Some(5)));
+    assert_eq!(of("OFFSET 5 LIMIT 10"), (vec![], Some(10), Some(5)));
     assert_eq!(of("LIMIT 0"), (vec![], Some(0), None));
     let top = i64::MAX.unsigned_abs();
     assert_eq!(of(&format!("LIMIT {top}")), (vec![], Some(top), None));
@@ -392,7 +440,10 @@ fn positions() {
     let ExprKind::Add(parts) = &sum.kind else {
         panic!("{sum:?}");
     };
-    assert_eq!((at(parts[0].span), at(parts[1].span)), ("(a)", "b * 'é'"));
+    assert_eq!(
+        (at(parts[0].of().span), at(parts[1].of().span)),
+        ("(a)", "b * 'é'")
+    );
     let filter = tree.filter.unwrap();
     assert_eq!(at(filter.span), "NOT (a = 1) AND c IN (1, 2)");
     let CondKind::And(both) = filter.kind else {
@@ -402,54 +453,6 @@ fn positions() {
         (at(both[0].span), at(both[1].span)),
         ("NOT (a = 1)", "c IN (1, 2)")
     );
-}
-
-/// A long list is one level, and what is one inside another stops at the limit.
-#[test]
-fn the_depth_of_a_tree() {
-    for (sign, term) in [
-        ("||", "a"),
-        ("+", "a"),
-        ("*", "a"),
-        ("AND", "a = 1"),
-        ("OR", "a = 1"),
-    ] {
-        let list = vec![term; 5_000].join(&format!(" {sign} "));
-        let shown = match term {
-            "a" => expr(&list),
-            _ => cond(&list),
-        };
-        assert_eq!(shown.matches("Field").count(), 5_000);
-        assert_eq!(
-            shown.matches("([Field").count() + shown.matches("([Comp").count(),
-            1
-        );
-    }
-    let nest = |n: usize, open: &str, close: &str| {
-        let text = format!("{}a{}", open.repeat(n), close.repeat(n));
-        parse(&format!("SELECT {text} FROM t"))
-    };
-    for (open, close) in [
-        ("(", ")"),
-        ("- ", ""),
-        ("LOWER(", ")"),
-        ("", " - 1"),
-        ("", " / 1"),
-        ("CASE a WHEN 1 THEN ", " END"),
-        ("CASE WHEN a = 1 THEN 1 ELSE ", " END"),
-    ] {
-        assert!(nest(MAX_DEPTH - 2, open, close).is_ok(), "{open}{close}");
-        for n in [MAX_DEPTH + 1, 100_000] {
-            let what = nest(n, open, close).map_err(|e| e.what);
-            assert_eq!(what, Err(SqlErrorKind::TooDeep), "{open}{close}");
-        }
-    }
-    for n in [MAX_DEPTH + 1, 10_000] {
-        for open in ["(", "NOT ", "NOT (", "a IN ("] {
-            let text = format!("SELECT * FROM t WHERE {}", open.repeat(n));
-            assert_eq!(refused(&text).what, SqlErrorKind::TooDeep, "{open}");
-        }
-    }
 }
 
 /// Numbers with no pattern, the same in every run (xorshift).
@@ -465,6 +468,12 @@ impl Random {
 }
 
 const PIECES: &[&str] = &[
+    "* EXCEPT (",
+    "ONLY",
+    "ANTI JOIN",
+    "SQL_NO_CACHE",
+    "–",
+    "€",
     "SELECT",
     "DISTINCT",
     "*",
@@ -608,12 +617,9 @@ fn random_part(random: &mut Random, is_value: bool, levels: usize) -> String {
 }
 
 /// Reads `text` and drops the tree; whether it is accepted. The position of a
-/// refusal can cut the text, and its message can be shown. `took` grows by the
-/// time of the reading.
-fn survives(text: &str, took: &mut Duration) -> bool {
-    let start = Instant::now();
+/// refusal can cut the text, and its message can be shown.
+pub(super) fn survives(text: &str) -> bool {
     let read = parse(text).map(drop);
-    *took += start.elapsed();
     if let Err(e) = &read {
         assert!(text.is_char_boundary(e.at), "{} in {text:?}", e.at);
         assert!(!e.message().is_empty());
@@ -623,7 +629,6 @@ fn survives(text: &str, took: &mut Duration) -> bool {
 
 #[test]
 fn no_text_breaks_the_parser() {
-    let mut took = Duration::ZERO;
     let mut random = Random(0x2026_1223);
     let mut accepted = 0;
     // With the ones after these, 50,000 texts.
@@ -633,7 +638,7 @@ fn no_text_breaks_the_parser() {
             let value = random_part(&mut random, true, 2);
             let test = random_part(&mut random, false, 2);
             text = format!("SELECT {value} FROM t WHERE {test} ORDER BY a");
-            accepted += usize::from(survives(&text, &mut took));
+            accepted += usize::from(survives(&text));
             // And with a piece in any place of it.
             let mut at = random.below(text.len());
             while !text.is_char_boundary(at) {
@@ -646,7 +651,7 @@ fn no_text_breaks_the_parser() {
                 text.push_str(["", " ", " "][random.below(3)]);
             }
         }
-        survives(&text, &mut took);
+        survives(&text);
     }
     assert!(accepted > 2_000, "only {accepted} were accepted");
     let valid = [
@@ -659,32 +664,98 @@ fn no_text_breaks_the_parser() {
     for text in valid {
         read(text);
         for (cut, _) in text.char_indices() {
-            survives(&text[..cut], &mut took);
-            survives(&text[cut..], &mut took);
-            survives(&format!("SELECT {}", &text[cut..]), &mut took);
+            survives(&text[..cut]);
+            survives(&text[cut..]);
+            survives(&format!("SELECT {}", &text[cut..]));
             for piece in ["(", "'", "\"", "é", "\0", "/*", "."] {
-                survives(
-                    &format!("{}{piece}{}", &text[..cut], &text[cut..]),
-                    &mut took,
-                );
+                survives(&format!("{}{piece}{}", &text[..cut], &text[cut..]));
             }
         }
     }
-    for many in [
-        "(", "NOT ", "a.", "a,", "- ", "CASE ", "a - ", "a = ", "[", "LOWER(", "'' ", ")",
+}
+
+#[test]
+fn a_source_and_a_name_say_how_they_were_written() {
+    let text = "SELECT \"a\", `b`, c.\"d\" FROM x.t AS y JOIN u ON a = \"SP\" JOIN v w ON a = 1";
+    let tree = read(text);
+    let at = |source: &Source| (source.at.0, source.name_at.0);
+    assert_eq!(
+        at(&tree.from),
+        (text.find("x.t").unwrap(), text.find('y').unwrap())
+    );
+    let u = text.find("u ON").unwrap();
+    assert_eq!(at(&tree.joins[0].source), (u, u));
+    let v = text.find("v w").unwrap();
+    assert_eq!(at(&tree.joins[1].source), (v, v + 2));
+    let quoted = |node: Node<'_>| match node {
+        Node::Expr(Expr {
+            kind: ExprKind::Field(path),
+            ..
+        }) => path.iter().map(Name::is_in_double_quotes).collect(),
+        _ => Vec::new(),
+    };
+    let items = tree.items.iter().map(|item| match item {
+        Item::Value(value, _) => quoted(Node::Expr(value)),
+        _ => Vec::new(),
+    });
+    let items: Vec<_> = items.collect();
+    assert_eq!(items, [vec![true], vec![false], vec![false, true]]);
+    let sides = Node::Cond(&tree.joins[0].on).children();
+    assert_eq!(
+        (quoted(sides[0]), quoted(sides[1])),
+        (vec![false], vec![true])
+    );
+    // It is the same name either way.
+    assert_eq!(read("SELECT \"a\" FROM t"), read("SELECT a FROM t"));
+}
+
+/// How many nodes of the tree of `node` are fields.
+fn fields(node: Node<'_>) -> usize {
+    let is_field = matches!(node, Node::Expr(e) if matches!(e.kind, ExprKind::Field(_)));
+    let below: usize = node.children().into_iter().map(fields).sum();
+    usize::from(is_field) + below
+}
+
+/// The children of a node are all of them, in the order of the text.
+#[test]
+fn a_walk_finds_every_node() {
+    for text in [
+        "a = b",
+        "a BETWEEN b AND c",
+        "a IN (b, c)",
+        "a IS NOT NULL",
+        "a LIKE 'x'",
+        "a = 1 AND (b = 1 OR NOT c = 1)",
+        "a + b - c > d * e / f % -g",
+        "a || b = CONCAT(c, d)",
+        "a + INTERVAL '1 day' > b",
+        "CASE WHEN a = b THEN c WHEN d = 1 THEN e ELSE f END = g",
+        "CASE a WHEN b THEN c ELSE d END = 1",
+        "CAST(a AS INT) = EXTRACT(YEAR FROM b)",
+        "DATE_TRUNC('day', a) = COALESCE(b, c)",
+        "COUNT(a) + COUNT(DISTINCT b) + SUM(c) + AVG(d) + MIN(e) + MAX(f) + COUNT(*) = 1",
     ] {
-        for before in [
-            "",
-            "SELECT ",
-            "SELECT * FROM t WHERE ",
-            "SELECT * FROM ",
-            "SELECT f(",
-        ] {
-            survives(&format!("{before}{}", many.repeat(10_000)), &mut took);
-        }
+        let tree = read(&format!("SELECT 1 FROM t WHERE {text}"))
+            .filter
+            .unwrap();
+        let shown = format!("{tree:?}").matches("Field(").count();
+        assert_eq!(fields(Node::Cond(&tree)), shown, "{text}");
+        let mut starts = Vec::new();
+        Node::Cond(&tree).any(&mut |node| {
+            if let Node::Expr(e) = node {
+                starts.push(e.span.start);
+            }
+            false
+        });
+        assert!(starts.is_sorted(), "{text}: {starts:?}");
     }
-    // Under 2 s alone and with no optimisation; the rest is for a busy machine.
-    assert!(took.as_secs() < 20, "{took:?}");
+    let tree = read("SELECT 1 + LOWER(MAX(a)) FROM t");
+    let Item::Value(value, _) = &tree.items[0] else {
+        panic!("{tree:?}");
+    };
+    let is_aggregate =
+        |node: Node<'_>| matches!(node, Node::Expr(e) if matches!(e.kind, ExprKind::Aggregate(_)));
+    assert!(Node::Expr(value).any(&mut { is_aggregate }));
 }
 
 /// What the splitter takes for SQL is what is read here.
