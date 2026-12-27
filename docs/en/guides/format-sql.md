@@ -20,6 +20,9 @@ bar says so): read from there, the inside of that literal would be taken for SQL
 that ends inside one keeps it whole. Asked from a panel (the keys are global), the status
 bar names the tab that was formatted: `formatted: console-1`.
 
+A tab on a [MongoDB](mongodb.md) connection is left as it is, a `SELECT` in it too, and the
+status bar says so.
+
 ## Layout
 
 The layout is compact: each clause (`SELECT`, `FROM`, `JOIN`, `WHERE`, `GROUP BY`, …) starts

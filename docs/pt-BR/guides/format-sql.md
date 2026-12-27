@@ -20,6 +20,9 @@ formatadas (a barra de status avisa): lido dali, o interior desse literal seria 
 SQL. Um trecho que termina dentro de um deles o mantém inteiro. Pedida de um painel (as
 teclas são globais), a barra de status diz qual aba foi formatada: `formatado: console-1`.
 
+Uma aba numa conexão [MongoDB](mongodb.md) fica como está, um `SELECT` nela também, e a barra
+de status avisa.
+
 ## Layout
 
 O layout é compacto: cada cláusula (`SELECT`, `FROM`, `JOIN`, `WHERE`, `GROUP BY`, …) começa

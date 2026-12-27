@@ -59,8 +59,11 @@ Compose plugin) and add a `postgres` connection to host `127.0.0.1`, port `54318
 and database `dbtui`, with the password written in `compose.yaml`:
 
 ```sh
-docker compose up -d --wait pg18   # also: pg13, mysql80, mysql84, mariadb106, mariadb114
+docker compose up -d --wait pg18   # also: pg13, mysql80, mysql84, mariadb106, mariadb114, mongo60, mongo80, mongo80-rs
 ```
+
+For MongoDB, start `mongo80-rs` (it has transactions) and add a `mongodb` connection to port
+`27081`, with no user and no password; see the [MongoDB](../guides/mongodb.md) guide.
 
 See [Connections](../guides/connections.md) for the connection form, and the
 [Editor](../guides/editor.md) guide for working with SQL files.

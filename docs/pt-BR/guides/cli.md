@@ -14,7 +14,7 @@ leitura, a menos que você permita escrita.
 
 ```sh
 databasetui connections                      # as conexões salvas
-databasetui schemas  -c vendas               # schemas (bancos no MySQL/MariaDB)
+databasetui schemas  -c vendas               # schemas (bancos no MySQL/MariaDB/MongoDB)
 databasetui tables   -c vendas [schema]      # tabelas e views
 databasetui describe -c vendas public.pedidos  # colunas, chaves, índices
 databasetui query    -c vendas "select * from pedidos where id = 42"

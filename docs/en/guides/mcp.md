@@ -146,8 +146,8 @@ group.
 | Tool | What it does |
 |---|---|
 | `list_connections` | the connections the server sees, with `"access": "read"` or `"write"` and `"language": "sql"` or `"mongodb-shell"` (what `query` takes) for each; `docker` names the container a connection follows (see [Docker containers](connections.md#docker-containers)) |
-| `list_schemas` | the schemas of a connection (the databases, on MySQL and MariaDB) |
-| `list_tables` | the tables and views of a schema (default: the connection's default schema) |
+| `list_schemas` | the schemas of a connection (the databases, on MySQL, MariaDB and MongoDB) |
+| `list_tables` | the tables and views of a schema, or a MongoDB database's collections (default: the connection's default schema) |
 | `describe_table` | a table's columns, foreign keys in both directions and indexes; on MongoDB, a collection's fields and indexes |
 | `query` | one read-only statement, or a MongoDB script, in `sql` or `script`; returns the columns and rows |
 | `execute` | one statement, or a MongoDB script, that may write (only with `--write`), in `sql` or `script`; returns `rows_affected` |

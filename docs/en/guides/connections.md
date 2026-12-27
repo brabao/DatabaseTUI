@@ -3,7 +3,7 @@ title: Connections
 description: Connect to SQLite, PostgreSQL, MySQL, MariaDB and MongoDB.
 ---
 
-Add, edit and test connections in the Databases panel, choose how passwords are kept, pick a database per tab, and see how values, versions and cancelling work on PostgreSQL, MySQL and MariaDB.
+Add, edit and test connections in the Databases panel, choose how passwords are kept, pick a database per tab, and see how values, versions and cancelling work on each database.
 
 ![Managing connections](../../media/connections.gif)
 
@@ -23,7 +23,7 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | Host, Port, User | Where and as whom to connect |
 | Password | Typed masked (`•`). When editing, leave it empty to keep the saved password |
 | Password mode | `keyring` (default), `ask` or `none`; see below |
-| Database | The database to open (PostgreSQL) or the default schema (MySQL, MariaDB); empty means the server's default |
+| Database | The database to open (PostgreSQL) or the default schema (MySQL, MariaDB); empty means the server's default. On MongoDB, where `db` starts; empty means `test` |
 | TLS | `disable`; `prefer` (default: TLS when the server offers it, plain otherwise); `require` (TLS, the certificate is not checked); `verify-ca` (the certificate must be signed by a trusted CA); `verify-full` (also the host name) |
 | CA | Only with `verify-ca` / `verify-full`: a PEM file trusted in addition to the system's roots |
 | SSH tunnel | Network engines: `off` (default) or `on`; see [SSH tunnels](ssh-tunnels.md) |
@@ -63,7 +63,7 @@ the form.
 
 Picking a container fills in Type, Host, Port, User, Password, Database and, when it is
 empty, Name. User, password and database come from the container's environment
-(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`…; without a user of its own, a MySQL
+(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`, `MONGO_INITDB_ROOT_USERNAME`…; without a user of its own, a MySQL
 or MariaDB container gets `root` with its root password), and each such field says where
 its value came from in grey (`from POSTGRES_USER`). Variables ending in `_FILE` are not
 read: type that password yourself. The password is then kept as the Password mode says,
@@ -125,11 +125,11 @@ keeps passwords in memory only: they are asked for again the next time you start
 A PostgreSQL connection lists every database of the server that
 accepts connections (templates are left out) under its node, the default one marked with
 `*`; each expanded database opens its own connection for the metadata. MySQL and MariaDB
-list their schemas directly, like SQLite. `F6` chooses the tab's connection and then its
+list their schemas directly, like SQLite, and MongoDB lists its databases. `F6` chooses the tab's connection and then its
 database (the list loads in the background, with the default database selected). The tab
 label reads `[connection/database] title`. Choosing another database opens a new session
-on PostgreSQL and runs `USE` on MySQL and MariaDB; a `USE` you run yourself updates the
-label too. Files and the session remember each tab's database.
+on PostgreSQL and runs `USE` on MySQL and MariaDB; on MongoDB the tab keeps its session and its
+variables. A `USE` (on MongoDB, `use`) you run yourself updates the label too. Files and the session remember each tab's database.
 
 To start a console on a connection without going through `F6`, select it in the Databases
 panel and press `n`: a new console opens on that connection and takes the focus. On a

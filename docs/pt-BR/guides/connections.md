@@ -3,7 +3,7 @@ title: Conexões
 description: Conectar ao SQLite, PostgreSQL, MySQL, MariaDB e MongoDB.
 ---
 
-Adicione, edite e teste conexões no painel Bancos, escolha como as senhas são guardadas, selecione uma database por aba e veja como valores, versões e cancelamento funcionam no PostgreSQL, MySQL e MariaDB.
+Adicione, edite e teste conexões no painel Bancos, escolha como as senhas são guardadas, selecione uma database por aba e veja como valores, versões e cancelamento funcionam em cada banco.
 
 ![Gerenciando conexões](../../media/connections.gif)
 
@@ -23,7 +23,7 @@ formulário.
 | Host, Porta, Usuário | Onde e como quem conectar |
 | Senha | Digitada mascarada (`•`). Ao editar, deixe vazia para manter a senha salva |
 | Modo da senha | `keyring` (padrão), `perguntar` ou `nenhuma`; veja abaixo |
-| Database | A database a abrir (PostgreSQL) ou o schema padrão (MySQL, MariaDB); vazio usa o padrão do servidor |
+| Database | A database a abrir (PostgreSQL) ou o schema padrão (MySQL, MariaDB); vazio usa o padrão do servidor. No MongoDB, onde o `db` começa; vazio é `test` |
 | TLS | `disable`; `prefer` (padrão: TLS quando o servidor oferece, sem TLS se não); `require` (TLS, sem conferir o certificado); `verify-ca` (o certificado precisa ser assinado por uma CA confiável); `verify-full` (confere também o nome do host) |
 | CA | Só com `verify-ca` / `verify-full`: um arquivo PEM confiável além das raízes do sistema |
 | Túnel SSH | Bancos de rede: `não` (padrão) ou `sim`; veja [Túneis SSH](ssh-tunnels.md) |
@@ -62,7 +62,7 @@ formulário.
 
 Escolher um container preenche Tipo, Host, Porta, Usuário, Senha, Database e, se estiver
 vazio, Nome. Usuário, senha e database vêm das variáveis de ambiente do container
-(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`…; sem usuário próprio, um container
+(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`, `MONGO_INITDB_ROOT_USERNAME`…; sem usuário próprio, um container
 MySQL ou MariaDB fica com `root` e a senha de root), e cada um desses campos diz em cinza de
 onde veio o valor (`de POSTGRES_USER`). Variáveis terminadas em `_FILE` não são lidas: digite
 essa senha você mesmo. A senha é guardada como o Modo da senha manda, como qualquer outra.
@@ -124,11 +124,11 @@ próxima vez que você abrir o app.
 Uma conexão PostgreSQL lista sob o seu nó todas as databases do
 servidor que aceitam conexão (os templates ficam de fora), com a padrão marcada com `*`;
 cada database expandida abre a sua própria conexão para os metadados. MySQL e MariaDB
-listam os schemas direto, como o SQLite. `F6` escolhe a conexão da aba e depois a
+listam os schemas direto, como o SQLite, e o MongoDB lista as suas databases. `F6` escolhe a conexão da aba e depois a
 database (a lista carrega em segundo plano, com a database padrão selecionada). O rótulo
 da aba fica `[conexão/database] título`. Escolher outra database abre uma sessão nova no
-PostgreSQL e executa `USE` no MySQL e no MariaDB; um `USE` que você mesmo executa também
-atualiza o rótulo. Os arquivos e a sessão lembram a database de cada aba.
+PostgreSQL e executa `USE` no MySQL e no MariaDB; no MongoDB a aba mantém a sessão e as
+variáveis. Um `USE` (no MongoDB, `use`) que você mesmo executa também atualiza o rótulo. Os arquivos e a sessão lembram a database de cada aba.
 
 Para começar um console numa conexão sem passar pelo `F6`, selecione-a no painel Bancos e
 aperte `n`: um console novo abre nessa conexão e ganha o foco. Numa linha de database,
