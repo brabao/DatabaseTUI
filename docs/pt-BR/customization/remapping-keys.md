@@ -118,6 +118,7 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys]` | `toggle_buttons` | Mostrar/ocultar botões |
 | `[keys]` | `toggle_tx_mode` | Alternar autocommit/manual |
 | `[keys]` | `reload_snippets` | Recarregar snippets |
+| `[keys]` | `show_javascript` | Mostrar o JavaScript gerado |
 | `[keys]` | `toggle_ai` | IA: mostrar, focar, ocultar |
 | `[keys]` | `set_ai_key` | IA: configurar a chave de API |
 | `[keys]` | `choose_ai_model` | IA: escolher o modelo |
@@ -145,6 +146,7 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys.result]` | `search` | Buscar na grade |
 | `[keys.result]` | `next_match` | Próxima ocorrência |
 | `[keys.result]` | `prev_match` | Ocorrência anterior |
+| `[keys.result]` | `text` | Resultado: grade ou texto |
 | `[keys.plan]` | `prev_tab` | Resultado anterior |
 | `[keys.plan]` | `next_tab` | Próximo resultado |
 | `[keys.plan]` | `toggle` | Expandir / recolher nó do plano |

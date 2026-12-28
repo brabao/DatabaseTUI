@@ -1,22 +1,28 @@
-//! Result panel: draws the active [`ResultTabs`] tab as a scrollable grid,
-//! below a strip of tab labels when the run produced several results.
+//! Result panel: draws the active [`ResultTabs`] tab as a scrollable grid
+//! (or as text), below a strip of tab labels when the run produced several
+//! results.
 
 use std::fmt::Display;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, StatefulWidget, Widget};
+use unicode_width::UnicodeWidthChar;
 
+use super::ai_panel::wrap;
 use crate::app::keys::{Action, Bindings};
 use crate::db::types::Value;
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
+use crate::mongo::tokenize;
+use crate::output::without_js_prefix;
 use crate::result::{
-    cell_matches, cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTab, ResultTabs,
-    CELL_READ_LIMIT,
+    cell_matches, cell_text_prefix, fit, flat_char, text_width, GridState, ResultSet, ResultTab,
+    ResultTabs, CELL_READ_LIMIT,
 };
+use crate::result_text::TextView;
 use crate::ui::hit::{HitMap, Target};
 use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::plan_view::{self, PlanView};
@@ -47,10 +53,16 @@ pub struct ResultPanel<'a> {
     pub hits: Option<&'a mut HitMap>,
 }
 
-/// Number of data rows visible in a panel of `area` showing `results`
-/// (borders, header and the tab strip excluded).
+/// Number of data rows (or lines of the text view) visible in a panel of
+/// `area` showing `results` (borders, the grid's header and search input,
+/// and the tab strip excluded).
 pub fn page_height(area: Rect, results: &ResultTabs) -> usize {
-    (area.height as usize).saturating_sub(3 + strip_rows(results) + search_rows(results))
+    let grid = if results.active().is_some_and(|t| t.text.is_some()) {
+        0
+    } else {
+        1 + search_rows(results)
+    };
+    (area.height as usize).saturating_sub(2 + strip_rows(results) + grid)
 }
 
 /// Lines taken by the search input: one while the active tab's is edited.
@@ -260,6 +272,11 @@ impl Widget for ResultPanel<'_> {
                 .render(inner, buf, plan);
                 return;
             }
+            if let Some(text) = tab.text.as_mut() {
+                // The text takes the grid's place.
+                draw_text(&tab.rs, text, inner, buf, t);
+                return;
+            }
             let search = tab.search.as_ref().filter(|s| !s.text.is_empty());
             let needle = search.map(|s| fold(&s.text));
             // While editing, the last line is the search input.
@@ -285,8 +302,136 @@ impl Widget for ResultPanel<'_> {
                 t,
                 hits,
             );
+            let key = self.bindings.key_hint(Action::ResultText);
+            draw_notes(&tab.rs, &tab.grid, inner, buf, t, &key);
         }
     }
+}
+
+/// Draws the text view of `rs` in `inner`, which is not empty: the visible
+/// lines only, the rows highlighted by the MongoDB shell's lexer (JSON is
+/// JavaScript) and the error in the error color. The scroll offsets are
+/// kept inside the text.
+fn draw_text(rs: &ResultSet, view: &mut TextView, inner: Rect, buf: &mut Buffer, t: &Theme) {
+    view.sync(rs);
+    let (height, width) = (usize::from(inner.height), usize::from(inner.width));
+    view.scroll = view.scroll.min(view.line_count().saturating_sub(height));
+    let lines = view.lines(rs, view.scroll..view.scroll + height);
+    // The end of the longest line shown can come to the right edge; lines
+    // are measured only as far as that edge can go.
+    let reach = view.hscroll.saturating_add(width);
+    let longest = lines
+        .iter()
+        .map(|l| width_up_to(l, reach))
+        .max()
+        .unwrap_or(0);
+    view.hscroll = view.hscroll.min(longest.saturating_sub(width));
+    for (i, line) in lines.iter().enumerate() {
+        let n = view.scroll + i;
+        let look = if n < view.log_lines() {
+            LineLook::Plain(t.text)
+        } else if n < view.error_start() {
+            LineLook::Highlighted
+        } else {
+            LineLook::Plain(t.error)
+        };
+        let styled = text_line(line, look, view.hscroll, width, t);
+        buf.set_line(inner.x, inner.y + i as u16, &styled, inner.width);
+    }
+}
+
+/// How a line of the text view is colored.
+#[derive(Clone, Copy)]
+enum LineLook {
+    /// By token (a row).
+    Highlighted,
+    /// All in one color (the log, the error).
+    Plain(Color),
+}
+
+/// Bytes read past the right edge when a line is highlighted, so a word
+/// cut by the edge (a keyword, a number) is lexed whole.
+const LEX_LOOKAHEAD: usize = 64;
+
+/// Display width of `s`, counted no further than `cap` columns.
+fn width_up_to(s: &str, cap: usize) -> usize {
+    let mut w = 0;
+    for c in s.chars().filter_map(flat_char) {
+        if w >= cap {
+            break;
+        }
+        w += c.width().unwrap_or(0);
+    }
+    w
+}
+
+/// The `width` columns of `line` shown after its first `skip` display
+/// columns (a wide character cut by the edge leaves a blank), colored as
+/// `look` says. Only the part up to the right edge is read (lexed with
+/// [`LEX_LOOKAHEAD`] bytes more), however long the line is.
+fn text_line(line: &str, look: LineLook, skip: usize, width: usize, t: &Theme) -> Line<'static> {
+    let right = skip.saturating_add(width);
+    // The byte where the column `right` starts (the line's end if sooner).
+    let mut at = 0;
+    let cut = line
+        .char_indices()
+        .find(|&(_, c)| {
+            let past = at >= right;
+            at += flat_char(c).and_then(|c| c.width()).unwrap_or(0);
+            past
+        })
+        .map_or(line.len(), |(i, _)| i);
+    let shown = &line[..cut];
+    let mut colors = Vec::new();
+    let color_at = |colors: &[Color], i: usize| match look {
+        LineLook::Plain(c) => c,
+        LineLook::Highlighted => colors.get(i).copied().unwrap_or(t.text),
+    };
+    if let LineLook::Highlighted = look {
+        let mut end = (cut + LEX_LOOKAHEAD).min(line.len());
+        while !line.is_char_boundary(end) {
+            end += 1;
+        }
+        let lexed = &line[..end];
+        colors = vec![t.text; lexed.len()];
+        for tok in tokenize(lexed) {
+            colors[tok.start..tok.end].fill(t.token_color(tok.kind));
+        }
+    }
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_color = t.text;
+    let mut at = 0;
+    for (i, c) in shown.char_indices() {
+        let Some(c) = flat_char(c) else {
+            continue;
+        };
+        let w = c.width().unwrap_or(0);
+        let text = if at >= skip {
+            Some(c.to_string())
+        } else if at + w > skip {
+            Some(" ".repeat(at + w - skip))
+        } else {
+            None
+        };
+        at += w;
+        let Some(text) = text else {
+            continue;
+        };
+        let color = color_at(&colors, i);
+        if color != run_color && !run.is_empty() {
+            spans.push(Span::styled(
+                std::mem::take(&mut run),
+                Style::default().fg(run_color),
+            ));
+        }
+        run_color = color;
+        run.push_str(&text);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, Style::default().fg(run_color)));
+    }
+    Line::from(spans)
 }
 
 /// Draws one result (its error, or its grid) in `inner`, which is not empty.
@@ -300,7 +445,7 @@ fn draw_result(
     mut hits: Option<&mut HitMap>,
 ) {
     if let Some(err) = &rs.error {
-        let first = err.lines().next().unwrap_or("");
+        let first = without_js_prefix(err.lines().next().unwrap_or(""));
         buf.set_stringn(
             inner.x,
             inner.y,
@@ -363,7 +508,7 @@ fn draw_result(
         draw_row(buf, y, Some(i), &|c| {
             let v = row.get(c);
             let mut style = Style::default().fg(t.text);
-            if matches!(v, Some(Value::Null)) {
+            if matches!(v, Some(Value::Null | Value::Missing)) {
                 style = Style::default().fg(t.null).add_modifier(Modifier::ITALIC);
             }
             if selected_row {
@@ -387,6 +532,50 @@ fn draw_result(
             )
         });
     }
+}
+
+/// Draws the notes of `rs` in the lines that its grid, drawn in `inner` with the state `st`,
+/// leaves below its rows. When they do not fit, the last line says that there are more, and that
+/// `key` shows them.
+fn draw_notes(rs: &ResultSet, st: &GridState, inner: Rect, buf: &mut Buffer, t: &Theme, key: &str) {
+    if rs.error.is_some() || rs.columns().is_empty() {
+        return;
+    }
+    let used = 1 + rs.rows().len().saturating_sub(st.top);
+    let room = (inner.height as usize).saturating_sub(used);
+    let notes = rs.notes().iter();
+    let mut lines = notes
+        .flat_map(|note| wrap(note, inner.width as usize))
+        .take(room + 1)
+        .collect::<Vec<_>>();
+    if lines.len() > room {
+        lines.truncate(room);
+        if let Some(last) = lines.last_mut() {
+            *last = with_more(last, inner.width, key);
+        }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let y = inner.y + (used + i) as u16;
+        buf.set_string(inner.x, y, line, Style::default().fg(t.warning));
+    }
+}
+
+/// `line`, of up to `width` columns, with a sign at its end that there is more to read, and that
+/// `key` shows it where that leaves half of the width to the line.
+fn with_more(line: &str, width: u16, key: &str) -> String {
+    let more = format!(" {}", trf(Msg::ResultNotesMore, &[("key", &key)]));
+    let more = match text_width(&more) * 2 <= width as usize {
+        true => more.as_str(),
+        false => "…",
+    };
+    let room = (width as usize).saturating_sub(text_width(more));
+    let mut used = 0;
+    let fits = line.chars().take_while(|c| {
+        used += c.width().unwrap_or(0);
+        used <= room
+    });
+    let cut = fits.collect::<String>();
+    format!("{}{more}", cut.trim_end())
 }
 
 #[cfg(test)]
@@ -422,6 +611,27 @@ mod tests {
         })
         .unwrap();
         term
+    }
+
+    #[test]
+    fn the_last_note_that_fits_says_that_there_are_more() {
+        let hint = trf(Msg::ResultNotesMore, &[("key", &"t")]);
+        for line in [
+            "",
+            "a b",
+            "`cão` foi comparado com um texto",
+            "日本語日本語日本語日本語",
+        ] {
+            for width in 1..60 {
+                let line = wrap(line, width.into()).remove(0);
+                let out = with_more(&line, width, "t");
+                assert!(text_width(&out) <= width.into(), "{width}: {out:?}");
+                let has_room = 2 * (text_width(&hint) + 1) <= width.into();
+                let end = if has_room { hint.as_str() } else { "…" };
+                assert!(out.ends_with(end), "{width}: {out:?}");
+            }
+        }
+        assert_eq!(with_more("a b", 40, "t"), format!("a b {hint}"));
     }
 
     /// Draws `rs` (if any) as the only result tab, with the grid state `st`
@@ -770,6 +980,48 @@ mod tests {
         tabs.next();
         let s = screen(&draw_tabs(&mut tabs, 40, 8));
         assert!(s.contains("#1 ") && !s.contains("#12"), "{s}");
+    }
+
+    /// The text and colors of `l`, one entry per character.
+    fn cells(l: &Line<'_>) -> Vec<(char, Option<Color>)> {
+        l.spans
+            .iter()
+            .flat_map(|s| s.content.chars().map(move |c| (c, s.style.fg)))
+            .collect()
+    }
+
+    #[test]
+    fn text_line_reads_only_up_to_the_edge_with_the_same_colors() {
+        let t = Theme::default();
+        let line = r#"  "k": "v", "n": 12.5, "t": true, "z": null"#;
+        let whole = cells(&text_line(line, LineLook::Highlighted, 0, usize::MAX, &t));
+        assert_eq!(whole.len(), line.len());
+        // Any window shows the whole line's characters and colors, a word
+        // cut by the right edge (`tr|ue`) included.
+        for skip in 0..line.len() {
+            for width in 1..line.len() - skip {
+                let got = cells(&text_line(line, LineLook::Highlighted, skip, width, &t));
+                assert_eq!(got, whole[skip..skip + width], "{skip} {width}");
+            }
+        }
+        // A line of megabytes: only the window comes out.
+        let huge = format!(r#"  "s": "{}", "t": true"#, "x".repeat(4 << 20));
+        let got = cells(&text_line(&huge, LineLook::Highlighted, 2, 10, &t));
+        let text: String = got.iter().map(|c| c.0).collect();
+        assert_eq!(text, r#""s": "xxxx"#);
+        assert_eq!(got[0].1, Some(t.string));
+        let plain = cells(&text_line(&huge, LineLook::Plain(t.error), 0, 5, &t));
+        assert_eq!(
+            plain,
+            [
+                (' ', Some(t.error)),
+                (' ', Some(t.error)),
+                ('"', Some(t.error)),
+                ('s', Some(t.error)),
+                ('"', Some(t.error))
+            ]
+        );
+        assert_eq!(width_up_to(&huge, 30), 30);
     }
 
     #[test]

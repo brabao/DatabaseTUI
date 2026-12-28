@@ -1049,6 +1049,56 @@ fn grid_visual_modes() {
 }
 
 #[test]
+fn text_view_ends_visual_mode_and_refuses_its_keys() {
+    let mut t = TestApp::vim();
+    run_and_focus_result(&mut t, "select x, x * 2 from n;");
+    t.keys("vj");
+    assert!(grid(&t).visual.is_some());
+    // `t` shows the text: the grid's visual selection ends with it.
+    t.keys("t");
+    let text = |t: &TestApp| {
+        t.app
+            .tabs()
+            .active()
+            .results
+            .active()
+            .unwrap()
+            .text
+            .is_some()
+    };
+    assert!(text(&t));
+    assert_eq!(grid(&t).visual, None);
+    assert_eq!(grid(&t).anchor, None);
+    assert_eq!(status_mode(&mut t), tr(Msg::VimNormal));
+    // In the text `y` copies the text, not a selection, and the visual
+    // keys are the grid's, like its other actions.
+    let lines = t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .text
+        .as_ref()
+        .unwrap()
+        .line_count();
+    let copied = Some(trf(Msg::CopiedText, &[("n", &lines)]));
+    let grid_only = Some(trf(Msg::ResultTextGridOnly, &[("key", &"t")]));
+    for keys in ["v", "V", "<C-v>", "o"] {
+        t.keys("y");
+        assert_eq!(status(&t), copied, "{keys}");
+        t.keys(keys);
+        assert_eq!(status(&t), grid_only, "{keys}");
+        assert_eq!(grid(&t).visual, None, "{keys}");
+    }
+    // Back in the grid the visual keys work again.
+    t.keys("tv");
+    assert!(!text(&t));
+    assert!(grid(&t).visual.is_some());
+}
+
+#[test]
 fn grid_without_vim_has_no_visual_mode() {
     let mut t = TestApp::new();
     t.pick_connection();

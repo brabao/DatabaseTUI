@@ -5,17 +5,17 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
 [
   {
     "name": "list_connections",
-    "description": "List the saved connections this server can use: name, group, engine, target, database, whether it is a production connection, and \"access\": \"read\" or \"write\" (what this server allows on it). Start here. Never shows a password.",
+    "description": "List the saved connections this server can use: name, group, engine, target, database, whether it is a production connection, \"access\": \"read\" or \"write\" (what this server allows on it), and \"language\": \"sql\" or \"mongodb-shell\" (what query takes). Start here. Never shows a password.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "group": {
-          "description": "Only the connections of this group.",
-          "type": "string"
+          "type": "string",
+          "description": "Only the connections of this group."
         }
       },
       "required": [],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -28,25 +28,25 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
     "name": "list_schemas",
     "description": "List the schemas of a connection (the databases, on MySQL and MariaDB).",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
         }
       },
       "required": [
         "connection"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -59,29 +59,29 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
     "name": "list_tables",
     "description": "List the tables and views of a schema, with their type.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
         },
         "schema": {
-          "description": "Schema name (optional; default: the connection's default schema, such as public or main).",
-          "type": "string"
+          "type": "string",
+          "description": "Schema name (optional; default: the connection's default schema, such as public or main)."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
         }
       },
       "required": [
         "connection"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -94,34 +94,34 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
     "name": "describe_table",
     "description": "Describe one table or view: columns (type, nullable, default, primary key), foreign keys in both directions and indexes. Use it instead of guessing column names.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
-        },
-        "schema": {
-          "description": "Schema name (optional).",
-          "type": "string"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
         },
         "table": {
-          "description": "Table or view name; schema.table also works.",
-          "type": "string"
+          "type": "string",
+          "description": "Table, or schema.table when schema is not given. On MongoDB, the whole collection name (dots included); the database goes in schema."
+        },
+        "schema": {
+          "type": "string",
+          "description": "Schema name (optional)."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
         }
       },
       "required": [
         "connection",
         "table"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -132,38 +132,41 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
   },
   {
     "name": "query",
-    "description": "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...) and return its columns and rows as JSON. The database itself enforces read-only: a statement that writes is refused before it runs. Select only the columns you need.",
+    "description": "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...), or on a MongoDB connection a mongosh-style JavaScript script, and return its columns and rows as JSON. On SQL the database itself enforces read-only; a MongoDB script that writes is refused before the write is sent. On MongoDB a SELECT is translated to an aggregate. Select only the columns you need.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
-        },
-        "limit": {
-          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true.",
-          "maximum": 1000,
-          "minimum": 1,
-          "type": "integer"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
         },
         "sql": {
-          "description": "Exactly one SQL statement, in the connection's dialect.",
-          "type": "string"
+          "type": "string",
+          "description": "Exactly one SQL statement, in the connection's dialect. On MongoDB, a mongosh-style script (see script)."
+        },
+        "script": {
+          "type": "string",
+          "description": "A mongosh-style script for a MongoDB connection (several statements allowed; the last one's result is returned). A SELECT in it is translated to an aggregate; other SQL does not run. A synonym of sql: give one of the two."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true."
         }
       },
       "required": [
-        "connection",
-        "sql"
+        "connection"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -174,38 +177,41 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
   },
   {
     "name": "execute",
-    "description": "Run exactly one SQL statement that may write (INSERT, UPDATE, DELETE, DDL), in its own transaction: committed when it succeeds, rolled back on an error or a timeout. Returns rows_affected, and the rows of a RETURNING clause. Production connections are read-only here. Use query for reads.",
+    "description": "Run a statement that may write. SQL: exactly one statement (INSERT, UPDATE, DELETE, DDL), in its own transaction: committed when it succeeds, rolled back on an error or a timeout; returns rows_affected, and the rows of a RETURNING clause. MongoDB: a mongosh-style script; returns rows_affected, the last statement's result and, in log, what print() wrote. On a replica set or sharded cluster the whole script is one transaction: committed at its end, rolled back on an error or a timeout, even if the script catches the error of an operation in it. Some reads (getIndexes, estimatedDocumentCount, stats, collection listings, a read runCommand, db.aggregate or a pipeline with a stage such as $indexStats or $unionWith, and distinct on a sharded cluster) run outside the transaction and may not see what the script has not committed yet. Some operations cannot be in a transaction: createCollection, createView, createIndex, drop, dropIndex, dropDatabase, renameCollection, $out, $merge and writes to capped or time-series collections; a standalone server has no transactions at all. What the script wrote before one of these is committed first, and stays even if the script fails later. An answer or error of a script that sent a write has \"atomic\": true when every write was in the transaction (in an error: nothing stayed) or false when not (in an error: part of what it wrote may have stayed, so check the data before running the script again). An error saying the server did not confirm the commit has no atomic: the writes may have been applied, so check too. Administrative commands (runCommand other than reads, writes to admin, config, local or system.*) never run. Production connections are read-only here. Use query for reads.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
-        },
-        "limit": {
-          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true.",
-          "maximum": 1000,
-          "minimum": 1,
-          "type": "integer"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
         },
         "sql": {
-          "description": "Exactly one SQL statement, in the connection's dialect.",
-          "type": "string"
+          "type": "string",
+          "description": "Exactly one SQL statement, in the connection's dialect. On MongoDB, a mongosh-style script (see script)."
+        },
+        "script": {
+          "type": "string",
+          "description": "A mongosh-style script for a MongoDB connection (several statements allowed; the last one's result is returned). A SELECT in it is translated to an aggregate; other SQL does not run. A synonym of sql: give one of the two."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true."
         }
       },
       "required": [
-        "connection",
-        "sql"
+        "connection"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": false,

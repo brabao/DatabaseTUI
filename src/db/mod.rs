@@ -1,5 +1,8 @@
 //! Database abstraction: neutral types, the [`Driver`]/[`Session`] traits and drivers.
 
+pub mod caps;
+pub mod journal;
+pub mod mongo;
 pub mod mysql;
 pub mod net;
 pub mod postgres;
@@ -11,21 +14,26 @@ pub mod tx;
 pub mod types;
 pub mod worker;
 
+pub use caps::Caps;
+
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
+use crate::config::settings::MongoSettings;
+use crate::lang::Language;
 use crate::plan::RawPlan;
 use crate::secrets::{Secret, Secrets};
 use crate::ssh::prompt::DenyPrompter;
 use crate::ssh::tunnel::LeaseRequest;
 use crate::ssh::{ConnectStage, Prompter, SshError, TunnelLease, Tunnels};
+use journal::WriteJournal;
 use types::{
-    DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState,
-    TableColumns, TableDetail, TableInfo, TxMode, TxState,
+    DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, StatementKind,
+    SyncedState, TableColumns, TableDetail, TableInfo, TxMode, TxState, WriteCounts,
 };
 
 /// Errors produced by drivers.
@@ -58,6 +66,20 @@ pub enum DbError {
     /// The statement was cancelled by the user.
     #[error("cancelled")]
     Cancelled,
+    /// The statement was cancelled by the user after it had written to the
+    /// server, without a transaction to undo it (MongoDB): what the finished
+    /// operations wrote stays.
+    #[error("cancelled after {done} write operations")]
+    CancelledAfterWrites {
+        /// The write operations known to have run.
+        done: u64,
+        /// One more had been sent and not answered: it may have been applied.
+        in_flight: bool,
+        /// The strongest kind among the operations sent.
+        kind: StatementKind,
+        /// The documents written, when they are known.
+        affected: Option<u64>,
+    },
     /// The operation is not supported by this driver.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
@@ -72,6 +94,12 @@ pub enum DbError {
     /// current transaction state); holds the reason.
     #[error("refused: {0:?}")]
     Refused(crate::i18n::Msg),
+    /// The server no longer has the open transaction, which it ends by
+    /// itself some time after it opens (MongoDB); holds its message. Only
+    /// what looks after the transaction gets it ([`Session::check_tx`]): a
+    /// statement or a commit fails with [`DbError::Query`].
+    #[error("the server ended the transaction: {0}")]
+    TxExpired(String),
     /// The SSH tunnel could not be set up (boxed: it would make every
     /// `DbError` several times larger).
     #[error("ssh: {0}")]
@@ -80,9 +108,36 @@ pub enum DbError {
     /// reached (not found, stopped, port not published).
     #[error("docker: {0:?}")]
     Docker(crate::docker::LinkError),
+    /// The barrier refused a MongoDB operation the session's policy does not
+    /// let through, before it reached the server.
+    #[error("refused: {op}")]
+    OpRefused {
+        /// The operation, e.g. `db.c.insertOne`.
+        op: String,
+        /// What the operation does.
+        class: mongo::barrier::OpClass,
+        /// The policy of the session that refused it.
+        policy: mongo::barrier::Policy,
+    },
+    /// A MongoDB operation that needs a person's confirmation did not get
+    /// it, so it never reached the server.
+    #[error("declined: {op}")]
+    OpDeclined {
+        /// The operation, e.g. `db.c.drop`.
+        op: String,
+    },
 }
 
 impl DbError {
+    /// Whether the statement ended because the user cancelled it, having
+    /// written something or not.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            DbError::Cancelled | DbError::CancelledAfterWrites { .. }
+        )
+    }
+
     /// Localized, user-facing text of the error (its `Display` is English
     /// only and meant for logs).
     pub fn localized(&self) -> String {
@@ -90,6 +145,16 @@ impl DbError {
         match self {
             DbError::Query { message, .. } => message.clone(),
             DbError::Cancelled => tr(Msg::RunCancelled).to_string(),
+            DbError::CancelledAfterWrites {
+                done, in_flight, ..
+            } => {
+                let msg = if *in_flight {
+                    Msg::MongoCancelledInFlight
+                } else {
+                    Msg::MongoCancelledAfterWrites
+                };
+                trf(msg, &[("n", done)])
+            }
             DbError::Connect(m) => trf(Msg::ConnectFailed, &[("msg", m)]),
             DbError::PasswordRequired => tr(Msg::PasswordRequired).to_string(),
             DbError::AuthFailed(m) => trf(Msg::AuthFailed, &[("msg", m)]),
@@ -97,9 +162,14 @@ impl DbError {
             DbError::ConnectionLost(m) => trf(Msg::ConnectionLost, &[("msg", m)]),
             DbError::Unsupported(m) => trf(Msg::Unsupported, &[("msg", m)]),
             DbError::Refused(m) => tr(*m).to_string(),
+            DbError::TxExpired(_) => tr(Msg::MongoTxExpired).to_string(),
             DbError::CancelFailed(m) => trf(Msg::CancelFailed, &[("msg", m)]),
             DbError::CancelTimeout => tr(Msg::CancelTimeout).to_string(),
             DbError::Ssh(e) => e.localized(),
+            DbError::OpRefused { op, class, policy } => {
+                mongo::barrier::refusal_text(op, *class, *policy)
+            }
+            DbError::OpDeclined { op } => trf(Msg::MongoOpDeclined, &[("op", op)]),
             DbError::Docker(e) => match e {
                 crate::docker::LinkError::NotFound(name) => {
                     trf(Msg::DockerNotFound, &[("name", name)])
@@ -186,6 +256,11 @@ pub struct ConnectTarget {
     /// server also checks by preparing it first (a prepared statement
     /// holds exactly one).
     pub agent: bool,
+    /// Whether a person is there to answer the session's questions (see
+    /// [`ConnectContext::attended`]).
+    pub attended: bool,
+    /// The `[mongodb]` settings (the MongoDB driver's engine limits).
+    pub mongo: MongoSettings,
 }
 
 impl ConnectTarget {
@@ -204,8 +279,19 @@ impl ConnectTarget {
             via: self.via.clone(),
             read_only: self.read_only,
             agent: self.agent,
+            attended: self.attended,
+            mongo: self.mongo,
         }
     }
+}
+
+/// Whether a session that only serves reads (metadata, an export) opens as
+/// [`ConnectTarget::read_only`] on a `kind` connection: on MongoDB, where a
+/// script may do anything and the session is what refuses a write. The SQL
+/// ones send only the app's own lookups or a query, and `read_only` would
+/// make them the AI agent's.
+pub fn side_session_reads_only(kind: DriverKind) -> bool {
+    Language::for_kind(kind) == Language::MongoShell
 }
 
 /// Told each stage of opening a connection (for the tab's status).
@@ -233,6 +319,14 @@ pub struct ConnectContext {
     /// open ([`Tunnels::lease_existing`]): it never starts one, so it never
     /// asks an SSH question.
     pub interactive: bool,
+    /// Whether a person is there to answer questions about what the session
+    /// runs: `true` only for the sessions of the app's editor tabs. A
+    /// session asks or lets destructive operations through only when this is
+    /// set; in doubt it is `false`.
+    pub attended: bool,
+    /// The `[mongodb]` settings, handed to MongoDB sessions through
+    /// [`ConnectTarget::mongo`]; headless callers use the defaults.
+    pub mongo: MongoSettings,
 }
 
 impl ConnectContext {
@@ -246,6 +340,8 @@ impl ConnectContext {
             prompter: Arc::new(DenyPrompter),
             progress: None,
             interactive: true,
+            attended: false,
+            mongo: MongoSettings::default(),
         }
     }
 }
@@ -256,6 +352,7 @@ impl std::fmt::Debug for ConnectContext {
             .field("tunnels", &self.tunnels)
             .field("progress", &self.progress.is_some())
             .field("interactive", &self.interactive)
+            .field("attended", &self.attended)
             .finish_non_exhaustive()
     }
 }
@@ -266,8 +363,50 @@ pub enum Release {
     /// Cancel the statement on the server, then read what is left.
     CancelThenDrain,
     /// Read what is left without cancelling (cancelling would abort the
-    /// open transaction, as on PostgreSQL).
+    /// open transaction, as on PostgreSQL and MongoDB).
     DrainOnly,
+}
+
+/// Says how to free a session while a statement runs in it.
+#[derive(Clone)]
+pub struct ReleaseHandle(Arc<dyn Fn() -> Release + Send + Sync>);
+
+impl ReleaseHandle {
+    /// Answers what `f` does when asked.
+    pub fn new(f: impl Fn() -> Release + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// How to free the session now.
+    pub fn now(&self) -> Release {
+        (self.0)()
+    }
+}
+
+/// What committed the open transaction of a running statement by itself
+/// ([`Session::saved_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxSaved {
+    /// The operation, e.g. `db.c.createIndex`.
+    pub op: String,
+    /// The transaction there is now: the statement may have opened another.
+    pub state: TxState,
+}
+
+/// Says what a statement saved, while it runs and once it ended.
+#[derive(Clone)]
+pub struct SavedHandle(Arc<dyn Fn() -> Option<TxSaved> + Send + Sync>);
+
+impl SavedHandle {
+    /// Answers what `f` does when asked.
+    pub fn new(f: impl Fn() -> Option<TxSaved> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// What was saved since the last time somebody asked, if anything.
+    pub fn take(&self) -> Option<TxSaved> {
+        (self.0)()
+    }
 }
 
 /// A database engine driver; creates sessions.
@@ -301,6 +440,14 @@ pub trait Session: Send {
     /// cancels on its own (with [`Release::DrainOnly`] that would abort the
     /// open transaction; cancelling is the worker's decision, through the
     /// [`CancelHandle`]) and never leaves unread results for the next call.
+    /// A MongoDB session sends [`SinkMsg::Log`](types::SinkMsg::Log) before `Columns` (one line
+    /// more may end a statement that fails after it wrote, and the notes of a `SELECT` that
+    /// found nothing come after its rows) and
+    /// [`SinkMsg::Confirm`](types::SinkMsg::Confirm) when the statement waits for a person's
+    /// yes, which only happens before its first `Columns`: whoever reads the sink may stop at
+    /// a page of rows and miss no question. When the receiver is dropped it stops reading and
+    /// drops its cursor instead of draining it: the protocol keeps no state to drain (plan 2a,
+    /// decision 16).
     ///
     /// # Read-only sessions
     ///
@@ -391,6 +538,41 @@ pub trait Session: Send {
     fn has_database_level(&self) -> bool;
     /// Transaction state after the last statement, commit or rollback.
     fn tx_state(&self) -> TxState;
+    /// Whether this session has the manual mode, which on MongoDB depends on
+    /// the server and on what the session may write: when it does not,
+    /// [`Session::set_tx_mode`] refuses [`TxMode::Manual`] with the reason. The
+    /// SQL engines all have it, and say so in a read-only session too, which
+    /// takes no manual mode either.
+    ///
+    /// An error says that nobody knows, which is not a no: the session may
+    /// be asked again.
+    async fn manual_tx(&mut self) -> Result<bool, DbError> {
+        Ok(true)
+    }
+    /// How long the server lets a transaction stay open before it ends it by
+    /// itself; `None` when it does not (the SQL engines), or before
+    /// [`Session::manual_tx`] said that the session has the manual mode.
+    fn tx_limit(&self) -> Option<Duration> {
+        None
+    }
+    /// When to call [`Session::check_tx`], if nothing else runs until then:
+    /// from then on the server may have ended the open transaction by itself.
+    /// `None` when there is nothing to check.
+    fn tx_check_at(&self) -> Option<Instant> {
+        None
+    }
+    /// Asks the server whether the open transaction is still there, for a
+    /// short time: without an answer, everything stays as it was. It moves
+    /// [`Session::tx_check_at`] on.
+    ///
+    /// An error is why the transaction is over: [`DbError::TxExpired`] when
+    /// the server had ended it. The session has undone it then, and the next
+    /// [`Session::commit`] fails with the reason, unless a statement runs
+    /// before. If the undoing fails, [`Session::tx_state`] is still
+    /// [`TxState::Failed`].
+    async fn check_tx(&mut self) -> Result<(), DbError> {
+        Ok(())
+    }
     /// Switches between autocommit and manual transactions.
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError>;
     /// Commits the open transaction (a no-op without one).
@@ -406,9 +588,19 @@ pub trait Session: Send {
     fn current_database(&self) -> Option<&str> {
         None
     }
+    /// Forgets what earlier statements left behind (variables, `use`), so the next statement
+    /// starts as on a new session. Only sessions with a script context (MongoDB) do anything.
+    fn reset_context(&mut self) {}
+    /// What the statements run since [`Session::reset_context`] (or since the session was
+    /// opened) wrote, whatever they ended with. Only sessions that count their operations
+    /// (MongoDB) say anything.
+    fn write_counts(&self) -> WriteCounts {
+        WriteCounts::default()
+    }
     /// Whether the last executed statement may have changed session state
     /// the session cannot track by itself; the caller then calls
-    /// [`Session::sync_state`].
+    /// [`Session::sync_state`]. It stays true while the session does not
+    /// know its current database, because that call failed.
     fn sync_after(&self) -> bool {
         false
     }
@@ -417,13 +609,36 @@ pub trait Session: Send {
     async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
         Ok(SyncedState::default())
     }
-    /// How to free this session while the result of `sql` is pending. The
-    /// worker asks right before it runs `sql`, so the answer must describe
+    /// How to free this session while the result of `sql` is pending. It is
+    /// asked right before `sql` runs, so the answer must describe
     /// the state `sql` will run in (including a transaction the session
     /// itself opens for it in manual mode) and may depend on what `sql` is.
     fn release_policy(&self, sql: &str) -> Release {
         let _ = sql;
         Release::CancelThenDrain
+    }
+    /// [`Session::release_policy`] for the worker to ask when it frees the
+    /// session, not before `sql` runs. By default the answer is the one of
+    /// before; a session whose statement may open a transaction that nobody
+    /// could tell from its text (a MongoDB script) answers with the state of
+    /// that moment. The worker only asks once rows of `sql` came.
+    fn release_handle(&self, sql: &str) -> ReleaseHandle {
+        let policy = self.release_policy(sql);
+        ReleaseHandle::new(move || policy)
+    }
+    /// The log that the next statement ([`Session::execute`]) will write
+    /// ([`WriteJournal`]); `None` when nobody has to be told what became of
+    /// each write.
+    fn write_journal(&mut self) -> Option<WriteJournal> {
+        None
+    }
+    /// Says which operation of the statement that runs next committed by
+    /// itself what the open transaction held, e.g. `db.c.createIndex`
+    /// (MongoDB runs no DDL in a transaction): the last one if they were many.
+    /// Nothing where a person always was asked before (the AI agent's session)
+    /// or the server says nothing of it (the SQL engines).
+    fn saved_by(&self) -> SavedHandle {
+        SavedHandle::new(|| None)
     }
     /// Lists databases.
     ///
@@ -454,6 +669,7 @@ pub fn driver_for(kind: DriverKind) -> Result<Box<dyn Driver>, DbError> {
         DriverKind::Sqlite => Ok(Box::new(sqlite::SqliteDriver)),
         DriverKind::Postgres => Ok(Box::new(postgres::PostgresDriver)),
         DriverKind::Mysql | DriverKind::Mariadb => Ok(Box::new(mysql::MySqlDriver::new(kind))),
+        DriverKind::Mongodb => Ok(Box::new(mongo::MongoDriver::new())),
     }
 }
 
@@ -572,6 +788,8 @@ async fn connect_with(
         via: via.clone(),
         read_only: access.read_only,
         agent: access.agent || access.read_only,
+        attended: ctx.attended,
+        mongo: ctx.mongo,
     };
     let connected = tokio::time::timeout(timeout, driver.connect(&target))
         .await
@@ -677,6 +895,8 @@ mod tests {
             via: None,
             read_only: false,
             agent: true,
+            attended: false,
+            mongo: MongoSettings::default(),
         };
         let d = t.duplicate();
         assert!(d.agent);
@@ -689,6 +909,40 @@ mod tests {
             ..t
         };
         assert!(none.duplicate().password.is_none());
+    }
+
+    /// A driver that refuses to connect, recording whether the target was attended.
+    struct Attended(std::sync::Mutex<Vec<(bool, bool)>>);
+
+    #[async_trait]
+    impl Driver for Attended {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Postgres
+        }
+        async fn connect(&self, t: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
+            let seen = (t.attended, t.duplicate().attended);
+            self.0.lock().unwrap().push(seen);
+            Err(DbError::Connect("not here".into()))
+        }
+    }
+
+    /// The driver, and the side connections it opens, see what the context says; nobody is
+    /// there in a context without a UI.
+    #[tokio::test]
+    async fn the_target_is_attended_when_the_context_is() {
+        let driver = Attended(Default::default());
+        let cfg = network(PasswordMode::None);
+        let headless = headless(&secrets());
+        let attended = ConnectContext {
+            attended: true,
+            ..headless.clone()
+        };
+        for ctx in [&headless, &attended] {
+            let timeout = Duration::from_secs(5);
+            let access = Access::default();
+            let _ = connect_with(&driver, &cfg, None, ctx, timeout, access).await;
+        }
+        assert_eq!(*driver.0.lock().unwrap(), [(false, false), (true, true)]);
     }
 
     #[test]
@@ -743,6 +997,7 @@ mod tests {
                 tls_ca: None,
                 ssh: None,
                 docker: None,
+                mongo: None,
             },
         }
     }
@@ -993,6 +1248,22 @@ mod tests {
             trf(Msg::CancelFailed, &[("msg", &"x")])
         );
         assert_eq!(DbError::CancelTimeout.localized(), tr(Msg::CancelTimeout));
+        let after = |in_flight| DbError::CancelledAfterWrites {
+            done: 2,
+            in_flight,
+            kind: StatementKind::Insert,
+            affected: None,
+        };
+        assert_eq!(
+            after(false).localized(),
+            trf(Msg::MongoCancelledAfterWrites, &[("n", &2)])
+        );
+        assert_eq!(
+            after(true).localized(),
+            trf(Msg::MongoCancelledInFlight, &[("n", &2)])
+        );
+        assert!(after(true).is_cancelled() && DbError::Cancelled.is_cancelled());
+        assert!(!DbError::CancelTimeout.is_cancelled());
         assert_eq!(
             DbError::Refused(Msg::TxBlocksStatement).localized(),
             tr(Msg::TxBlocksStatement)

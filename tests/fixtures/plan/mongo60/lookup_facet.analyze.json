@@ -1,0 +1,250 @@
+{
+  "explainVersion": "1",
+  "stages": [
+    {
+      "$cursor": {
+        "queryPlanner": {
+          "namespace": "shop.orders",
+          "indexFilterSet": false,
+          "parsedQuery": {
+            "status": {
+              "$eq": "paid"
+            }
+          },
+          "queryHash": "6F186887",
+          "planCacheKey": "40AC69D5",
+          "maxIndexedOrSolutionsReached": false,
+          "maxIndexedAndSolutionsReached": false,
+          "maxScansToExplodeReached": false,
+          "winningPlan": {
+            "stage": "FETCH",
+            "inputStage": {
+              "stage": "IXSCAN",
+              "keyPattern": {
+                "status": 1,
+                "customer_id": 1
+              },
+              "indexName": "status_1_customer_id_1",
+              "isMultiKey": false,
+              "multiKeyPaths": {
+                "status": [],
+                "customer_id": []
+              },
+              "isUnique": false,
+              "isSparse": false,
+              "isPartial": false,
+              "indexVersion": 2,
+              "direction": "forward",
+              "indexBounds": {
+                "status": [
+                  "[\"paid\", \"paid\"]"
+                ],
+                "customer_id": [
+                  "[MinKey, MaxKey]"
+                ]
+              }
+            }
+          },
+          "rejectedPlans": []
+        },
+        "executionStats": {
+          "executionSuccess": true,
+          "nReturned": 150,
+          "executionTimeMillis": 3,
+          "totalKeysExamined": 150,
+          "totalDocsExamined": 150,
+          "executionStages": {
+            "stage": "FETCH",
+            "nReturned": 150,
+            "executionTimeMillisEstimate": 0,
+            "works": 151,
+            "advanced": 150,
+            "needTime": 0,
+            "needYield": 0,
+            "saveState": 1,
+            "restoreState": 1,
+            "isEOF": 1,
+            "docsExamined": 150,
+            "alreadyHasObj": 0,
+            "inputStage": {
+              "stage": "IXSCAN",
+              "nReturned": 150,
+              "executionTimeMillisEstimate": 0,
+              "works": 151,
+              "advanced": 150,
+              "needTime": 0,
+              "needYield": 0,
+              "saveState": 1,
+              "restoreState": 1,
+              "isEOF": 1,
+              "keyPattern": {
+                "status": 1,
+                "customer_id": 1
+              },
+              "indexName": "status_1_customer_id_1",
+              "isMultiKey": false,
+              "multiKeyPaths": {
+                "status": [],
+                "customer_id": []
+              },
+              "isUnique": false,
+              "isSparse": false,
+              "isPartial": false,
+              "indexVersion": 2,
+              "direction": "forward",
+              "indexBounds": {
+                "status": [
+                  "[\"paid\", \"paid\"]"
+                ],
+                "customer_id": [
+                  "[MinKey, MaxKey]"
+                ]
+              },
+              "keysExamined": 150,
+              "seeks": 1,
+              "dupsTested": 0,
+              "dupsDropped": 0
+            }
+          }
+        }
+      },
+      "nReturned": 150,
+      "executionTimeMillisEstimate": 0
+    },
+    {
+      "$lookup": {
+        "from": "customers",
+        "as": "customer",
+        "localField": "customer_id",
+        "foreignField": "_id"
+      },
+      "totalDocsExamined": 150,
+      "totalKeysExamined": 150,
+      "collectionScans": 0,
+      "indexesUsed": [
+        "_id_"
+      ],
+      "nReturned": 150,
+      "executionTimeMillisEstimate": 3
+    },
+    {
+      "$facet": {
+        "by_city": [
+          {
+            "$internalFacetTeeConsumer": {},
+            "nReturned": 150,
+            "executionTimeMillisEstimate": 3
+          },
+          {
+            "$group": {
+              "_id": "$customer.city",
+              "count": {
+                "$sum": {
+                  "$const": 1
+                }
+              }
+            },
+            "maxAccumulatorMemoryUsageBytes": {
+              "count": 400
+            },
+            "totalOutputDataSizeBytes": 1505,
+            "usedDisk": false,
+            "spills": 0,
+            "nReturned": 5,
+            "executionTimeMillisEstimate": 3
+          },
+          {
+            "$sort": {
+              "sortKey": {
+                "count": -1
+              }
+            },
+            "totalDataSizeSortedBytesEstimate": 1545,
+            "usedDisk": false,
+            "spills": 0,
+            "nReturned": 5,
+            "executionTimeMillisEstimate": 3
+          }
+        ],
+        "top": [
+          {
+            "$internalFacetTeeConsumer": {},
+            "nReturned": 150,
+            "executionTimeMillisEstimate": 0
+          },
+          {
+            "$sort": {
+              "sortKey": {
+                "total": -1
+              },
+              "limit": 3
+            },
+            "totalDataSizeSortedBytesEstimate": 7335,
+            "usedDisk": false,
+            "spills": 0,
+            "nReturned": 3,
+            "executionTimeMillisEstimate": 0
+          }
+        ]
+      },
+      "nReturned": 1,
+      "executionTimeMillisEstimate": 3
+    }
+  ],
+  "serverInfo": {
+    "host": "mongo",
+    "port": 27017,
+    "version": "6.0.28",
+    "gitVersion": "0000000000000000000000000000000000000000"
+  },
+  "serverParameters": {
+    "internalQueryFacetBufferSizeBytes": 104857600,
+    "internalQueryFacetMaxOutputDocSizeBytes": 104857600,
+    "internalLookupStageIntermediateDocumentMaxSizeBytes": 104857600,
+    "internalDocumentSourceGroupMaxMemoryBytes": 104857600,
+    "internalQueryMaxBlockingSortMemoryUsageBytes": 104857600,
+    "internalQueryProhibitBlockingMergeOnMongoS": 0,
+    "internalQueryMaxAddToSetBytes": 104857600,
+    "internalDocumentSourceSetWindowFieldsMaxMemoryBytes": 104857600
+  },
+  "command": {
+    "aggregate": "orders",
+    "pipeline": [
+      {
+        "$match": {
+          "status": "paid"
+        }
+      },
+      {
+        "$lookup": {
+          "from": "customers",
+          "localField": "customer_id",
+          "foreignField": "_id",
+          "as": "customer"
+        }
+      },
+      {
+        "$facet": {
+          "by_city": [
+            {
+              "$sortByCount": "$customer.city"
+            }
+          ],
+          "top": [
+            {
+              "$sort": {
+                "total": -1
+              }
+            },
+            {
+              "$limit": 3
+            }
+          ]
+        }
+      }
+    ],
+    "cursor": {},
+    "$db": "shop"
+  },
+  "ok": 1.0
+}

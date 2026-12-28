@@ -6,10 +6,8 @@
 use std::collections::HashMap;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
-use crate::db::types::{
-    ColumnInfo, DriverKind, ForeignKey, SchemaInfo, TableColumns, TableDetail, TableInfo,
-};
-use crate::db::worker::MetadataResponse;
+use crate::db::types::{ColumnInfo, ForeignKey, SchemaInfo, TableColumns, TableDetail, TableInfo};
+use crate::db::worker::{MetadataRequest, MetadataResponse};
 
 /// What a metadata worker (and its cached answers) is about: a connection
 /// and, for engines with a database level (PostgreSQL), one database of
@@ -46,7 +44,7 @@ impl MetaKey {
 /// Whether the Databases tree shows a database level under `cfg`. Known
 /// from the engine, before any connection is made.
 pub fn has_database_level(cfg: &ConnectionConfig) -> bool {
-    cfg.kind == DriverKind::Postgres
+    cfg.kind.caps().database_level
 }
 
 /// The database a connection with a database level opens when none is
@@ -64,13 +62,15 @@ pub fn default_database(cfg: &ConnectionConfig) -> Option<String> {
     }
 }
 
-/// How far the metadata of one schema has loaded, for autocomplete (the
-/// Databases tree ignores it).
+/// How far the metadata of one schema, or the description of one table, has
+/// loaded, for autocomplete (the Databases tree ignores it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadState {
     /// Asked for (or never asked): not complete yet.
     Pending,
-    /// Its tables, columns and foreign keys all arrived.
+    /// Its tables, columns and foreign keys all arrived (its tables, on a
+    /// key that loads only those: see [`MetadataCache::set_tables_only`]);
+    /// of a table, its description did.
     Loaded,
     /// Loading failed; the message says why.
     Failed(String),
@@ -367,16 +367,31 @@ type FksTo = HashMap<String, HashMap<String, Vec<(String, usize)>>>;
 #[derive(Debug, Default)]
 struct ConnMeta {
     generation: u64,
+    /// The lowest generation whose descriptions of single tables are still
+    /// taken (see [`MetadataCache::detail_generation`]).
+    detail_generation: u64,
     databases: Option<Vec<String>>,
     schemas: Option<Vec<SchemaInfo>>,
     search_path: Option<Vec<String>>,
     by_schema: HashMap<String, SchemaMeta>,
+    /// The descriptions of single tables, by (schema, table).
     details: HashMap<(String, String), TableDetail>,
+    /// How far each of them has loaded, for autocomplete.
+    detail_states: HashMap<(String, String), LoadState>,
     /// Foreign keys of every schema of the key, by what they reference.
     fks_to: FksTo,
+    /// Whether a schema of the key is [`LoadState::Loaded`] once its
+    /// tables arrive, without columns or foreign keys (see
+    /// [`MetadataCache::set_tables_only`]).
+    tables_only: bool,
 }
 
 impl ConnMeta {
+    fn detail_state(&self, schema: &str, table: &str) -> Option<&LoadState> {
+        self.detail_states
+            .get(&(schema.to_string(), table.to_string()))
+    }
+
     /// Rebuilds [`fks_to`](Self::fks_to) from every schema's foreign keys.
     fn index_fks_to(&mut self) {
         let mut to = FksTo::new();
@@ -393,10 +408,12 @@ impl ConnMeta {
     }
 
     /// Makes `schema` [`LoadState::Loaded`] once its tables, columns and
-    /// foreign keys all arrived since the last refresh.
+    /// foreign keys all arrived since the last refresh (only its tables,
+    /// on a key marked [`tables_only`](Self::tables_only)).
     fn update_state(&mut self, schema: &str) {
+        let tables_only = self.tables_only;
         if let Some(meta) = self.by_schema.get_mut(schema) {
-            if meta.arrived.all() {
+            if meta.arrived.all() || (tables_only && meta.arrived.tables) {
                 meta.state = Some(LoadState::Loaded);
             }
         }
@@ -407,7 +424,8 @@ impl ConnMeta {
 ///
 /// Each [`MetaKey`] has a generation: requests are sent with the current
 /// one, and [`apply`](Self::apply) drops answers to requests sent before a
-/// [`clear`](Self::clear) or [`refresh`](Self::refresh).
+/// [`clear`](Self::clear) or [`refresh`](Self::refresh) (which leaves those
+/// about a single table, see [`detail_generation`](Self::detail_generation)).
 #[derive(Debug, Default)]
 pub struct MetadataCache {
     entries: HashMap<MetaKey, ConnMeta>,
@@ -431,18 +449,45 @@ impl MetadataCache {
         let generation = self.generation(key);
         self.entries.entry(key.clone()).or_insert_with(|| ConnMeta {
             generation,
+            detail_generation: generation,
             ..ConnMeta::default()
         })
+    }
+
+    /// The lowest generation an answer describing a single table of `key`
+    /// may have been asked at. It does not depend on the lists, so a
+    /// [`refresh`](Self::refresh) leaves it: only
+    /// [`forget_details`](Self::forget_details) or a clear raise it.
+    pub fn detail_generation(&self, key: &MetaKey) -> u64 {
+        let own = self.entries.get(key).map_or(0, |m| m.detail_generation);
+        let floor = self.conn_floor.get(&key.conn).copied().unwrap_or(0);
+        own.max(floor)
+    }
+
+    /// Whether the answer to `request`, asked for `key` at `generation`, is
+    /// still taken by [`apply`](Self::apply).
+    pub fn takes(&self, key: &MetaKey, generation: u64, request: &MetadataRequest) -> bool {
+        generation
+            >= match request {
+                MetadataRequest::Table { .. } => self.detail_generation(key),
+                _ => self.generation(key),
+            }
     }
 
     /// Stores a metadata answer from the worker of `key`, to a request
     /// sent at `generation`, replacing older data it covers. Returns
     /// `false`, changing nothing, when the request was sent before the
-    /// key's last clear or refresh. The list of databases belongs to the
-    /// connection (see [`databases`](Self::databases)), whichever
-    /// database's worker answered it.
+    /// key's last clear or refresh (the description of a single table:
+    /// before [`detail_generation`](Self::detail_generation)). The list of
+    /// databases belongs to the connection (see
+    /// [`databases`](Self::databases)), whichever database's worker
+    /// answered it.
     pub fn apply(&mut self, key: &MetaKey, generation: u64, resp: MetadataResponse) -> bool {
-        if generation < self.generation(key) {
+        let lowest = match resp {
+            MetadataResponse::Table(_) => self.detail_generation(key),
+            _ => self.generation(key),
+        };
+        if generation < lowest {
             return false;
         }
         if let MetadataResponse::Databases(dbs) = resp {
@@ -456,6 +501,7 @@ impl MetadataCache {
             MetadataResponse::SearchPath(path) => meta.search_path = Some(path),
             MetadataResponse::Table(detail) => {
                 let key = (detail.table.schema.clone(), detail.table.name.clone());
+                meta.detail_states.insert(key.clone(), LoadState::Loaded);
                 meta.details.insert(key, detail);
             }
             MetadataResponse::Tables { schema, tables } => {
@@ -530,6 +576,53 @@ impl MetadataCache {
             .get(&(schema.to_string(), table.to_string()))
     }
 
+    /// How far the description of `table` has loaded, if anything set or loaded it (of a
+    /// MongoDB collection, its sampled fields).
+    pub fn detail_state(&self, key: &MetaKey, schema: &str, table: &str) -> Option<&LoadState> {
+        self.entries.get(key)?.detail_state(schema, table)
+    }
+
+    /// Sets how far the description of `table` has loaded (the app marks what completion asks
+    /// for and what failed; [`apply`](Self::apply) marks what loaded).
+    pub fn set_detail_state(&mut self, key: &MetaKey, schema: &str, table: &str, state: LoadState) {
+        let table = (schema.to_string(), table.to_string());
+        self.entry(key).detail_states.insert(table, state);
+    }
+
+    /// Forgets how far the description of `table` has loaded, as if never asked: the next use
+    /// asks for it again. The description, if any, stays cached.
+    pub fn forget_detail_state(&mut self, key: &MetaKey, schema: &str, table: &str) {
+        if let Some(m) = self.entries.get_mut(key) {
+            let table = (schema.to_string(), table.to_string());
+            m.detail_states.remove(&table);
+        }
+    }
+
+    /// [`forget_detail_state`](Self::forget_detail_state) of every table of `key`, except the
+    /// ones still loading, whose requests are to be sent again: answers to those sent before the
+    /// current generation are no longer taken.
+    pub fn forget_details(&mut self, key: &MetaKey) {
+        let generation = self.generation(key);
+        if let Some(m) = self.entries.get_mut(key) {
+            m.detail_generation = generation;
+            m.detail_states.retain(|_, s| *s == LoadState::Pending);
+        }
+    }
+
+    /// The (schema, table) of each description of `key` whose state is one `matches` takes.
+    pub fn details_where(
+        &self,
+        key: &MetaKey,
+        matches: impl Fn(&(String, String), &LoadState) -> bool,
+    ) -> Vec<(String, String)> {
+        let states = self.entries.get(key).map(|m| &m.detail_states);
+        let states = states.into_iter().flatten();
+        states
+            .filter(|(table, state)| matches(table, state))
+            .map(|(table, _)| table.clone())
+            .collect()
+    }
+
     /// How far `schema` has loaded, if anything set or loaded it.
     pub fn schema_state(&self, key: &MetaKey, schema: &str) -> Option<&LoadState> {
         self.schema(key, schema)?.state.as_ref()
@@ -543,6 +636,15 @@ impl MetadataCache {
             .entry(schema.to_string())
             .or_default()
             .state = Some(state);
+    }
+
+    /// Marks `key` as one whose schemas load with their tables alone: a
+    /// schema of it becomes [`LoadState::Loaded`] once its tables arrive,
+    /// without waiting for columns or foreign keys (MongoDB completion
+    /// asks for the collection names only). A [`clear`](Self::clear) of the
+    /// key drops the mark.
+    pub fn set_tables_only(&mut self, key: &MetaKey) {
+        self.entry(key).tables_only = true;
     }
 
     /// Forgets how far `schema` has loaded, as if never asked (its
@@ -561,7 +663,9 @@ impl MetadataCache {
     /// Starts a new generation of `key` keeping its data, which answers
     /// until newer answers replace it: loaded schemas become
     /// [`LoadState::Pending`] until their tables, columns and foreign keys
-    /// all arrive again. Returns the new generation.
+    /// all arrive again. The descriptions of single tables keep their state
+    /// (see [`forget_details`](Self::forget_details)). Returns the new
+    /// generation.
     pub fn refresh(&mut self, key: &MetaKey) -> u64 {
         let generation = self.generation(key) + 1;
         let meta = self.entry(key);
@@ -583,6 +687,7 @@ impl MetadataCache {
             key.clone(),
             ConnMeta {
                 generation,
+                detail_generation: generation,
                 ..ConnMeta::default()
             },
         );
@@ -678,6 +783,29 @@ impl<'a> Catalog<'a> {
         self.schema(schema)
             .and_then(|s| s.columns_of(table))
             .unwrap_or_default()
+    }
+
+    /// Whether `collection` (with its case) is in the list of tables of `database`, as last
+    /// loaded.
+    pub fn lists(&self, database: &str, collection: &str) -> bool {
+        let folded = collection.to_lowercase();
+        self.schema(database)
+            .is_some_and(|s| s.find_table(collection, &folded, false).is_some())
+    }
+
+    /// The fields of a MongoDB `collection` of `database`, from its description (a sample of
+    /// its documents); `None` until that loads, and for a collection that is not listed.
+    pub fn fields(&self, database: &str, collection: &str) -> Option<&'a [ColumnInfo]> {
+        if !self.lists(database, collection) {
+            return None;
+        }
+        let table = (database.to_string(), collection.to_string());
+        Some(&self.meta?.details.get(&table)?.columns)
+    }
+
+    /// How far [`fields`](Self::fields) has loaded; `None` when never asked for.
+    pub fn fields_state(&self, database: &str, collection: &str) -> Option<&'a LoadState> {
+        self.meta?.detail_state(database, collection)
     }
 
     /// The foreign keys of `table` in `schema`.
@@ -1039,6 +1167,89 @@ mod tests {
         assert_eq!(c.schema_state(&k, "public"), Some(&LoadState::Loaded));
     }
 
+    /// The answer that samples `test.name`, with the fields `names`.
+    fn detail(name: &str, names: &[&str]) -> MetadataResponse {
+        MetadataResponse::Table(TableDetail {
+            table: table("test", name),
+            columns: names.iter().map(|n| col(n)).collect(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn detail_states_follow_the_answers() {
+        let k = MetaKey::new("m", None);
+        let mut c = MetadataCache::default();
+        let state = |c: &MetadataCache, name: &str| c.detail_state(&k, "test", name).cloned();
+        assert_eq!(state(&c, "a"), None);
+        c.set_detail_state(&k, "test", "a", LoadState::Pending);
+        c.set_detail_state(&k, "test", "b", LoadState::Pending);
+        c.set_detail_state(&k, "test", "c", LoadState::Failed("no".into()));
+        assert_eq!(state(&c, "a"), Some(LoadState::Pending));
+        assert!(c.apply(&k, 0, detail("a", &["x"])));
+        assert_eq!(state(&c, "a"), Some(LoadState::Loaded));
+        assert_eq!(state(&c, "b"), Some(LoadState::Pending));
+        // An answer nobody marked, as the tree's.
+        assert!(c.apply(&k, 0, detail("d", &["x"])));
+        assert_eq!(state(&c, "d"), Some(LoadState::Loaded));
+        // Another connection has its own.
+        let other = MetaKey::new("n", None);
+        assert_eq!(c.detail_state(&other, "test", "a"), None);
+        // A refresh keeps them; forgetting them keeps the data, and what is on its way.
+        c.refresh(&k);
+        assert_eq!(state(&c, "a"), Some(LoadState::Loaded));
+        c.forget_details(&k);
+        assert_eq!(state(&c, "a"), None);
+        assert_eq!(state(&c, "b"), Some(LoadState::Pending));
+        assert_eq!(state(&c, "c"), None);
+        assert!(c.table(&k, "test", "a").is_some());
+        c.forget_detail_state(&k, "test", "b");
+        assert_eq!(state(&c, "b"), None);
+        assert!(c.apply(&k, 1, detail("a", &["x"])));
+        c.clear(&k);
+        assert_eq!(state(&c, "a"), None);
+    }
+
+    #[test]
+    fn a_detail_outlives_a_refresh_but_not_forget_details() {
+        let k = MetaKey::new("m", None);
+        let mut c = MetadataCache::default();
+        assert_eq!(c.refresh(&k), 1);
+        assert!(c.apply(&k, 0, detail("a", &["x"])), "the lists moved on");
+        assert!(!c.apply(&k, 0, tables("test", &["a"])));
+        c.forget_details(&k);
+        assert!(!c.apply(&k, 0, detail("a", &["old"])));
+        assert!(c.apply(&k, 1, detail("a", &["y"])));
+        c.clear(&k);
+        assert!(!c.apply(&k, 1, detail("a", &["old"])));
+        assert!(c.table(&k, "test", "a").is_none());
+        c.clear_conn("m");
+        assert!(!c.apply(&k, 2, detail("a", &["old"])), "nothing cached");
+        c.set_detail_state(&k, "test", "a", LoadState::Pending);
+        assert!(!c.apply(&k, 2, detail("a", &["old"])));
+        assert!(c.apply(&k, 3, detail("a", &["x"])));
+    }
+
+    #[test]
+    fn catalog_gives_the_fields_of_listed_collections() {
+        let k = MetaKey::new("m", None);
+        let mut c = MetadataCache::default();
+        assert!(c.apply(&k, 0, detail("a", &["x", "y"])));
+        let fields = |c: &MetadataCache, name: &str| {
+            let cat = Catalog::new(c, &k, None);
+            let fields = cat.fields("test", name)?;
+            Some(fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(fields(&c, "a"), None, "not listed");
+        assert!(c.apply(&k, 0, tables("test", &["a", "b"])));
+        assert_eq!(fields(&c, "a").unwrap(), ["x", "y"]);
+        assert_eq!(fields(&c, "b"), None, "not sampled");
+        assert_eq!(fields(&c, "A"), None, "names have a case");
+        assert!(c.apply(&k, 0, tables("test", &["b"])));
+        assert_eq!(fields(&c, "a"), None, "dropped");
+    }
+
     #[test]
     fn clear_bumps_generation() {
         let k = MetaKey::new("c", None);
@@ -1204,6 +1415,59 @@ mod tests {
         let cat = Catalog::new(&c, &k, None);
         assert_eq!(cat.state("app"), LoadState::Failed("boom".into()));
         assert_eq!(cat.state("x"), LoadState::NeedsLogin);
+    }
+
+    #[test]
+    fn tables_only_keys_load_with_their_tables() {
+        let key = MetaKey::new("m", None);
+        let mut c = MetadataCache::default();
+        c.set_tables_only(&key);
+        c.set_schema_state(&key, "test", LoadState::Pending);
+        c.apply(
+            &key,
+            0,
+            MetadataResponse::Tables {
+                schema: "test".into(),
+                tables: vec![],
+            },
+        );
+        assert_eq!(c.schema_state(&key, "test"), Some(&LoadState::Loaded));
+        let generation = c.refresh(&key);
+        assert_eq!(c.schema_state(&key, "test"), Some(&LoadState::Pending));
+        c.apply(
+            &key,
+            generation,
+            MetadataResponse::Tables {
+                schema: "test".into(),
+                tables: vec![],
+            },
+        );
+        assert_eq!(c.schema_state(&key, "test"), Some(&LoadState::Loaded));
+        // Any other key still waits for its columns and foreign keys.
+        let sql = MetaKey::new("p", None);
+        c.set_schema_state(&sql, "public", LoadState::Pending);
+        c.apply(
+            &sql,
+            0,
+            MetadataResponse::Tables {
+                schema: "public".into(),
+                tables: vec![],
+            },
+        );
+        assert_eq!(c.schema_state(&sql, "public"), Some(&LoadState::Pending));
+        // A clear forgets the mark: the key waits for all three again.
+        c.clear(&key);
+        let generation = c.generation(&key);
+        c.set_schema_state(&key, "test", LoadState::Pending);
+        c.apply(
+            &key,
+            generation,
+            MetadataResponse::Tables {
+                schema: "test".into(),
+                tables: vec![],
+            },
+        );
+        assert_eq!(c.schema_state(&key, "test"), Some(&LoadState::Pending));
     }
 
     /// The column names of the search path's schemas, each with its

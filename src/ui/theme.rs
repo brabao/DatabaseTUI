@@ -214,6 +214,20 @@ const NAMES: &str = "dark, light";
 const COLOR_MODES: &str = "auto, truecolor, 256";
 
 impl Theme {
+    /// The color of a token of `kind`, in the editor and in a result's text.
+    pub fn token_color(&self, kind: crate::lang::TokenKind) -> Color {
+        use crate::lang::TokenKind;
+        match kind {
+            TokenKind::Keyword => self.keyword,
+            TokenKind::Identifier | TokenKind::QuotedIdentifier => self.identifier,
+            TokenKind::String => self.string,
+            TokenKind::Number => self.number,
+            TokenKind::Comment => self.comment,
+            TokenKind::Parameter => self.accent,
+            _ => self.text,
+        }
+    }
+
     /// A built-in palette in `mode`.
     fn builtin(palette: Palette, mode: ColorMode) -> Theme {
         let c = match palette {
@@ -388,6 +402,7 @@ pub fn engine_color(kind: crate::db::types::DriverKind) -> Option<Color> {
         crate::db::types::DriverKind::Mysql => Color::Rgb(0x5d, 0x87, 0xa1),
         crate::db::types::DriverKind::Mariadb => Color::Rgb(0xc4, 0x9a, 0x6c),
         crate::db::types::DriverKind::Sqlite => Color::Rgb(0x5b, 0xb6, 0xe8),
+        crate::db::types::DriverKind::Mongodb => Color::Rgb(0x4f, 0xaa, 0x41),
     })
 }
 

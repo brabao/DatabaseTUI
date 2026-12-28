@@ -6,10 +6,13 @@
 //! failure or a cancel stays in the transcript (marked
 //! [`Msg::AiInterrupted`]) but never enters the history.
 
+use crate::ai::fates::Fates;
 use crate::ai::guard::{AgentMode, Rejection};
 use crate::ai::prompt::mode_message;
+use crate::ai::tools::{parse, ToolInput};
 use crate::ai::types::{AssistantTurn, Delta, StopReason, ToolCall, ToolOutput, Turn, Usage};
 use crate::i18n::{text, textf, Locale, Msg};
+use crate::lang::Language;
 
 /// What a cancelled tool call answers the model.
 pub const CANCELLED_BY_USER: &str = "cancelled by the user";
@@ -33,6 +36,8 @@ pub enum Item {
     Call(CallItem),
     /// A note of the app (a refusal, an interruption, ...).
     Notice(Msg),
+    /// What became of the writes of a MongoDB script.
+    Writes(Fates),
 }
 
 /// A tool call as the transcript shows it.
@@ -43,6 +48,9 @@ pub struct CallItem {
     /// Whether [`CallItem::sql_or_name`] is SQL (it can be copied and
     /// opened in a console).
     pub is_sql: bool,
+    /// The database that its statement started in, or would have; `None` is
+    /// the connection's default.
+    pub database: Option<String>,
     /// How the call went.
     pub status: CallStatus,
     /// The result sent to the model, shown when expanded.
@@ -75,10 +83,19 @@ pub enum CallStatus {
 /// ([`CallNote::for_model`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallNote {
-    /// The guard refused the statement.
-    Rejected(Rejection),
+    /// The guard refused the statement, on a connection that speaks this
+    /// language.
+    Rejected(Rejection, Language),
     /// The user declined the statement.
     Declined,
+    /// The user declined an operation of a MongoDB script, which stopped
+    /// there.
+    OpDeclined {
+        /// The operation, e.g. `db.c.drop`.
+        op: String,
+    },
+    /// The Free mode does not exist on a standalone MongoDB server.
+    Standalone,
     /// The user cancelled the question.
     Cancelled,
     /// The statement ran past `query_timeout`; `detail`: why it could not
@@ -89,6 +106,15 @@ pub enum CallNote {
         /// What failed after it (localized), if anything.
         detail: Option<String>,
     },
+    /// The session of a statement that the user has yet to be asked about did
+    /// not open within `query_timeout`.
+    ConnectTimeout {
+        /// The limit, in seconds.
+        secs: u64,
+    },
+    /// The statement did not run: the server does not say which database the
+    /// session is in, but this (localized).
+    DatabaseUnknown(String),
     /// Loading the structure ran past `query_timeout`.
     StructureTimeout {
         /// The limit, in seconds.
@@ -119,8 +145,16 @@ impl CallNote {
     /// What the model is told.
     pub fn for_model(&self) -> String {
         match self {
-            CallNote::Rejected(r) => r.message().to_string(),
+            CallNote::Rejected(r, lang) => r.message(*lang).to_string(),
             CallNote::Declined => "the user declined".to_string(),
+            CallNote::OpDeclined { op } => {
+                format!("the user declined {op}: it did not run and the script stopped there")
+            }
+            CallNote::Standalone => "this MongoDB server is standalone: it has no transactions, \
+                                     so nothing you write could wait for the user to confirm it. \
+                                     Nothing ran. Free mode does not work here: ask the user to \
+                                     switch back to Read-only mode"
+                .to_string(),
             CallNote::Cancelled => CANCELLED_BY_USER.to_string(),
             CallNote::Timeout { secs, detail } => {
                 let t = format!("query timed out after {secs} s");
@@ -129,6 +163,13 @@ impl CallNote {
                     None => t,
                 }
             }
+            CallNote::ConnectTimeout { secs } => {
+                format!("the connection to the database did not open in {secs} s: nothing ran")
+            }
+            CallNote::DatabaseUnknown(said) => format!(
+                "nothing ran: the server does not say which database the session is in ({said}). \
+                 Try again, or ask the user to choose the database"
+            ),
             CallNote::StructureTimeout { secs } => {
                 format!("loading the structure timed out after {secs} s")
             }
@@ -144,8 +185,10 @@ impl CallNote {
     /// What the transcript (and the history) shows, in locale `l`.
     pub fn text(&self, l: Locale) -> String {
         match self {
-            CallNote::Rejected(r) => text(l, rejection_msg(*r)).to_string(),
+            CallNote::Rejected(r, _) => text(l, rejection_msg(*r)).to_string(),
             CallNote::Declined => text(l, Msg::AiCallDeclined).to_string(),
+            CallNote::OpDeclined { op } => textf(l, Msg::MongoOpDeclined, &[("op", op)]),
+            CallNote::Standalone => text(l, Msg::AiMongoStandalone).to_string(),
             CallNote::Cancelled => text(l, Msg::AiCallCancelled).to_string(),
             CallNote::Timeout { secs, detail } => {
                 let t = textf(l, Msg::AiCallTimeout, &[("secs", secs)]);
@@ -153,6 +196,12 @@ impl CallNote {
                     Some(d) => format!("{t} ({d})"),
                     None => t,
                 }
+            }
+            CallNote::ConnectTimeout { secs } => {
+                textf(l, Msg::AiCallConnectTimeout, &[("secs", secs)])
+            }
+            CallNote::DatabaseUnknown(said) => {
+                textf(l, Msg::AiCallDatabaseUnknown, &[("msg", said)])
             }
             CallNote::StructureTimeout { secs } => {
                 textf(l, Msg::AiCallStructureTimeout, &[("secs", secs)])
@@ -208,6 +257,8 @@ pub struct Conversation {
     pub items: Vec<Item>,
     /// The history sent to the model (append-only, see the module docs).
     pub turns: Vec<Turn>,
+    /// The language its connection speaks.
+    pub language: Language,
     /// What it is doing.
     pub status: Status,
     /// The agent's mode.
@@ -243,11 +294,13 @@ impl Default for Conversation {
 }
 
 impl Conversation {
-    /// An empty conversation in Read-only mode.
+    /// An empty conversation in Read-only mode, about a connection that
+    /// speaks SQL (see [`Conversation::language`]).
     pub fn new() -> Conversation {
         Conversation {
             items: Vec::new(),
             turns: Vec::new(),
+            language: Language::GENERIC,
             status: Status::Idle,
             mode: AgentMode::ReadOnly,
             mode_changed: false,
@@ -274,7 +327,7 @@ impl Conversation {
         if self.mode_changed {
             let first = !self.turns.iter().any(|t| matches!(t, Turn::Assistant(_)));
             if !(first && self.mode == AgentMode::ReadOnly) {
-                parts.push(mode_message(self.mode));
+                parts.push(mode_message(self.mode, self.language));
                 sent_mode = true;
             }
             self.mode_changed = false;
@@ -356,16 +409,24 @@ impl Conversation {
     /// A tool call of the model: a new transcript item, whose index is
     /// returned (to update it once the call is over).
     pub fn on_call(&mut self, call: &ToolCall) -> usize {
-        let (sql_or_name, is_sql) = call_text(call);
+        let (sql_or_name, is_sql) = call_text(call, self.language);
         self.items.push(Item::Call(CallItem {
             sql_or_name,
             is_sql,
+            database: None,
             status: CallStatus::Running,
             preview: String::new(),
             expanded: false,
         }));
         self.status = Status::RunningSql;
         self.items.len() - 1
+    }
+
+    /// The statement of the call at transcript index `i` runs in `database`.
+    pub fn locate_call(&mut self, i: usize, database: Option<String>) {
+        if let Some(Item::Call(c)) = self.items.get_mut(i) {
+            c.database = database;
+        }
     }
 
     /// Sets how the call at transcript index `i` went, and the answer
@@ -377,6 +438,21 @@ impl Conversation {
         }
         self.answered.retain(|o| o.call_id != output.call_id);
         self.answered.push(output.clone());
+    }
+
+    /// Shows what became of the writes of a script: at transcript index `at`,
+    /// which already said it, or in a new item. Its index is returned.
+    pub fn show_writes(&mut self, at: Option<usize>, fates: Fates) -> usize {
+        match at.and_then(|i| Some((i, self.items.get_mut(i)?))) {
+            Some((i, item)) => {
+                *item = Item::Writes(fates);
+                i
+            }
+            None => {
+                self.items.push(Item::Writes(fates));
+                self.items.len() - 1
+            }
+        }
     }
 
     /// The results of the last assistant message's calls: they enter the
@@ -529,9 +605,15 @@ impl Conversation {
     }
 }
 
-/// The transcript text of a call: the SQL of `run_sql`, else the tool's
-/// name with its arguments.
-fn call_text(call: &ToolCall) -> (String, bool) {
+/// The transcript text of a call on a connection that speaks `lang`: the
+/// statement of `run_sql` (or `run_query`), else the tool's name with its
+/// arguments.
+fn call_text(call: &ToolCall, lang: Language) -> (String, bool) {
+    if lang == Language::MongoShell {
+        if let Ok(ToolInput::RunSql { sql }) = parse(call, lang) {
+            return (sql, true);
+        }
+    }
     if call.name == crate::ai::tools::RUN_SQL {
         if let Some(sql) = call.input.get("sql").and_then(|v| v.as_str()) {
             return (sql.to_string(), true);
@@ -632,7 +714,10 @@ mod tests {
         c.toggle_mode();
         c.note = Some("rolled back".into());
         c.ask("q1".into());
-        let both = format!("{}\n\nrolled back", mode_message(AgentMode::Free));
+        let both = format!(
+            "{}\n\nrolled back",
+            mode_message(AgentMode::Free, Language::GENERIC)
+        );
         assert_eq!(c.turns.last(), Some(&Turn::System(both.clone())));
         assert!(c.note.is_none());
         c.on_failed("x".into(), Usage::default());
@@ -758,8 +843,8 @@ mod tests {
     #[test]
     fn call_notes_are_localized_for_the_transcript_only() {
         let notes = [
-            CallNote::Rejected(Rejection::NotReadOnly),
-            CallNote::Rejected(Rejection::SessionSetting),
+            CallNote::Rejected(Rejection::NotReadOnly, Language::GENERIC),
+            CallNote::Rejected(Rejection::SessionSetting, Language::GENERIC),
             CallNote::Declined,
             CallNote::Cancelled,
             CallNote::Timeout {
@@ -792,8 +877,8 @@ mod tests {
             "no table app.x"
         );
         assert_eq!(
-            CallNote::Rejected(Rejection::Several).for_model(),
-            Rejection::Several.message()
+            CallNote::Rejected(Rejection::Several, Language::GENERIC).for_model(),
+            Rejection::Several.message(Language::GENERIC)
         );
         assert_eq!(
             CallNote::Timeout {

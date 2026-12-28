@@ -3,16 +3,17 @@
 
 use std::time::Instant;
 
-use super::{Answer, Called, Got, MetaLoad, PendingCall, PendingKind};
+use super::{database_is, Answer, Called, Got, MetaLoad, PendingCall, PendingKind};
 use crate::ai::agent::ToolReply;
-use crate::ai::conversation::{CallNote, TX_ROLLED_BACK};
+use crate::ai::conversation::CallNote;
 use crate::ai::tools::{self, EditorContext, ToolInput};
 use crate::ai::types::{ToolCall, ToolOutput};
 use crate::app::App;
 use crate::config::connections::ConnectionConfig;
 use crate::db::types::ForeignKey;
 use crate::db::worker::{MetadataRequest, MetadataResponse, SessionCommand};
-use crate::db::DbError;
+use crate::db::{tx, DbError};
+use crate::lang::Language;
 use crate::metadata::{MetaKey, MetadataCache};
 
 /// What a structure tool can answer from what is loaded.
@@ -139,7 +140,7 @@ impl App {
         reply: ToolReply,
     ) {
         let since = Instant::now();
-        let input = match tools::parse(&call) {
+        let input = match tools::parse(&call, self.language_of(tab_id)) {
             Ok(input) => input,
             Err(e) => {
                 let a = Answer::failed(CallNote::BadCall(e));
@@ -175,11 +176,39 @@ impl App {
         reply: &ToolReply,
         a: Answer,
     ) {
+        self.ai_reply_of(tab_id, None, false, (item, call_id, reply), a);
+    }
+
+    /// [`App::ai_reply`] with the result of statement `run`, if it is one.
+    /// `moves`: it may have moved the session, and where to is not known yet.
+    fn ai_reply_of(
+        &mut self,
+        tab_id: u64,
+        run: Option<u64>,
+        moves: bool,
+        (item, call_id, reply): (usize, String, &ToolReply),
+        a: Answer,
+    ) {
         let mut content = a.content;
+        let database = self.ai_database(tab_id).filter(|_| !moves);
+        let unknown = self.ai_database_unknown(tab_id);
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            // Where the next statement runs: this one may have moved the
+            // session, or the user, meanwhile.
+            if unknown {
+                if let Some(said) = c.tell_unknown() {
+                    content = format!("{said}\n{content}");
+                }
+            } else if database.is_some() && database != c.prompt_db {
+                if let Some(db) = &database {
+                    content = format!("{}\n{content}", database_is(db));
+                }
+                c.prompt_db = database;
+                c.told_unknown = false;
+            }
             // A transaction lost since the last answer comes first.
-            if std::mem::take(&mut c.tx_note) {
-                content = format!("{TX_ROLLED_BACK}\n{content}");
+            if let Some(said) = c.take_tx_note(run) {
+                content = format!("{said}\n{content}");
             }
         }
         let output = ToolOutput {
@@ -195,20 +224,27 @@ impl App {
 
     /// Answers a pending call.
     pub(super) fn ai_reply_pending(&mut self, tab_id: u64, p: PendingCall, a: Answer) {
-        self.ai_reply(tab_id, p.item, p.call_id, &p.reply, a);
+        let run = match &p.kind {
+            PendingKind::Sql(run) => Some(run.run_id),
+            PendingKind::Metadata(_) | PendingKind::Locate(_) => None,
+        };
+        // On MongoDB the session says it before the end.
+        let on_mongo = self.language_of(tab_id) == Language::MongoShell;
+        let moves = matches!(&p.kind, PendingKind::Sql(run) if !on_mongo && tx::is_use(&run.sql));
+        self.ai_reply_of(tab_id, run, moves, (p.item, p.call_id, &p.reply), a);
     }
 
     /// `get_editor_context`: the statement under the cursor (or the
     /// selection) of tab `tab_id` and its last result.
     fn ai_editor_context(&mut self, tab_id: u64) -> String {
-        let dialect = self.dialect_of(tab_id);
+        let lang = self.language_of(tab_id);
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return tools::format_editor_context(&EditorContext::default());
         };
         let (statement, selection) = match tab.run_selection() {
             Some((sel, _)) => (Some(sel), true),
             None => {
-                tab.sync_tokens(dialect);
+                tab.sync_tokens(lang);
                 let buf = &tab.buffer;
                 let at = tab.tokens.statement_at(buf, buf.byte_offset(buf.cursor()));
                 (at.map(|r| buf.slice_bytes(r)), false)
@@ -289,17 +325,9 @@ impl App {
         if !waits {
             return;
         }
-        let Some(p) = self.ai_take_pending(tab_id) else {
+        let pending = self.ai_take_pending(tab_id).map(PendingCall::split);
+        let Some((PendingKind::Metadata(mut load), call)) = pending else {
             return;
-        };
-        let PendingKind::Metadata(mut load) = p.kind else {
-            return;
-        };
-        let call = Called {
-            item: p.item,
-            call_id: p.call_id,
-            reply: p.reply,
-            since: p.since,
         };
         match result {
             Ok(resp) => {
@@ -329,7 +357,7 @@ impl Called {
         app.ai_reply(tab_id, self.item, self.call_id, &self.reply, a);
     }
 
-    /// Makes it wait for `kind`.
+    /// Makes it wait for `kind`; [`PendingCall::split`] undoes it.
     pub(super) fn pending(self, kind: PendingKind) -> PendingCall {
         PendingCall {
             reply: self.reply,
@@ -337,7 +365,21 @@ impl Called {
             kind,
             since: self.since,
             item: self.item,
+            behind: 0,
         }
+    }
+}
+
+impl PendingCall {
+    /// What it waits for, and the call.
+    pub(super) fn split(self) -> (PendingKind, Called) {
+        let call = Called {
+            item: self.item,
+            call_id: self.call_id,
+            reply: self.reply,
+            since: self.since,
+        };
+        (self.kind, call)
     }
 }
 

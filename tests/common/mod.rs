@@ -1,14 +1,24 @@
 //! Helpers shared by the integration tests: the docs shortcut check, the
-//! headless [`app::TestApp`], the scripted [`fake_session::FakeSession`], the
-//! integration servers ([`net`]) and the in-process SSH server
+//! headless [`app::TestApp`], the
+//! bastion home for tunnel tests ([`bastion`]), the screen helpers ([`screen`]), the scripted [`fake_session::FakeSession`], the
+//! helpers of the completion tests ([`completion`]), the
+//! integration servers ([`net`]), the MongoDB helpers on them ([`mongo`], and
+//! [`mongo_session`] for the app's sessions, and [`mongo_sql`] to compare a `SELECT` with
+//! SQLite) and the in-process SSH server
 //! ([`ssh_server`]). Each test crate uses only part of them.
 #![allow(dead_code)]
 
 pub mod app;
+pub mod bastion;
+pub mod completion;
 pub mod docs;
 pub mod fake_session;
 pub mod heavy_home;
+pub mod mongo;
+pub mod mongo_session;
+pub mod mongo_sql;
 pub mod net;
+pub mod screen;
 pub mod ssh_server;
 
 use databasetui::app::keys::{Chord, COMPLETION_HELP, DEFAULT_BINDINGS, GRID_VIM_HELP, VIM_HELP};

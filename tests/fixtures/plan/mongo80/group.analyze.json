@@ -1,0 +1,197 @@
+{
+  "explainVersion": "2",
+  "queryPlanner": {
+    "namespace": "shop.orders",
+    "parsedQuery": {
+      "total": {
+        "$gt": 500
+      }
+    },
+    "indexFilterSet": false,
+    "queryHash": "7F1299CA",
+    "planCacheShapeHash": "7F1299CA",
+    "planCacheKey": "59DF46A2",
+    "optimizationTimeMillis": 0,
+    "optimizedPipeline": true,
+    "maxIndexedOrSolutionsReached": false,
+    "maxIndexedAndSolutionsReached": false,
+    "maxScansToExplodeReached": false,
+    "prunedSimilarIndexes": false,
+    "winningPlan": {
+      "isCached": false,
+      "queryPlan": {
+        "stage": "GROUP",
+        "planNodeId": 3,
+        "inputStage": {
+          "stage": "COLLSCAN",
+          "planNodeId": 1,
+          "filter": {
+            "total": {
+              "$gt": 500
+            }
+          },
+          "direction": "forward"
+        }
+      },
+      "slotBasedPlan": {
+        "slots": "$$RESULT=s9 env: {  }",
+        "stages": "[3] project [s9 = newBsonObj(\"_id\", s6, \"total\", s8)] \n[3] project [s8 = doubleDoubleSumFinalize(s7)] \n[3] group [s6] [s7 = aggDoubleDoubleSum(s2)] spillSlots[s5] mergingExprs[aggMergeDoubleDoubleSums(s5)] \n[3] project [s6 = (s1 ?: null)] \n[1] filter {traverseF(s2, lambda(l2.0) { ((move(l2.0) > 500) ?: false) }, false)} \n[1] scan s3 s4 none none none none none none lowPriority [s1 = status, s2 = total] @\"00000000-0000-0000-0000-000000000000\" true false "
+      }
+    },
+    "rejectedPlans": []
+  },
+  "executionStats": {
+    "executionSuccess": true,
+    "nReturned": 4,
+    "executionTimeMillis": 0,
+    "totalKeysExamined": 0,
+    "totalDocsExamined": 600,
+    "executionStages": {
+      "stage": "project",
+      "planNodeId": 3,
+      "nReturned": 4,
+      "executionTimeMillisEstimate": 0,
+      "opens": 1,
+      "closes": 1,
+      "saveState": 0,
+      "restoreState": 0,
+      "isEOF": 1,
+      "projections": {
+        "9": "newBsonObj(\"_id\", s6, \"total\", s8) "
+      },
+      "inputStage": {
+        "stage": "project",
+        "planNodeId": 3,
+        "nReturned": 4,
+        "executionTimeMillisEstimate": 0,
+        "opens": 1,
+        "closes": 1,
+        "saveState": 0,
+        "restoreState": 0,
+        "isEOF": 1,
+        "projections": {
+          "8": "doubleDoubleSumFinalize(s7) "
+        },
+        "inputStage": {
+          "stage": "group",
+          "planNodeId": 3,
+          "nReturned": 4,
+          "executionTimeMillisEstimate": 0,
+          "opens": 1,
+          "closes": 1,
+          "saveState": 0,
+          "restoreState": 0,
+          "isEOF": 1,
+          "groupBySlots": [
+            6
+          ],
+          "expressions": {
+            "7": "aggDoubleDoubleSum(s2) ",
+            "initExprs": {
+              "7": null
+            }
+          },
+          "mergingExprs": {
+            "5": "aggMergeDoubleDoubleSums(s5) "
+          },
+          "usedDisk": false,
+          "spills": 0,
+          "spilledBytes": 0,
+          "spilledRecords": 0,
+          "spilledDataStorageSize": 0,
+          "inputStage": {
+            "stage": "project",
+            "planNodeId": 3,
+            "nReturned": 304,
+            "executionTimeMillisEstimate": 0,
+            "opens": 1,
+            "closes": 1,
+            "saveState": 0,
+            "restoreState": 0,
+            "isEOF": 1,
+            "projections": {
+              "6": "(s1 ?: null) "
+            },
+            "inputStage": {
+              "stage": "filter",
+              "planNodeId": 1,
+              "nReturned": 304,
+              "executionTimeMillisEstimate": 0,
+              "opens": 1,
+              "closes": 1,
+              "saveState": 0,
+              "restoreState": 0,
+              "isEOF": 1,
+              "numTested": 600,
+              "filter": "traverseF(s2, lambda(l2.0) { ((move(l2.0) > 500) ?: false) }, false) ",
+              "inputStage": {
+                "stage": "scan",
+                "planNodeId": 1,
+                "nReturned": 600,
+                "executionTimeMillisEstimate": 0,
+                "opens": 1,
+                "closes": 1,
+                "saveState": 0,
+                "restoreState": 0,
+                "isEOF": 1,
+                "numReads": 600,
+                "recordSlot": 3,
+                "recordIdSlot": 4,
+                "scanFieldNames": [
+                  "status",
+                  "total"
+                ],
+                "scanFieldSlots": [
+                  1,
+                  2
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "queryShapeHash": "0AB852CC85EF5834C345D0B637AF39A2C0D6566EF7F09392A2D010791B63E4E5",
+  "command": {
+    "aggregate": "orders",
+    "pipeline": [
+      {
+        "$match": {
+          "total": {
+            "$gt": 500
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": "$status",
+          "total": {
+            "$sum": "$total"
+          }
+        }
+      }
+    ],
+    "cursor": {},
+    "$db": "shop"
+  },
+  "serverInfo": {
+    "host": "mongo",
+    "port": 27017,
+    "version": "8.0.40",
+    "gitVersion": "0000000000000000000000000000000000000000"
+  },
+  "serverParameters": {
+    "internalQueryFacetBufferSizeBytes": 104857600,
+    "internalQueryFacetMaxOutputDocSizeBytes": 104857600,
+    "internalLookupStageIntermediateDocumentMaxSizeBytes": 104857600,
+    "internalDocumentSourceGroupMaxMemoryBytes": 104857600,
+    "internalQueryMaxBlockingSortMemoryUsageBytes": 104857600,
+    "internalQueryProhibitBlockingMergeOnMongoS": 0,
+    "internalQueryMaxAddToSetBytes": 104857600,
+    "internalDocumentSourceSetWindowFieldsMaxMemoryBytes": 104857600,
+    "internalQueryFrameworkControl": "trySbeRestricted",
+    "internalQueryPlannerIgnoreIndexWithCollationForRegex": 1
+  },
+  "ok": 1.0
+}

@@ -1,0 +1,196 @@
+{
+  "serverInfo": {
+    "host": "mongo",
+    "port": 27017,
+    "version": "8.0.40",
+    "gitVersion": "0000000000000000000000000000000000000000"
+  },
+  "serverParameters": {
+    "internalQueryFacetBufferSizeBytes": 104857600,
+    "internalQueryFacetMaxOutputDocSizeBytes": 104857600,
+    "internalLookupStageIntermediateDocumentMaxSizeBytes": 104857600,
+    "internalDocumentSourceGroupMaxMemoryBytes": 104857600,
+    "internalQueryMaxBlockingSortMemoryUsageBytes": 104857600,
+    "internalQueryProhibitBlockingMergeOnMongoS": 0,
+    "internalQueryMaxAddToSetBytes": 104857600,
+    "internalDocumentSourceSetWindowFieldsMaxMemoryBytes": 104857600,
+    "internalQueryFrameworkControl": "trySbeRestricted",
+    "internalQueryPlannerIgnoreIndexWithCollationForRegex": 1
+  },
+  "mergeType": "mongos",
+  "splitPipeline": {
+    "shardsPart": [
+      {
+        "$match": {
+          "total": {
+            "$gt": 500
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": "$status",
+          "total": {
+            "$sum": "$total"
+          }
+        }
+      }
+    ],
+    "mergerPart": [
+      {
+        "$mergeCursors": {
+          "lsid": {
+            "id": {
+              "$binary": {
+                "base64": "AAAAAAAAAAAAAAAAAAAAAA==",
+                "subType": "04"
+              }
+            },
+            "uid": {
+              "$binary": {
+                "base64": "AAAAAAAAAAAAAAAAAAAAAA==",
+                "subType": "00"
+              }
+            }
+          },
+          "compareWholeSortKey": false,
+          "tailableMode": "normal",
+          "nss": "shop.orders",
+          "allowPartialResults": false,
+          "recordRemoteOpWaitTime": false,
+          "requestQueryStatsFromRemotes": false
+        }
+      },
+      {
+        "$group": {
+          "_id": "$$ROOT._id",
+          "total": {
+            "$sum": "$$ROOT.total"
+          },
+          "$doingMerge": true
+        }
+      }
+    ]
+  },
+  "shards": {
+    "a": {
+      "host": "shard-a:27017",
+      "explainVersion": "2",
+      "queryPlanner": {
+        "namespace": "shop.orders",
+        "parsedQuery": {
+          "total": {
+            "$gt": 500
+          }
+        },
+        "indexFilterSet": false,
+        "queryHash": "7F1299CA",
+        "planCacheShapeHash": "7F1299CA",
+        "planCacheKey": "59DF46A2",
+        "optimizationTimeMillis": 0,
+        "optimizedPipeline": true,
+        "maxIndexedOrSolutionsReached": false,
+        "maxIndexedAndSolutionsReached": false,
+        "maxScansToExplodeReached": false,
+        "prunedSimilarIndexes": false,
+        "winningPlan": {
+          "isCached": false,
+          "queryPlan": {
+            "stage": "GROUP",
+            "planNodeId": 4,
+            "inputStage": {
+              "stage": "SHARDING_FILTER",
+              "planNodeId": 2,
+              "inputStage": {
+                "stage": "COLLSCAN",
+                "planNodeId": 1,
+                "filter": {
+                  "total": {
+                    "$gt": 500
+                  }
+                },
+                "direction": "forward"
+              }
+            }
+          },
+          "slotBasedPlan": {
+            "slots": "$$RESULT=s11 env: { s1 = ShardFilterer (shardFilterer) }",
+            "stages": "[4] project [s11 = newBsonObj(\"_id\", s8, \"total\", s10)] \n[4] project [s10 = doubleDoublePartialSumFinalize(s9)] \n[4] group [s8] [s9 = aggDoubleDoubleSum(s4)] spillSlots[s7] mergingExprs[aggMergeDoubleDoubleSums(s7)] \n[4] project [s8 = (s3 ?: null)] \n[2] filter {shardFilter(s1, makeBsonObj(MakeObjSpec([_id = Add(0)], Open), Nothing, false, (s2 ?: null)))} \n[1] filter {traverseF(s4, lambda(l2.0) { ((move(l2.0) > 500) ?: false) }, false)} \n[1] scan s5 s6 none none none none none none lowPriority [s2 = _id, s3 = status, s4 = total] @\"00000000-0000-0000-0000-000000000000\" true false "
+          }
+        },
+        "rejectedPlans": []
+      }
+    },
+    "b": {
+      "host": "shard-b:27017",
+      "explainVersion": "2",
+      "queryPlanner": {
+        "namespace": "shop.orders",
+        "parsedQuery": {
+          "total": {
+            "$gt": 500
+          }
+        },
+        "indexFilterSet": false,
+        "queryHash": "7F1299CA",
+        "planCacheShapeHash": "7F1299CA",
+        "planCacheKey": "59DF46A2",
+        "optimizationTimeMillis": 0,
+        "optimizedPipeline": true,
+        "maxIndexedOrSolutionsReached": false,
+        "maxIndexedAndSolutionsReached": false,
+        "maxScansToExplodeReached": false,
+        "prunedSimilarIndexes": false,
+        "winningPlan": {
+          "isCached": false,
+          "queryPlan": {
+            "stage": "GROUP",
+            "planNodeId": 4,
+            "inputStage": {
+              "stage": "SHARDING_FILTER",
+              "planNodeId": 2,
+              "inputStage": {
+                "stage": "COLLSCAN",
+                "planNodeId": 1,
+                "filter": {
+                  "total": {
+                    "$gt": 500
+                  }
+                },
+                "direction": "forward"
+              }
+            }
+          },
+          "slotBasedPlan": {
+            "slots": "$$RESULT=s11 env: { s1 = ShardFilterer (shardFilterer) }",
+            "stages": "[4] project [s11 = newBsonObj(\"_id\", s8, \"total\", s10)] \n[4] project [s10 = doubleDoublePartialSumFinalize(s9)] \n[4] group [s8] [s9 = aggDoubleDoubleSum(s4)] spillSlots[s7] mergingExprs[aggMergeDoubleDoubleSums(s7)] \n[4] project [s8 = (s3 ?: null)] \n[2] filter {shardFilter(s1, makeBsonObj(MakeObjSpec([_id = Add(0)], Open), Nothing, false, (s2 ?: null)))} \n[1] filter {traverseF(s4, lambda(l2.0) { ((move(l2.0) > 500) ?: false) }, false)} \n[1] scan s5 s6 none none none none none none lowPriority [s2 = _id, s3 = status, s4 = total] @\"00000000-0000-0000-0000-000000000000\" true false "
+          }
+        },
+        "rejectedPlans": []
+      }
+    }
+  },
+  "queryShapeHash": "0AB852CC85EF5834C345D0B637AF39A2C0D6566EF7F09392A2D010791B63E4E5",
+  "command": {
+    "aggregate": "orders",
+    "pipeline": [
+      {
+        "$match": {
+          "total": {
+            "$gt": 500
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": "$status",
+          "total": {
+            "$sum": "$total"
+          }
+        }
+      }
+    ],
+    "cursor": {}
+  },
+  "ok": 1.0
+}

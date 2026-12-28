@@ -19,7 +19,8 @@
 //!   or wait for the test before answering ([`FakeBehaviour::hold`]);
 //! - report a server version and whether it has a database level;
 //! - answer `list_databases`, `list_schemas` and `list_tables`;
-//! - answer statements by their text ([`FakeBehaviour::respond`]): rows, a
+//! - answer statements by their text ([`FakeBehaviour::respond`]): rows
+//!   (also rows whose columns grow midway, as a document database's do), a
 //!   row count, an error (e.g. [`DbError::ConnectionLost`]), a panic,
 //!   running until cancelled (after some rows, or none), or waiting for
 //!   the test, optionally setting the transaction state.
@@ -58,26 +59,45 @@
 //! it is up, and never starts one: [`FakeSshServer::establishments`]
 //! counts only the tunnels an interactive connection started.
 //!
+//! A document database has its own fake, the "document mode": [`FakeDocs`] describes
+//! collections of BSON documents, [`register_fake_docs`] registers it by host, and
+//! [`fake_docs_backend`] gives the [`MongoBackend`] the engine and session tests run against;
+//! a `mongodb` connection to its host opens a real `MongoSession` over it.
+//! It is strict: it answers only equality filters on plain first-level keys (no operators,
+//! dotted paths or `null`), one-key sorts, `skip`, `limit`, inclusion and exclusion
+//! projections, `$match`/`$limit`/`$sample` pipelines; anything else is a
+//! [`DbError::Query`]. It writes too (what it takes is listed on [`FakeDocs`]), just as
+//! strictly. [`FakeDocsServer`] records every operation, its comment and the comments
+//! `kill_ops` was asked to kill, and shows the documents as they are.
+//!
 //! [`open_session`]: super::open_session
 //! [`driver_for_config`]: super::driver_for_config
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::Notify;
 
+use super::mongo::MongoDriver;
 use super::types::{
     Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo,
-    ServerVersion, SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode,
-    TxState, Value,
+    ServerVersion, SinkMsg, StatementKind, SyncedState, TableColumns, TableDetail, TableInfo,
+    TableType, TxMode, TxState, Value,
 };
 use super::worker::MetadataRequest;
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::plan::{PlanFormat, PlanNote, RawPlan};
 use crate::ssh::{PromptRequest, SshError};
+
+mod docs;
+
+pub use docs::{
+    fake_docs_backend, fake_mongo_config, register_fake_docs, FakeDocs, FakeDocsServer,
+};
 
 /// The host prefix that marks a fake server.
 pub const FAKE_HOST_PREFIX: &str = "fake://";
@@ -206,6 +226,29 @@ pub enum FakeExec {
     /// also lets through a statement that starts later), then answers
     /// like a statement without an answer.
     Gated(Arc<Notify>),
+    /// Sends each of `lines` as a [`SinkMsg::Log`], then continues as
+    /// `then`.
+    LogThen {
+        /// The text sent first, one entry per line.
+        lines: Vec<String>,
+        /// What the statement does after printing.
+        then: Box<FakeExec>,
+    },
+    /// A result set whose columns grow while it streams, as a document
+    /// database's do: sends [`SinkMsg::Columns`] of `columns`, `rows`,
+    /// [`SinkMsg::MoreColumns`] of `more`, then `later` (rows in batches
+    /// of 100).
+    RowsThenColumns {
+        /// Column names sent first.
+        columns: Vec<String>,
+        /// The rows sent before the new columns (one value per column).
+        rows: Vec<Vec<Value>>,
+        /// Column names that appear after `rows`.
+        more: Vec<String>,
+        /// The rows sent after the new columns (`columns.len() +
+        /// more.len()` values each).
+        later: Vec<Vec<Value>>,
+    },
 }
 
 /// What an EXPLAIN does on a fake server.
@@ -251,6 +294,11 @@ pub struct FakeBehaviour {
     plans: HashMap<String, FakePlan>,
     release: Release,
     commit_error: Option<DbError>,
+    use_error: Option<DbError>,
+    cancel_hold: Option<Arc<Notify>>,
+    state_hold: Option<Arc<Notify>>,
+    failed_state_reads: Range<usize>,
+    commit_hold: Option<Arc<Notify>>,
 }
 
 impl FakeBehaviour {
@@ -276,7 +324,35 @@ impl FakeBehaviour {
             plans: HashMap::new(),
             release: Release::CancelThenDrain,
             commit_error: None,
+            use_error: None,
+            cancel_hold: None,
+            state_hold: None,
+            failed_state_reads: 0..0,
+            commit_hold: None,
         }
+    }
+
+    /// A commit waits until the test signals `hold` (`notify_one`).
+    pub fn hold_commit(mut self, hold: Arc<Notify>) -> Self {
+        self.commit_hold = Some(hold);
+        self
+    }
+
+    /// After a `use X` the state that the statement left is known once the
+    /// test signals `hold` (`notify_one`): the worker reports `Done` before,
+    /// and `DatabaseChanged` after.
+    pub fn hold_state(mut self, hold: Arc<Notify>) -> Self {
+        self.state_hold = Some(hold);
+        self
+    }
+
+    /// The server answers with an error to `reads` of the times a session asks
+    /// where a `use X` left it, the first one being 0; until it tells, the
+    /// session does not know its database and asks again whenever the worker
+    /// does.
+    pub fn fail_state_reads(mut self, reads: Range<usize>) -> Self {
+        self.failed_state_reads = reads;
+        self
     }
 
     /// Only `password` is accepted.
@@ -428,6 +504,19 @@ impl FakeBehaviour {
         self.commit_error = Some(error);
         self
     }
+
+    /// Makes every `USE` of a session fail with `error`.
+    pub fn use_error(mut self, error: DbError) -> Self {
+        self.use_error = Some(error);
+        self
+    }
+
+    /// Every cancel reaches the server, and completes, only when the test
+    /// signals `hold` (`notify_one`: one cancel per signal).
+    pub fn cancel_hold(mut self, hold: Arc<Notify>) -> Self {
+        self.cancel_hold = Some(hold);
+        self
+    }
 }
 
 /// Counters of one fake server, shared with its sessions.
@@ -442,6 +531,7 @@ struct Stats {
     cancels: AtomicUsize,
     read_only_seen: AtomicBool,
     executed: Mutex<Vec<String>>,
+    executed_in: Mutex<Vec<Option<String>>>,
     explained: Mutex<Vec<(String, bool)>>,
     connected_to: Mutex<Vec<Option<String>>>,
     metadata: Mutex<Vec<MetadataRequest>>,
@@ -483,6 +573,13 @@ impl FakeServer {
     /// Statements run, in order.
     pub fn executed(&self) -> Vec<String> {
         lock(&self.0.executed).clone()
+    }
+
+    /// The database that each statement ran in (where the session was before
+    /// it), in the order of [`FakeServer::executed`].
+    pub fn executed_in(&self) -> Vec<(Option<String>, String)> {
+        let databases = lock(&self.0.executed_in).clone();
+        databases.into_iter().zip(self.executed()).collect()
     }
 
     /// Statements explained, in order, each with whether it was an
@@ -551,13 +648,20 @@ pub fn register_fake(kind: DriverKind, behaviour: FakeBehaviour) -> FakeServer {
     server
 }
 
-/// The fake driver registered for `cfg`'s kind and host, if any.
+/// The fake driver registered for `cfg`'s kind and host, if any: a MongoDB connection to a
+/// host [`register_fake_docs`] registered gets the real [`MongoDriver`] over its document
+/// server.
 pub(super) fn fake_driver(cfg: &ConnectionConfig) -> Option<Box<dyn Driver>> {
     let ConnectionParams::Network { host, .. } = &cfg.params else {
         return None;
     };
     if !host.starts_with(FAKE_HOST_PREFIX) {
         return None;
+    }
+    if cfg.kind == DriverKind::Mongodb {
+        if let Some(backend) = fake_docs_backend(host) {
+            return Some(Box::new(MongoDriver::with_backend(backend)));
+        }
     }
     let (behaviour, server) = lock(registry()).get(&(cfg.kind, host.clone()))?.clone();
     Some(Box::new(FakeDriver {
@@ -634,6 +738,7 @@ impl Driver for FakeDriver {
                 DriverKind::Postgres => "16.4",
                 DriverKind::Mysql => "8.0.40",
                 DriverKind::Mariadb => "11.4.2-MariaDB",
+                DriverKind::Mongodb => "8.0.4",
             };
             ServerVersion::new(self.kind.product(), v.to_owned())
         });
@@ -652,6 +757,9 @@ impl Driver for FakeDriver {
             database,
             tx: TxState::Idle,
             mode: TxMode::Auto,
+            moved: false,
+            state_reads: 0,
+            unknown_database: None,
             cancel: Arc::default(),
             read_only: target.read_only,
         }))
@@ -670,6 +778,12 @@ struct FakeSession {
     server: FakeServer,
     version: ServerVersion,
     database: Option<String>,
+    /// The last statement was a `use`.
+    moved: bool,
+    /// How many times it asked for its state.
+    state_reads: usize,
+    /// The database it is in, when it does not know it.
+    unknown_database: Option<String>,
     tx: TxState,
     mode: TxMode,
     cancel: Arc<Cancel>,
@@ -700,23 +814,33 @@ impl FakeSession {
         }
     }
 
-    /// Streams `rows` under `columns`; a closed sink drops the rest.
-    async fn stream(columns: &[String], rows: &[Vec<Value>], sink: &RowSink) {
-        let cols = columns
+    /// Columns of type `text` named `names`.
+    fn text_columns(names: &[String]) -> Vec<Column> {
+        names
             .iter()
             .map(|c| Column {
                 name: c.clone(),
                 type_name: "text".into(),
             })
-            .collect();
-        if sink.send(SinkMsg::Columns(cols)).await.is_err() {
-            return;
-        }
+            .collect()
+    }
+
+    /// Streams `rows` under `columns`; a closed sink drops the rest.
+    /// Returns whether the sink is still open.
+    async fn stream(columns: &[String], rows: &[Vec<Value>], sink: &RowSink) -> bool {
+        let cols = Self::text_columns(columns);
+        sink.send(SinkMsg::Columns(cols)).await.is_ok() && Self::send_rows(rows, sink).await
+    }
+
+    /// Sends `rows` in batches of 100; returns whether the sink is still
+    /// open.
+    async fn send_rows(rows: &[Vec<Value>], sink: &RowSink) -> bool {
         for batch in rows.chunks(100) {
             if sink.send(SinkMsg::Rows(batch.to_vec())).await.is_err() {
-                return;
+                return false;
             }
         }
+        true
     }
 
     async fn until_cancelled(&self) {
@@ -745,7 +869,10 @@ impl Session for FakeSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
         self.cancel.requested.store(false, Ordering::SeqCst);
         let text = normalize(sql);
+        let here = self.unknown_database.as_ref().or(self.database.as_ref());
+        lock(&self.server.0.executed_in).push(here.cloned());
         lock(&self.server.0.executed).push(text.clone());
+        self.moved = false;
         let word = first_word(&text);
         let control = matches!(
             word.as_str(),
@@ -755,7 +882,15 @@ impl Session for FakeSession {
             self.tx = TxState::Open;
         }
         let step = self.behaviour.responses.get(&text).cloned();
-        let result = match step.as_ref().map(|s| &s.exec) {
+        // `LogThen` prints its lines and goes on as what it wraps.
+        let mut exec = step.as_ref().map(|s| &s.exec);
+        while let Some(FakeExec::LogThen { lines, then }) = exec {
+            for line in lines {
+                let _ = sink.send(SinkMsg::Log(line.clone())).await;
+            }
+            exec = Some(&**then);
+        }
+        let result = match exec {
             None => {
                 Self::stream(&["sql".into()], &[vec![Value::Text(text.clone())]], &sink).await;
                 match word.as_str() {
@@ -769,6 +904,21 @@ impl Session for FakeSession {
                 Self::stream(columns, rows, &sink).await;
                 Ok(Self::summary(StatementKind::Select, None))
             }
+            Some(FakeExec::RowsThenColumns {
+                columns,
+                rows,
+                more,
+                later,
+            }) => {
+                let _ = Self::stream(columns, rows, &sink).await
+                    && sink
+                        .send(SinkMsg::MoreColumns(Self::text_columns(more)))
+                        .await
+                        .is_ok()
+                    && Self::send_rows(later, &sink).await;
+                Ok(Self::summary(StatementKind::Select, None))
+            }
+            Some(FakeExec::LogThen { .. }) => unreachable!("peeled above"),
             Some(FakeExec::Affected(n)) => Ok(Self::summary(StatementKind::Other, Some(*n))),
             Some(FakeExec::Ddl) => Ok(Self::summary(StatementKind::Ddl, None)),
             Some(FakeExec::Fail(e)) => Err(e.clone()),
@@ -790,6 +940,13 @@ impl Session for FakeSession {
         };
         if let Some(tx) = step.and_then(|s| s.tx_after) {
             self.tx = tx;
+        }
+        if let ("use", Ok(_), Some(db)) = (&*word, &result, text.split(' ').nth(1)) {
+            match &mut self.unknown_database {
+                Some(unknown) => db.clone_into(unknown),
+                None => self.database = Some(db.to_owned()),
+            }
+            self.moved = true;
         }
         if self.read_only {
             // Whatever ran was undone.
@@ -841,11 +998,22 @@ impl Session for FakeSession {
     fn cancel_handle(&self) -> CancelHandle {
         let cancel = self.cancel.clone();
         let server = self.server.clone();
+        let hold = self.behaviour.cancel_hold.clone();
         CancelHandle::new(move || {
-            server.0.cancels.fetch_add(1, Ordering::SeqCst);
-            cancel.requested.store(true, Ordering::SeqCst);
-            cancel.notify.notify_waiters();
-            Box::pin(std::future::ready(Ok(())))
+            let (cancel, server) = (cancel.clone(), server.clone());
+            let deliver = move || {
+                server.0.cancels.fetch_add(1, Ordering::SeqCst);
+                cancel.requested.store(true, Ordering::SeqCst);
+                cancel.notify.notify_waiters();
+                Ok(())
+            };
+            match hold.clone() {
+                None => Box::pin(std::future::ready(deliver())),
+                Some(hold) => Box::pin(async move {
+                    hold.notified().await;
+                    deliver()
+                }),
+            }
         })
     }
 
@@ -875,6 +1043,9 @@ impl Session for FakeSession {
         if self.read_only {
             return Ok(());
         }
+        if let Some(hold) = &self.behaviour.commit_hold {
+            hold.notified().await;
+        }
         if let Some(e) = &self.behaviour.commit_error {
             return Err(e.clone());
         }
@@ -893,6 +1064,9 @@ impl Session for FakeSession {
     }
 
     async fn use_database(&mut self, db: &str) -> Result<(), DbError> {
+        if let Some(e) = &self.behaviour.use_error {
+            return Err(e.clone());
+        }
         if !self.behaviour.databases.iter().any(|d| d == db) {
             return Err(DbError::Query {
                 message: format!("unknown database '{db}'"),
@@ -905,6 +1079,30 @@ impl Session for FakeSession {
 
     fn current_database(&self) -> Option<&str> {
         self.database.as_deref()
+    }
+
+    fn sync_after(&self) -> bool {
+        let asks = !self.behaviour.failed_state_reads.is_empty();
+        self.unknown_database.is_some()
+            || self.moved && (asks || self.behaviour.state_hold.is_some())
+    }
+
+    async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
+        if let Some(hold) = &self.behaviour.state_hold {
+            hold.notified().await;
+        }
+        self.moved = false;
+        let read = self.state_reads;
+        self.state_reads += 1;
+        if self.behaviour.failed_state_reads.contains(&read) {
+            self.unknown_database = self.unknown_database.take().or(self.database.take());
+            return Err(DbError::Query {
+                message: "the server does not say".into(),
+                position: None,
+            });
+        }
+        self.database = self.unknown_database.take().or(self.database.take());
+        Ok(SyncedState::default())
     }
 
     fn release_policy(&self, _sql: &str) -> Release {
@@ -1060,6 +1258,7 @@ mod tests {
                 tls_ca: None,
                 ssh: None,
                 docker: None,
+                mongo: None,
             },
         }
     }

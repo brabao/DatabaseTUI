@@ -71,7 +71,7 @@ fn result_border_starts_with_grouped_icons_and_no_title() {
     let mut t = TestApp::with_buttons();
     run_query(&mut t, "select name from customers");
     let top = dock_top(&mut t);
-    assert!(top.starts_with("╭ ⧉ ⎘  ⌕  ⊡ ⬚  ⤓ ─"), "{top}");
+    assert!(top.starts_with("╭ ¶ ⧉ ⎘  ⌕  ⊡ ⬚  ⤓ ─"), "{top}");
     assert!(!top.contains(" — "), "{top}");
     assert!(top.ends_with(&format!("{} ╮", tr(Msg::AiTitle))), "{top}");
 }

@@ -19,6 +19,7 @@ use super::nav::{NavKeys, NavStep};
 use crate::config::keys::{KeySettings, KeySpec};
 use crate::config::settings::Keymap;
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::Language;
 
 pub use crate::editor::vim::LeaderKeys;
 
@@ -126,6 +127,8 @@ pub enum Action {
     ResultNextMatch,
     /// Result: go to the previous match of the search.
     ResultPrevMatch,
+    /// Result: switch between the grid and the result as text.
+    ResultText,
     /// Plan: expand or collapse the selected node.
     PlanToggle,
     /// Plan: collapse the selected node, or go to its parent.
@@ -181,6 +184,9 @@ pub enum Action {
     ToggleTxMode,
     /// Read `snippets.toml` again (palette only).
     ReloadSnippets,
+    /// MongoDB tab: open in a new console the JavaScript that the `SELECT` under the cursor (or
+    /// the selection) becomes, without running it (palette only).
+    ShowJavaScript,
     /// Show, focus or hide the AI tab.
     ToggleAi,
     /// AI: send the question typed in the input line.
@@ -253,6 +259,7 @@ impl Action {
         Action::ResultSearch,
         Action::ResultNextMatch,
         Action::ResultPrevMatch,
+        Action::ResultText,
         Action::PlanToggle,
         Action::PlanCollapse,
         Action::PlanExpand,
@@ -278,6 +285,7 @@ impl Action {
         Action::ToggleButtons,
         Action::ToggleTxMode,
         Action::ReloadSnippets,
+        Action::ShowJavaScript,
         Action::ToggleAi,
         Action::AiSend,
         Action::AiNewConversation,
@@ -296,9 +304,18 @@ impl Action {
         Action::ToggleButtons,
         Action::ToggleTxMode,
         Action::ReloadSnippets,
+        Action::ShowJavaScript,
         Action::AiSetKey,
         Action::AiChooseModel,
     ];
+
+    /// Whether the palette lists the action on a tab whose language is `lang`.
+    pub fn is_for(self, lang: Language) -> bool {
+        match self {
+            Action::ShowJavaScript => lang == Language::MongoShell,
+            _ => true,
+        }
+    }
 
     /// Description in the help and the shortcuts reference
     /// (`docs/*/reference/shortcuts.md`), where related actions share one
@@ -367,6 +384,7 @@ impl Action {
             Action::ResultSearch => Msg::KeyResultSearch,
             Action::ResultNextMatch => Msg::KeyNextMatch,
             Action::ResultPrevMatch => Msg::KeyPrevMatch,
+            Action::ResultText => Msg::KeyResultText,
             Action::PlanToggle => Msg::KeyPlanToggle,
             Action::PlanCollapse => Msg::KeyPlanCollapse,
             Action::PlanExpand => Msg::KeyPlanExpand,
@@ -392,6 +410,7 @@ impl Action {
             Action::ToggleButtons => Msg::KeyToggleButtons,
             Action::ToggleTxMode => Msg::KeyToggleTxMode,
             Action::ReloadSnippets => Msg::KeyReloadSnippets,
+            Action::ShowJavaScript => Msg::KeyShowJavaScript,
             Action::ToggleAi => Msg::KeyToggleAi,
             Action::AiSend => Msg::KeyAiSend,
             Action::AiNewConversation => Msg::KeyAiNewConversation,
@@ -457,6 +476,7 @@ impl Action {
             Action::ResultSearch => "search",
             Action::ResultNextMatch => "next_match",
             Action::ResultPrevMatch => "prev_match",
+            Action::ResultText => "text",
             Action::PlanToggle => "toggle",
             Action::PlanCollapse => "collapse",
             Action::PlanExpand => "expand",
@@ -482,6 +502,7 @@ impl Action {
             Action::ToggleButtons => "toggle_buttons",
             Action::ToggleTxMode => "toggle_tx_mode",
             Action::ReloadSnippets => "reload_snippets",
+            Action::ShowJavaScript => "show_javascript",
             Action::ToggleAi => "toggle_ai",
             Action::AiSend => "send",
             Action::AiNewConversation => "new_conversation",
@@ -1185,6 +1206,7 @@ pub const DEFAULT_BINDINGS: &[DefaultBinding] = &[
     bind(Action::ResultSearch, &[key(KeyCode::Char('/'))], RESULT),
     bind(Action::ResultNextMatch, &[key(KeyCode::Char('n'))], RESULT),
     bind(Action::ResultPrevMatch, &[key(KeyCode::Char('N'))], RESULT),
+    bind(Action::ResultText, &[key(KeyCode::Char('t'))], RESULT),
     // A plan tab has no grid: its own keys, plus the tab switches.
     bind(Action::PrevResultTab, &[key(KeyCode::Char('['))], PLAN),
     bind(Action::NextResultTab, &[key(KeyCode::Char(']'))], PLAN),
@@ -2127,6 +2149,7 @@ mod tests {
             | Action::ResultSearch
             | Action::ResultNextMatch
             | Action::ResultPrevMatch
+            | Action::ResultText
             | Action::PlanToggle
             | Action::PlanCollapse
             | Action::PlanExpand
@@ -2152,6 +2175,7 @@ mod tests {
             | Action::ToggleButtons
             | Action::ToggleTxMode
             | Action::ReloadSnippets
+            | Action::ShowJavaScript
             | Action::ToggleAi
             | Action::AiSend
             | Action::AiNewConversation
@@ -2401,6 +2425,42 @@ mod tests {
             action_for(&ev(KeyCode::Char('e'), ctrl), vim(ed)),
             Some(Explain)
         );
+    }
+
+    #[test]
+    fn text_key_belongs_to_the_result_grid() {
+        init(Locale::PtBr);
+        let n = KeyModifiers::NONE;
+        let t = ev(KeyCode::Char('t'), n);
+        let res = cx(Focus::Bottom, Some(BottomTab::Result));
+        assert_eq!(action_for(&t, res), Some(Action::ResultText));
+        assert_eq!(
+            action_for(&t, KeyContext { vim: true, ..res }),
+            Some(Action::ResultText)
+        );
+        // A plan has its own keys; elsewhere `t` is typed or unbound.
+        for c in [
+            KeyContext { plan: true, ..res },
+            cx(Focus::Editor, None),
+            cx(Focus::Files, None),
+            cx(Focus::Databases, None),
+            cx(Focus::Bottom, Some(BottomTab::Output)),
+        ] {
+            assert_eq!(action_for(&t, c), None, "{c:?}");
+        }
+        // `[keys.result] text` conflicts with the panel's other keys only.
+        let (_, w) = build("[keys.result]\ntext = \"y\"", Keymap::Standard);
+        assert_eq!(
+            w,
+            vec![conflict("y", "keys.result.copy", "keys.result", "text")]
+        );
+        let (b, w) = build("[keys.result]\ntext = \"f\"", Keymap::Standard);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            b.action_for(&ev(KeyCode::Char('f'), n), res),
+            Some(Action::ResultText)
+        );
+        assert_eq!(b.action_for(&t, res), None);
     }
 
     #[test]

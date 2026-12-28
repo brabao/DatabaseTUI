@@ -1,0 +1,28 @@
+---
+source: tests/mongo_flow.rs
+expression: screen
+---
+╭ Arquivos ────────────╮ 📄  console-1●                                          
+│  📄  a.sql            │╭ 🍃  mongo ────────────────────────────────────────────╮
+│                      ││1✓ 026-01-01' OR e = '2026-01-01' OR f = '2026-01-01' │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╰──────────────────────╯│                                                      │
+╭ Bancos ──────────────╮│                                                      │
+│▸ 🍃  mongo            ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      │╰──────────────────────────────────────────────────────╯
+│                      │╭────────────────────────────────────────────── Result ╮
+│                      ││a                                                     │
+│                      ││`a` foi comparado com um texto. Se é uma data, escreva│
+│                      ││`DATE '…'` ou `TIMESTAMP '…'`.                        │
+│                      ││`b` foi comparado com um texto. Se é uma data, escreva│
+│                      ││`DATE '…'` ou `TIMESTAMP '…'`.                        │
+│                      ││`d` foi comparado com um texto. Se é uma data, escreva│
+│                      ││`DATE '…'` ou `TIMESTAMP '…'`. … t mostra tudo        │
+╰──────────────────────╯╰──────────────────────────────────────────────────────╯
+ ✓ 0 linhas

@@ -196,6 +196,12 @@ jobs:
             set -- "$@" --target "$target"
           done
           cargo build --release --locked "$@"
+      # No aws-lc, no OpenSSL in what these targets link (rustls with ring only).
+      - name: TLS dependencies
+        run: |
+          for target in $(echo "$TARGETS" | tr ',' ' '); do
+            scripts/check-tls-deps.sh --target "$target"
+          done
       - name: Smoke test
         run: |
           expected="databasetui $VERSION"

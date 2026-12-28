@@ -1,0 +1,28 @@
+---
+source: tests/mongo_flow.rs
+expression: screen
+---
+╭ Arquivos ────────────╮ ● 📄  ⠋ console-1●                                      
+│  📄  a.sql            │╭ ● 🍃  mongo AUTO ─────────────────────────────────────╮
+│                      ││1⠋ db.c.deleteMany({})                                │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╭ Conexão de produção · mongo ─────────────────────────────────────────────────╮
+│ test.c.deleteMany({})                                                        │
+│ destrutiva                                                                   │
+│ MongoDB standalone: sem transações, cada escrita é salva na hora.            │
+│                                                                              │
+│ O script está esperando. Rodar esta operação?                                │
+╰ y roda · n/Esc para o script ────────────────────────────────────────────────╯
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╰──────────────────────╯╰──────────────────────────────────────────────────────╯
+ Esperando confirmação

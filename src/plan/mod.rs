@@ -8,6 +8,7 @@
 //! text and carries [`PlanNote::Unreadable`].
 
 mod mariadb;
+mod mongo;
 mod mysql;
 mod postgres;
 mod sqlite;
@@ -27,6 +28,8 @@ pub enum PlanFormat {
     MariadbJson,
     /// SQLite `EXPLAIN QUERY PLAN` rows, one `id|parent|detail` per line.
     SqliteRows,
+    /// The reply of MongoDB's `explain` command, in relaxed Extended JSON.
+    MongoJson,
 }
 
 /// A remark about a plan. The UI translates it; this module knows no text.
@@ -38,6 +41,9 @@ pub enum PlanNote {
     NoTree,
     /// The converter could not read the plan: only the raw text is shown.
     Unreadable,
+    /// The statement ran outside the transaction the user has open, so
+    /// nothing in the plan counts what that one wrote.
+    OutsideTx,
 }
 
 /// A plan exactly as the database returned it.
@@ -122,7 +128,7 @@ const MISESTIMATE_FACTOR: f64 = 10.0;
 
 /// Converts a raw plan into a tree. Never fails: an unreadable plan gives no
 /// roots, keeps the raw text and adds [`PlanNote::Unreadable`]. MySQL's JSON
-/// form ([`PlanFormat::MysqlJson`]) is never converted: it gives no roots and
+/// form ([`PlanFormat::MysqlJson`]) is not converted: it gives no roots and
 /// [`PlanNote::NoTree`].
 ///
 /// `analyzed` is true when the tree carries measured numbers; for a plan
@@ -135,6 +141,7 @@ pub fn parse(raw: RawPlan) -> Plan {
         PlanFormat::MysqlJson => return text_only(raw, PlanNote::NoTree),
         PlanFormat::MariadbJson => mariadb::convert(&raw.text),
         PlanFormat::SqliteRows => sqlite::convert(&raw.text),
+        PlanFormat::MongoJson => mongo::convert(&raw.text),
     };
     match converted {
         Some(c) => Plan {
@@ -265,6 +272,20 @@ impl Metric {
     }
 }
 
+/// The total the nodes of a plan have a share of (see [`Plan::shares`]);
+/// `None` when they have no number or it is 0.
+#[derive(Clone, Copy)]
+pub struct Shares(Option<(Metric, f64)>);
+
+impl Shares {
+    /// The fraction (0 to 1) of the plan's total that `node`, one of its
+    /// nodes, accounts for. `None` when either has no such number.
+    pub fn of(self, node: &PlanNode) -> Option<f64> {
+        let (metric, total) = self.0?;
+        Some(metric.of(node)? / total)
+    }
+}
+
 impl Plan {
     /// Index path from [`Plan::roots`] to the node with the largest own time
     /// (with measured times) or own cost (without). On a tie the first node in
@@ -293,20 +314,20 @@ impl Plan {
         best.map(|(_, path)| path)
     }
 
-    /// The fraction (0 to 1) of the plan's own time (or own cost, without
-    /// measured times) that `node` accounts for. `None` when the node has no
-    /// such number or the plan's total is 0.
-    pub fn share(&self, node: &PlanNode) -> Option<f64> {
+    /// What each node accounts for of the plan's own time (or own cost,
+    /// without measured times). It adds up the whole plan: ask it once for
+    /// all the nodes.
+    pub fn shares(&self) -> Shares {
         fn sum(nodes: &[PlanNode], metric: Metric) -> f64 {
             nodes
                 .iter()
                 .map(|n| metric.of(n).unwrap_or(0.0) + sum(&n.children, metric))
                 .sum()
         }
-        let metric = self.metric()?;
-        let own = metric.of(node)?;
-        let total = sum(&self.roots, metric);
-        (total > 0.0).then_some(own / total)
+        let total = self
+            .metric()
+            .map(|metric| (metric, sum(&self.roots, metric)));
+        Shares(total.filter(|(_, total)| *total > 0.0))
     }
 
     /// The node at `path` (indices from [`Plan::roots`] down).
@@ -531,10 +552,11 @@ mod tests {
         for plan in [timed_plan, costed_plan] {
             let mut nodes = Vec::new();
             all(&plan.roots, &mut nodes);
-            let sum: f64 = nodes.iter().map(|n| plan.share(n).unwrap_or(0.0)).sum();
+            let shares = plan.shares();
+            let sum: f64 = nodes.iter().map(|n| shares.of(n).unwrap_or(0.0)).sum();
             assert!((sum - 1.0).abs() < 1e-9, "sum = {sum}");
         }
-        assert_eq!(plan_of(vec![leaf("x")]).share(&leaf("x")), None);
+        assert_eq!(plan_of(vec![leaf("x")]).shares().of(&leaf("x")), None);
     }
 
     #[test]
@@ -572,6 +594,7 @@ mod tests {
             PlanFormat::MysqlTree,
             PlanFormat::MariadbJson,
             PlanFormat::SqliteRows,
+            PlanFormat::MongoJson,
         ] {
             let plan = parse(RawPlan {
                 format,
@@ -617,6 +640,6 @@ mod tests {
         assert_eq!(node.self_ms(), Some(4.0));
         let plan = plan_of(vec![node]);
         assert_eq!(plan.hottest(), Some(vec![0, 0, 0, 0]));
-        assert_eq!(plan.share(&plan.roots[0].children[0]), None);
+        assert_eq!(plan.shares().of(&plan.roots[0].children[0]), None);
     }
 }

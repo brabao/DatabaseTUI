@@ -13,7 +13,7 @@ use super::layout::Focus;
 use super::tx::AfterTx;
 use super::{App, PendingConnect};
 use crate::config::connections::{display_order, group_names, ConnectionConfig, ConnectionParams};
-use crate::db::types::{DriverKind, TxMode};
+use crate::db::types::DriverKind;
 use crate::db::worker::{
     spawn_session, MetadataRequest, MetadataResponse, RunKind, SessionCommand, SessionEvent,
     SessionHandle, SessionId, SessionSpec,
@@ -202,8 +202,10 @@ impl App {
     /// (PostgreSQL, whose sessions are bound to one database) or is made
     /// current in it (MySQL/MariaDB `USE`, after which the tab follows the
     /// session). The database the session is already in changes nothing
-    /// but the tab's label. A transaction in the way is asked about first
-    /// ([`AfterTx`]). Then runs the tab when the picker was opened by `F5`.
+    /// but the tab's label, but the session is told of it too where only it
+    /// knows where it is ([`App::tells_database`]). A transaction in the way
+    /// is asked about first ([`AfterTx`]). Then runs the tab when the picker
+    /// was opened by `F5`.
     pub(super) fn use_connection(&mut self, conn: &str, database: Option<String>) {
         let Some(cfg) = self.store.get(conn).cloned() else {
             return;
@@ -216,6 +218,7 @@ impl App {
         let session_there =
             tab.session.is_some() && database.is_some() && tab.session_database == database;
         let changes = !same_conn || (tab.database != database && !session_there);
+        let tells = same_conn && self.tells_database(&cfg, database.as_deref());
         let active = tab.id;
         if changes && self.tab_in_tx(active) {
             let then = if same_conn {
@@ -226,12 +229,13 @@ impl App {
             let _ = self.after_tx(active, then);
             return;
         }
+        self.ai_database_chosen(active);
         if !same_conn {
             self.close_sessions(|t| t.id == active);
             let tab = self.tabs.active_mut();
             tab.connection_id = Some(conn.to_string());
             tab.database = database;
-        } else if changes {
+        } else if changes || tells {
             self.switch_database(&cfg, database);
         } else if session_there {
             self.tabs.active_mut().database = database;
@@ -257,20 +261,35 @@ impl App {
         }
     }
 
+    /// Whether the session of the active tab, on its connection `cfg`, has to
+    /// hear that `database` was chosen, even when the tab already shows that
+    /// name. A MongoDB script that runs may have moved the session, which is
+    /// known only once it stops: the session is always told, and does nothing
+    /// when it is there. A SQL session moves by a statement of its own, and a
+    /// `USE` would throw away the rows still unread: it is told only when it
+    /// has yet to answer an earlier choice of another database.
+    fn tells_database(&self, cfg: &ConnectionConfig, database: Option<&str>) -> bool {
+        let tab = self.tabs.active();
+        let waits_for_another = tab
+            .use_pending()
+            .is_some_and(|db| Some(db.as_str()) != database);
+        tab.session.is_some()
+            && database.is_some()
+            && (cfg.kind == DriverKind::Mongodb || waits_for_another)
+    }
+
     /// Makes `database` the active tab's on its connection `cfg`.
     fn switch_database(&mut self, cfg: &ConnectionConfig, database: Option<String>) {
         let active = self.tabs.active().id;
         let use_in_session = match (&self.tabs.active().session, &database) {
-            (Some(s), Some(db)) if matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb) => {
-                Some((s.clone(), db.clone()))
-            }
+            (Some(s), Some(db)) if self.catalog_from_tab(&cfg.id) => Some((s.clone(), db.clone())),
             _ => None,
         };
         match use_in_session {
             // The tab follows once the session confirms (`TxDone`).
             Some((s, db)) => {
                 s.send(SessionCommand::UseDatabase(db.clone()));
-                self.tabs.active_mut().use_pending = Some(db);
+                self.tabs.active_mut().uses_pending.push_back(db);
             }
             // PostgreSQL opens the next session in the new database (as
             // does MySQL to go back to the connection's default, which
@@ -354,8 +373,9 @@ impl App {
 
     /// Opens a console on the selected row's connection and focuses it,
     /// leaving the tab it was on as it was. The database is the row's (a
-    /// MySQL/MariaDB schema is a database); on the connection's own row,
-    /// the one the picker offers first. A group row does nothing.
+    /// MySQL/MariaDB schema or a MongoDB database, the tree's schema
+    /// level); on the connection's own row, the one the picker offers
+    /// first. A group row does nothing.
     pub(super) fn open_console_on_selection(&mut self) {
         let Some(meta) = self.tree.selected_meta_key(&self.cache) else {
             return;
@@ -363,9 +383,10 @@ impl App {
         let Some(cfg) = self.store.get(&meta.conn).cloned() else {
             return;
         };
-        let database = match cfg.kind {
-            DriverKind::Mysql | DriverKind::Mariadb => self.tree.selected_schema(&self.cache),
-            _ => meta.database,
+        let database = if self.catalog_from_tab(&cfg.id) {
+            self.tree.selected_schema(&self.cache)
+        } else {
+            meta.database
         }
         .or_else(|| configured_database(&cfg))
         .or_else(|| default_database(&cfg));
@@ -529,20 +550,12 @@ impl App {
             old.handle.send(SessionCommand::Close);
         }
         let id = self.next_session_id();
-        // Metadata never runs in a transaction of its own.
-        let spec = SessionSpec {
-            config: cfg,
-            database: key.database.clone(),
-            ctx: if interactive {
-                self.connect_ctx()
-            } else {
-                self.quiet_ctx()
-            },
-            timeout: self.connect_timeout,
-            mode: TxMode::Auto,
-            read_only: false,
-            agent: false,
+        let ctx = if interactive {
+            self.unattended_ctx()
+        } else {
+            self.quiet_ctx()
         };
+        let spec = SessionSpec::metadata(cfg, key.database.clone(), ctx, self.connect_timeout);
         let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());
         if replaced.is_some() {
             for a in self.meta_unanswered.get(key).into_iter().flatten() {
@@ -572,8 +585,10 @@ impl App {
     /// Sends `request` for `by` to the metadata worker of `key` (see
     /// [`App::meta_worker`]) at the cache's current generation, and tracks
     /// it until answered. The picker and completion do not ask what is
-    /// already being loaded at that generation (the answer serves them
-    /// all); the tree always asks, as it always did. Returns whether a
+    /// already being loaded, by a request whose answer is still taken (it
+    /// serves them all); the tree always asks, as it always did, except for
+    /// a table completion already asked for (on MongoDB, a sample of the
+    /// person's documents): it takes that request over. Returns whether a
     /// worker took it (or the request it joined).
     pub(super) fn send_meta(
         &mut self,
@@ -590,12 +605,20 @@ impl App {
             return false;
         };
         let generation = self.cache.generation(key);
+        let cache = &self.cache;
         let sent = self.meta_unanswered.entry(key.clone()).or_default();
         let asked = sent
-            .iter()
-            .any(|a| a.generation == generation && a.request == request);
-        if by != Asker::Tree && asked {
-            return true;
+            .iter_mut()
+            .find(|a| a.request == request && cache.takes(key, a.generation, &request));
+        if let Some(asked) = asked {
+            let sample = matches!(asked.request, MetadataRequest::Table { .. });
+            if by != Asker::Tree {
+                return true;
+            }
+            if sample && asked.by == Asker::Completion {
+                asked.by = by;
+                return true;
+            }
         }
         h.send(SessionCommand::LoadMetadata {
             generation,
@@ -658,10 +681,11 @@ impl App {
                     }
                 }
                 // An answer to a request sent before the cache of `key`
-                // was cleared or refreshed is dropped, unseen.
+                // was cleared or refreshed is dropped, unseen (of a single
+                // table: see `MetadataCache::detail_generation`).
                 let current = match &result {
                     Ok(resp) => self.cache.apply(key, generation, resp.clone()),
-                    Err(_) => generation >= self.cache.generation(key),
+                    Err(_) => self.cache.takes(key, generation, &request),
                 };
                 if !current {
                     return;
@@ -720,7 +744,14 @@ impl App {
                     // asked by a picker that is gone.
                     let free = self.modal.is_none() && self.pending_connect.is_none();
                     if let (true, true, Some(name)) = (completion, free, name) {
-                        let action = PendingConnect::Completion { key: key.clone() };
+                        let samples = asked.into_iter().filter_map(|a| match a.request {
+                            MetadataRequest::Table { schema, table } => Some((schema, table)),
+                            _ => None,
+                        });
+                        let action = PendingConnect::Completion {
+                            key: key.clone(),
+                            samples: samples.collect(),
+                        };
                         // Asked once: `completion_worker_failed` reset the
                         // flag, until the next explicit load.
                         self.ask_password(&key.conn, &name, &e, action);

@@ -8,8 +8,9 @@
 # DATABASETUI_HOME and HOME point at, so nothing of the real user is read or
 # written. A tape with `# needs: pg18` gets the `pg18` service of
 # compose.yaml, seeded with demos/seed/postgres.sql, and one with
-# `# needs: ssh` also `ssh-bastion`; the services this script started are
-# taken down at the end. A tape with
+# `# needs: ssh` also `ssh-bastion`. A tape with `# needs: mongo` gets
+# `mongo60`, seeded with demos/seed/mongo.js. The services this script
+# started are taken down at the end. A tape with
 # `# needs: ai` also gets demos/seed/ai.sql (dropped again after it, with
 # demos/seed/ai-drop.sql) and the replay server of demos/ai_replay.py playing
 # demos/ai/index-advice.json, which the binary reaches through
@@ -69,17 +70,26 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The services the tapes need: pg18 for any of them, ssh-bastion only for `ssh`.
+# The services the tapes need: pg18 for `pg18`, `ssh` and `ai`, ssh-bastion only for
+# `ssh`, mongo60 for `mongo`.
 services=()
 grep -qE '^# needs: (pg18|ssh|ai)' "${tapes[@]}" && services+=(pg18)
 grep -q '^# needs: ssh' "${tapes[@]}" && services+=(ssh-bastion)
+grep -q '^# needs: mongo' "${tapes[@]}" && services+=(mongo60)
 if [ ${#services[@]} -gt 0 ]; then
   running=$(docker compose ps --status running --services)
   for service in "${services[@]}"; do
     grep -qx "$service" <<<"$running" || started+=("$service")
   done
   docker compose up -d --wait "${services[@]}"
-  psql_dbtui <demos/seed/postgres.sql
+  if [[ " ${services[*]} " == *" pg18 "* ]]; then
+    psql_dbtui <demos/seed/postgres.sql
+  fi
+  if [[ " ${services[*]} " == *" mongo60 "* ]]; then
+    # --eval, not stdin: piped in, mongosh runs it as a session that echoes every
+    # line and ends with status 0 after an error.
+    docker compose exec -T mongo60 mongosh --quiet shop --eval "$(<demos/seed/mongo.js)" >/dev/null
+  fi
 fi
 
 # The AI demo's data and replay server, for one tape; prints the env of vhs.

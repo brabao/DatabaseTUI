@@ -62,6 +62,62 @@ Things databasetui does not do, or does differently from what you might expect, 
   runs after `CALL`, `SET … autocommit` and `USE` to follow the transaction state, reset
   `SHOW WARNINGS`, which then no longer describes your statement.
 
+## MongoDB
+
+- The fields of a collection, in the Databases tree, in autocomplete and for the AI agent,
+  come from a sample of its documents (100 by default, `sample_size` under
+  [`[mongodb]`](config.md#mongodb)), so a field that few documents have may not show, and
+  the sample changes each time the collection loads.
+- Field paths go at most 3 names deep (`a.b.c`), and only the first 100 elements of each
+  array are looked at. A field whose name holds a dot (`"a.b"`) shows with the same name as
+  the field `b` inside the document `a`, in the tree and in the collection's description.
+- Autocomplete does not suggest the stages that only Atlas (`$search`, `$vectorSearch`…) or a
+  sharded cluster (`$shardedDataDistribution`) has, and there are no snippets,
+  not even in a `SELECT`.
+- Of SQL, only `SELECT` runs, without `WITH`, `UNION`, subqueries, window functions or
+  `RIGHT JOIN`, and some answers are not the ones of a SQL database. What it takes and what is
+  different are in [SQL on MongoDB](../guides/mongodb-sql.md).
+- In a `SELECT`, the type of a column whose first value comes after the first 100 documents is
+  `null` in the JSON of the command line and MCP. The values are right.
+- A collection that its first insert creates is not suggested until the metadata reloads
+  (`R` in the Databases panel, or "Reload metadata").
+- Transactions need a replica set or a sharded cluster: on a standalone server the tab stays
+  in autocommit. The server ends one about 60 seconds after it opens, and an operation that
+  fails in it loses all of it, since there are no savepoints. Changes to the structure,
+  `$out`, `$merge`, administrative commands and writes to capped or time-series collections
+  run outside and first commit what the transaction holds (see
+  [Transactions](../guides/transactions.md#mongodb)).
+- While a page of results waits to be read, databasetui does not look whether the server ended
+  the transaction: you hear of it with the next statement, page or commit.
+- To notice that the server ended the transaction, databasetui reads one document of the
+  collection last written. A database user that may write to it but not read it loses the
+  transaction at that moment.
+- Explain takes only a `SELECT`, or a `find` or an `aggregate` that the statement ends with, and
+  never sees what the open transaction wrote.
+- A cancelled or failed script leaves what it had already written outside a transaction. The
+  message counts the write operations that completed; of an `updateMany`, a `deleteMany`, an
+  `$out` or a `$merge` that failed it only says that some documents may have changed.
+- `insertOne` and `insertMany` do not put the `_id` they generate in the script's own object:
+  take it from the reply (`insertedId`, `insertedIds`).
+- The arguments of one call may add up to 16 MB, so a large `insertMany` or `bulkWrite` must
+  be split.
+- A `bulkWrite` with `{ordered: false}` reports only its first error, and in a transaction
+  it stops there.
+- A loop with an empty body and a `;` (`while (next());`) is a syntax error unless it is
+  inside a block or a function, because the `;` ends the statement: write `while (next()) {}`.
+- A script sent from the command line or MCP returns only its last statement's result;
+  what an earlier statement found is not shown (print it to see it in the `log`).
+- `describe` (and MCP's `describe_table`) takes a collection name with a dot whole: `a.b`
+  is the collection `a.b`, never `b` in a database `a`. Give the database with `-d` (in
+  MCP, `schema` or `database`).
+- The `system.*` collections are not listed in the tree, `show collections`, `tables` or
+  `list_tables`, and `describe` does not describe them.
+- The `log` of an MCP reply stops at 16 KB (its first lines, then a line saying it was
+  cut); the command line keeps up to 1 MB.
+- The AI agent works only in Read-only mode on a standalone server, since it has no
+  transaction for you to commit (see [AI agent](../guides/ai-agent.md#mongodb)).
+- Format SQL leaves a MongoDB script as it is, and a `SELECT` in it too.
+
 ## Autocomplete
 
 - `SET search_path` and `ATTACH` typed in a tab do not change the
@@ -83,7 +139,8 @@ Things databasetui does not do, or does differently from what you might expect, 
   read-only transaction protects data and schema, but it does not stop administrative
   functions that write nothing to a table (such as `pg_terminate_backend`) or extensions
   that open another connection (such as `dblink`). For a full guarantee use a connection
-  whose database user only has `SELECT`.
+  whose database user only has `SELECT`. MongoDB has no read-only session: there databasetui
+  itself refuses what is not a read, and the full guarantee is a user with the `read` role.
 - The agent has its own database session: it does not see what your tab has not committed,
   and your tab does not see the agent's pending changes. That session keeps `sql_mode`
   without `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` (MySQL, MariaDB) or
@@ -93,8 +150,10 @@ Things databasetui does not do, or does differently from what you might expect, 
   commits by itself (DDL) makes everything pending final once you approve it, and cannot
   be rolled back.
 - A Free-mode transaction left idle for 10 minutes is rolled back by the server on
-  PostgreSQL and MariaDB. MySQL has no such setting: there, pending changes hold their
-  row locks until you commit or roll back.
+  PostgreSQL and MariaDB. MySQL has no such setting: there, pending changes hold their row
+  locks until you commit or roll back. On MongoDB the server ends the transaction about 60
+  seconds after it opens, idle or not, and any statement of the agent that fails undoes what
+  you had not committed.
 - The Anthropic, OpenAI and xAI APIs, OpenRouter and Ollama are supported (not Google's API
   directly, nor LM Studio and other local servers); there is no masking of columns, and the rows the
   agent reads are sent to the provider (with a local model, a program on your machine). Conversations are not saved between runs, and the

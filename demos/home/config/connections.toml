@@ -1,7 +1,8 @@
 # Connections of the demo recordings. scripts/demos.sh replaces @DEMO@ with
 # the temporary demo home. The PostgreSQL ones use the `pg18` service of
 # compose.yaml and the `demo` role of demos/seed/postgres.sql (password
-# `demo`, asked for once per run: there is no keyring in a recording).
+# `demo`, asked for once per run: there is no keyring in a recording). The
+# MongoDB one uses the `mongo60` service, seeded with demos/seed/mongo.js.
 
 [[connection]]
 id = "local"
@@ -30,4 +31,15 @@ port = 54318
 user = "demo"
 database = "dbtui"
 password = "ask"
+tls = "disable"
+
+[[connection]]
+id = "mongo"
+name = "mongo"
+kind = "mongodb"
+host = "localhost"
+port = 27060
+user = ""
+database = "shop"
+password = "none"
 tls = "disable"

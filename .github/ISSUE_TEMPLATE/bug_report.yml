@@ -39,6 +39,7 @@ body:
         - PostgreSQL
         - MySQL
         - MariaDB
+        - MongoDB
         - Not database related
   - type: textarea
     id: logs

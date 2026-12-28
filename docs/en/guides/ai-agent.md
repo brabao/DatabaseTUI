@@ -1,6 +1,6 @@
 ---
 title: AI agent
-description: Ask questions about your data in plain language; the agent explores the database and runs SQL for you, read-only or inside a transaction you decide on.
+description: Ask questions about your data in plain language; the agent explores the database and runs SQL, or MongoDB shell scripts, for you, read-only or inside a transaction you decide on.
 ---
 
 The AI tab is an agent that talks with you about the database of the editor tab you are in. It reads the structure, runs queries, compares the results and answers. Two uses guide it: answering questions about your data ("what was this month's revenue?") and investigating a result ("why did this sum come out as X and not Y?"). Everything it runs shows in the tab and in the Output history, and nothing it changes is final until you say so.
@@ -178,7 +178,7 @@ The header shows the connection, the model and the mode; after each answer a lin
 | `Ctrl+L` | Switch between Read-only and Free mode |
 | `Space` | Expand or collapse the selected call |
 | `y` | Copy the selected call's SQL |
-| `o` | Open the selected call's SQL in a new console of the same connection |
+| `o` | Open the selected call's SQL in a new console of the same connection, on the database where it ran |
 | `F9` | Cancel the answer in progress and the agent's running query |
 | `F7` / `F8` | Commit / roll back the agent's transaction (Free mode, AI tab focused) |
 
@@ -198,6 +198,8 @@ Opening a call's SQL in a console (`o`) lets you run it yourself and see the ful
 
 The mode is **never saved**: every new conversation and every start of the app begins in Read-only. Switching to Free does not ask anything; switching back to Read-only with a transaction open first asks to commit or roll back. The model is told about the change with a message in the conversation.
 
+The details from here on are those of the SQL databases; what is different on MongoDB is in [MongoDB](#mongodb).
+
 In both modes the agent runs **one statement per call**, and its session is set up so that the server reads the text the same way the statement guard does:
 
 - MySQL and MariaDB: the session's `sql_mode` drops `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES` and the modes that include them (`ANSI`, `DB2`, `MAXDB`, `MSSQL`, `ORACLE`, `POSTGRESQL`), so `"…"` is a string and `\` escapes in it.
@@ -205,6 +207,8 @@ In both modes the agent runs **one statement per call**, and its session is set 
 - MySQL, MariaDB and PostgreSQL: before running a statement, the agent's session asks the server to parse it (it prepares it, which runs nothing); text that the server reads as more than one statement is refused.
 
 So that this holds for the whole conversation, the guard refuses, in both modes, any statement that changes these settings, `autocommit` or the client character set: a `SET` of `sql_mode`, `standard_conforming_strings`, `autocommit`, `character_set_client`, `character_set_connection`, `client_encoding` or the lock limits of Free mode below (`lock_timeout`, `idle_in_transaction_session_timeout`, `innodb_lock_wait_timeout`, `lock_wait_timeout`, `idle_transaction_timeout`) in any spelling (`SET SESSION …`, `SET @@…`, `SET LOCAL …`), `SET NAMES`, `SET CHARACTER SET`, `RESET` of them, `RESET ALL`, `DISCARD ALL`, `UPDATE pg_settings` and `set_config(…)` of them. The refusal goes back to the agent as an error. Your own tabs are not affected. In Free mode the agent can still change these settings indirectly, with a PostgreSQL `DO` block or MySQL `PREPARE` and `EXECUTE` (`EXECUTE` asks first); the server's parse check still keeps every call to a single statement.
+
+**The database it uses** starts as the tab's. The agent can move with a `USE` (MySQL and MariaDB), and stays there, also after a change of mode or a lost connection, until you choose another database for the tab: then its next statement runs in that one. With its transaction open, on a SQL database, it only moves when the transaction ends. The dialog before a statement names the database where it will run, and your yes counts only for that one. If the session is in another by then, the dialog comes back and says `Nothing ran: the database is no longer the one you were asked about.` If the server does not say which database the session is in, the statement is refused.
 
 ### Read-only mode
 
@@ -231,13 +235,62 @@ This protects your data and your schema. It does **not** cover what a read-only 
 - Closing the editor tab, quitting, choosing another connection or database for the tab, editing or deleting the connection, starting a new conversation or going back to Read-only with the agent's transaction open asks to commit or roll back first, as it does for the editor's own transaction (see [Transactions](transactions.md#closing-with-a-transaction-open)).
 - If the transaction is lost without your decision (the statement timed out and was cancelled, the connection dropped, the server rolled it back or left it failed), the status bar says so and the agent is told that it was rolled back. It is never ended silently.
 
+## MongoDB
+
+On a MongoDB connection the agent writes JavaScript of the MongoDB shell, with the methods of the [MongoDB guide](mongodb.md#the-editor), one statement per call. A `SELECT` runs too (see [SQL on MongoDB](mongodb-sql.md)). Variables stay for its next calls. The tab, the keys and the two modes are the same; what changes is below.
+
+**Read-only** works on any server. The agent can only read: a write, a change to the structure or an administrative command is refused before it reaches the server. MongoDB has no read-only session, so it is databasetui that refuses, not the server: for a full guarantee, use a connection whose user only has the `read` role (see [Safety](mongodb.md#safety)).
+
+**Free** needs a replica set or a sharded cluster. On a standalone server there is no transaction for you to confirm, so `Ctrl+L` stays in Read-only and says `Standalone MongoDB: no transactions to confirm, so use the Read-only mode.` Before the tab has connected, databasetui does not know the kind of server yet: the mode does change to Free, and the first script of the agent is refused with that same message. Press `Ctrl+L` again to go back.
+
+### Confirm what it wrote soon
+
+The agent's first write opens the transaction, and `F7` commits or `F8` rolls back with the AI tab focused. The server ends the transaction **about 60 seconds after it opens**, not after 10 idle minutes: read the change and decide right away. If the time runs out, nothing in it was saved, and the status bar says so. The seconds that the model takes to write its next step count too: with a slow one, such as a [local model](#local-models-with-ollama) without a GPU, ask for one change at a time.
+
+MongoDB has no savepoints either. When a statement of the agent fails or passes `query_timeout`, everything you had not committed is undone, what earlier statements wrote included. The agent is told, and can write it again. Declining an operation keeps what earlier statements wrote. What the same statement wrote in the transaction before the question stays too, waiting for you, unless it was that statement that opened the transaction: then it is undone.
+
+### When it asks you
+
+| The agent wants to run | Normal connection | Production |
+|---|---|---|
+| a write that fits in the transaction | runs | runs |
+| `deleteMany({})`, `updateMany({}, …)` or a `bulkWrite` with one of them | runs | asks |
+| what does not fit in it: changes to the structure (`createIndex`, `createCollection`, `drop`, `dropDatabase`, `renameCollection`…), `$out`, `$merge`, writes to capped or time-series collections | asks | asks |
+| an administrative command, or a write to `admin`, `config`, `local` or a `system.*` collection | asks | asks |
+
+What does not fit in the transaction is final as soon as it runs, and first commits what the agent wrote before it. The dialog says each of these things in a line:
+
+- `This runs outside the transaction and cannot be rolled back.`
+- `It also saves what the agent wrote before it.`
+- `Capped collection: new documents remove the oldest ones.`
+
+`y` runs the operation; `n` or `Esc` declines, and the script stops there. **`Enter` does nothing** in this dialog, and `y` only counts after a moment without typing, as in [Production safety](production-safety.md#mongodb). The dialog opens only while the AI tab of that editor tab has focus. Until then the status bar shows which keys lead to it: `Alt+5: shop.js's agent waits for you`. The wait does not count in `query_timeout`. Hiding the panel declines.
+
+The dialog shows the whole operation, with two exceptions:
+
+- **Documents to insert:** it shows the first one, with its texts of more than 80 characters cut, and says how many there are and their size.
+- **A `bulkWrite` that stays in the transaction**, which asks on production: it shows the operations that empty or change a whole collection, and only counts the others (of the inserts, it shows the first). Those are what the agent may do without a question, and they wait for your `F7` or `F8`.
+
+The agent cannot ask about an operation of more than 4,000 characters: it is told to use a smaller one.
+
+### What became of its writes
+
+When something goes wrong, part of what the agent wrote may be saved and part not. The AI tab lists each write, and the agent gets the same list, so that it does not write anything twice:
+
+- `Saved`: it is in the database.
+- `Not saved`: nothing of it stayed.
+- `Nobody knows whether these were saved: check the data`: the answer of the server did not come, or the operation may have stopped in the middle. Look at the documents before you ask the agent to go on.
+- `In the open transaction`: it waits for your `F7` or `F8`.
+
+The status bar has the count, such as `Agent's writes: saved 1, lost 2, unknown 1. AI tab: Alt+5.`
+
 ## What goes to the provider
 
 Each question sends to the provider:
 
 - The **system prompt**: the role, the working rules, the engine and version, the current database, the schema search path and, when no more than 200 tables and views are cached, their names. Past that, the agent uses `list_tables`. It also holds the mode; a later change is sent as a message instead.
 - Your **questions** and the agent's own earlier messages, including the summary of its reasoning.
-- The **results of its tools**: schemas and tables (from the metadata cache); for each table it describes, its columns, primary key, indexes (names and columns), foreign keys and the foreign keys of other tables that point at it; and the rows of each `run_sql`, cut as described [below](#limits-and-cost). These are real rows of your database.
+- The **results of its tools**: schemas and tables (from the metadata cache); for each table it describes, its columns, primary key, indexes (names and columns), foreign keys and the foreign keys of other tables that point at it; and the rows of each `run_sql`, cut as described [below](#limits-and-cost). These are real rows of your database. On MongoDB they are, for each collection it describes, the fields with their types (from a sample of the documents) and the indexes, and, for each `run_query`, the documents, what the script printed and the replies to its writes.
 - The **editor context**, only when the agent asks for it (`get_editor_context`): the statement under the cursor or the selection, and the last one run in the tab, with a summary of its result.
 
 The API key is sent as the request's credential and nowhere else. There is no masking of columns and no per-connection restriction: what the connection's user can read, the agent can send. The first time you ask a question on a connection, a notice names the provider and the model and asks to accept (`Enter`). The acceptance is saved with the connection in `connections.toml` (`ai_notice_accepted = true` for Anthropic, the names of the others in `ai_notice_accepted_for`) and is not asked again for that provider; declining (`Esc`) sends nothing and keeps the text you typed.

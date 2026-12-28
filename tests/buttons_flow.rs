@@ -13,7 +13,7 @@ use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec};
 use databasetui::db::types::DriverKind;
 use databasetui::db::types::{TxMode, TxState};
 use databasetui::export::Format;
-use databasetui::i18n::{tr, Msg};
+use databasetui::i18n::{tr, trf, Msg};
 use databasetui::ui::button_bar::{ButtonId, FindButton};
 use databasetui::ui::hit::Target;
 use databasetui::ui::modal::FormField;
@@ -25,6 +25,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 use common::app::{TestApp, TIMEOUT};
+use common::screen::without_timing;
 
 #[test]
 fn palette_toggles_buttons() {
@@ -831,6 +832,68 @@ fn result_copy_button() {
 }
 
 #[test]
+fn result_text_button() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    let button = |t: &TestApp, a| dock_button(t, BottomTab::Result, a).expect("on the dock");
+    assert!(!button(&t, Action::ResultText).active);
+    press(&mut t, Action::ResultText, Focus::Bottom);
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .text
+        .is_some());
+    assert!(button(&t, Action::ResultText).active);
+    // SQL rows read as the JSON export's objects.
+    assert!(t.screen().contains("\"name\": "), "{}", t.screen());
+    // The grid's own buttons rest; copy and export still work.
+    for a in [
+        Action::ResultSearch,
+        Action::ViewCell,
+        Action::ResultSelectAll,
+        Action::CopyAs,
+    ] {
+        assert!(!button(&t, a).enabled, "{a:?}");
+    }
+    assert!(button(&t, Action::CopySelection).enabled);
+    assert!(button(&t, Action::ExportResult).enabled);
+    // Copy takes the whole text, and says so.
+    let lines = t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .text
+        .as_ref()
+        .unwrap()
+        .line_count();
+    assert!(lines > 1, "{lines}");
+    press(&mut t, Action::CopySelection, Focus::Bottom);
+    let want = trf(Msg::CopiedText, &[("n", &lines)]);
+    assert_eq!(
+        t.app.status_message(),
+        Some((want.as_str(), MessageLevel::Info))
+    );
+    press(&mut t, Action::ResultText, Focus::Bottom);
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .text
+        .is_none());
+    assert!(button(&t, Action::ResultSearch).enabled);
+}
+
+#[test]
 fn result_prev_next_only_with_two_results() {
     let mut t = TestApp::with_buttons();
     run_query(&mut t, "select name from customers");
@@ -1355,26 +1418,6 @@ fn full_screen_app() -> TestApp {
         t.pump_for(std::time::Duration::from_millis(20));
     }
     t
-}
-
-/// Blanks the run time in the status bar's summary (` · 3 ms `), which
-/// varies per run: blanks take the time's place, so the row is the same
-/// whatever the time (always in ms, any number of digits).
-fn without_timing(screen: &str) -> String {
-    screen
-        .lines()
-        .map(|line| match line.find(" · ").zip(line.find(" ms ")) {
-            Some((a, b))
-                if a < b && line[a + " · ".len()..b].chars().all(|c| c.is_ascii_digit()) =>
-            {
-                let pad = line[a..b + " ms".len()].chars().count();
-                let rest = &line[b + " ms ".len()..];
-                format!("{} {}{}", &line[..a], " ".repeat(pad), rest)
-            }
-            _ => line.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[test]

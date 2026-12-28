@@ -14,6 +14,17 @@ fails (it shows the error). A statement without rows keeps its tab (the summary)
 it is the last one and no other tab remains. A new run replaces all result tabs of the
 editor tab; result tabs are not saved in the session.
 
+`t` in the Result panel (or the `¶` Text button on its top border) switches a result tab
+between the grid and a text view: what the statement printed, then each loaded row as
+indented JSON (MongoDB documents in relaxed Extended JSON). A statement that printed
+something and then failed opens in text, at its end: what it printed, followed by its error.
+Scrolling past the end loads more rows, as in the grid, and `y` copies the whole text; `t`
+again goes back to the grid. A MongoDB statement that only prints, or whose value is the
+reply of a write (`insertOne`, `updateMany`…), opens in text; the name `createIndex` returns
+and the `true` of `drop` are in the grid. The grid's own actions (search, selection, Copy
+as, View value, the vim visual modes) only say which key goes back to the grid, and showing
+the text ends a visual mode.
+
 ## Selection totals
 
 Select several cells (drag, `Shift`+click or `Shift` plus the arrows, `Ctrl+A`), or a

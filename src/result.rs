@@ -11,6 +11,7 @@ use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::{Column, ExecSummary, Value};
 use crate::fuzzy::fold_into;
 use crate::plan::{Plan, PlanNode};
+use crate::result_text::TextView;
 use crate::ui::input_line::LineInput;
 
 /// Characters read from a cell when drawing and when searching, so what is
@@ -27,7 +28,8 @@ pub const MAX_COL_WIDTH: u16 = 40;
 pub struct ResultSet {
     /// Result columns.
     columns: Vec<Column>,
-    /// Rows loaded so far (only ever appended, so the cached widths stay valid).
+    /// Rows loaded so far (only ever appended, or widened with `Missing`
+    /// cells, so the cached widths stay valid).
     rows: Vec<Vec<Value>>,
     /// Whether the server has no more rows to give.
     pub complete: bool,
@@ -41,7 +43,13 @@ pub struct ResultSet {
     pub elapsed: Option<Duration>,
     /// Error message when the statement failed.
     pub error: Option<String>,
-    /// Cached display widths, kept up to date by `new` and `push_rows`.
+    /// What the statement printed, in order (MongoDB); empty for SQL.
+    pub log: Vec<String>,
+    /// How many of the last lines of `log` are about the rows, and not what the statement
+    /// printed ([`ResultSet::notes`]).
+    notes: usize,
+    /// Cached display widths, kept up to date by `new`, `push_rows` and
+    /// `extend_columns`.
     widths: Vec<u16>,
 }
 
@@ -64,6 +72,26 @@ impl ResultSet {
             complete: true,
             ..Default::default()
         }
+    }
+
+    /// Replaces this result with `next`, keeping the text this result had
+    /// printed (`log`); the `log` of `next` is dropped.
+    pub fn replace_keeping_log(&mut self, next: ResultSet) {
+        let log = std::mem::take(&mut self.log);
+        *self = next;
+        self.log = log;
+    }
+
+    /// Adds `line` to the log. One that comes after the columns is a note about the rows.
+    pub fn push_log(&mut self, line: String) {
+        self.log.push(line);
+        self.notes += usize::from(!self.columns.is_empty());
+    }
+
+    /// The lines of the log about the rows, which show with them: why a `SELECT` on MongoDB
+    /// may have found nothing.
+    pub fn notes(&self) -> &[String] {
+        &self.log[self.log.len().saturating_sub(self.notes)..]
     }
 
     /// Result columns.
@@ -90,6 +118,22 @@ impl ResultSet {
         grow_widths(&mut self.widths, &rows);
         self.rows.extend(rows);
         self.complete = complete;
+    }
+
+    /// Adds columns that appeared after rows were loaded (document
+    /// databases): they go after the existing ones, every loaded row gets
+    /// [`Value::Missing`] for them, and the cached widths take them in.
+    pub fn extend_columns(&mut self, more: Vec<Column>) {
+        if self.widths.len() != self.columns.len() {
+            // Built via struct update syntax: rebuild from scratch once.
+            self.widths = column_widths(self);
+        }
+        self.widths.extend(header_widths(&more));
+        let total = self.columns.len() + more.len();
+        for row in &mut self.rows {
+            row.resize(total, Value::Missing);
+        }
+        self.columns.extend(more);
     }
 
     /// Whether more rows may still be fetched for this result.
@@ -132,6 +176,8 @@ pub struct ResultTab {
     pub search_resume: Option<SearchResume>,
     /// The plan of an explained statement, shown in place of the grid.
     pub plan: Option<Box<PlanTab>>,
+    /// The result as text, shown in place of the grid (`None`: the grid).
+    pub text: Option<TextView>,
     /// The last aggregates of the grid's selection (status bar).
     pub aggregates: AggregateCache,
 }
@@ -378,9 +424,10 @@ fn raw_text_of(plan: &Plan) -> String {
     use crate::plan::PlanFormat;
     let raw = &plan.raw;
     match raw.format {
-        PlanFormat::PostgresJson | PlanFormat::MysqlJson | PlanFormat::MariadbJson => {
-            pretty_json(&raw.text).unwrap_or_else(|| raw.text.clone())
-        }
+        PlanFormat::PostgresJson
+        | PlanFormat::MysqlJson
+        | PlanFormat::MariadbJson
+        | PlanFormat::MongoJson => pretty_json(&raw.text).unwrap_or_else(|| raw.text.clone()),
         PlanFormat::MysqlTree => raw.text.clone(),
         PlanFormat::SqliteRows => crate::plan::sqlite_tree_text(&raw.text),
     }
@@ -437,13 +484,13 @@ impl ResultTabs {
 
     /// Statement `index` ended without a result set. Its tab (holding the
     /// summary) stays only when it is the run's last statement and no other
-    /// tab remains; otherwise it is removed and the last remaining tab
-    /// becomes active.
+    /// tab remains, or when it has log text to show; otherwise it is removed
+    /// and the last remaining tab becomes active.
     pub fn finish_without_rows(&mut self, index: usize, is_last: bool) {
         let Some(i) = self.tabs.iter().rposition(|t| t.index == index) else {
             return;
         };
-        if is_last && self.tabs.len() == 1 {
+        if (is_last && self.tabs.len() == 1) || !self.tabs[i].rs.log.is_empty() {
             return;
         }
         self.tabs.remove(i);
@@ -457,7 +504,8 @@ impl ResultTabs {
             self.start(index, sql.to_string());
         }
         if let Some(t) = self.tabs.last_mut() {
-            t.rs = ResultSet::failed(error, elapsed);
+            // What the statement printed before it failed stays.
+            t.rs.replace_keeping_log(ResultSet::failed(error, elapsed));
             t.grid = GridState::default();
             t.plan = None;
         }
@@ -1085,6 +1133,54 @@ mod tests {
     use crate::fuzzy::fold;
 
     #[test]
+    fn replace_keeping_log_keeps_only_the_log() {
+        let mut rs = ResultSet::failed("boom".into(), None);
+        rs.log = vec!["a".into(), "b".into()];
+        let mut next = ResultSet::new(vec![Column {
+            name: "x".into(),
+            type_name: "int".into(),
+        }]);
+        next.log = vec!["ignored".into()];
+        rs.replace_keeping_log(next);
+        assert_eq!(rs.log, ["a", "b"]);
+        assert_eq!(rs.error, None);
+        assert_eq!(rs.columns().len(), 1);
+    }
+
+    /// What was printed before the columns is not about the rows.
+    #[test]
+    fn the_notes_are_the_log_after_the_columns() {
+        let mut rs = ResultSet::default();
+        rs.push_log("printed".into());
+        assert!(rs.notes().is_empty());
+        rs.replace_keeping_log(ResultSet::new(vec![col("a")]));
+        assert!(rs.notes().is_empty());
+        rs.push_rows(Vec::new(), true);
+        rs.push_log("note".into());
+        assert_eq!(rs.notes(), ["note"]);
+        assert_eq!(rs.log, ["printed", "note"]);
+        rs.replace_keeping_log(ResultSet::failed("e".into(), None));
+        assert!(rs.notes().is_empty());
+    }
+
+    #[test]
+    fn a_tab_with_log_survives_and_keeps_it() {
+        let mut tabs = ResultTabs::default();
+        tabs.start(0, "print(1)".into());
+        tabs.current_mut().unwrap().rs.log.push("1".into());
+        tabs.start(1, "x".into());
+        tabs.finish_without_rows(0, false);
+        assert_eq!(tabs.len(), 2);
+        tabs.current_mut().unwrap().rs.log.push("before".into());
+        tabs.fail(1, "x", "boom".into(), None);
+        let t = tabs.current().unwrap();
+        assert_eq!(
+            (t.rs.error.as_deref(), t.rs.log.clone()),
+            (Some("boom"), vec!["before".to_string()])
+        );
+    }
+
+    #[test]
     fn pretty_value_json_and_bytes() {
         let p = pretty_value(&Value::Json("{\"a\":[1,2]}".into()));
         assert!(p.contains("\n  \"a\": [\n"), "{p}");
@@ -1204,6 +1300,51 @@ mod tests {
         };
         raw.push_rows(vec![vec![Value::Text("abcdefg".into())]], true);
         assert_eq!(raw.widths().to_vec(), vec![7]);
+    }
+
+    #[test]
+    fn extend_columns_keeps_cursor_and_widths() {
+        let mut rs = ResultSet::new(vec![col("a")]);
+        rs.push_rows(vec![vec![Value::Int(1)], vec![Value::Int(2)]], false);
+        rs.extend_columns(vec![col("endereco_completo")]);
+        assert_eq!(rs.columns().len(), 2);
+        assert_eq!(rs.columns()[1].name, "endereco_completo");
+        assert_eq!(
+            rs.rows(),
+            [
+                vec![Value::Int(1), Value::Missing],
+                vec![Value::Int(2), Value::Missing]
+            ]
+        );
+        assert!(rs.widths()[1] >= "endereco_completo".len() as u16);
+        // The cache stays in sync (not recomputed on each draw).
+        assert!(matches!(rs.widths(), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(rs.widths().to_vec(), column_widths(&rs));
+        assert!(!rs.complete);
+        // Later rows carry every column and widen the new one.
+        rs.push_rows(vec![vec![Value::Int(3), Value::Text("x".repeat(30))]], true);
+        assert_eq!(rs.widths().to_vec(), vec![MIN_COL_WIDTH, 30]);
+        assert_eq!(rs.widths().to_vec(), column_widths(&rs));
+        // A result built by struct update gets correct widths too.
+        let mut raw = ResultSet {
+            columns: vec![col("a")],
+            rows: vec![vec![Value::Text("abcdefg".into())]],
+            ..Default::default()
+        };
+        raw.extend_columns(vec![col("bb")]);
+        assert_eq!(raw.widths().to_vec(), vec![7, MIN_COL_WIDTH]);
+        assert!(matches!(raw.widths(), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn extend_columns_pads_a_short_row_to_the_full_width() {
+        let mut rs = ResultSet::new(vec![col("a"), col("b")]);
+        rs.push_rows(vec![vec![Value::Int(1)]], false);
+        rs.extend_columns(vec![col("c")]);
+        assert_eq!(
+            rs.rows(),
+            [vec![Value::Int(1), Value::Missing, Value::Missing]]
+        );
     }
 
     #[test]
@@ -1980,6 +2121,7 @@ mod tests {
             with(MariadbJson, r#"{"query_block":{"select_id":1}}"#).contains("\n  \"query_block\"")
         );
         assert!(with(MysqlJson, r#"{"a":1}"#).contains("\n  \"a\": 1"));
+        assert!(with(MongoJson, r#"{"ok":1.0}"#).contains("\n  \"ok\": 1.0"));
         // Text that is not JSON comes back as it is.
         assert_eq!(with(PostgresJson, "not json"), "not json");
         // MySQL TREE: as it is.

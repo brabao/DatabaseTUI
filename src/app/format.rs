@@ -9,7 +9,7 @@ use crate::config::settings::Keymap;
 use crate::editor::buffer::Pos;
 use crate::format::{format, FormatOptions, Indent};
 use crate::i18n::{tr, trf, Msg};
-use crate::sql::LexState;
+use crate::lang::Language;
 use crate::ui::statusbar::MessageLevel;
 
 impl App {
@@ -27,13 +27,22 @@ impl App {
     /// formats with the generic dialect. Lines whose first one starts inside
     /// a string, quoted identifier, comment or dollar body are refused:
     /// nothing changes (no undo step) and the status bar says why; the
-    /// whole file is never refused. In the vim keymap the tab first
+    /// whole file is never refused. A tab in a language other than SQL (the
+    /// MongoDB shell) is left as it is. In the vim keymap the tab first
     /// goes back to normal mode (ending an insert, a visual selection and any
     /// snippet session). Sets the status message.
     pub fn format_active(&mut self, lines: Option<Range<usize>>) {
         let id = self.tabs.active().id;
         let name = self.tabs.active().title.clone();
-        let dialect = self.dialect_of(id);
+        let lang = self.language_of(id);
+        let dialect = match lang {
+            Language::Sql(d) => d,
+            // The formatter reads SQL only.
+            Language::MongoShell => {
+                self.set_status(tr(Msg::MongoFormatSqlOnly), MessageLevel::Info);
+                return;
+            }
+        };
         let fs = self.format_settings.clone();
         let selected = if lines.is_none() {
             self.tabs.active().selected_lines()
@@ -61,11 +70,11 @@ impl App {
             // string, quoted identifier, comment or dollar body would read
             // that token's text as SQL and rewrite it: refused. A range
             // that ends inside one keeps it whole (one verbatim token).
-            tab.sync_tokens(dialect);
+            tab.sync_tokens(lang);
             if tab
                 .tokens
                 .line_start_state(first)
-                .is_some_and(|s| *s != LexState::Normal)
+                .is_some_and(|s| !s.is_normal())
             {
                 self.set_status(tr(Msg::FormatStartsInsideToken), MessageLevel::Warning);
                 return;

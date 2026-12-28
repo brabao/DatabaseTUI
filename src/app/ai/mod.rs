@@ -21,16 +21,18 @@
 //!
 //! The tool calls are answered in `calls`; the agent's session, `run_sql`
 //! and its time limits live in `session`; the Free mode's transaction and
-//! confirmations in `free`.
+//! confirmations in `free`; what is different on MongoDB, in `mongo`.
 
 mod calls;
 mod free;
 mod key;
 mod models;
+mod mongo;
 mod session;
 
 use key::KeyLookup;
 use models::{AiEntry, LocalModels, ModelCatalog};
+use mongo::{AskedOp, MongoTx, Story};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,10 +44,11 @@ use tokio::task::JoinHandle;
 
 use super::keys::Action;
 use super::layout::{BottomTab, Focus};
+use super::tabs::EditorTab;
 use super::tx::AfterTx;
 use super::App;
 use crate::ai::agent::{spawn_turn, AgentEvent, ConversationId, ToolReply, TurnSpec};
-use crate::ai::conversation::{CallNote, CallStatus, Conversation, TX_ROLLED_BACK};
+use crate::ai::conversation::{CallNote, CallStatus, Conversation};
 use crate::ai::prompt::{system_prompt, PromptContext};
 use crate::ai::provider::{DefaultProviders, Provider, ProviderFactory};
 use crate::ai::tools::ToolInput;
@@ -56,14 +59,16 @@ use crate::db::types::{
     Column, ForeignKey, SchemaInfo, StatementKind, TableDetail, TableInfo, TxState, Value,
 };
 use crate::db::worker::{MetadataRequest, SessionHandle, SessionId};
+use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::Language;
 use crate::metadata::{Catalog, MetaKey, MetadataCache};
 use crate::output::RunStatus;
 use crate::secrets::Secret;
 use crate::session::AiChoice;
 use crate::ui::ai_panel::{AiBlocker, AiPanel};
 use crate::ui::input_line::{InputOutcome, LineInput};
-use crate::ui::modal::AiConfirmKind;
+use crate::ui::modal::{AiBack, AiConfirmKind};
 use crate::ui::statusbar::MessageLevel;
 use crate::ui::Theme;
 
@@ -100,6 +105,8 @@ pub(super) struct AiState {
     /// settings it was made from; reused while they (and the factory and
     /// the key, whose setters clear it) stay the same.
     provider: Option<CachedProvider>,
+    /// Whether the panel showed the AI tab after the last event.
+    shown: bool,
 }
 
 /// A provider kept between questions (see [`AiState::provider`]).
@@ -147,14 +154,23 @@ fn add_note(note: Option<String>, add: &str) -> String {
     }
 }
 
-/// What to tell the model when the tab's database went from `recorded`
-/// (the one the prompt or the last note named) to `now`: only a switch
-/// from a known database says anything.
+/// How the model is told that its database changed.
+fn database_is(name: &str) -> String {
+    format!("The current database is now {name}.")
+}
+
+/// How the model is told that nobody knows its database.
+const DATABASE_UNKNOWN: &str = "The current database is not known any more. Write each table with \
+                                its database.";
+
+/// What to tell the model when its database went from `recorded` (the one
+/// the prompt, or a note or an answer after it, named) to `now`: only a
+/// move from a known database says anything.
 fn database_note(recorded: Option<&str>, now: Option<&str>) -> Option<String> {
     let old = recorded?;
     match now {
         Some(db) if db == old => None,
-        Some(db) => Some(format!("The user switched the current database to {db}.")),
+        Some(db) => Some(database_is(db)),
         None => Some("The user switched to the connection's default database.".to_string()),
     }
 }
@@ -180,18 +196,37 @@ pub(super) struct AiConv {
     /// The `run_sql` call waiting for the user's consent
     /// ([`Modal::AiConfirm`](crate::ui::modal::Modal::AiConfirm)).
     confirm: Option<Confirm>,
-    /// The agent's transaction was lost and the model has not heard of it
-    /// yet: the next tool result (or else the next question) says so.
-    tx_note: bool,
+    /// What became of the agent's transaction (it was lost) that the model
+    /// has not heard of yet: the next tool result (or else the next
+    /// question) says so.
+    tx_note: Option<String>,
+    /// The same on MongoDB: what became of the writes of its scripts.
+    stories: Vec<Story>,
     /// The system prompt, built once with the conversation's first
     /// question and sent unchanged with every later one (the provider's
     /// prompt cache needs identical bytes). A new conversation builds
     /// another.
     system: Option<String>,
     /// The database the prompt names (or last told the model of): when
-    /// the tab's database differs at a question, the model is told in a
-    /// system note instead of editing the prompt.
+    /// the agent's ([`App::ai_database`]) differs, the model is told with
+    /// the next tool result or question instead of editing the prompt.
     prompt_db: Option<String>,
+    /// The last thing that the model was told of its database is that nobody
+    /// knows it ([`DATABASE_UNKNOWN`]).
+    told_unknown: bool,
+    /// The tab's database ([`chosen_database`]) that the agent's session
+    /// last went to: another one is a choice of the user that it has yet to
+    /// follow. `None`: it has to go there whatever the name is.
+    followed: Option<Option<String>>,
+    /// Where the last session was when it closed: the next one opens there,
+    /// unless the user chose another database.
+    left_in: Option<String>,
+}
+
+/// The database that the user chose for `tab`, if any: a choice that its
+/// session did not answer yet is one already.
+fn chosen_database(tab: &EditorTab) -> Option<&String> {
+    tab.use_pending().or(tab.database.as_ref())
 }
 
 impl AiConv {
@@ -207,14 +242,35 @@ impl AiConv {
             entry: None,
             session: None,
             confirm: None,
-            tx_note: false,
+            tx_note: None,
+            stories: Vec::new(),
             system: None,
             prompt_db: None,
+            told_unknown: false,
+            followed: None,
+            left_in: None,
         }
     }
 }
 
-/// A `run_sql` call that waits for the user's consent.
+impl AiConv {
+    /// The model hears that nobody knows its database, once.
+    fn tell_unknown(&mut self) -> Option<&'static str> {
+        self.prompt_db = None;
+        let told = std::mem::replace(&mut self.told_unknown, true);
+        (!told).then_some(DATABASE_UNKNOWN)
+    }
+
+    /// What the model has not heard yet of the agent's transactions, once,
+    /// with the result of statement `run` or with anything else.
+    fn take_tx_note(&mut self, run: Option<u64>) -> Option<String> {
+        let mut said: Vec<String> = self.tx_note.take().into_iter().collect();
+        said.extend(mongo::tell(std::mem::take(&mut self.stories), run));
+        (!said.is_empty()).then(|| said.join("\n"))
+    }
+}
+
+/// A `run_sql` call that waits for the user's consent, given in one database.
 pub(super) struct Confirm {
     /// The call.
     call: Called,
@@ -222,6 +278,23 @@ pub(super) struct Confirm {
     kind: AiConfirmKind,
     /// The statement.
     sql: String,
+    /// The database that the session said it is in: the dialog names it, and
+    /// the statement runs there or not at all.
+    database: Option<String>,
+    /// What the dialog says of that database.
+    back: Option<AiBack>,
+    /// The server did not say the database.
+    unread: bool,
+}
+
+/// What the user said yes to.
+pub(super) struct Approved {
+    /// Why it was asked.
+    kind: AiConfirmKind,
+    /// See [`Confirm::database`].
+    database: Option<String>,
+    /// See [`Confirm::unread`].
+    unread: bool,
 }
 
 /// The agent's own database session (design §5.1): same connection as the
@@ -231,10 +304,16 @@ pub(super) struct AgentSession {
     handle: SessionHandle,
     /// Whether it was opened read-only (Read-only mode).
     read_only: bool,
-    /// The database it was asked to open (the tab's then).
+    /// Whether it opened.
+    connected: bool,
+    /// The database it is in, as it last reported it; until it connects,
+    /// the one it was asked to open.
     database: Option<String>,
-    /// The database it reported once connected.
-    connected_db: Option<String>,
+    /// Nobody knows the database it is in: it was in one, and the server did
+    /// not say which one it went to.
+    unknown: bool,
+    /// How many times it was told to end its transaction and did not answer.
+    ending: usize,
     /// The call waiting for it.
     pending: Option<PendingCall>,
     /// Its transaction state, as the worker last reported it (Free mode).
@@ -243,11 +322,17 @@ pub(super) struct AgentSession {
     /// its transaction.
     writes: usize,
     /// The last statement sent was one the user let commit the
-    /// transaction ([`AiConfirmKind::ImplicitCommit`]).
+    /// transaction ([`AiConfirmKind::ImplicitCommit`]). Not on MongoDB,
+    /// where the session reports each commit.
     implicit_commit: bool,
     /// A `Rollback` the app sent itself, for a transaction the server
     /// aborted ([`TxState::Failed`]): its `TxDone` says nothing more.
     discarding: bool,
+    /// The transcript item of the statement that started last: the calls after
+    /// it did not run, and would where it left the session.
+    last_run: Option<usize>,
+    /// What only a session on a MongoDB connection keeps.
+    mongo: Option<MongoTx>,
 }
 
 /// A tool call waiting for the agent's session.
@@ -262,14 +347,33 @@ pub(super) struct PendingCall {
     since: Instant,
     /// The call's transcript item.
     item: usize,
+    /// How many ends of a transaction were sent before it and are not answered
+    /// yet: while there is one it did not start, and its time did not either.
+    behind: usize,
 }
 
 /// What a [`PendingCall`] waits for.
 pub(super) enum PendingKind {
     /// The rows of a `run_sql` statement.
-    Sql(SqlRun),
+    Sql(Box<SqlRun>),
     /// A metadata answer for a structure tool.
     Metadata(Box<MetaLoad>),
+    /// Where the session is, to ask the user about a `run_sql` statement.
+    Locate(Box<Unasked>),
+}
+
+/// A `run_sql` statement that needs the user's consent, not asked for yet.
+pub(super) struct Unasked {
+    /// The id of the [`SessionCommand::Locate`](crate::db::worker::SessionCommand::Locate).
+    id: u64,
+    /// Why it asks.
+    kind: AiConfirmKind,
+    /// The statement.
+    sql: String,
+    /// See [`Confirm::back`].
+    back: Option<AiBack>,
+    /// The server did not say where the session is the last time either.
+    unread: bool,
 }
 
 /// A `run_sql` statement running on the agent's session.
@@ -278,6 +382,11 @@ pub(super) struct SqlRun {
     run_id: u64,
     /// The statement.
     sql: String,
+    /// What the user was asked to let it run, if they were.
+    approved: Option<Approved>,
+    /// The database it started in (for the history); until it starts, where
+    /// the session is.
+    database: Option<String>,
     /// When it was sent (for the history).
     at: Timestamp,
     /// Whether it returns rows (`Columns` came).
@@ -291,6 +400,19 @@ pub(super) struct SqlRun {
     page: usize,
     /// Whether it was cancelled for running past `query_timeout`.
     timed_out: bool,
+    /// The operation it waits for the user's yes to run (MongoDB).
+    question: Option<AskedOp>,
+    /// What it printed, and the replies of its writes (MongoDB).
+    log: String,
+    /// How long it waited for the answers given so far (MongoDB).
+    waited: Duration,
+    /// How it failed and after how long, while the end of the transaction
+    /// that the user asked for is on its way (MongoDB): the model hears of
+    /// both at once.
+    failed: Option<(DbError, Duration)>,
+    /// It has more rows than the model gets, and the session was asked to
+    /// stop reading them (MongoDB): the end of the statement follows.
+    enough: bool,
 }
 
 /// A structure tool waiting for one metadata answer.
@@ -396,6 +518,7 @@ impl AiState {
             catalog: ModelCatalog::default(),
             local: HashMap::new(),
             provider: None,
+            shown: false,
         }
     }
 }
@@ -520,7 +643,7 @@ impl App {
     /// What the system prompt says about tab `tab_id`'s connection: the
     /// engine and version from the last `Connected` of any session of the
     /// connection (the agent's, the tab's or the metadata worker's; just
-    /// the engine of the connection's kind until one connected), the tab's
+    /// the engine of the connection's kind until one connected), the agent's
     /// database, the search path, and the tables when the cache already
     /// holds all of those of the search path schemas and they are few.
     /// Nothing is loaded for it.
@@ -534,18 +657,19 @@ impl App {
             Some((key, path)) => {
                 let cat = Catalog::new(&self.cache, &key, path.as_deref());
                 let search_path = cat.search_path().to_vec();
-                // The database the tab names, else the one it is in (the
-                // connection's default until it picks one).
-                let database = tab
-                    .and_then(|t| t.database.clone().or_else(|| t.session_database.clone()))
+                let known = !self.ai_database_unknown(tab_id);
+                let database = self
+                    .ai_database(tab_id)
                     .or_else(|| key.database.clone())
-                    .or_else(|| path.as_ref().and_then(|p| p.first().cloned()));
+                    .or_else(|| path.as_ref().and_then(|p| p.first().cloned()))
+                    .filter(|_| known);
                 let tables = prompt_tables(&self.cache, &key, &cat);
                 (database, search_path, tables)
             }
             None => (None, Vec::new(), None),
         };
         PromptContext {
+            language: self.language_of(tab_id),
             engine: reported
                 .map(|v| v.product)
                 .or_else(|| conn.map(|c| c.kind.product()))
@@ -614,6 +738,7 @@ impl App {
             return;
         }
         let cx = self.ai_prompt_context(tab_id);
+        let unknown = self.ai_database_unknown(tab_id);
         let max_steps = self.ai.settings.agent.max_steps;
         self.ai.next_conv += 1;
         let id = self.ai.next_conv;
@@ -625,23 +750,36 @@ impl App {
         entry.id = id;
         entry.label = provider.label();
         entry.entry = Some(used);
-        if std::mem::take(&mut entry.tx_note) {
-            entry.conv.note = Some(add_note(entry.conv.note.take(), TX_ROLLED_BACK));
+        if let Some(said) = entry.take_tx_note(None) {
+            entry.conv.note = Some(add_note(entry.conv.note.take(), &said));
+        }
+        let was = std::mem::replace(&mut entry.conv.language, cx.language);
+        if was.sql_dialect().is_some() != cx.language.sql_dialect().is_some() {
+            // Of another kind now, a connection has other tools: the prompt
+            // follows.
+            entry.system = None;
         }
         let system = match &entry.system {
             Some(s) => s.clone(),
             None => {
                 let s = system_prompt(&cx);
                 entry.prompt_db.clone_from(&cx.database);
+                entry.told_unknown = unknown;
                 entry.system = Some(s.clone());
                 s
             }
         };
-        if let Some(said) = database_note(entry.prompt_db.as_deref(), cx.database.as_deref()) {
+        let said = match &cx.database {
+            _ if unknown => entry.tell_unknown().map(str::to_string),
+            Some(db) if entry.told_unknown => Some(database_is(db)),
+            // An unknown database that became known is not a switch (the
+            // prompt said "unknown"); the model is told nothing.
+            now => database_note(entry.prompt_db.as_deref(), now.as_deref()),
+        };
+        if let Some(said) = said {
             entry.conv.note = Some(add_note(entry.conv.note.take(), &said));
         }
-        // An unknown database that became known is not a switch (the
-        // prompt said "unknown"); the model is told nothing.
+        entry.told_unknown = unknown || (entry.told_unknown && cx.database.is_none());
         entry.prompt_db = cx.database.clone();
         entry.conv.ask(question);
         let spec = TurnSpec {
@@ -649,6 +787,7 @@ impl App {
             system,
             history: entry.conv.turns.clone(),
             max_steps,
+            language: cx.language,
         };
         entry.task = Some(spawn_turn(&self.rt, id, spec, self.events.clone()));
         self.ai.input.text.clear();
@@ -694,6 +833,7 @@ impl App {
             AgentEvent::Assistant(t) => conv.on_assistant(t),
             AgentEvent::ToolCall { call, reply } => {
                 let item = conv.on_call(&call);
+                self.ai_locate_call(tab_id, item);
                 self.ai_tool_call(tab_id, item, call, reply);
             }
             AgentEvent::ToolResults(outs) => conv.on_results(outs),
@@ -801,22 +941,36 @@ impl App {
         self.ai.convs.get_mut(&tab_id).map(|c| &mut c.conv)
     }
 
-    /// The selected call's SQL; otherwise says why there is none.
-    fn ai_selected_sql(&mut self) -> Option<String> {
+    /// Notes where the statement of the call at transcript index `item` of tab
+    /// `tab_id`'s conversation would run now.
+    fn ai_locate_call(&mut self, tab_id: u64, item: usize) {
+        let database = self.ai_database(tab_id);
+        if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            c.conv.locate_call(item, database);
+        }
+    }
+
+    /// The selected call's SQL and its database; otherwise says why there is
+    /// none.
+    fn ai_selected_sql(&mut self) -> Option<(String, Option<String>)> {
         let call = self
             .ai_conversation()
             .and_then(Conversation::selected_call)
-            .map(|c| (c.is_sql, c.sql_or_name.clone()));
+            .map(|c| (c.is_sql, (c.sql_or_name.clone(), c.database.clone())));
         match call {
             None => {
                 self.set_status(tr(Msg::AiNoCallSelected), MessageLevel::Warning);
                 None
             }
             Some((false, _)) => {
-                self.set_status(tr(Msg::AiCallNotSql), MessageLevel::Warning);
+                let not = match self.language_of(self.tabs.active().id) {
+                    Language::Sql(_) => Msg::AiCallNotSql,
+                    Language::MongoShell => Msg::AiCallNotScript,
+                };
+                self.set_status(tr(not), MessageLevel::Warning);
                 None
             }
-            Some((true, sql)) => Some(sql),
+            Some((true, call)) => Some(call),
         }
     }
 
@@ -832,25 +986,28 @@ impl App {
     /// `y` on a selected call: copies its SQL.
     pub(super) fn ai_copy_sql(&mut self) {
         self.focus_ai();
-        if let Some(sql) = self.ai_selected_sql() {
+        if let Some((sql, _)) = self.ai_selected_sql() {
             if self.clipboard.copy(sql) == CopyResult::TooLargeForTerminal {
                 self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
             } else {
-                self.set_status(tr(Msg::AiCopiedSql), MessageLevel::Info);
+                let copied = match self.language_of(self.tabs.active().id) {
+                    Language::Sql(_) => Msg::AiCopiedSql,
+                    Language::MongoShell => Msg::AiCopiedScript,
+                };
+                self.set_status(tr(copied), MessageLevel::Info);
             }
         }
     }
 
     /// `o` on a selected call: opens its SQL in a new console of the same
-    /// connection (and database), to run it with the full grid.
+    /// connection, in the database where it ran (or would have), to run it with
+    /// the full grid.
     pub(super) fn ai_open_in_console(&mut self) {
         self.focus_ai();
-        let Some(sql) = self.ai_selected_sql() else {
+        let Some((sql, database)) = self.ai_selected_sql() else {
             return;
         };
-        let tab = self.tabs.active();
-        let conn = tab.connection_id.clone();
-        let database = tab.database.clone();
+        let conn = self.tabs.active().connection_id.clone();
         self.tabs.open_console_with(&sql);
         let new = self.tabs.active_mut();
         new.connection_id = conn;
@@ -967,7 +1124,9 @@ impl App {
             conv: conv.map(|c| &c.conv),
             model,
             show_mode: !self.buttons_on(),
-            waiting_confirm: conv.is_some_and(|c| c.confirm.is_some()),
+            waiting_confirm: conv.is_some_and(|c| c.confirm.is_some())
+                || self.ai_op_question(tab.id).is_some(),
+            before_call: conv.and_then(|c| c.session.as_ref()?.before_call()),
             blocker: self.ai_blocker(),
             input: &self.ai.input.text,
             focused,
@@ -1001,6 +1160,7 @@ struct Called {
 #[cfg(test)]
 mod prompt_note_tests {
     use super::*;
+    use crate::ai::conversation::TX_ROLLED_BACK;
 
     #[test]
     fn a_database_note_needs_a_known_database_that_changed() {

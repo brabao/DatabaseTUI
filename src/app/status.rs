@@ -1,14 +1,15 @@
 //! What the status bar's left side says (spec §8): the vim mode, then the
-//! first of the message, the active tab's activity, its result's summary
-//! and the key hint; the agent's open transaction comes last. After the
-//! summary, while the Result panel shows a grid with several cells
-//! selected, come the selection's aggregates.
+//! first of the message, a question waiting in another tab, the active
+//! tab's activity, its result's summary and the key hint; the agent's open
+//! transaction comes last. After the summary, while the Result panel shows
+//! a grid with several cells selected, come the selection's aggregates.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::keys::Action;
 use super::layout::BottomTab;
+use super::tabs::EditorTab;
 use super::App;
 use crate::aggregate::Aggregates;
 use crate::i18n::{tr, trf, Msg};
@@ -46,8 +47,8 @@ impl App {
         Line::from(spans)
     }
 
-    /// The main segment: the first of the message, the activity, the
-    /// summary and the hint.
+    /// The main segment: the first of the message, the question the tab waits
+    /// on, the one waiting in another tab, the activity, the summary and the hint.
     fn status_main(&self) -> Vec<Span<'static>> {
         let th = &self.theme;
         if let Some((m, level)) = &self.status {
@@ -59,6 +60,28 @@ impl App {
             return vec![Span::styled(m.clone(), Style::default().fg(color))];
         }
         let tab = self.tabs.active();
+        // A script in the background that waits for a yes would wait for
+        // ever unnoticed.
+        let asks = |t: &&EditorTab| t.id != tab.id && t.question.is_some();
+        if tab.question.is_some() {
+            // Its dialog may be behind another one.
+            return vec![Span::styled(
+                tr(Msg::MongoWaiting),
+                Style::default().fg(th.warning),
+            )];
+        }
+        if let Some(t) = self.tabs.iter().find(asks) {
+            return vec![Span::styled(
+                trf(Msg::MongoQuestionWaiting, &[("title", &t.title)]),
+                Style::default().fg(th.warning),
+            )];
+        }
+        if let Some((title, key)) = self.ai_question_elsewhere() {
+            return vec![Span::styled(
+                trf(Msg::AiQuestionWaiting, &[("title", &title), ("key", &key)]),
+                Style::default().fg(th.warning),
+            )];
+        }
         if tab.connecting {
             let text = self.bindings.connecting_hint(tab.connecting_via.as_deref());
             return vec![Span::styled(
@@ -70,9 +93,7 @@ impl App {
             let secs = tab
                 .pending
                 .as_ref()
-                .and_then(|p| p.statements.first())
-                .and_then(|s| s.started)
-                .map_or(0, |t| t.elapsed().as_secs());
+                .map_or(0, |run| run.running_time().as_secs());
             let mut spans = vec![Span::styled(
                 format!("{} {} {secs} s", self.spinner(), tr(Msg::ResultRunning)),
                 Style::default().fg(th.text),

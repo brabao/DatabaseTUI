@@ -37,6 +37,7 @@ pub mod nav;
 mod persist;
 mod plan;
 mod results;
+mod show_js;
 pub mod ssh;
 mod ssh_preview;
 mod status;
@@ -61,7 +62,9 @@ use tokio::task::JoinHandle;
 use crate::clipboard::{Clipboard, ClipboardMode, CopyResult, PasteTarget};
 use crate::config::connections::ConnectionStore;
 use crate::config::file_connections::FileConnections;
-use crate::config::settings::{CompletionSettings, FormatSettings, Keymap, Settings};
+use crate::config::settings::{
+    CompletionSettings, FormatSettings, Keymap, MongoSettings, Settings,
+};
 use crate::db::types::ServerVersion;
 use crate::db::worker::{RunKind, SessionEvent, SessionId};
 use crate::db::ConnectContext;
@@ -198,6 +201,8 @@ pub struct App {
     snippets_loading: Option<std::thread::JoinHandle<(SnippetStore, Option<String>)>>,
     /// The `[completion]` settings.
     completion_settings: CompletionSettings,
+    /// The `[mongodb]` settings, handed to every MongoDB connection.
+    mongo_settings: MongoSettings,
     /// The `[format]` settings.
     format_settings: FormatSettings,
     /// The metadata worker the picker's database step started to list
@@ -243,6 +248,10 @@ pub struct App {
     connect_test_ssh: Option<String>,
     /// Id of the last connection test started.
     next_connect_test: u64,
+    /// The sessions closed with a transaction that may have been open, each
+    /// with the connection and the key of the tab it was of: what a script
+    /// had saved by then is still said.
+    closed_in_tx: HashMap<SessionId, (String, String)>,
     /// Connections whose server was reported older than supported (the
     /// warning shows once per connection per process).
     version_warned: HashSet<String>,
@@ -273,6 +282,12 @@ pub struct App {
     /// The action whose Commit/Rollback succeeded while the user had a
     /// modal open: it goes on (from its tab) once no modal is open.
     tx_resume: Option<(u64, tx::AfterTx)>,
+    /// The transactions the action of the open [`Modal::TxClose`] (or of
+    /// [`App::tx_wait`] or [`App::tx_resume`]) is about, watched since it was
+    /// asked for.
+    tx_asked: Vec<tx::AskedTx>,
+    /// How many times the status bar was given something to say.
+    status_count: u64,
     /// The connection form whose save waits for a transaction to end
     /// (`AfterTx::EditConnection`): it comes back if the save is given up.
     tx_form: Option<ConnectionFormState>,
@@ -328,6 +343,13 @@ pub struct App {
     /// The time mouse events happen at, when a test sets one (otherwise
     /// the clock decides what a double click is).
     mouse_clock: Option<Instant>,
+    /// The time of the confirmations' silence set by tests; `None` is the
+    /// clock.
+    op_clock: Option<Instant>,
+    /// When the last `y` was pressed, wherever it went: it may still be held
+    /// down when an operation asks to be confirmed (see
+    /// [`CONFIRM_OP_Y_GRACE`](crate::ui::modal::CONFIRM_OP_Y_GRACE)).
+    last_y: Option<Instant>,
     /// The button under the pointer, while there is one (see
     /// [`App::pointer_moved`]).
     hover: Option<mouse::Hover>,
@@ -497,6 +519,7 @@ impl App {
             snippets_path,
             snippets_loading,
             completion_settings: settings.completion.clone(),
+            mongo_settings: settings.mongodb,
             format_settings: settings.format.clone(),
             picker_meta: None,
             workspace,
@@ -519,6 +542,7 @@ impl App {
             connect_test: None,
             connect_test_ssh: None,
             next_connect_test: 0,
+            closed_in_tx: HashMap::new(),
             version_warned: HashSet::new(),
             kind_warned: HashSet::new(),
             pending_connect: None,
@@ -530,6 +554,8 @@ impl App {
             search_budget: crate::result::SEARCH_BUDGET,
             tx_wait: None,
             tx_resume: None,
+            tx_asked: Vec::new(),
+            status_count: 0,
             tx_form: None,
             confirming_run: None,
             confirming_params: None,
@@ -551,6 +577,8 @@ impl App {
             hits: crate::ui::hit::HitMap::default(),
             mouse: mouse::MouseState::default(),
             mouse_clock: None,
+            op_clock: None,
+            last_y: None,
             hover: None,
             spin: (0, None),
             tabs_shown: None,
@@ -619,6 +647,7 @@ impl App {
             self.nav_keys.reset();
         }
         self.sync_ssh_prompts();
+        self.sync_op_question();
         // The picker's database step may have closed (`Esc`).
         self.release_picker_worker(false);
         if self.tabs.active().id != before.0 {
@@ -761,8 +790,10 @@ impl App {
             .collect()
     }
 
-    /// What a new connection needs: the passwords, the tunnels and the
-    /// app's prompter.
+    /// What the connection of an editor tab needs: the passwords, the tunnels
+    /// and the app's prompter. A person is there to answer its questions
+    /// (see [`ConnectContext::attended`]); every other connection of the app
+    /// uses [`App::unattended_ctx`].
     fn connect_ctx(&self) -> ConnectContext {
         ConnectContext {
             secrets: self.secrets.clone(),
@@ -770,16 +801,28 @@ impl App {
             prompter: self.prompter.clone(),
             progress: None,
             interactive: true,
+            attended: true,
+            mongo: self.mongo_settings,
         }
     }
 
-    /// What a load nobody asked for needs: like [`App::connect_ctx`], but
+    /// What a connection that is not an editor tab's needs (metadata, the AI
+    /// agent, exports, connection tests): like [`App::connect_ctx`], but
+    /// nobody answers for what it runs.
+    fn unattended_ctx(&self) -> ConnectContext {
+        ConnectContext {
+            attended: false,
+            ..self.connect_ctx()
+        }
+    }
+
+    /// What a load nobody asked for needs: like [`App::unattended_ctx`], but
     /// it never asks for a password or an SSH answer and never opens a
     /// tunnel (see [`ConnectContext::interactive`]).
     fn quiet_ctx(&self) -> ConnectContext {
         ConnectContext {
             interactive: false,
-            ..self.connect_ctx()
+            ..self.unattended_ctx()
         }
     }
 
@@ -822,6 +865,17 @@ impl App {
             Some((old, old_level)) => (format!("{old} · {msg}"), old_level.max(level)),
             None => (msg, level),
         });
+        self.status_count += 1;
+    }
+
+    /// Like [`App::append_status`], with `msg` first: the status bar cuts
+    /// what does not fit at its end.
+    fn prepend_status(&mut self, msg: String, level: MessageLevel) {
+        self.status = Some(match self.status.take() {
+            Some((old, old_level)) => (format!("{msg} · {old}"), old_level.max(level)),
+            None => (msg, level),
+        });
+        self.status_count += 1;
     }
 
     /// Shows a startup warning (such as an invalid `config.toml`) in the
@@ -909,6 +963,7 @@ impl App {
 
     fn set_status(&mut self, msg: impl Into<String>, level: MessageLevel) {
         self.status = Some((msg.into(), level));
+        self.status_count += 1;
     }
 
     fn next_session_id(&mut self) -> SessionId {
@@ -958,6 +1013,21 @@ impl App {
         self.mouse_clock
     }
 
+    /// Makes the keys and clicks on the confirmation of an operation
+    /// ([`Modal::ConfirmOp`]) happen at `at` instead of now, so tests let
+    /// time pass without waiting; `None` goes back to the clock.
+    #[doc(hidden)]
+    pub fn set_op_clock(&mut self, at: Option<Instant>) {
+        self.op_clock = at;
+    }
+
+    /// Now, for the silence of a [`Modal::ConfirmOp`] (see
+    /// [`App::set_op_clock`]).
+    #[doc(hidden)]
+    pub fn op_now(&self) -> Instant {
+        self.op_clock.unwrap_or_else(Instant::now)
+    }
+
     /// Ends the input guard of the SSH dialog shown now (tests).
     #[doc(hidden)]
     pub fn expire_ssh_input_guard(&mut self) {
@@ -965,6 +1035,13 @@ impl App {
     }
 
     fn on_input(&mut self, e: Event) -> Control {
+        // The dialog open sees it only after this event
+        // (`sync_op_question`), so a `y` never holds itself back.
+        if matches!(&e, Event::Key(k) if k.kind != KeyEventKind::Release
+            && matches!(k.code, KeyCode::Char('y' | 'Y')))
+        {
+            self.last_y = Some(self.op_now());
+        }
         if matches!(e, Event::Key(_) | Event::Paste(_))
             && self.ssh_dialog_shown()
             && Instant::now() < self.ssh_input_from
@@ -979,8 +1056,10 @@ impl App {
             }
             Event::Paste(text) => {
                 self.status = None;
+                let now = self.op_now();
                 if let Some(m) = self.modal.as_mut() {
                     m.paste(&text);
+                    m.restart_silence(now);
                 } else if self.focus == Focus::Editor {
                     let tab = self.tabs.active_mut();
                     let tab_id = tab.id;
@@ -1035,15 +1114,23 @@ impl App {
         // `F9` while an SSH question of the active tab's connection is
         // shown gives that connection up (the question then closes, unless
         // another connection still waits for it). Any other question
-        // ignores it (`Esc` declines).
-        if self.ssh_question_of_active_tab() {
+        // ignores it (`Esc` declines). While the active tab's script waits
+        // for a yes, `F9` cancels it, as when it runs; while its agent's
+        // does, the agent's question.
+        let asks = self.modal.as_ref().is_some_and(Modal::asks_about_op);
+        if self.ssh_question_of_active_tab() || asks {
             let cx = self.key_context();
             if self.bindings.action_for(&k, cx) == Some(Action::Cancel) {
                 self.nav_keys.reset();
-                self.with_base_modal(App::cancel);
+                if matches!(self.modal, Some(Modal::AiConfirm { .. })) {
+                    self.ai_cancel_active();
+                } else {
+                    self.with_base_modal(App::cancel);
+                }
                 return Control::Continue;
             }
         }
+        let now = self.op_now();
         if let Some(m) = self.modal.as_mut() {
             self.nav_keys.reset();
             if matches!(m, Modal::Help { .. })
@@ -1052,7 +1139,7 @@ impl App {
             {
                 return self.on_modal_outcome(crate::ui::modal::ModalOutcome::Close);
             }
-            let outcome = m.handle_key(k, self.store.connections.len());
+            let outcome = m.handle_key_at(k, self.store.connections.len(), now);
             if let Modal::Help { scroll, vim } = m {
                 *scroll = (*scroll).min(crate::ui::modal::help_max_scroll(
                     self.area,
@@ -1060,6 +1147,7 @@ impl App {
                     &self.bindings,
                 ));
             }
+            m.clamp_confirm_op(self.area);
             return self.on_modal_outcome(outcome);
         }
         // The input line of the focused panel takes its keys before the
@@ -1240,6 +1328,9 @@ impl App {
 
     /// Performs `a`, the action a shortcut resolved to.
     fn dispatch(&mut self, a: Action) -> Control {
+        if self.grid_only_in_text(a) {
+            return Control::Continue;
+        }
         match a {
             Action::Run => self.execute(),
             Action::Explain => self.explain(false),
@@ -1315,6 +1406,7 @@ impl App {
             Action::ResultSearch => self.grid_search_begin(),
             Action::ResultNextMatch => self.grid_find(true),
             Action::ResultPrevMatch => self.grid_find(false),
+            Action::ResultText => self.toggle_result_text(),
             Action::PlanToggle => self.plan_edit(PlanTab::toggle),
             Action::PlanCollapse => self.plan_edit(PlanTab::collapse),
             Action::PlanExpand => self.plan_edit(PlanTab::expand),
@@ -1341,7 +1433,10 @@ impl App {
             | Action::DbDeleteConnection
             | Action::DbNewConsole
             | Action::DbReload => self.tree_command(a),
-            Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
+            Action::CommandPalette => {
+                let lang = self.language_of(self.tabs.active().id);
+                self.modal = Some(Modal::Palette(PaletteState::on(lang)));
+            }
             Action::Find => self.open_find(false),
             Action::Replace => self.open_find(true),
             Action::ToggleKeymap => self.toggle_keymap(),
@@ -1357,6 +1452,7 @@ impl App {
             }
             Action::ToggleTxMode => self.toggle_tx_mode(),
             Action::ReloadSnippets => self.reload_snippets(),
+            Action::ShowJavaScript => self.show_javascript(),
             Action::AiSend => self.ai_send(),
             Action::AiNewConversation => self.ai_new_conversation(),
             Action::AiToggleMode => self.ai_toggle_mode(),
@@ -1569,6 +1665,7 @@ impl App {
                 self.run_after_pick = None;
             }
             ModalOutcome::SubmitPassword => self.submit_password(),
+            ModalOutcome::OpAnswer(allow) => self.answer_op_question(allow),
             ModalOutcome::SshTrust => self.answer_ssh_prompt(ssh::SshChoice::Trust),
             ModalOutcome::SshSubmit => self.answer_ssh_prompt(ssh::SshChoice::Submit),
             ModalOutcome::SshDecline => self.answer_ssh_prompt(ssh::SshChoice::Decline),
@@ -1803,5 +1900,37 @@ fn ws_error_text(e: &WorkspaceError) -> String {
             &[("msg", source), ("path", &left_at.display())],
         ),
         WorkspaceError::Io(io) => trf(Msg::WsIo, &[("msg", io)]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::MemorySecretStore;
+    use crate::ssh::prompt::DenyPrompter;
+    use crate::ssh::SshEnv;
+
+    /// A session asks its questions, and lets destructive operations through,
+    /// only where someone is there to answer: the editor tabs'.
+    #[test]
+    fn only_the_editor_tabs_are_attended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let app = App::new(
+            AppPaths::under(tmp.path()).unwrap(),
+            Settings::default(),
+            Secrets::new(Arc::new(MemorySecretStore::new())),
+            Tunnels::new(SshEnv::isolated(tmp.path())),
+            Arc::new(DenyPrompter),
+            rt.handle().clone(),
+            tx,
+        )
+        .unwrap();
+        assert!(app.connect_ctx().attended);
+        let unattended = app.unattended_ctx();
+        assert!(!unattended.attended && unattended.interactive);
+        let quiet = app.quiet_ctx();
+        assert!(!quiet.attended && !quiet.interactive);
     }
 }

@@ -14,7 +14,7 @@ leitura, a menos que você permita escrita.
 
 ```sh
 databasetui connections                      # as conexões salvas
-databasetui schemas  -c vendas               # schemas (bancos no MySQL/MariaDB)
+databasetui schemas  -c vendas               # schemas (bancos no MySQL/MariaDB/MongoDB)
 databasetui tables   -c vendas [schema]      # tabelas e views
 databasetui describe -c vendas public.pedidos  # colunas, chaves, índices
 databasetui query    -c vendas "select * from pedidos where id = 42"
@@ -27,6 +27,36 @@ databasetui <comando> --help
 escolhe outro banco dessa conexão. O `query` roda exatamente uma instrução; mande várias
 em chamadas separadas.
 
+Numa conexão MongoDB, o `query` recebe um script no estilo do mongosh: os statements rodam
+em ordem, e o resultado é o do último; o que o `print` escreveu volta como `log`. Cada
+chamada começa com um contexto JavaScript novo, então uma variável ou um `use` não passa
+para a próxima. O `schemas` lista os databases, o `tables` as coleções e o `describe` os
+campos e índices de uma coleção: ele recebe o nome inteiro da coleção (`a.b` é a coleção
+`a.b`, nunca a `b` de um database `a`), e o `-d` escolhe o database. Um `SELECT` também
+roda, traduzido para o JavaScript do shell (veja [SQL no MongoDB](mongodb-sql.md)).
+
+```sh
+databasetui query -c eventos -d loja "
+const pagos = {status: 'pago'}
+print('pedidos pagos:', db.pedidos.countDocuments(pagos))
+db.pedidos.find(pagos, {total: 1}).sort({_id: -1}).limit(2)"
+```
+
+```json
+{
+  "columns": [{"name": "_id", "type": "objectId"}, {"name": "total", "type": "double"}],
+  "rows": [
+    {"_id": {"$oid": "65a1b2c3d4e5f60718293a4b"}, "total": 120.5},
+    {"_id": {"$oid": "65a1b2c3d4e5f60718293a4a"}, "total": 89.9}
+  ],
+  "row_count": 2,
+  "truncated": false,
+  "rows_affected": null,
+  "elapsed_ms": 18,
+  "log": ["pedidos pagos: 1532"]
+}
+```
+
 ## Regras de acesso
 
 | Comando | Conexão normal | Conexão de produção |
@@ -37,12 +67,105 @@ em chamadas separadas.
 
 Destrutivas são as que a TUI pede para confirmar em produção: `DROP`, `TRUNCATE` e
 `DELETE`/`UPDATE` sem `WHERE`. Na CLI não há quem confirme, então em produção elas são
-recusadas; rode-as pela TUI. Cada `query` roda numa transação própria: confirmada se der
+recusadas; rode-as pela TUI. Cada `query` de SQL roda numa transação própria: confirmada se der
 certo, desfeita em caso de erro, tempo esgotado ou `Ctrl+C`. Controle de transação
 (`BEGIN`, `COMMIT`), instruções que não rodam em transação (como `CREATE INDEX
 CONCURRENTLY` ou `VACUUM`) e mudanças de configuração da sessão são recusados. No MySQL e
 no MariaDB, DDL faz commit sozinho; roda com `--write`, e a saída avisa que não pôde ser
 desfeito.
+
+### Escrevendo no MongoDB
+
+As mesmas flags valem nas conexões MongoDB. Sem `--write`, um script que escreve
+(`insertOne`, `updateMany`, `drop` e afins, mesmo dentro de `try`/`catch`) é recusado antes
+de a escrita chegar ao servidor, com o código `read_only`; numa conexão de produção,
+`--write` sozinho termina em `production`. Com as flags:
+
+| Operação | Conexão normal, `--write` | Produção, `--write --allow-production` |
+|---|---|---|
+| inserções, atualizações, substituições, remoções, `createCollection`, `createView`, `createIndex`, `$out`, `$merge` | permitido | permitido |
+| destrutivas: `drop`, `dropDatabase`, `dropIndex`, `renameCollection`, `deleteMany({})`, `updateMany({}, …)`, um `bulkWrite` com uma das duas últimas | permitido | recusado: `destructive` |
+| administrativas: qualquer `runCommand` ou `adminCommand` que não seja leitura, e escritas em `admin`, `config`, `local` ou numa coleção `system.*` | recusado: `rejected` | recusado: `rejected` |
+
+Uma recusa termina com o código de saída 3 e para o script ali.
+
+```sh
+databasetui query -c eventos -d loja --write '
+db.pedidos.updateOne({_id: 1}, {$set: {status: "pago"}})
+db.auditoria.insertOne({pedido: 1, em: new Date()})'
+```
+
+Coloque o script entre aspas simples: entre aspas duplas, o shell expandiria o `$set`.
+
+Num replica set ou num cluster shardado, o script inteiro roda numa transação, confirmada
+no final: um erro, o tempo esgotado ou `Ctrl+C` desfazem o que ele escreveu. O servidor
+limita quanto tempo uma transação dura (60 segundos, se não for configurado de outro jeito).
+Um comando encerrado por qualquer outro sinal deixa a transação aberta até esse limite; nada
+dela fica. Algumas coisas rodam sem transação:
+
+- toda escrita num servidor standalone, que não tem transações;
+- `createCollection`, `createView`, `createIndex`, `createIndexes`, `drop`, `dropIndex`,
+  `dropIndexes`, `dropDatabase`, `renameCollection`, `$out` e `$merge`;
+- escritas em coleções capped e time-series.
+
+O que o script escreveu antes de uma dessas é confirmado primeiro, então um script que as
+mistura com inserções deixa de ser tudo ou nada. Na transação:
+
+- Qualquer operação que falha a encerra de vez, mesmo que o script capture o erro: o que vem
+  depois falha também, e nada do que ela escreveu fica. Para seguir depois de uma chave
+  duplicada, procure o documento antes. Um erro num argumento, ou numa operação fora da
+  transação (um `dropIndex` de um índice que não existe), não encerra nada.
+- `estimatedDocumentCount`, `getIndexes`, `stats`, `runCommand`, `db.aggregate`, estágios
+  como `$unionWith` ou `$collStats`, e o `distinct` num cluster shardado leem fora dela, e
+  podem não ver o que o script acabou de escrever.
+- Um cursor não continua depois de um commit no meio: antes de um `drop`, leia-o inteiro com
+  `toArray()`.
+- Um `writeConcern` numa operação falha; o das opções da conexão é usado no commit. Um que o
+  servidor não consegue cumprir (`w=3` num set de dois) termina como um commit sem resposta,
+  abaixo.
+- `readConcernLevel=linearizable` ou `available` nas opções da conexão faz um script com
+  `--write` falhar na primeira operação que iria na transação, mesmo uma leitura, porque
+  transações não os aceitam. O que roda fora dela (`createIndex`, `drop`) continua rodando.
+
+Um script que tentou escrever diz qual foi o caso em `atomic`:
+
+```json
+{
+  "columns": [],
+  "rows": [],
+  "row_count": 0,
+  "truncated": false,
+  "rows_affected": 1,
+  "atomic": false,
+  "elapsed_ms": 9,
+  "log": ["{\n  \"acknowledged\": true,\n  \"insertedId\": null,\n  \"matchedCount\": 1,\n  \"modifiedCount\": 1,\n  \"upsertedCount\": 0\n}"]
+}
+```
+
+`true` quer dizer que tudo rodou na transação. Num erro, `true` quer dizer que nada ficou e
+`false`, que algo pode ter ficado:
+
+```json
+{"error": {"code": "database", "message": "…E11000 duplicate key…", "log": ["…", "Write operations completed before the error: 1. What they wrote stays."], "atomic": false}}
+```
+
+A contagem é de operações completas. Quando um `updateMany`, um `deleteMany`, um `$out` ou
+um `$merge` falha fora de uma transação e o script termina em erro, o `log` termina com mais
+uma linha:
+`The operation that failed may have changed some documents before the error.`
+
+`atomic` não aparece quando o script não enviou nenhuma escrita, quando um commit ficou sem
+resposta (a mensagem então diz que as escritas podem ter sido aplicadas) e no SQL. Nos
+outros formatos, `false` vira uma nota: abaixo do resultado no `table` e no stderr nos
+demais, para que um pipe receba só os dados. Um erro com `atomic` igual a `true` vem seguido
+de `Nothing the script wrote was kept.` Um com `atomic` igual a `false` vem seguido de `Some
+of what the script wrote before the error may have stayed.`, mas só quando algo pode ter
+ficado: um script cuja única escrita falhou antes de mudar alguma coisa não traz essa linha.
+
+Para ver como o servidor roda uma consulta, termine o script com `cursor.explain()` (veja
+[EXPLAIN](explain.md#mongodb)). Ele lê, então não precisa de `--write`. Com `--write`, não o
+ponha depois de um `aggregate` com `$out` ou `$merge`: o pipeline escreve primeiro, o `explain`
+então termina em erro, e o `atomic` é `false` porque o que ele escreveu fica.
 
 Todo `query` que chega ao banco fica registrado no Output da TUI, marcado `[CLI]`.
 
@@ -57,10 +180,18 @@ pasta dele. Para uma conexão que não está salva, use `--url`:
 databasetui query --url postgres://app@db.interno:5432/vendas "select 1"
 databasetui query --url "mysql://app@10.0.0.5/loja?ssl-mode=require" "select 1"
 databasetui tables --url sqlite:./demo.db
+databasetui query --url mongodb://app@mongo.interno/loja "db.pedidos.countDocuments()"
+databasetui tables --url mongodb+srv://app@cluster0.example.net/loja
 ```
 
 Uma conexão `--url` conta como produção, a menos que você passe `--not-production`. Senha
 dentro da URL é recusada: ela apareceria na lista de processos e no histórico do shell.
+
+Uma URL `mongodb://` recebe um host só, na porta 27017 se ela não disser outra; um
+endereço com vários hosts é recusado (dê um host só, ou um endereço `mongodb+srv://`). Sem
+usuário (`mongodb://mongo.interno/loja`) nenhuma senha é usada; com usuário, a senha vem
+dos lugares abaixo, como nos outros bancos. Opções como `authSource`, `replicaSet`, `tls`
+e `tlsCAFile` são lidas da URL, e sem database nela a sessão começa em `test`.
 
 A senha nunca vai na linha de comando. A CLI usa a primeira destas:
 
@@ -133,6 +264,13 @@ tabela grande não encha o contexto de um agente; um resultado cortado avisa
 (`"truncated": true`, ou uma linha no stderr nos formatos de arquivo). `--timeout` limita
 conexão mais execução (padrão 30 segundos).
 
+No MongoDB, `json` e `jsonl` escrevem cada documento em Extended JSON relaxado
+(`{"$oid": ...}`, `{"$date": ...}`, `{"$numberDecimal": ...}`), com os campos na ordem do
+documento e sem os campos que ele não tem; os outros formatos escrevem o texto da grade. O
+que o script imprimiu vai num array `log` depois de `elapsed_ms` no `json` (sempre
+presente no MongoDB, talvez vazio; nunca no SQL), numa primeira linha `{"log": [...]}` no
+`jsonl` quando há algo, acima da grade no `table` e no stderr nos outros formatos.
+
 ## Erros e códigos de saída
 
 | Código | Significado |
@@ -155,6 +293,10 @@ Os códigos são `usage`, `read_only`, `production`, `destructive`, `rejected`,
 outros formatos, a mensagem e a dica vão para o stderr. As mensagens da CLI são em
 inglês, para ficarem estáveis para agentes e scripts.
 
+Quando um script MongoDB falha, o que ele imprimiu antes do erro vem num array `log`
+dentro de `error` (só quando há algo), ou no stderr antes da mensagem nos outros formatos.
+Quando o erro tem uma posição, a mensagem dá a linha e a coluna no script inteiro.
+
 ## Usando com um agente de IA
 
 Um agente com terminal só precisa saber que a ferramenta existe. Acrescente isto ao
@@ -165,7 +307,7 @@ Um agente com terminal só precisa saber que a ferramenta existe. Acrescente ist
 Use a CLI `databasetui` para olhar os bancos (rode `databasetui --help` primeiro).
 Liste-os com `databasetui connections`, explore com `tables` e `describe` e consulte com
 `databasetui query -c <nome> "<sql>"`. Ela é só leitura; não use --write a menos que eu
-peça uma alteração.
+peça uma alteração. Em conexões MongoDB, o `query` recebe um script no estilo do mongosh.
 ```
 
 Se o app do agente suporta MCP, o [servidor MCP](mcp.md) é a escolha mais segura: lá você

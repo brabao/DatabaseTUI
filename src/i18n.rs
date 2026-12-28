@@ -24,7 +24,27 @@ pub fn init(locale: Locale) {
 
 /// Returns the process-wide locale, or [`Locale::En`] if [`init`] was not called.
 pub fn locale() -> Locale {
+    #[cfg(test)]
+    if let Some(l) = TEST_LOCALE.with(std::cell::Cell::get) {
+        return l;
+    }
     LOCALE.get().copied().unwrap_or(Locale::En)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The locale [`with_locale`] puts in place on this thread.
+    static TEST_LOCALE: std::cell::Cell<Option<Locale>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with locale `l` on this thread (tests: the process-wide locale
+/// is set once, by whichever test runs first).
+#[cfg(test)]
+pub(crate) fn with_locale<T>(l: Locale, f: impl FnOnce() -> T) -> T {
+    let before = TEST_LOCALE.with(|c| c.replace(Some(l)));
+    let out = f();
+    TEST_LOCALE.with(|c| c.set(before));
+    out
 }
 
 /// Chooses the locale from the `language` config value, falling back to the
@@ -81,6 +101,12 @@ pub enum Msg {
     OutputError,
     /// Summary of a cancelled statement.
     OutputCancelled,
+    /// History: after a failed or cancelled MongoDB script that may have left something,
+    /// with a leading space.
+    HistoryMayHaveStayed,
+    /// Output: before the outcome of a run that says [`Msg::HistoryMayHaveStayed`], with a
+    /// trailing space.
+    OutputPartial,
     /// Title of the Files panel.
     FilesTitle,
     /// Hint shown when the workspace has no files.
@@ -93,6 +119,8 @@ pub enum Msg {
     DbTreeLoading,
     /// Tree folder listing a table's columns.
     FolderColumns,
+    /// Tree folder listing a MongoDB collection's sampled fields.
+    FolderFields,
     /// Tree folder listing a table's keys.
     FolderKeys,
     /// Tree folder listing a table's indexes.
@@ -101,6 +129,11 @@ pub enum Msg {
     ViewSuffix,
     /// Marker of a unique index in the tree.
     IndexUnique,
+    /// Marker of a TTL index in the tree; arg `secs` (seconds until a
+    /// document expires).
+    IndexTtl,
+    /// Marker of a partial index in the tree.
+    IndexPartial,
     /// A result's row count in the status bar's summary; args `n`, `more`
     /// (`+` when more rows exist, else empty).
     ResultTitle,
@@ -416,6 +449,9 @@ pub enum Msg {
     Draining,
     /// Commit or Rollback with no transaction open in the active tab.
     NoTransaction,
+    /// Status: the transaction the dialog asked about ended before the answer, and another is
+    /// open now.
+    TxAskedOver,
     /// Title of the dialog asking what to do with an open transaction.
     TxCloseTitle,
     /// The dialog's question; arg `tab` (the tab's title).
@@ -573,6 +609,12 @@ pub enum Msg {
     AiStatusThinking,
     /// Status: a tool call runs.
     AiStatusRunningSql,
+    /// Status while the agent's session opens, before the user is asked about
+    /// a statement.
+    AiStatusConnecting,
+    /// Status while the agent's session does what was sent to it before, and
+    /// the user is asked about a statement after that.
+    AiStatusWaitingTurn,
     /// Status: the question failed; arg `msg`.
     AiStatusError,
     /// Prefix of the user's questions in the transcript.
@@ -616,6 +658,11 @@ pub enum Msg {
     /// The connection the agent's statement would run on; arg `name`
     /// (`connection` or `connection/database`).
     AiConfirmConnection,
+    /// The agent's session is not where the last yes was for: nothing ran.
+    AiConfirmMoved,
+    /// The server did not say which database the agent's session is in:
+    /// nothing ran.
+    AiConfirmUnread,
     /// Status of a conversation whose statement waits for the user's
     /// consent, until its AI tab is focused.
     AiWaitingConfirm,
@@ -629,6 +676,11 @@ pub enum Msg {
     AiCallCancelled,
     /// A statement past `query_timeout`; arg `secs`.
     AiCallTimeout,
+    /// A session that did not open within `query_timeout`; arg `secs`.
+    AiCallConnectTimeout,
+    /// A statement that did not run because the server does not say which
+    /// database the session is in; arg `msg`, what it said.
+    AiCallDatabaseUnknown,
     /// A structure load past `query_timeout`; arg `secs`.
     AiCallStructureTimeout,
     /// A schema the agent asked for does not exist; arg `name`.
@@ -748,10 +800,15 @@ pub enum Msg {
     CopiedCell,
     /// A range was copied; args `n` (rows) and `format`.
     CopiedRows,
+    /// The text view of a result was copied; arg `n` (lines).
+    CopiedText,
     /// There is no result data to copy.
     NothingToCopy,
     /// No cell is selected (nothing to view).
     NoCell,
+    /// A grid action was asked for in the text view; arg `key` (the key
+    /// back to the grid).
+    ResultTextGridOnly,
     /// Key help (Result): view the whole cell value.
     KeyViewCell,
     /// Key help (Output): view the whole SQL of the entry.
@@ -810,6 +867,9 @@ pub enum Msg {
     ExportFailed,
     /// The export was cancelled.
     ExportCancelled,
+    /// Columns appeared after a tabular export wrote its header and were
+    /// left out of the file; arg `n`.
+    ExportColumnsLeftOut,
     /// The export destination folder does not exist; arg `dir`.
     ExportDirMissing,
     /// Another export to the same destination is still writing its
@@ -998,6 +1058,309 @@ pub enum Msg {
     FormSshDefault,
     /// The empty SSH key field when only the default keys apply.
     FormSshDefaultKey,
+    /// Pasted MongoDB URI: not a `mongodb://` or `mongodb+srv://` URI.
+    FormUriInvalid,
+    /// Pasted MongoDB URI: no host.
+    FormUriNoHost,
+    /// Pasted MongoDB URI: the port is not a number from 1 to 65535.
+    FormUriBadPort,
+    /// Pasted MongoDB URI: an invalid `%` escape.
+    FormUriEncoding,
+    /// Pasted MongoDB URI: an option that holds a secret (`{name}`).
+    FormUriSecret,
+    /// Pasted MongoDB URI: an unsupported authentication mechanism (`{name}`).
+    FormUriMechanism,
+    /// Pasted MongoDB URI: an unencoded `@` after the host, from a `/`, `?` or `@`
+    /// left unencoded in the user or password.
+    FormUriUnencoded,
+    /// Pasted MongoDB URI: a `mongodb+srv://` URI with a port.
+    FormUriSrvPort,
+    /// Connection form field: a MongoDB URI to paste, which fills the fields.
+    FormUri,
+    /// Connection form field: `mongodb+srv://` on or off.
+    FormSrv,
+    /// Connection form field: the database the MongoDB user is defined in.
+    FormAuthSource,
+    /// Connection form field: the MongoDB replica set name.
+    FormReplicaSet,
+    /// Connection form field: the other MongoDB URI options.
+    FormMongoOptions,
+    /// MongoDB TLS choice: the driver's default.
+    FormTlsMongoDefault,
+    /// Hint in the empty paste-URI field.
+    FormUriHint,
+    /// Pasted MongoDB URI: only the first of `{n}` hosts was kept.
+    FormUriFirstHost,
+    /// Validation: `mongodb+srv://` with an SSH tunnel.
+    FormSrvSsh,
+    /// Validation: MongoDB proxy options with an SSH tunnel.
+    FormMongoProxySsh,
+    /// Validation: the MongoDB options hold a secret or another mechanism.
+    FormMongoOptionsRefused,
+    /// Note of a MongoDB plan: it was made with a transaction open.
+    MongoExplainOutsideTx,
+    /// MongoDB tab: Format is for SQL only.
+    MongoFormatSqlOnly,
+    /// MongoDB tab: a transaction opened; args `commit` and `rollback` (their keys) and `secs`
+    /// (how long the server keeps it).
+    MongoTxOpened,
+    /// MongoDB tab: the server is standalone, so there is no manual transaction mode.
+    MongoStandaloneNoTx,
+    /// AI tab: why the agent does not write on a standalone MongoDB server, and what is left.
+    AiMongoStandalone,
+    /// MongoDB barrier: a non-read was refused in a read-only session (`{op}`, `{class}`).
+    MongoReadOnlyRefused,
+    /// MongoDB barrier: an administrative command was refused outside the app (`{op}`).
+    MongoRefusedAdmin,
+    /// MongoDB barrier: refused on a production connection outside the app (`{op}`, `{class}`).
+    MongoRefusedProduction,
+    /// MongoDB barrier: the operation was not confirmed (`{op}`).
+    MongoOpDeclined,
+    /// Production confirmation of a MongoDB operation: the question.
+    MongoConfirmOp,
+    /// Confirmation of a MongoDB operation: its collection is capped.
+    MongoConfirmCapped,
+    /// Confirmation of a MongoDB operation of the AI agent: the question.
+    AiConfirmOp,
+    /// Key hint of the confirmation of the agent's MongoDB operation.
+    AiConfirmOpHint,
+    /// Key hint of the confirmation of the agent's MongoDB operation when it scrolls.
+    AiConfirmOpScrollHint,
+    /// Confirmation of a MongoDB operation, a tab's or the agent's: no rollback undoes it.
+    MongoConfirmLeavesTx,
+    /// Confirmation of a MongoDB operation of a tab: it commits the tab's transaction first.
+    MongoConfirmSavesEarlier,
+    /// Confirmation of the agent's MongoDB operation: it commits the agent's transaction first.
+    AiConfirmSavesEarlier,
+    /// A list in the AI tab: the writes of the agent's MongoDB script that were saved.
+    AiWritesSaved,
+    /// The same: the ones that were not.
+    AiWritesNotSaved,
+    /// The same: the ones nobody knows about.
+    AiWritesUnknown,
+    /// The same: the ones in the transaction that is still open.
+    AiWritesWaiting,
+    /// In one of those lists, what the statements before this one wrote.
+    AiWritesEarlier,
+    /// In one of those lists, what one statement wrote, too much to list.
+    AiWritesOneStatement,
+    /// The same for `{n}` statements.
+    AiWritesStatements,
+    /// In one of those lists, a call of `{method}` on the collection `{place}`.
+    AiWritesOn,
+    /// The same when `{method}` reads elsewhere (`$out`, `$merge`).
+    AiWritesInto,
+    /// After one that stands for `{n}` equal ones.
+    AiWritesTimes,
+    /// After one that failed halfway.
+    AiWritesPartial,
+    /// In one of those lists, `{n}` of the writes `{from}` to `{to}`, which are too many.
+    AiWritesMore,
+    /// Status bar: `{counts}` of the agent's writes had each fate, and `{key}` shows the lists.
+    AiWritesStatus,
+    /// The same when the server ended the only transaction, with `{n}` writes in it.
+    AiWritesExpired,
+    /// One of the counts of [`Msg::AiWritesStatus`].
+    AiWritesCountSaved,
+    /// One of the counts of [`Msg::AiWritesStatus`].
+    AiWritesCountLost,
+    /// One of the counts of [`Msg::AiWritesStatus`].
+    AiWritesCountUnknown,
+    /// The agent of tab `{title}` waits for an answer and its AI tab is not focused: `{key}` are
+    /// the keys that show the question.
+    AiQuestionWaiting,
+    /// AI tab, on MongoDB: the agent's script is running.
+    AiStatusRunningScript,
+    /// AI tab, on MongoDB: the selected call ran no script.
+    AiCallNotScript,
+    /// AI tab, on MongoDB: the selected call's script was copied.
+    AiCopiedScript,
+    /// Key hint of the MongoDB operation's confirmation.
+    MongoConfirmOpHint,
+    /// Key hint of the MongoDB operation's confirmation when it scrolls.
+    MongoConfirmOpScrollHint,
+    /// Status: the script of a tab in the background waits for a
+    /// confirmation (`{title}`: the tab).
+    MongoQuestionWaiting,
+    /// Status: the active tab's script waits for the answer to its question.
+    MongoWaiting,
+    /// The question about a `bulkWrite` with nothing destructive: its operations (`{n}`) and how
+    /// many there are of each kind (`{kinds}`: `insertOne: 2, updateOne: 1`); some of them follow.
+    MongoBulkOperations,
+    /// The question about a `bulkWrite`: its operations (`{n}`, `{kinds}`) and how many are
+    /// destructive (`{k}`); these follow.
+    MongoBulkDestructive,
+    /// The question about a `bulkWrite` on something of the server's own: its operations (`{n}`,
+    /// `{kinds}`), which follow.
+    MongoBulkAllAdmin,
+    /// The question about an `insertMany`, but for the server's own
+    /// collections: its documents (`{n}`) and their total size (`{size}`); the first one follows.
+    MongoInsertDocuments,
+    /// The line of a question about an operation too long to be shown whole.
+    MongoQuestionPart,
+    /// For the AI agent's model, in English: what it asked for has `{n}` characters, and a
+    /// question shows at most `{max}`.
+    MongoQuestionTooLong,
+    /// Operation class: write.
+    MongoClassWrite,
+    /// Operation class: destructive.
+    MongoClassDestructive,
+    /// Operation class: administrative.
+    MongoClassAdmin,
+    /// MongoDB shell: the last line of a statement's output once it passed 1 MiB.
+    MongoOutputCut,
+    /// MongoDB shell: the script hit the engine's memory limit (`{mb}`).
+    MongoOutOfMemory,
+    /// MongoDB shell: a value nested deeper than the BSON limit (`{n}`), or cyclic.
+    MongoTooDeep,
+    /// MongoDB shell: a value larger than the BSON document limit (`{mb}`).
+    MongoTooLarge,
+    /// MongoDB shell: the statement ended with a promise that never settles.
+    MongoPromisePending,
+    /// MongoDB shell: a promise was rejected with no handler, and its reason is not known.
+    MongoUnhandledRejection,
+    /// MongoDB shell: a JavaScript value with no BSON form (`{type}`).
+    MongoUnsupportedValue,
+    /// MongoDB shell: not a valid value of a BSON type (`{type}`): a constructor's argument
+    /// or a branded object's content (`{value}`).
+    MongoInvalidBsonValue,
+    /// MongoDB shell: a number (`{value}`) that does not fit a BSON type (`{type}`).
+    MongoBsonOutOfRange,
+    /// MongoDB shell: a name that is not a method of a shell object (`{name}`, `{kind}`,
+    /// `{list}`: every method of that object, in alphabetical order).
+    MongoNoMethod,
+    /// MongoDB shell: the `{kind}` of [`Msg::MongoNoMethod`] for the database object.
+    MongoKindDatabase,
+    /// MongoDB shell: the `{kind}` of [`Msg::MongoNoMethod`] for a collection.
+    MongoKindCollection,
+    /// MongoDB shell: the `{kind}` of [`Msg::MongoNoMethod`] for a cursor.
+    MongoKindCursor,
+    /// MongoDB shell: a cursor method that changes the query, called after a read.
+    MongoCursorUsed,
+    /// MongoDB shell: `explain()` of a cursor that was read.
+    MongoExplainUsed,
+    /// MongoDB shell: `explain()` of an `aggregate` that already wrote, with its `{stage}`
+    /// (`$out` or `$merge`).
+    MongoExplainRan,
+    /// MongoDB shell: `explain()` got something other than one of the verbosities in `{list}`.
+    MongoExplainVerbosity,
+    /// MongoDB: a statement to explain does not end with a cursor that nothing read.
+    MongoExplainNeedsCursor,
+    /// MongoDB: the operation `{op}` of a statement to explain is not a read.
+    MongoExplainRefused,
+    /// MongoDB: a statement to explain reads a cursor of the open transaction.
+    MongoExplainTxCursor,
+    /// MongoDB shell: a read in the user's transaction got a `readConcern`.
+    MongoReadConcernInTx,
+    /// The same, of a script that runs whole in a transaction the user did not ask for.
+    MongoReadConcernInScript,
+    /// MongoDB shell: the `readConcern` of `{op}` has a `{level}` outside `{list}`.
+    MongoReadConcernLevel,
+    /// MongoDB shell: a pipeline that writes, with stage `{stage}`, got a `linearizable`
+    /// `readConcern`.
+    MongoReadConcernWrites,
+    /// MongoDB shell: a read of a cursor whose transaction ended.
+    MongoCursorTxEnded,
+    /// MongoDB: a commit got no definite answer.
+    MongoCommitUnknown,
+    /// MongoDB: a commit gave up before it was sent, and the transaction is still open.
+    MongoTxCommitNotSent,
+    /// MongoDB: nothing else runs in the transaction, because of `{error}`.
+    MongoTxFailed,
+    /// MongoDB: the transaction was undone, because of `{error}`.
+    MongoTxUndone,
+    /// MongoDB, as the `{error}` of [`Msg::MongoTxFailed`] and [`Msg::MongoTxUndone`]: an
+    /// operation was cancelled halfway.
+    MongoTxInterrupted,
+    /// MongoDB: the server ended the open transaction by itself.
+    MongoTxExpired,
+    /// MongoDB: the open transaction, looked at between two statements, had failed.
+    MongoTxCheckFailed,
+    /// MongoDB tab, a line of the Output, and the status when a dialog about the transaction
+    /// waited: operation `{op}`, which no transaction takes, committed the open one.
+    MongoTxSavedBy,
+    /// MongoDB shell: a shell method (`{name}`) called on something that is not `{kind}`.
+    MongoNotBound,
+    /// MongoDB shell: argument `{n}` of `{op}` is not a document.
+    MongoArgDocument,
+    /// MongoDB shell: argument `{n}` of `{op}` is not an array of documents.
+    MongoArgDocuments,
+    /// MongoDB shell: argument `{n}` of `{op}` is not a string.
+    MongoArgString,
+    /// MongoDB shell: argument `{n}` of `{op}` is not a whole number in range.
+    MongoArgNumber,
+    /// MongoDB shell: the pipeline of `{op}` is not an array of documents.
+    MongoArgPipeline,
+    /// MongoDB shell: `getCollectionInfos` got a filter that is not plain equality.
+    MongoInfosFilter,
+    /// MongoDB shell: a new cursor past the most an engine keeps open (`{n}`).
+    MongoTooManyCursors,
+    /// MongoDB shell: the open cursors hold more than `{mb}` MiB in the engine.
+    MongoCursorMemory,
+    /// MongoDB shell: the log line of `use` (`{name}`).
+    MongoSwitchedDb,
+    /// MongoDB shell: `it`, which the grid does not need.
+    MongoItNotNeeded,
+    /// MongoDB cancel: the server refused `killOp`; the operation ends by itself.
+    MongoKillOpDenied,
+    /// MongoDB shell: the engine was restarted after a statement that ignored a cancel.
+    MongoContextLost,
+    /// MongoDB log: a statement failed after `{n}` write operations had run.
+    MongoWritesKept,
+    /// MongoDB: a statement failed after `{n}` write operations had run, with one more that
+    /// got no answer.
+    MongoWritesKeptInFlight,
+    /// MongoDB log: a write to many documents failed, and nobody knows how many it had changed.
+    MongoMayBePartial,
+    /// A statement stopped or replaced by a new run had already run to its end: `{summary}`.
+    StoppedRunDone,
+    /// A statement that a new run replaced was cancelled after it had written: `{msg}` says
+    /// what stays.
+    ReplacedRunCancelled,
+    /// MongoDB cancel: after `{n}` write operations had run.
+    MongoCancelledAfterWrites,
+    /// MongoDB cancel: after `{n}` write operations had run, with one more unanswered.
+    MongoCancelledInFlight,
+    /// MongoDB connect: a `mongodb+srv://` connection with an SSH tunnel.
+    MongoSrvWithSsh,
+    /// MongoDB metadata: collection `{name}` is not in database `{db}`.
+    MongoNoCollection,
+    /// MongoDB write: applied, but its write concern was not met (`{error}`).
+    MongoWriteConcernFailed,
+    /// MongoDB `insertMany`: failed (`{error}`) after `{n}` documents were inserted.
+    MongoInsertManyFailed,
+    /// MongoDB write: an option (`{name}`) that `{op}` does not take; `{list}` are the ones
+    /// it does.
+    MongoUnknownOption,
+    /// MongoDB write: the update of `{op}` is empty or has a field with no update operator.
+    MongoUpdateOperators,
+    /// MongoDB write: the replacement of `{op}` starts with an update operator.
+    MongoReplacementOperators,
+    /// MongoDB write: `{op}` got an empty array of documents.
+    MongoNoDocuments,
+    /// MongoDB write: `{op}` asked for a write concern with `w: 0`.
+    MongoUnacknowledged,
+    /// MongoDB write: the filter of `{op}` holds `undefined` at `{path}`.
+    MongoUndefinedInFilter,
+    /// MongoDB write: the raw command of `{op}` holds `undefined` at `{path}`.
+    MongoUndefinedInCommand,
+    /// MongoDB `bulkWrite`: failed (`{error}`) with `{done}` of its `{total}` items done.
+    MongoBulkFailed,
+    /// MongoDB `bulkWrite`: item `{n}` (from 0) of `{op}` is not one operation; `{list}` are
+    /// the operations there are.
+    MongoBulkItem,
+    /// MongoDB `bulkWrite`: what is at `{path}` in the items of `{op}` is not a document.
+    MongoPathDocument,
+    /// MongoDB DDL: argument `{n}` of `{op}` is not `true` or `false`.
+    MongoArgBoolean,
+    /// MongoDB DDL: argument `{n}` of `{op}` does not say which index.
+    MongoArgIndex,
+    /// MongoDB DDL: `{op}` got as an option (`{name}`) what is not one of its options.
+    MongoNotAnOption,
+    /// MongoDB write: `{op}` got more than the `{max}` arguments it takes.
+    MongoTooManyArguments,
+    /// MongoDB `findOneAnd*`: `returnDocument` and `returnNewDocument` ask for opposite things.
+    MongoReturnDocumentConflict,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -1228,6 +1591,8 @@ pub enum Msg {
     BtnSelectAll,
     /// Button: switch the plan between tree and raw text.
     BtnTreeText,
+    /// Button: show the result as text, or the grid again.
+    BtnText,
     /// Button: show the details of the selected plan node.
     BtnDetails,
     /// Button: expand or collapse the selected node or call.
@@ -1318,6 +1683,8 @@ pub enum Msg {
     TipNextResult,
     /// Tooltip: Switch between the plan tree and its text
     TipPlanRaw,
+    /// Tooltip: Show the result as text (JSON)
+    TipResultText,
     /// Tooltip: Show the selected node's details
     TipPlanDetails,
     /// Tooltip: Expand or collapse the selected node
@@ -1624,6 +1991,13 @@ pub enum Msg {
     CompletionConnNotice,
     /// Palette: read `snippets.toml` again.
     KeyReloadSnippets,
+    /// Palette, on a MongoDB tab: show the JavaScript that a `SELECT` becomes.
+    KeyShowJavaScript,
+    /// Status: [`Msg::KeyShowJavaScript`] was asked, by a key, on a tab that is not of MongoDB.
+    JavaScriptMongoOnly,
+    /// Status: [`Msg::KeyShowJavaScript`] was asked for the statement that starts with `{part}`,
+    /// which is not a `SELECT`.
+    AlreadyJavaScript,
     /// Status: `snippets.toml` was read again.
     SnippetsReloaded,
     /// Status: an action needs the active tab to have a connection.
@@ -1716,6 +2090,8 @@ pub enum Msg {
     KeyPlanDetails,
     /// Key help and palette: switch between the plan tree and its raw text.
     KeyPlanRaw,
+    /// Key help and palette: switch a result between the grid and text.
+    KeyResultText,
     /// Key help and palette: copy the raw text of the plan.
     KeyPlanCopyRaw,
     /// Welcome screen (first start): the greeting.
@@ -1751,6 +2127,279 @@ pub enum Msg {
     /// Status bar: `config.toml` could not be created after the welcome
     /// screen (`{path}`, `{msg}`).
     WelcomeSaveFailed,
+    /// SELECT on MongoDB: a line after it is not SQL (`{part}`).
+    SqlScript,
+    /// SELECT on MongoDB: `{part}` where `{wanted}` goes.
+    SqlUnexpected,
+    /// SELECT on MongoDB: the text ends before `{wanted}`.
+    SqlUnfinished,
+    /// SELECT on MongoDB: a column or a value, in a sentence.
+    SqlWantedValue,
+    /// SELECT on MongoDB: a comparison, in a sentence.
+    SqlWantedComparison,
+    /// SELECT on MongoDB: a name, in a sentence.
+    SqlWantedName,
+    /// SELECT on MongoDB: a collection, in a sentence.
+    SqlWantedCollection,
+    /// SELECT on MongoDB: a text, in a sentence.
+    SqlWantedText,
+    /// SELECT on MongoDB: a whole number, in a sentence.
+    SqlWantedCount,
+    /// SELECT on MongoDB: one of two words (`{a}`, `{b}`), in a sentence.
+    SqlWantedEither,
+    /// SELECT on MongoDB: another clause, in a sentence.
+    SqlWantedClause,
+    /// SELECT on MongoDB: clause `{part}` is out of order.
+    SqlClauseOrder,
+    /// SELECT on MongoDB: `{part}` is a reserved word used as a name.
+    SqlReservedName,
+    /// SELECT on MongoDB: an empty name.
+    SqlNameEmpty,
+    /// SELECT on MongoDB: name `{part}` starts with `$`.
+    SqlNameDollar,
+    /// SELECT on MongoDB: name `{part}` has a dot.
+    SqlNameDot,
+    /// SELECT on MongoDB: name `{part}` has the character NUL.
+    SqlNameNul,
+    /// SELECT on MongoDB: `{part}` has a character (`{code}`) that looks like one of SQL.
+    SqlOddCharacter,
+    /// SELECT on MongoDB: word `{part}` has `{char}`, which only a quoted name has.
+    SqlNameCharacter,
+    /// SELECT on MongoDB: text `{part}` has no closing quote.
+    SqlUnclosedText,
+    /// SELECT on MongoDB: name `{part}` has no closing quote.
+    SqlUnclosedName,
+    /// SELECT on MongoDB: a comment that does not end.
+    SqlUnclosedComment,
+    /// SELECT on MongoDB: `{part}` is a placeholder.
+    SqlParameter,
+    /// SELECT on MongoDB: `WITH`.
+    SqlWith,
+    /// SELECT on MongoDB: `{part}` is `UNION` or another of its kind.
+    SqlSetOperation,
+    /// SELECT on MongoDB: a subquery.
+    SqlSubquery,
+    /// SELECT on MongoDB: a window function.
+    SqlWindow,
+    /// SELECT on MongoDB: no `FROM`.
+    SqlNoFrom,
+    /// SELECT on MongoDB: a `,` between collections.
+    SqlCommaJoin,
+    /// SELECT on MongoDB: `RIGHT JOIN`.
+    SqlRightJoin,
+    /// SELECT on MongoDB: `{part}` is `FULL JOIN` or `CROSS JOIN`.
+    SqlOtherJoin,
+    /// SELECT on MongoDB: `{part}` is `NATURAL` or `USING`.
+    SqlJoinByName,
+    /// SELECT on MongoDB: `{part}` is a position in an array.
+    SqlArrayIndex,
+    /// SELECT on MongoDB: the operator `::`.
+    SqlCastOperator,
+    /// SELECT on MongoDB: `CAST` to `{part}`, a boolean.
+    SqlCastBoolean,
+    /// SELECT on MongoDB: `CAST` to `{part}`, a type with a size.
+    SqlCastSize,
+    /// SELECT on MongoDB: `CAST` to `{part}`, not one of `{list}`.
+    SqlCastType,
+    /// SELECT on MongoDB: `{part}` compares with `NULL`.
+    SqlNullComparison,
+    /// SELECT on MongoDB: `{part}` is a `BETWEEN` with a `NULL` limit.
+    SqlNullLimit,
+    /// SELECT on MongoDB: `NULL` in a `NOT IN`.
+    SqlNullInNotIn,
+    /// SELECT on MongoDB: condition `{part}` used as a value.
+    SqlConditionAsValue,
+    /// SELECT on MongoDB: condition `{part}` in a `SUM` or an `AVG`.
+    SqlConditionInSum,
+    /// SELECT on MongoDB: condition `{part}` in a `COUNT`.
+    SqlConditionInCount,
+    /// SELECT on MongoDB: value `{part}` used as a condition.
+    SqlValueAsCondition,
+    /// SELECT on MongoDB: `{part}` is `IS TRUE` or another of its kind.
+    SqlIsTruth,
+    /// SELECT on MongoDB: `{part}` in a `SELECT DISTINCT`.
+    SqlDistinctAll,
+    /// SELECT on MongoDB: `{part}` is `* EXCEPT`.
+    SqlAllExcept,
+    /// SELECT on MongoDB: aggregate `{part}` has a `DISTINCT`.
+    SqlDistinctAggregate,
+    /// SELECT on MongoDB: `{part}` is the pattern of a `LIKE` and not a text.
+    SqlLikePattern,
+    /// SELECT on MongoDB: `ESCAPE`.
+    SqlEscape,
+    /// SELECT on MongoDB: `{part}` is not a number.
+    SqlNumber,
+    /// SELECT on MongoDB: number `{part}` does not fit.
+    SqlNumberSize,
+    /// SELECT on MongoDB: `{part}` rows are more than `{n}`.
+    SqlCountSize,
+    /// SELECT on MongoDB: `{part}` is not a date.
+    SqlDate,
+    /// SELECT on MongoDB: `{part}` is a date of a year that is not read.
+    SqlDateYear,
+    /// SELECT on MongoDB: time `{part}` has more than milliseconds.
+    SqlDatePrecision,
+    /// SELECT on MongoDB: `{part}` is not an ObjectId.
+    SqlObjectId,
+    /// SELECT on MongoDB: `{part}` is not a UUID.
+    SqlUuid,
+    /// SELECT on MongoDB: `{part}` is not an interval, or is out of place.
+    SqlInterval,
+    /// SELECT on MongoDB: `{part}` is not one of the units of time in `{list}`.
+    SqlUnit,
+    /// SELECT on MongoDB: `{part}` is not what the server does.
+    SqlNullsOrder,
+    /// SELECT on MongoDB: `FETCH FIRST`.
+    SqlFetch,
+    /// SELECT on MongoDB: `{part}` is `FOR UPDATE` or another of its kind.
+    SqlLock,
+    /// SELECT on MongoDB: `{part}` is a word that changes how other databases run a SELECT.
+    SqlHint,
+    /// SELECT on MongoDB: operator `{part}`, with nothing to use instead.
+    SqlOperator,
+    /// SELECT on MongoDB: operator `{part}`, with `{other}` to use instead.
+    SqlOperatorUse,
+    /// SELECT on MongoDB: `{part}` tests a text with a regular expression.
+    SqlRegexp,
+    /// SELECT on MongoDB: `{part}` is of other databases and changes nothing.
+    SqlNeedless,
+    /// SELECT on MongoDB: `{part}`, the list of an IN, has no values.
+    SqlEmptyList,
+    /// SELECT on MongoDB: the text `{part}` ends at a quote with a `\` before it.
+    SqlEscapedQuote,
+    /// SELECT on MongoDB: `{part}` counts more than one value.
+    SqlCountDistinctMany,
+    /// SELECT on MongoDB: `{part}` is not one of the functions in `{list}`.
+    SqlUnknownFunction,
+    /// SELECT on MongoDB: function `{part}` with other arguments than `{usage}`.
+    SqlArguments,
+    /// SELECT on MongoDB: more than `{n}` levels.
+    SqlTooDeep,
+    /// SELECT on MongoDB: qualifier `{part}` where the collection is called `{name}`.
+    SqlQualifier,
+    /// SELECT on MongoDB: two columns are called `{part}`.
+    SqlDuplicateColumn,
+    /// SELECT on MongoDB: `{part}` is a second `*`.
+    SqlSecondAll,
+    /// SELECT on MongoDB: value `{part}` in an `ORDER BY`.
+    SqlNoOrder,
+    /// SELECT on MongoDB: number `{part}` added to a date or subtracted from it.
+    SqlDateAndNumber,
+    /// SELECT on MongoDB: `{part}` is where a `SUBSTRING` starts.
+    SqlSubstringStart,
+    /// SELECT on MongoDB: `{part}` is a field outside the `GROUP BY` and of any aggregate.
+    SqlNotGrouped,
+    /// SELECT on MongoDB: `{part}`, between `"` in a `HAVING`, is not in the `GROUP BY`.
+    SqlQuotedInHaving,
+    /// SELECT on MongoDB: `{part}` is the name of a column in a `HAVING`, and `{field}` the
+    /// field with that name.
+    SqlColumnInHaving,
+    /// SELECT on MongoDB: `{part}` is an aggregate in a `WHERE`.
+    SqlAggregateInWhere,
+    /// SELECT on MongoDB: `{part}` is an aggregate in a `GROUP BY`.
+    SqlAggregateInGroupBy,
+    /// SELECT on MongoDB: `{part}` is an aggregate inside another.
+    SqlNestedAggregate,
+    /// SELECT on MongoDB: `{part}` is not a number, in a `SUM` or an `AVG`.
+    SqlNotANumber,
+    /// SELECT on MongoDB: `{part}` is a `*` in a SELECT with groups.
+    SqlAllWithGroup,
+    /// SELECT on MongoDB: `{part}` in a `GROUP BY` may be the field `{field}` or a column.
+    SqlColumnOrField,
+    /// SELECT on MongoDB: `{part}` is a value in a `GROUP BY`.
+    SqlNoGroup,
+    /// SELECT on MongoDB: `{part}` orders a `SELECT DISTINCT` and is not a column.
+    SqlDistinctOrder,
+    /// SELECT on MongoDB: `{part}` starts a path and is none of the collections `{list}`.
+    SqlNotACollection,
+    /// SELECT on MongoDB: collection `{part}`, in an `ON` before its own.
+    SqlLaterCollection,
+    /// SELECT on MongoDB: collection `{part}` where a field goes, as `{field}`.
+    SqlCollectionAsField,
+    /// SELECT on MongoDB: field `{part}` with no collection nor in the groups, and `{field}`,
+    /// which would be there.
+    SqlNoQualifierInGroup,
+    /// SELECT on MongoDB: the name `{part}` of a column where it is not seen, and its
+    /// `{expression}`.
+    SqlColumnNotSeen,
+    /// SELECT on MongoDB: the same with an expression that cannot be shown as it is.
+    SqlColumnNotShown,
+    /// SELECT on MongoDB: path `{part}`, as a `{field}` and as a part of a column.
+    SqlFieldOrColumnPart,
+    /// SELECT on MongoDB: `{part}` is a constant column in a `GROUP BY`; the field is `{field}`.
+    SqlConstantInGroupBy,
+    /// SELECT on MongoDB: the name of a column where it is not seen, when there is a `{field}`
+    /// too.
+    SqlColumnNotSeenOrField,
+    /// SELECT on MongoDB: the same where the `{expression}`, an aggregate, may not be.
+    SqlAggregateOrField,
+    /// SELECT on MongoDB: field `{part}` with no collection, and `{field}` with one.
+    SqlNoQualifier,
+    /// SELECT on MongoDB: the same of a `{part}` between double quotes.
+    SqlQuotedNoQualifier,
+    /// SELECT on MongoDB: two collections are called `{part}`.
+    SqlDuplicateAlias,
+    /// SELECT on MongoDB: the condition `{part}` of an `ON`, with no equality as `{on}`.
+    SqlNoJoinEquality,
+    /// SELECT on MongoDB: `{part}` is an aggregate in an `ON`.
+    SqlAggregateInOn,
+    /// Note about a SELECT on MongoDB with no rows: `{field}` is compared with a text
+    /// that looks like an ObjectId.
+    SqlTextForObjectId,
+    /// Note about a SELECT on MongoDB: `{field}` is compared with a text that looks like a date.
+    SqlTextForDate,
+    /// Note about a SELECT on MongoDB with no rows: `{alias}` of a column in the WHERE.
+    SqlAliasInWhere,
+    /// Note about a SELECT on MongoDB: `{name}` is a name between double
+    /// quotes, and `{text}` the same as a text.
+    SqlQuotedName,
+    /// Note about a SELECT on MongoDB with no rows: `{name}` is the catalog of another database.
+    SqlCatalog,
+    /// SQL on MongoDB that is not a SELECT (`{part}`): what to use for an `INSERT`.
+    SqlInsteadOfInsert,
+    /// The same for an `UPDATE`.
+    SqlInsteadOfUpdate,
+    /// The same for a `DELETE`.
+    SqlInsteadOfDelete,
+    /// The same for a `CREATE TABLE`.
+    SqlInsteadOfCreate,
+    /// The same for a `DROP TABLE`.
+    SqlInsteadOfDrop,
+    /// The same for an `ALTER TABLE`.
+    SqlInsteadOfAlter,
+    /// The same for a `TRUNCATE TABLE`.
+    SqlInsteadOfTruncate,
+    /// The same for an `EXPLAIN SELECT`.
+    SqlInsteadOfExplain,
+    /// The same for any other statement.
+    SqlInsteadOfOther,
+    /// The same for a `DESCRIBE`.
+    SqlInsteadOfDescribe,
+    /// The same for a `SHOW INDEX`.
+    SqlInsteadOfIndexes,
+    /// MongoDB shell: `{command}` is a command, written in uppercase.
+    SqlShellCommand,
+    /// MongoDB shell: a statement starts with `{part}`, which goes on with a SELECT.
+    SqlAfterBlankLine,
+    /// MongoDB shell: a SELECT is between parentheses.
+    SqlParentheses,
+    /// MongoDB shell: a statement starts with a `#`.
+    SqlHashComment,
+    /// SELECT on MongoDB: after the server's error of a function that takes only texts.
+    SqlOnlyTexts,
+    /// SELECT on MongoDB: the engine failed with `{error}` on what it was translated to.
+    SqlNotRun,
+    /// SELECT on MongoDB: why it was not run, in [`Msg::SqlNotRun`], when `db` is another value.
+    SqlDbReplaced,
+    /// MongoDB shell: what to write for SQL, when a statement is `SELECT` alone: after the
+    /// engine's error about a name that is not defined, or by itself.
+    SqlSelectAlone,
+    /// MongoDB shell: what to write for SQL, when a statement starts with `SELECT` and no blank
+    /// after it: after the engine's error about its syntax, or by itself.
+    SqlSelectSpace,
+    /// Result grid: the end of the last note that fits, when there are more; arg `key` (the key
+    /// of the text view).
+    ResultNotesMore,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1777,12 +2426,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::DbTreeLoading) => "carregando…",
         (Locale::En, Msg::FolderColumns) => "columns",
         (Locale::PtBr, Msg::FolderColumns) => "colunas",
+        (Locale::En, Msg::FolderFields) => "fields",
+        (Locale::PtBr, Msg::FolderFields) => "campos",
         (Locale::En, Msg::FolderKeys) => "keys",
         (Locale::PtBr, Msg::FolderKeys) => "chaves",
         (Locale::En, Msg::FolderIndexes) => "indexes",
         (Locale::PtBr, Msg::FolderIndexes) => "índices",
         (Locale::En | Locale::PtBr, Msg::ViewSuffix) => "(view)",
-        (Locale::En | Locale::PtBr, Msg::IndexUnique) => "unique",
+        (Locale::En, Msg::IndexUnique) => "unique",
+        (Locale::PtBr, Msg::IndexUnique) => "único",
+        (Locale::En | Locale::PtBr, Msg::IndexTtl) => "TTL {secs}s",
+        (Locale::En, Msg::IndexPartial) => "partial",
+        (Locale::PtBr, Msg::IndexPartial) => "parcial",
         (Locale::En, Msg::ResultTitle) => "{n}{more} rows",
         (Locale::PtBr, Msg::ResultTitle) => "{n}{more} linhas",
         (Locale::En, Msg::ResultStopped) => "stopped",
@@ -1829,6 +2484,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::OutputError) => "erro: {msg}",
         (Locale::En, Msg::OutputCancelled) => "cancelled",
         (Locale::PtBr, Msg::OutputCancelled) => "cancelada",
+        (Locale::En, Msg::HistoryMayHaveStayed) => " (some of what it wrote may have stayed)",
+        (Locale::PtBr, Msg::HistoryMayHaveStayed) => " (parte do que gravou pode ter ficado)",
+        (Locale::En, Msg::OutputPartial) => "partial: ",
+        (Locale::PtBr, Msg::OutputPartial) => "parcial: ",
         (Locale::En, Msg::ResultErrorPrefix) => "Error: ",
         (Locale::PtBr, Msg::ResultErrorPrefix) => "Erro: ",
         (Locale::En, Msg::KeyRun) => "Run statement",
@@ -2147,6 +2806,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::WorkerDied) => "Erro interno na sessão: {message}",
         (Locale::En, Msg::Draining) => "Discarding the result…",
         (Locale::PtBr, Msg::Draining) => "Descartando resultado…",
+        (Locale::En, Msg::TxAskedOver) => "That transaction is already over: nothing was done.",
+        (Locale::PtBr, Msg::TxAskedOver) => "Aquela transação já terminou: nada foi feito.",
         (Locale::En, Msg::NoTransaction) => "No open transaction",
         (Locale::PtBr, Msg::NoTransaction) => "Nenhuma transação aberta",
         (Locale::En, Msg::TxCloseTitle) => "Open transaction",
@@ -2413,6 +3074,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiStatusThinking) => "pensando…",
         (Locale::En, Msg::AiStatusRunningSql) => "running SQL…",
         (Locale::PtBr, Msg::AiStatusRunningSql) => "executando SQL…",
+        (Locale::En, Msg::AiStatusConnecting) => "connecting…",
+        (Locale::PtBr, Msg::AiStatusConnecting) => "conectando…",
+        (Locale::En, Msg::AiStatusWaitingTurn) => "waiting for the command before it…",
+        (Locale::PtBr, Msg::AiStatusWaitingTurn) => "esperando o comando anterior…",
         (Locale::En, Msg::AiStatusError) => "error: {msg}",
         (Locale::PtBr, Msg::AiStatusError) => "erro: {msg}",
         (Locale::En, Msg::AiYou) => "you",
@@ -2473,6 +3138,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiConfirmDestructive) => "{reason} numa conexão de produção.",
         (Locale::En, Msg::AiConfirmConnection) => "Connection: {name}",
         (Locale::PtBr, Msg::AiConfirmConnection) => "Conexão: {name}",
+        (Locale::En, Msg::AiConfirmMoved) => {
+            "Nothing ran: the database is no longer the one you were asked about."
+        }
+        (Locale::PtBr, Msg::AiConfirmMoved) => {
+            "Nada foi executado: o banco não é mais o da pergunta anterior."
+        }
+        (Locale::En, Msg::AiConfirmUnread) => {
+            "It has not run yet: the server had not said which database the agent's session is in."
+        }
+        (Locale::PtBr, Msg::AiConfirmUnread) => {
+            "Ainda não foi executado: o servidor não tinha dito em que banco está a sessão do agente."
+        }
         (Locale::En, Msg::AiWaitingConfirm) => {
             "waiting for your confirmation: focus this AI tab to answer"
         }
@@ -2489,6 +3166,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiCallCancelled) => "cancelada",
         (Locale::En, Msg::AiCallTimeout) => "timed out after {secs} s",
         (Locale::PtBr, Msg::AiCallTimeout) => "tempo esgotado após {secs} s",
+        (Locale::En, Msg::AiCallConnectTimeout) => "the connection did not open in {secs} s",
+        (Locale::PtBr, Msg::AiCallConnectTimeout) => "a conexão não abriu em {secs} s",
+        (Locale::En, Msg::AiCallDatabaseUnknown) => {
+            "nothing ran: the server does not say which database the session is in ({msg})"
+        }
+        (Locale::PtBr, Msg::AiCallDatabaseUnknown) => {
+            "nada foi executado: o servidor não diz em que banco a sessão está ({msg})"
+        }
         (Locale::En, Msg::AiCallStructureTimeout) => {
             "loading the structure timed out after {secs} s"
         }
@@ -2673,8 +3358,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CopiedCell) => "Valor copiado",
         (Locale::En, Msg::CopiedRows) => "{n} rows copied ({format})",
         (Locale::PtBr, Msg::CopiedRows) => "{n} linhas copiadas ({format})",
+        (Locale::En, Msg::CopiedText) => "Text copied ({n} lines)",
+        (Locale::PtBr, Msg::CopiedText) => "Texto copiado ({n} linhas)",
         (Locale::En, Msg::NoCell) => "No cell selected",
         (Locale::PtBr, Msg::NoCell) => "Nenhuma célula selecionada",
+        (Locale::En, Msg::ResultTextGridOnly) => "This works in the grid; {key} goes back to it.",
+        (Locale::PtBr, Msg::ResultTextGridOnly) => "Isto funciona na grade; {key} volta para ela.",
         (Locale::En, Msg::KeyViewCell) => "View value",
         (Locale::PtBr, Msg::KeyViewCell) => "Ver valor",
         (Locale::En, Msg::KeyViewSql) => "View full SQL",
@@ -2739,6 +3428,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ExportFailed) => "Falha ao exportar: {msg}",
         (Locale::En, Msg::ExportCancelled) => "Export cancelled",
         (Locale::PtBr, Msg::ExportCancelled) => "Exportação cancelada",
+        (Locale::En, Msg::ExportColumnsLeftOut) => {
+            "{n} column(s) appeared after the header and were left out; JSON and JSON Lines include every column."
+        }
+        (Locale::PtBr, Msg::ExportColumnsLeftOut) => {
+            "{n} coluna(s) apareceram depois do cabeçalho e ficaram de fora; JSON e JSON Lines incluem todas as colunas."
+        }
         (Locale::En, Msg::ExportDirMissing) => "Folder does not exist: {dir}",
         (Locale::PtBr, Msg::ExportDirMissing) => "A pasta não existe: {dir}",
         (Locale::En, Msg::ExportInProgress) => {
@@ -2960,6 +3655,563 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FormSshDefault) => "(padrão: {value})",
         (Locale::En, Msg::FormSshDefaultKey) => "(default)",
         (Locale::PtBr, Msg::FormSshDefaultKey) => "(padrão)",
+        (Locale::En, Msg::FormUriInvalid) => "Not a MongoDB URI (mongodb:// or mongodb+srv://).",
+        (Locale::PtBr, Msg::FormUriInvalid) => {
+            "Não é uma URI do MongoDB (mongodb:// ou mongodb+srv://)."
+        }
+        (Locale::En, Msg::FormUriNoHost) => "The URI has no host.",
+        (Locale::PtBr, Msg::FormUriNoHost) => "A URI não tem host.",
+        (Locale::En, Msg::FormUriBadPort) => "The URI's port is not a number from 1 to 65535.",
+        (Locale::PtBr, Msg::FormUriBadPort) => "A porta da URI não é um número de 1 a 65535.",
+        (Locale::En, Msg::FormUriEncoding) => "The URI has an invalid % escape.",
+        (Locale::PtBr, Msg::FormUriEncoding) => "A URI tem um escape % inválido.",
+        (Locale::En, Msg::FormUriSecret) => {
+            "The URI option {name} holds a secret and is not saved; remove it."
+        }
+        (Locale::PtBr, Msg::FormUriSecret) => {
+            "A opção {name} da URI guarda um segredo e não é gravada; tire-a."
+        }
+        (Locale::En, Msg::FormUriMechanism) => {
+            "Authentication {name} is not supported yet (SCRAM only)."
+        }
+        (Locale::PtBr, Msg::FormUriMechanism) => {
+            "A autenticação {name} ainda não é suportada (só SCRAM)."
+        }
+        (Locale::En, Msg::FormUriUnencoded) => {
+            "Percent-encode @, / and ? in the user and password (%40, %2F, %3F), and @ in the database and options."
+        }
+        (Locale::PtBr, Msg::FormUriUnencoded) => {
+            "Codifique @, / e ? no usuário e na senha (%40, %2F, %3F), e @ no database e nas opções."
+        }
+        (Locale::En, Msg::FormUriSrvPort) => "A mongodb+srv:// URI takes no port.",
+        (Locale::PtBr, Msg::FormUriSrvPort) => "Uma URI mongodb+srv:// não leva porta.",
+        (Locale::En, Msg::FormUri) => "Paste URI",
+        (Locale::PtBr, Msg::FormUri) => "Colar URI",
+        (Locale::En | Locale::PtBr, Msg::FormSrv) => "SRV",
+        (Locale::En, Msg::FormAuthSource) => "Auth source",
+        (Locale::PtBr, Msg::FormAuthSource) => "Base de auth",
+        (Locale::En | Locale::PtBr, Msg::FormReplicaSet) => "Replica set",
+        (Locale::En, Msg::FormMongoOptions) => "Options",
+        (Locale::PtBr, Msg::FormMongoOptions) => "Opções",
+        (Locale::En, Msg::FormTlsMongoDefault) => "default",
+        (Locale::PtBr, Msg::FormTlsMongoDefault) => "padrão",
+        (Locale::En, Msg::FormUriHint) => "mongodb:// or mongodb+srv://, fills the fields",
+        (Locale::PtBr, Msg::FormUriHint) => "mongodb:// ou mongodb+srv://, preenche os campos",
+        (Locale::En, Msg::FormUriFirstHost) => {
+            "Kept the first of {n} hosts; the driver finds the other members from it."
+        }
+        (Locale::PtBr, Msg::FormUriFirstHost) => {
+            "Ficou o primeiro de {n} hosts; o driver encontra os outros membros a partir dele."
+        }
+        (Locale::En, Msg::FormSrvSsh) => {
+            "mongodb+srv:// does not go through an SSH tunnel; turn SRV off and use one member's host."
+        }
+        (Locale::PtBr, Msg::FormSrvSsh) => {
+            "mongodb+srv:// não passa por túnel SSH; desligue o SRV e use o host de um membro."
+        }
+        (Locale::En, Msg::FormMongoProxySsh) => {
+            "The proxy options cannot be used with an SSH tunnel."
+        }
+        (Locale::PtBr, Msg::FormMongoProxySsh) => "As opções de proxy não combinam com túnel SSH.",
+        (Locale::En, Msg::FormMongoOptionsRefused) => {
+            "Options: remove passwords, key files and authentication other than SCRAM."
+        }
+        (Locale::PtBr, Msg::FormMongoOptionsRefused) => {
+            "Opções: tire senhas, arquivos de chave e autenticação que não seja SCRAM."
+        }
+        (Locale::En, Msg::MongoExplainOutsideTx) => {
+            "The plan does not see what the open transaction wrote."
+        }
+        (Locale::PtBr, Msg::MongoExplainOutsideTx) => {
+            "O plano não vê o que a transação aberta escreveu."
+        }
+        (Locale::En, Msg::MongoFormatSqlOnly) => {
+            "Formatting is for SQL; MongoDB scripts are left as they are."
+        }
+        (Locale::PtBr, Msg::MongoFormatSqlOnly) => {
+            "A formatação é para SQL; scripts do MongoDB ficam como estão."
+        }
+        (Locale::En, Msg::MongoTxOpened) => {
+            "Transaction open for about {secs} s: {commit} commits, {rollback} rolls back."
+        }
+        (Locale::PtBr, Msg::MongoTxOpened) => {
+            "Transação aberta por cerca de {secs} s: {commit} confirma, {rollback} desfaz."
+        }
+        (Locale::En, Msg::MongoStandaloneNoTx) => {
+            "Standalone MongoDB server: no transactions, writes are saved at once."
+        }
+        (Locale::PtBr, Msg::MongoStandaloneNoTx) => {
+            "MongoDB standalone: sem transações, cada escrita é salva na hora."
+        }
+        (Locale::En, Msg::AiMongoStandalone) => {
+            "Standalone MongoDB: no transactions to confirm, so use the Read-only mode."
+        }
+        (Locale::PtBr, Msg::AiMongoStandalone) => {
+            "MongoDB standalone: sem transação para confirmar, use o modo Leitura."
+        }
+        (Locale::En, Msg::MongoReadOnlyRefused) => {
+            "Read-only session: {op} ({class}) was refused before reaching the server."
+        }
+        (Locale::PtBr, Msg::MongoReadOnlyRefused) => {
+            "Sessão somente leitura: {op} ({class}) foi recusado antes de chegar ao servidor."
+        }
+        (Locale::En, Msg::MongoRefusedAdmin) => {
+            "{op} is an administrative command, which does not run outside the app."
+        }
+        (Locale::PtBr, Msg::MongoRefusedAdmin) => {
+            "{op} é um comando administrativo, que não roda fora do aplicativo."
+        }
+        (Locale::En, Msg::MongoRefusedProduction) => {
+            "{op} ({class}) does not run on a production connection outside the app."
+        }
+        (Locale::PtBr, Msg::MongoRefusedProduction) => {
+            "{op} ({class}) não roda numa conexão de produção fora do aplicativo."
+        }
+        (Locale::En, Msg::MongoOpDeclined) => "{op} was not confirmed; the script stopped there.",
+        (Locale::PtBr, Msg::MongoOpDeclined) => "{op} não foi confirmada; o script parou ali.",
+        (Locale::En, Msg::MongoConfirmOp) => "The script is waiting. Run this operation?",
+        (Locale::PtBr, Msg::MongoConfirmOp) => "O script está esperando. Rodar esta operação?",
+        (Locale::En, Msg::MongoConfirmCapped) => {
+            "Capped collection: new documents remove the oldest ones."
+        }
+        (Locale::PtBr, Msg::MongoConfirmCapped) => {
+            "Coleção capped: documentos novos apagam os mais antigos."
+        }
+        (Locale::En, Msg::AiConfirmOp) => "The agent is waiting. Run this operation?",
+        (Locale::PtBr, Msg::AiConfirmOp) => "O agente está esperando. Rodar esta operação?",
+        (Locale::En, Msg::AiConfirmOpHint) => "y run · n/Esc decline",
+        (Locale::PtBr, Msg::AiConfirmOpHint) => "y roda · n/Esc recusa",
+        (Locale::En, Msg::AiConfirmOpScrollHint) => "y run · n/Esc decline · ↑↓ scroll",
+        (Locale::PtBr, Msg::AiConfirmOpScrollHint) => "y roda · n/Esc recusa · ↑↓ rola",
+        (Locale::En, Msg::MongoConfirmLeavesTx) => {
+            "This runs outside the transaction and cannot be rolled back."
+        }
+        (Locale::PtBr, Msg::MongoConfirmLeavesTx) => {
+            "Isto roda fora da transação e não pode ser desfeito."
+        }
+        (Locale::En, Msg::MongoConfirmSavesEarlier) => "It also saves what you wrote before it.",
+        (Locale::PtBr, Msg::MongoConfirmSavesEarlier) => "Também salva o que você escreveu antes.",
+        (Locale::En, Msg::AiConfirmSavesEarlier) => "It also saves what the agent wrote before it.",
+        (Locale::PtBr, Msg::AiConfirmSavesEarlier) => "Também salva o que o agente escreveu antes.",
+        (Locale::En, Msg::AiWritesSaved) => "Saved",
+        (Locale::PtBr, Msg::AiWritesSaved) => "Salvas",
+        (Locale::En, Msg::AiWritesNotSaved) => "Not saved",
+        (Locale::PtBr, Msg::AiWritesNotSaved) => "Não salvas",
+        (Locale::En, Msg::AiWritesUnknown) => "Nobody knows whether these were saved: check the data",
+        (Locale::PtBr, Msg::AiWritesUnknown) => "Ninguém sabe se estas foram salvas: confira os dados",
+        (Locale::En, Msg::AiWritesWaiting) => "In the open transaction",
+        (Locale::PtBr, Msg::AiWritesWaiting) => "Na transação aberta",
+        (Locale::En, Msg::AiWritesEarlier) => "what earlier statements wrote",
+        (Locale::PtBr, Msg::AiWritesEarlier) => "o que comandos anteriores escreveram",
+        (Locale::En, Msg::AiWritesOneStatement) => "what one statement wrote",
+        (Locale::PtBr, Msg::AiWritesOneStatement) => "o que um comando escreveu",
+        (Locale::En, Msg::AiWritesStatements) => "what {n} statements wrote",
+        (Locale::PtBr, Msg::AiWritesStatements) => "o que {n} comandos escreveram",
+        (Locale::En, Msg::AiWritesInto) => "{method} into {place}",
+        (Locale::PtBr, Msg::AiWritesInto) => "{method} para {place}",
+        (Locale::En, Msg::AiWritesOn) => "{method} on {place}",
+        (Locale::PtBr, Msg::AiWritesOn) => "{method} em {place}",
+        (Locale::En, Msg::AiWritesTimes) => "{n} times",
+        (Locale::PtBr, Msg::AiWritesTimes) => "{n} vezes",
+        (Locale::En, Msg::AiWritesPartial) => "it may have changed only some documents",
+        (Locale::PtBr, Msg::AiWritesPartial) => "pode ter mudado só alguns documentos",
+        (Locale::En, Msg::AiWritesMore) => "{n} more between {from} and {to}, not listed",
+        (Locale::PtBr, Msg::AiWritesMore) => "mais {n} entre {from} e {to}, fora da lista",
+        (Locale::En, Msg::AiWritesStatus) => {
+            "Agent's writes: {counts}. AI tab: {key}."
+        }
+        (Locale::PtBr, Msg::AiWritesStatus) => {
+            "Escritas do agente: {counts}. Aba IA: {key}."
+        }
+        (Locale::En, Msg::AiWritesExpired) => {
+            "The server ended the transaction. Lost writes: {n}. AI tab: {key}."
+        }
+        (Locale::PtBr, Msg::AiWritesExpired) => {
+            "O servidor encerrou a transação. Perdidas: {n}. Aba IA: {key}."
+        }
+        (Locale::En, Msg::AiWritesCountSaved) => "saved {n}",
+        (Locale::PtBr, Msg::AiWritesCountSaved) => "salvas {n}",
+        (Locale::En, Msg::AiWritesCountLost) => "lost {n}",
+        (Locale::PtBr, Msg::AiWritesCountLost) => "perdidas {n}",
+        (Locale::En, Msg::AiWritesCountUnknown) => "unknown {n}",
+        (Locale::PtBr, Msg::AiWritesCountUnknown) => "incertas {n}",
+        (Locale::En, Msg::AiQuestionWaiting) => "{key}: {title}'s agent waits for you",
+        (Locale::PtBr, Msg::AiQuestionWaiting) => "{key}: agente de {title} espera você",
+        (Locale::En, Msg::AiStatusRunningScript) => "running the script…",
+        (Locale::PtBr, Msg::AiStatusRunningScript) => "executando o script…",
+        (Locale::En, Msg::AiCallNotScript) => "This call has no script",
+        (Locale::PtBr, Msg::AiCallNotScript) => "Esta chamada não tem script",
+        (Locale::En, Msg::AiCopiedScript) => "Script copied",
+        (Locale::PtBr, Msg::AiCopiedScript) => "Script copiado",
+        (Locale::En, Msg::MongoConfirmOpHint) => "y run · n/Esc stop the script",
+        (Locale::PtBr, Msg::MongoConfirmOpHint) => "y roda · n/Esc para o script",
+        (Locale::En, Msg::MongoConfirmOpScrollHint) => "y run · n/Esc stop the script · ↑↓ scroll",
+        (Locale::PtBr, Msg::MongoConfirmOpScrollHint) => "y roda · n/Esc para o script · ↑↓ rola",
+        (Locale::En, Msg::MongoQuestionWaiting) => {
+            "{title}: an operation is waiting for your confirmation"
+        }
+        (Locale::PtBr, Msg::MongoQuestionWaiting) => {
+            "{title}: uma operação espera a sua confirmação"
+        }
+        (Locale::En, Msg::MongoWaiting) => "Waiting for confirmation",
+        (Locale::PtBr, Msg::MongoWaiting) => "Esperando confirmação",
+        (Locale::En, Msg::MongoBulkOperations) => "{n} operations ({kinds}): ",
+        (Locale::PtBr, Msg::MongoBulkOperations) => "{n} operações ({kinds}): ",
+        (Locale::En, Msg::MongoBulkDestructive) => "{n} operations ({kinds}), {k} destructive: ",
+        (Locale::PtBr, Msg::MongoBulkDestructive) => "{n} operações ({kinds}), {k} destrutivas: ",
+        (Locale::En, Msg::MongoBulkAllAdmin) => "{n} operations ({kinds}), all administrative: ",
+        (Locale::PtBr, Msg::MongoBulkAllAdmin) => {
+            "{n} operações ({kinds}), todas administrativas: "
+        }
+        (Locale::En, Msg::MongoInsertDocuments) => "{n} documents, {size}, the first: ",
+        (Locale::PtBr, Msg::MongoInsertDocuments) => "{n} documentos, {size}, o primeiro: ",
+        (Locale::En, Msg::MongoQuestionPart) => "Only part of this operation is shown.",
+        (Locale::PtBr, Msg::MongoQuestionPart) => "Só uma parte desta operação é mostrada.",
+        (Locale::En | Locale::PtBr, Msg::MongoQuestionTooLong) => {
+            "This operation is too long to be shown to the person who must approve it ({n} characters, at most {max}). Use a smaller operation."
+        }
+        (Locale::En, Msg::MongoClassWrite) => "write",
+        (Locale::PtBr, Msg::MongoClassWrite) => "escrita",
+        (Locale::En, Msg::MongoClassDestructive) => "destructive",
+        (Locale::PtBr, Msg::MongoClassDestructive) => "destrutiva",
+        (Locale::En, Msg::MongoClassAdmin) => "administrative",
+        (Locale::PtBr, Msg::MongoClassAdmin) => "administrativa",
+        (Locale::En, Msg::MongoOutputCut) => "… output cut at 1 MB",
+        (Locale::PtBr, Msg::MongoOutputCut) => "… saída cortada em 1 MB",
+        (Locale::En, Msg::MongoOutOfMemory) => {
+            "The script used more than {mb} MB of memory and was stopped."
+        }
+        (Locale::PtBr, Msg::MongoOutOfMemory) => {
+            "O script usou mais de {mb} MB de memória e foi parado."
+        }
+        (Locale::En, Msg::MongoTooDeep) => {
+            "The value is nested more than {n} levels deep (or refers to itself)."
+        }
+        (Locale::PtBr, Msg::MongoTooDeep) => {
+            "O valor tem mais de {n} níveis de aninhamento (ou refere a si mesmo)."
+        }
+        (Locale::En, Msg::MongoTooLarge) => {
+            "The value is larger than {mb} MB, MongoDB's document limit."
+        }
+        (Locale::PtBr, Msg::MongoTooLarge) => {
+            "O valor passa de {mb} MB, o limite de documento do MongoDB."
+        }
+        (Locale::En, Msg::MongoUnhandledRejection) => {
+            "A promise was rejected and nothing handled it."
+        }
+        (Locale::PtBr, Msg::MongoUnhandledRejection) => {
+            "Uma promessa foi rejeitada e nada tratou a rejeição."
+        }
+        (Locale::En, Msg::MongoPromisePending) => {
+            "The script ended with a promise that never settles."
+        }
+        (Locale::PtBr, Msg::MongoPromisePending) => {
+            "O script terminou com uma promessa que nunca se resolve."
+        }
+        (Locale::En, Msg::MongoUnsupportedValue) => {
+            "A value of type {type} cannot be converted to BSON."
+        }
+        (Locale::PtBr, Msg::MongoUnsupportedValue) => {
+            "Um valor do tipo {type} não pode ser convertido para BSON."
+        }
+        (Locale::En, Msg::MongoInvalidBsonValue) => "Invalid value for {type}: {value}.",
+        (Locale::PtBr, Msg::MongoInvalidBsonValue) => "Valor inválido para {type}: {value}.",
+        (Locale::En, Msg::MongoBsonOutOfRange) => "{value} is out of range for {type}.",
+        (Locale::PtBr, Msg::MongoBsonOutOfRange) => "{value} está fora do intervalo de {type}.",
+        (Locale::En, Msg::MongoNoMethod) => "'{name}' is not a method of {kind}. Available: {list}",
+        (Locale::PtBr, Msg::MongoNoMethod) => {
+            "'{name}' não é um método de {kind}. Disponíveis: {list}"
+        }
+        (Locale::En, Msg::MongoKindDatabase) => "a database",
+        (Locale::PtBr, Msg::MongoKindDatabase) => "um database",
+        (Locale::En, Msg::MongoKindCollection) => "a collection",
+        (Locale::PtBr, Msg::MongoKindCollection) => "uma coleção",
+        (Locale::En, Msg::MongoKindCursor) => "a cursor",
+        (Locale::PtBr, Msg::MongoKindCursor) => "um cursor",
+        (Locale::En, Msg::MongoCursorUsed) => {
+            "This cursor was already read; run the query again to change it."
+        }
+        (Locale::PtBr, Msg::MongoCursorUsed) => {
+            "Este cursor já foi lido; rode a consulta de novo para mudá-lo."
+        }
+        (Locale::En, Msg::MongoExplainUsed) => {
+            "cursor.explain: the cursor was already read."
+        }
+        (Locale::PtBr, Msg::MongoExplainUsed) => "cursor.explain: o cursor já foi lido.",
+        (Locale::En, Msg::MongoExplainRan) => {
+            "cursor.explain: this pipeline writes ({stage}) and has already run. Explain it without that stage."
+        }
+        (Locale::PtBr, Msg::MongoExplainRan) => {
+            "cursor.explain: este pipeline escreve ({stage}) e já foi executado. Peça o explain sem esse estágio."
+        }
+        (Locale::En, Msg::MongoExplainVerbosity) => {
+            "cursor.explain: unknown verbosity (it takes: {list})"
+        }
+        (Locale::PtBr, Msg::MongoExplainVerbosity) => {
+            "cursor.explain: verbosidade desconhecida (aceita: {list})"
+        }
+        (Locale::En, Msg::MongoExplainNeedsCursor) => {
+            "Explain needs a statement that ends with a find or an aggregate, not yet read."
+        }
+        (Locale::PtBr, Msg::MongoExplainNeedsCursor) => {
+            "O explain precisa de um statement que termine com um find ou um aggregate, ainda não lido."
+        }
+        (Locale::En, Msg::MongoExplainRefused) => "Explain runs only reads: {op} was not run.",
+        (Locale::PtBr, Msg::MongoExplainRefused) => {
+            "O explain só roda leituras: {op} não foi executado."
+        }
+        (Locale::En, Msg::MongoExplainTxCursor) => {
+            "Explain runs outside the open transaction, and this cursor was read in it."
+        }
+        (Locale::PtBr, Msg::MongoExplainTxCursor) => {
+            "O explain roda fora da transação aberta, e este cursor era lido nela."
+        }
+        (Locale::En, Msg::MongoReadConcernInTx) => {
+            "A read in a transaction takes no readConcern."
+        }
+        (Locale::PtBr, Msg::MongoReadConcernInTx) => {
+            "Uma leitura numa transação não aceita readConcern."
+        }
+        (Locale::En, Msg::MongoReadConcernInScript) => {
+            "This script runs in a transaction: a read in it takes no readConcern."
+        }
+        (Locale::PtBr, Msg::MongoReadConcernInScript) => {
+            "Este script roda numa transação: uma leitura nele não aceita readConcern."
+        }
+        (Locale::En, Msg::MongoReadConcernLevel) => {
+            "{op}: unknown readConcern level {level} (it takes: {list})"
+        }
+        (Locale::PtBr, Msg::MongoReadConcernLevel) => {
+            "{op}: nível de readConcern desconhecido {level} (aceita: {list})"
+        }
+        (Locale::En, Msg::MongoReadConcernWrites) => {
+            "aggregate: a pipeline with {stage} takes no linearizable readConcern."
+        }
+        (Locale::PtBr, Msg::MongoReadConcernWrites) => {
+            "aggregate: um pipeline com {stage} não aceita readConcern linearizable."
+        }
+        (Locale::En, Msg::MongoCursorTxEnded) => {
+            "This cursor was read in a transaction that ended; read it whole first, with toArray()."
+        }
+        (Locale::PtBr, Msg::MongoCursorTxEnded) => {
+            "Este cursor era lido numa transação que terminou; leia-o inteiro antes, com toArray()."
+        }
+        (Locale::En, Msg::MongoCommitUnknown) => {
+            "The server did not confirm the commit: what was in the transaction may have been saved. Check the data before you run it again."
+        }
+        (Locale::PtBr, Msg::MongoCommitUnknown) => {
+            "O servidor não confirmou o commit: o que estava na transação pode ter sido salvo. Confira os dados antes de rodar de novo."
+        }
+        (Locale::En, Msg::MongoTxCommitNotSent) => {
+            "Commit not sent: the server is not answering. Try again, or roll back."
+        }
+        (Locale::PtBr, Msg::MongoTxCommitNotSent) => {
+            "Confirmação não enviada: o servidor não responde. Tente de novo ou desfaça."
+        }
+        (Locale::En, Msg::MongoTxFailed) => "The transaction failed: {error}",
+        (Locale::PtBr, Msg::MongoTxFailed) => "A transação falhou: {error}",
+        (Locale::En, Msg::MongoTxUndone) => "The transaction was undone: {error}",
+        (Locale::PtBr, Msg::MongoTxUndone) => "A transação foi desfeita: {error}",
+        (Locale::En, Msg::MongoTxInterrupted) => "an operation in it was interrupted",
+        (Locale::PtBr, Msg::MongoTxInterrupted) => "uma operação dela foi interrompida",
+        (Locale::En, Msg::MongoTxExpired) => {
+            "The server ended the transaction (60 s by default): nothing in it was saved."
+        }
+        (Locale::PtBr, Msg::MongoTxExpired) => {
+            "O servidor encerrou a transação (60 s por padrão): nada dela foi salvo."
+        }
+        (Locale::En, Msg::MongoTxCheckFailed) => {
+            "The transaction failed and was undone: nothing in it was saved."
+        }
+        (Locale::PtBr, Msg::MongoTxCheckFailed) => {
+            "A transação falhou e foi desfeita: nada dela foi salvo."
+        }
+        (Locale::En, Msg::MongoTxSavedBy) => {
+            "{op} saved what was written before it: it cannot run in a transaction."
+        }
+        (Locale::PtBr, Msg::MongoTxSavedBy) => {
+            "{op} salvou o que foi escrito antes: não pode rodar em uma transação."
+        }
+        (Locale::En, Msg::MongoNotBound) => "'{name}' must be called on {kind}.",
+        (Locale::PtBr, Msg::MongoNotBound) => "'{name}' precisa ser chamado em {kind}.",
+        (Locale::En, Msg::MongoArgDocument) => "{op}: argument {n} must be a document.",
+        (Locale::PtBr, Msg::MongoArgDocument) => {
+            "{op}: o argumento {n} precisa ser um documento."
+        }
+        (Locale::En, Msg::MongoArgDocuments) => {
+            "{op}: argument {n} must be an array of documents."
+        }
+        (Locale::PtBr, Msg::MongoArgDocuments) => {
+            "{op}: o argumento {n} precisa ser um array de documentos."
+        }
+        (Locale::En, Msg::MongoArgString) => "{op}: argument {n} must be a string.",
+        (Locale::PtBr, Msg::MongoArgString) => "{op}: o argumento {n} precisa ser uma string.",
+        (Locale::En, Msg::MongoArgNumber) => "{op}: argument {n} is not a valid number.",
+        (Locale::PtBr, Msg::MongoArgNumber) => "{op}: o argumento {n} não é um número válido.",
+        (Locale::En, Msg::MongoArgPipeline) => {
+            "{op}: the pipeline must be an array of documents."
+        }
+        (Locale::PtBr, Msg::MongoArgPipeline) => {
+            "{op}: o pipeline precisa ser um array de documentos."
+        }
+        (Locale::En, Msg::MongoInfosFilter) => {
+            "getCollectionInfos takes only equality filters, such as {name: \"orders\"}."
+        }
+        (Locale::PtBr, Msg::MongoInfosFilter) => {
+            "getCollectionInfos aceita só filtros de igualdade, como {name: \"pedidos\"}."
+        }
+        (Locale::En, Msg::MongoTooManyCursors) => {
+            "Too many open cursors (at most {n}); a cursor nothing refers to any more is \
+             closed after the statement."
+        }
+        (Locale::PtBr, Msg::MongoTooManyCursors) => {
+            "Cursores abertos demais (no máximo {n}); um cursor a que nada mais se refere é \
+             fechado depois da instrução."
+        }
+        (Locale::En, Msg::MongoCursorMemory) => {
+            "The open cursors hold more than {mb} MiB; read them to the end or let go of \
+             the ones you no longer need."
+        }
+        (Locale::PtBr, Msg::MongoCursorMemory) => {
+            "Os cursores abertos guardam mais de {mb} MiB; leia-os até o fim ou solte os \
+             que não usa mais."
+        }
+        (Locale::En, Msg::MongoSwitchedDb) => "switched to db {name}",
+        (Locale::PtBr, Msg::MongoSwitchedDb) => "banco atual: {name}",
+        (Locale::En, Msg::MongoItNotNeeded) => {
+            "'it' is not needed: the grid loads more documents as you scroll."
+        }
+        (Locale::PtBr, Msg::MongoItNotNeeded) => {
+            "'it' não é necessário: a grade carrega mais documentos conforme você rola."
+        }
+        (Locale::En, Msg::MongoKillOpDenied) => {
+            "the operation was not stopped on the server (no permission for killOp); it ends \
+             there by itself"
+        }
+        (Locale::PtBr, Msg::MongoKillOpDenied) => {
+            "a operação não foi parada no servidor (sem permissão para killOp); ela termina lá \
+             sozinha"
+        }
+        (Locale::En, Msg::MongoContextLost) => {
+            "The previous statement did not stop when cancelled, so the JavaScript engine was \
+             restarted: variables from earlier statements are gone."
+        }
+        (Locale::PtBr, Msg::MongoContextLost) => {
+            "O statement anterior não parou ao ser cancelado e o motor JavaScript foi \
+             reiniciado: as variáveis dos statements anteriores se perderam."
+        }
+        (Locale::En, Msg::MongoWritesKept) => {
+            "Write operations completed before the error: {n}. What they wrote stays."
+        }
+        (Locale::PtBr, Msg::MongoWritesKept) => {
+            "Operações de escrita completadas antes do erro: {n}. O que elas gravaram fica."
+        }
+        (Locale::En, Msg::MongoWritesKeptInFlight) => {
+            "Write operations completed before the error: {n}. One more had no answer and may have been applied. What was written stays."
+        }
+        (Locale::PtBr, Msg::MongoWritesKeptInFlight) => {
+            "Operações de escrita completadas antes do erro: {n}. Mais uma ficou sem resposta e pode ter sido aplicada. O que foi gravado fica."
+        }
+        (Locale::En, Msg::MongoMayBePartial) => {
+            "The operation that failed may have changed some documents before the error."
+        }
+        (Locale::PtBr, Msg::MongoMayBePartial) => {
+            "A operação que falhou pode ter mudado alguns documentos antes do erro."
+        }
+        (Locale::En, Msg::ReplacedRunCancelled) => "Previous statement: {msg}",
+        (Locale::PtBr, Msg::ReplacedRunCancelled) => "Statement anterior: {msg}",
+        (Locale::En, Msg::StoppedRunDone) => "The stopped statement had completed: {summary}",
+        (Locale::PtBr, Msg::StoppedRunDone) => "A execução interrompida já tinha terminado: {summary}",
+        (Locale::En, Msg::MongoCancelledAfterWrites) => {
+            "Cancelled. Write operations completed: {n}; what they wrote stays."
+        }
+        (Locale::PtBr, Msg::MongoCancelledAfterWrites) => {
+            "Cancelado. Operações de escrita completadas: {n}; o que elas gravaram fica."
+        }
+        (Locale::En, Msg::MongoCancelledInFlight) => {
+            "Cancelled. Write operations completed: {n}; one more was running and may have been applied."
+        }
+        (Locale::PtBr, Msg::MongoCancelledInFlight) => {
+            "Cancelado. Operações de escrita completadas: {n}; mais uma estava em andamento e pode ter sido aplicada."
+        }
+        (Locale::En, Msg::MongoSrvWithSsh) => {
+            "mongodb+srv:// cannot go through an SSH tunnel: the tunnel reaches a single host. \
+             Use the host and port of one member."
+        }
+        (Locale::PtBr, Msg::MongoSrvWithSsh) => {
+            "mongodb+srv:// não passa por túnel SSH: o túnel chega a um único host. Use o host e \
+             a porta de um membro."
+        }
+        (Locale::En, Msg::MongoNoCollection) => {
+            "collection '{name}' does not exist in database '{db}'"
+        }
+        (Locale::PtBr, Msg::MongoNoCollection) => "a coleção '{name}' não existe no banco '{db}'",
+        (Locale::En, Msg::MongoWriteConcernFailed) => {
+            "Written, but the write concern failed: {error}"
+        }
+        (Locale::PtBr, Msg::MongoWriteConcernFailed) => {
+            "Gravado, mas o write concern falhou: {error}"
+        }
+        (Locale::En, Msg::MongoInsertManyFailed) => "{error} (documents inserted: {n})",
+        (Locale::PtBr, Msg::MongoInsertManyFailed) => "{error} (documentos inseridos: {n})",
+        (Locale::En, Msg::MongoUnknownOption) => "{op}: unknown option {name} (it takes: {list})",
+        (Locale::PtBr, Msg::MongoUnknownOption) => {
+            "{op}: opção desconhecida {name} (aceita: {list})"
+        }
+        (Locale::En, Msg::MongoUpdateOperators) => {
+            "{op}: the update must have only operators, such as $set."
+        }
+        (Locale::PtBr, Msg::MongoUpdateOperators) => {
+            "{op}: a atualização precisa ter só operadores, como $set."
+        }
+        (Locale::En, Msg::MongoReplacementOperators) => {
+            "{op}: the replacement must not have update operators, such as $set."
+        }
+        (Locale::PtBr, Msg::MongoReplacementOperators) => {
+            "{op}: o documento novo não pode ter operadores de atualização, como $set."
+        }
+        (Locale::En, Msg::MongoNoDocuments) => "{op}: the array has no documents.",
+        (Locale::PtBr, Msg::MongoNoDocuments) => "{op}: o array não tem documentos.",
+        (Locale::En, Msg::MongoUnacknowledged) => {
+            "{op}: a writeConcern with w: 0 is not supported, as the server would not answer."
+        }
+        (Locale::PtBr, Msg::MongoUnacknowledged) => {
+            "{op}: writeConcern com w: 0 não é aceito, porque o servidor não responderia."
+        }
+        (Locale::En, Msg::MongoUndefinedInFilter) => "{op}: {path} is undefined in the filter",
+        (Locale::PtBr, Msg::MongoUndefinedInFilter) => "{op}: {path} é undefined no filtro",
+        (Locale::En, Msg::MongoUndefinedInCommand) => "{op}: {path} is undefined in the command",
+        (Locale::PtBr, Msg::MongoUndefinedInCommand) => "{op}: {path} é undefined no comando",
+        (Locale::En, Msg::MongoBulkFailed) => "{error} (operations completed: {done} of {total})",
+        (Locale::PtBr, Msg::MongoBulkFailed) => {
+            "{error} (operações completadas: {done} de {total})"
+        }
+        (Locale::En, Msg::MongoBulkItem) => {
+            "{op}: [{n}] must be a document with one operation, among: {list}"
+        }
+        (Locale::PtBr, Msg::MongoBulkItem) => {
+            "{op}: [{n}] precisa ser um documento com uma operação, entre: {list}"
+        }
+        (Locale::En, Msg::MongoPathDocument) => "{op}: {path} must be a document.",
+        (Locale::PtBr, Msg::MongoPathDocument) => "{op}: {path} precisa ser um documento.",
+        (Locale::En, Msg::MongoArgBoolean) => "{op}: argument {n} must be true or false.",
+        (Locale::PtBr, Msg::MongoArgBoolean) => "{op}: o argumento {n} precisa ser true ou false.",
+        (Locale::En, Msg::MongoArgIndex) => {
+            "{op}: argument {n} must be the name or the keys of an index, or, in dropIndexes, a list of names."
+        }
+        (Locale::PtBr, Msg::MongoArgIndex) => {
+            "{op}: o argumento {n} precisa ser o nome ou as chaves de um índice ou, em dropIndexes, uma lista de nomes."
+        }
+        (Locale::En, Msg::MongoNotAnOption) => "{op}: {name} is not accepted as an option.",
+        (Locale::PtBr, Msg::MongoNotAnOption) => "{op}: {name} não é aceito como opção.",
+        (Locale::En, Msg::MongoTooManyArguments) => "{op}: too many arguments (at most {max}).",
+        (Locale::PtBr, Msg::MongoTooManyArguments) => "{op}: argumentos demais (no máximo {max}).",
+        (Locale::En, Msg::MongoReturnDocumentConflict) => {
+            "returnDocument and returnNewDocument disagree; use only one of them."
+        }
+        (Locale::PtBr, Msg::MongoReturnDocumentConflict) => {
+            "returnDocument e returnNewDocument se contradizem; use só uma delas."
+        }
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
         (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",
@@ -3172,6 +4424,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnSelectAll) => "Selecionar tudo",
         (Locale::En, Msg::BtnTreeText) => "Tree/Text",
         (Locale::PtBr, Msg::BtnTreeText) => "Árvore/Texto",
+        (Locale::En, Msg::BtnText) => "Text",
+        (Locale::PtBr, Msg::BtnText) => "Texto",
         (Locale::En, Msg::BtnDetails) => "Details",
         (Locale::PtBr, Msg::BtnDetails) => "Detalhes",
         (Locale::En, Msg::BtnExpand) => "Expand",
@@ -3260,6 +4514,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TipNextResult) => "Mostra o próximo resultado",
         (Locale::En, Msg::TipPlanRaw) => "Switch between the plan tree and its text",
         (Locale::PtBr, Msg::TipPlanRaw) => "Alterna entre a árvore do plano e o texto",
+        (Locale::En, Msg::TipResultText) => "Show the result as text (JSON)",
+        (Locale::PtBr, Msg::TipResultText) => "Mostrar o resultado como texto (JSON)",
         (Locale::En, Msg::TipPlanDetails) => "Show the selected node's details",
         (Locale::PtBr, Msg::TipPlanDetails) => "Mostra os detalhes do nó selecionado",
         (Locale::En, Msg::TipPlanExpand) => "Expand or collapse the selected node",
@@ -3548,6 +4804,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CompletionConnNotice) => "metadados de {conn}: {msg}",
         (Locale::En, Msg::KeyReloadSnippets) => "Reload snippets",
         (Locale::PtBr, Msg::KeyReloadSnippets) => "Recarregar snippets",
+        (Locale::En, Msg::KeyShowJavaScript) => "Show generated JavaScript",
+        (Locale::PtBr, Msg::KeyShowJavaScript) => "Mostrar o JavaScript gerado",
+        (Locale::En, Msg::JavaScriptMongoOnly) => "Only a SELECT on a MongoDB connection has JavaScript to show",
+        (Locale::PtBr, Msg::JavaScriptMongoOnly) => "Só um SELECT numa conexão MongoDB tem JavaScript para mostrar",
+        (Locale::En, Msg::AlreadyJavaScript) => "`{part}` is already JavaScript, not a SELECT",
+        (Locale::PtBr, Msg::AlreadyJavaScript) => "`{part}` já é JavaScript, e não um SELECT",
         (Locale::En, Msg::SnippetsReloaded) => "snippets reloaded",
         (Locale::PtBr, Msg::SnippetsReloaded) => "snippets recarregados",
         (Locale::En, Msg::TabWithoutConnection) => "the tab has no connection",
@@ -3644,6 +4906,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyPlanDetails) => "Detalhes do nó do plano",
         (Locale::En, Msg::KeyPlanRaw) => "Plan: tree / raw text",
         (Locale::PtBr, Msg::KeyPlanRaw) => "Plano: árvore / texto bruto",
+        (Locale::En, Msg::KeyResultText) => "Result: grid or text",
+        (Locale::PtBr, Msg::KeyResultText) => "Resultado: grade ou texto",
         (Locale::En, Msg::KeyPlanCopyRaw) => "Copy plan text",
         (Locale::PtBr, Msg::KeyPlanCopyRaw) => "Copiar texto do plano",
         (Locale::En, Msg::WelcomeHeading) => "Welcome to databasetui!",
@@ -3686,6 +4950,270 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::WelcomeSaveFailed) => {
             "Não foi possível criar {path}: {msg}. A tela de boas-vindas volta no próximo início."
         }
+        (Locale::En, Msg::SqlScript) => "`{part}` does not continue the SELECT: check the spelling or, if it is JavaScript, put `;` before it.",
+        (Locale::PtBr, Msg::SqlScript) => "`{part}` não continua o SELECT: confira a escrita ou, se for JavaScript, ponha `;` antes.",
+        (Locale::En, Msg::SqlUnexpected) => "`{part}` is not expected here; what goes here is {wanted}.",
+        (Locale::PtBr, Msg::SqlUnexpected) => "`{part}` não é esperado aqui; o que vai aqui é {wanted}.",
+        (Locale::En, Msg::SqlUnfinished) => "The SELECT is not finished: {wanted} is missing.",
+        (Locale::PtBr, Msg::SqlUnfinished) => "O SELECT não terminou: falta {wanted}.",
+        (Locale::En, Msg::SqlWantedValue) => "a column or a value",
+        (Locale::PtBr, Msg::SqlWantedValue) => "uma coluna ou um valor",
+        (Locale::En, Msg::SqlWantedComparison) => "a comparison, such as `= 1`",
+        (Locale::PtBr, Msg::SqlWantedComparison) => "uma comparação, como `= 1`",
+        (Locale::En, Msg::SqlWantedName) => "a name (between `\"` if it is not a plain word)",
+        (Locale::PtBr, Msg::SqlWantedName) => "um nome (entre `\"` se não é uma palavra simples)",
+        (Locale::En, Msg::SqlWantedCollection) => "a collection (between `\"` if it is not a plain word)",
+        (Locale::PtBr, Msg::SqlWantedCollection) => "uma coleção (entre `\"` se não é uma palavra simples)",
+        (Locale::En, Msg::SqlWantedText) => "a text between `'`",
+        (Locale::PtBr, Msg::SqlWantedText) => "um texto entre `'`",
+        (Locale::En, Msg::SqlWantedCount) => "a whole number",
+        (Locale::PtBr, Msg::SqlWantedCount) => "um número inteiro",
+        (Locale::En, Msg::SqlWantedEither) => "`{a}` or `{b}`",
+        (Locale::PtBr, Msg::SqlWantedEither) => "`{a}` ou `{b}`",
+        (Locale::En, Msg::SqlWantedClause) => "another clause, or `;` to end the SELECT",
+        (Locale::PtBr, Msg::SqlWantedClause) => "outra cláusula, ou `;` para terminar o SELECT",
+        (Locale::En, Msg::SqlClauseOrder) => "`{part}` is repeated or out of order: FROM, JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.",
+        (Locale::PtBr, Msg::SqlClauseOrder) => "`{part}` está repetido ou fora de ordem: FROM, JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.",
+        (Locale::En, Msg::SqlReservedName) => "`{part}` is a word of SQL: to use it as a name, write \"{part}\", with the quotes.",
+        (Locale::PtBr, Msg::SqlReservedName) => "`{part}` é uma palavra do SQL: para usar como nome, escreva \"{part}\", com as aspas.",
+        (Locale::En, Msg::SqlNameEmpty) => "A name cannot be empty.",
+        (Locale::PtBr, Msg::SqlNameEmpty) => "Um nome não pode ser vazio.",
+        (Locale::En, Msg::SqlNameDollar) => "`{part}` cannot be a name: `$` starts an operator. Use another name, or JavaScript.",
+        (Locale::PtBr, Msg::SqlNameDollar) => "`{part}` não pode ser um nome: `$` começa um operador. Use outro nome, ou JavaScript.",
+        (Locale::En, Msg::SqlNameDot) => "`{part}` cannot be a name, with a dot: a path is a.b, with no quotes, and a text goes between `'`.",
+        (Locale::PtBr, Msg::SqlNameDot) => "`{part}` não pode ser um nome, com ponto: um caminho é a.b, sem aspas, e um texto vai entre `'`.",
+        (Locale::En, Msg::SqlNameNul) => "`{part}` cannot be a name: it has the character NUL.",
+        (Locale::PtBr, Msg::SqlNameNul) => "`{part}` não pode ser um nome: tem o caractere NUL.",
+        (Locale::En, Msg::SqlOddCharacter) => "`{part}` has the character {code}, not of SQL: use plain blanks, and `'` around a text.",
+        (Locale::PtBr, Msg::SqlOddCharacter) => "`{part}` tem o caractere {code}, que não é do SQL: use espaços comuns, e `'` em volta de um texto.",
+        (Locale::En, Msg::SqlNameCharacter) => "`{part}` has `{char}`, which a name has only between quotes: put `\"` around it.",
+        (Locale::PtBr, Msg::SqlNameCharacter) => "`{part}` tem `{char}`, que um nome só tem entre aspas: ponha `\"` em volta dele.",
+        (Locale::En, Msg::SqlUnclosedText) => "`{part}` starts a text that does not end: close it with `'`.",
+        (Locale::PtBr, Msg::SqlUnclosedText) => "`{part}` começa um texto que não termina: feche com `'`.",
+        (Locale::En, Msg::SqlUnclosedName) => "`{part}` starts a name that does not end: close it with the same quote.",
+        (Locale::PtBr, Msg::SqlUnclosedName) => "`{part}` começa um nome que não termina: feche com a mesma aspa.",
+        (Locale::En, Msg::SqlUnclosedComment) => "The comment does not end: close it with `*/`.",
+        (Locale::PtBr, Msg::SqlUnclosedComment) => "O comentário não termina: feche com `*/`.",
+        (Locale::En, Msg::SqlParameter) => "`{part}` is a parameter, which a MongoDB tab does not fill in: write the value.",
+        (Locale::PtBr, Msg::SqlParameter) => "`{part}` é um parâmetro, que uma aba do MongoDB não preenche: escreva o valor.",
+        (Locale::En, Msg::SqlWith) => "`WITH` is not accepted: write one SELECT, or JavaScript (`db.c.aggregate([…])`).",
+        (Locale::PtBr, Msg::SqlWith) => "`WITH` não é aceito: escreva um SELECT só, ou JavaScript (`db.c.aggregate([…])`).",
+        (Locale::En, Msg::SqlSetOperation) => "`{part}` is not accepted: run each SELECT, or use JavaScript (`db.c.aggregate([…])`).",
+        (Locale::PtBr, Msg::SqlSetOperation) => "`{part}` não é aceito: rode cada SELECT, ou use JavaScript (`db.c.aggregate([…])`).",
+        (Locale::En, Msg::SqlSubquery) => "A SELECT inside another is not accepted: use a JOIN, or JavaScript (`db.c.aggregate([…])`).",
+        (Locale::PtBr, Msg::SqlSubquery) => "Um SELECT dentro de outro não é aceito: use um JOIN, ou JavaScript (`db.c.aggregate([…])`).",
+        (Locale::En, Msg::SqlWindow) => "A window function (`OVER`) is not accepted: use GROUP BY, or `$setWindowFields` in JavaScript.",
+        (Locale::PtBr, Msg::SqlWindow) => "Uma função de janela (`OVER`) não é aceita: use GROUP BY, ou `$setWindowFields` em JavaScript.",
+        (Locale::En, Msg::SqlNoFrom) => "A SELECT needs a FROM with a collection, and no blank line before it; for a value alone, use JavaScript.",
+        (Locale::PtBr, Msg::SqlNoFrom) => "Um SELECT precisa de um FROM com uma coleção, sem linha em branco antes; para um valor só, use JavaScript.",
+        (Locale::En, Msg::SqlCommaJoin) => "`,` between collections is not accepted: use `JOIN … ON a.x = b.y`.",
+        (Locale::PtBr, Msg::SqlCommaJoin) => "`,` entre coleções não é aceita: use `JOIN … ON a.x = b.y`.",
+        (Locale::En, Msg::SqlRightJoin) => "`RIGHT JOIN` is not accepted: swap the two collections and use `LEFT JOIN`.",
+        (Locale::PtBr, Msg::SqlRightJoin) => "`RIGHT JOIN` não é aceito: troque a ordem das duas coleções e use `LEFT JOIN`.",
+        (Locale::En, Msg::SqlOtherJoin) => "`{part}` is not accepted: use `JOIN` or `LEFT JOIN` with an `ON`, or JavaScript.",
+        (Locale::PtBr, Msg::SqlOtherJoin) => "`{part}` não é aceito: use `JOIN` ou `LEFT JOIN` com um `ON`, ou JavaScript.",
+        (Locale::En, Msg::SqlJoinByName) => "`{part}` is not accepted: say the fields that match, as in `ON a.x = b.x`.",
+        (Locale::PtBr, Msg::SqlJoinByName) => "`{part}` não é aceito: diga os campos que combinam, como em `ON a.x = b.x`.",
+        (Locale::En, Msg::SqlArrayIndex) => "`{part}`, a position in an array, is not accepted: use JavaScript (`$arrayElemAt`).",
+        (Locale::PtBr, Msg::SqlArrayIndex) => "`{part}`, uma posição num array, não é aceita: use JavaScript (`$arrayElemAt`).",
+        (Locale::En, Msg::SqlCastOperator) => "`::` is not accepted: use `CAST(value AS type)`.",
+        (Locale::PtBr, Msg::SqlCastOperator) => "`::` não é aceito: use `CAST(valor AS tipo)`.",
+        (Locale::En, Msg::SqlCastBoolean) => "`{part}` is not accepted in CAST, as any text would be true: use `CASE WHEN a = 'yes' THEN TRUE …`.",
+        (Locale::PtBr, Msg::SqlCastBoolean) => "`{part}` não é aceito no CAST, pois todo texto seria verdadeiro: use `CASE WHEN a = 'sim' THEN TRUE …`.",
+        (Locale::En, Msg::SqlCastSize) => "`{part}` is not accepted: use the type with no size, and `ROUND` or `SUBSTRING` for the size.",
+        (Locale::PtBr, Msg::SqlCastSize) => "`{part}` não é aceito: use o tipo sem tamanho, e `ROUND` ou `SUBSTRING` para o tamanho.",
+        (Locale::En, Msg::SqlCastType) => "`{part}` is not a type of CAST here: use {list}.",
+        (Locale::PtBr, Msg::SqlCastType) => "`{part}` não é um tipo do CAST aqui: use {list}.",
+        (Locale::En, Msg::SqlNullComparison) => "`{part}` is never true, as nothing equals NULL: use `IS NULL` or `IS NOT NULL`.",
+        (Locale::PtBr, Msg::SqlNullComparison) => "`{part}` nunca é verdadeiro, pois nada é igual a NULL: use `IS NULL` ou `IS NOT NULL`.",
+        (Locale::En, Msg::SqlNullLimit) => "`{part}` has a NULL limit, which compares with nothing: compare with the other one alone.",
+        (Locale::PtBr, Msg::SqlNullLimit) => "`{part}` tem um limite NULL, que não se compara com nada: compare só com o outro.",
+        (Locale::En, Msg::SqlNullInNotIn) => "`NULL` in the list makes NOT IN never true: take it out and add `AND … IS NOT NULL`.",
+        (Locale::PtBr, Msg::SqlNullInNotIn) => "`NULL` na lista faz o NOT IN nunca ser verdadeiro: tire-o e acrescente `AND … IS NOT NULL`.",
+        (Locale::En, Msg::SqlConditionAsValue) => "`{part}` is a condition, not a value: use `CASE WHEN … THEN TRUE ELSE FALSE END`.",
+        (Locale::PtBr, Msg::SqlConditionAsValue) => "`{part}` é uma condição, não um valor: use `CASE WHEN … THEN TRUE ELSE FALSE END`.",
+        (Locale::En, Msg::SqlConditionInSum) => "`{part}` is a condition, and SUM and AVG take numbers: use `CASE WHEN … THEN 1 ELSE 0 END`.",
+        (Locale::PtBr, Msg::SqlConditionInSum) => "`{part}` é uma condição, e SUM e AVG aceitam números: use `CASE WHEN … THEN 1 ELSE 0 END`.",
+        (Locale::En, Msg::SqlConditionInCount) => "`{part}` is a condition, and a COUNT counts the false ones too: use `CASE WHEN … THEN 1 END`.",
+        (Locale::PtBr, Msg::SqlConditionInCount) => "`{part}` é uma condição, e um COUNT conta também as falsas: use `CASE WHEN … THEN 1 END`.",
+        (Locale::En, Msg::SqlValueAsCondition) => "`{part}` alone is not a condition: compare it, as in `a = TRUE`.",
+        (Locale::PtBr, Msg::SqlValueAsCondition) => "`{part}` sozinho não é uma condição: compare, como em `a = TRUE`.",
+        (Locale::En, Msg::SqlIsTruth) => "`{part}` is not accepted: use `= TRUE` or `= FALSE`, with `OR … IS NULL` to keep the empty ones.",
+        (Locale::PtBr, Msg::SqlIsTruth) => "`{part}` não é aceito: use `= TRUE` ou `= FALSE`, com `OR … IS NULL` para manter os vazios.",
+        (Locale::En, Msg::SqlDistinctAll) => "`{part}` is not accepted in a SELECT DISTINCT: name the columns.",
+        (Locale::PtBr, Msg::SqlDistinctAll) => "`{part}` não é aceito num SELECT DISTINCT: diga as colunas.",
+        (Locale::En, Msg::SqlAllExcept) => "`{part}` is not accepted: name the columns, or use JavaScript (`$unset`).",
+        (Locale::PtBr, Msg::SqlAllExcept) => "`{part}` não é aceito: diga as colunas, ou use JavaScript (`$unset`).",
+        (Locale::En, Msg::SqlDistinctAggregate) => "`{part}` is not accepted: only COUNT takes a DISTINCT.",
+        (Locale::PtBr, Msg::SqlDistinctAggregate) => "`{part}` não é aceito: só o COUNT aceita um DISTINCT.",
+        (Locale::En, Msg::SqlLikePattern) => "`{part}` is not accepted after LIKE: the pattern is a text written there, as in `LIKE 'a%'`.",
+        (Locale::PtBr, Msg::SqlLikePattern) => "`{part}` não é aceito depois do LIKE: o padrão é um texto escrito ali, como em `LIKE 'a%'`.",
+        (Locale::En, Msg::SqlEscape) => "`ESCAPE` is not accepted: in the pattern, `\\%` and `\\_` are the characters themselves.",
+        (Locale::PtBr, Msg::SqlEscape) => "`ESCAPE` não é aceito: no padrão, `\\%` e `\\_` são os próprios caracteres.",
+        (Locale::En, Msg::SqlNumber) => "`{part}` is not a number of SQL: use digits, with a dot and an exponent if needed (`1.5e3`).",
+        (Locale::PtBr, Msg::SqlNumber) => "`{part}` não é um número do SQL: use dígitos, com ponto e expoente se preciso (`1.5e3`).",
+        (Locale::En, Msg::SqlNumberSize) => "`{part}` does not fit in 64 bits: use `CAST('…' AS DECIMAL)`.",
+        (Locale::PtBr, Msg::SqlNumberSize) => "`{part}` não cabe em 64 bits: use `CAST('…' AS DECIMAL)`.",
+        (Locale::En, Msg::SqlCountSize) => "`{part}` is too many rows: the most is {n}.",
+        (Locale::PtBr, Msg::SqlCountSize) => "`{part}` são linhas demais: o máximo é {n}.",
+        (Locale::En, Msg::SqlDate) => "`{part}` is not a date here: write `DATE '2026-01-31'` or `TIMESTAMP '2026-01-31 10:30:00'`.",
+        (Locale::PtBr, Msg::SqlDate) => "`{part}` não é uma data aqui: escreva `DATE '2026-01-31'` ou `TIMESTAMP '2026-01-31 10:30:00'`.",
+        (Locale::En, Msg::SqlDateYear) => "`{part}` is outside the years a SELECT reads: from 0000 to 9999.",
+        (Locale::PtBr, Msg::SqlDateYear) => "`{part}` está fora dos anos que um SELECT lê: de 0000 a 9999.",
+        (Locale::En, Msg::SqlDatePrecision) => "`{part}` is too precise: a date of MongoDB has at most milliseconds.",
+        (Locale::PtBr, Msg::SqlDatePrecision) => "`{part}` é preciso demais: uma data do MongoDB tem no máximo milissegundos.",
+        (Locale::En, Msg::SqlObjectId) => "`{part}` is not an ObjectId, which has 24 hexadecimal digits.",
+        (Locale::PtBr, Msg::SqlObjectId) => "`{part}` não é um ObjectId, que tem 24 dígitos hexadecimais.",
+        (Locale::En, Msg::SqlUuid) => "`{part}` is not a UUID, such as `'123e4567-e89b-12d3-a456-426614174000'`.",
+        (Locale::PtBr, Msg::SqlUuid) => "`{part}` não é um UUID, como `'123e4567-e89b-12d3-a456-426614174000'`.",
+        (Locale::En, Msg::SqlInterval) => "`{part}` is not accepted here: an interval goes after a date, as in `a - INTERVAL '7 days'`.",
+        (Locale::PtBr, Msg::SqlInterval) => "`{part}` não é aceito aqui: um intervalo vai depois de uma data, como em `a - INTERVAL '7 days'`.",
+        (Locale::En, Msg::SqlUnit) => "`{part}` is not accepted here: use {list}.",
+        (Locale::PtBr, Msg::SqlUnit) => "`{part}` não é aceito aqui: use {list}.",
+        (Locale::En, Msg::SqlNullsOrder) => "`{part}` is not accepted here: MongoDB puts NULL first when ascending, and last with DESC.",
+        (Locale::PtBr, Msg::SqlNullsOrder) => "`{part}` não é aceito aqui: o MongoDB põe NULL antes no crescente, e depois com DESC.",
+        (Locale::En, Msg::SqlFetch) => "`FETCH` is not accepted: use `LIMIT`.",
+        (Locale::PtBr, Msg::SqlFetch) => "`FETCH` não é aceito: use `LIMIT`.",
+        (Locale::En, Msg::SqlLock) => "`{part}` is not accepted: MongoDB does not lock what a SELECT reads. Take it out.",
+        (Locale::PtBr, Msg::SqlLock) => "`{part}` não é aceito: o MongoDB não trava o que um SELECT lê. Tire essa parte.",
+        (Locale::En, Msg::SqlHint) => "`{part}` is not accepted: take it out. If it is a name, put `\"` around it.",
+        (Locale::PtBr, Msg::SqlHint) => "`{part}` não é aceito: tire essa parte. Se for um nome, ponha `\"` em volta.",
+        (Locale::En, Msg::SqlOperator) => "`{part}` is not accepted; the operators are `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `||`.",
+        (Locale::PtBr, Msg::SqlOperator) => "`{part}` não é aceito; os operadores são `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `||`.",
+        (Locale::En, Msg::SqlOperatorUse) => "`{part}` is not accepted: use `{other}`.",
+        (Locale::PtBr, Msg::SqlOperatorUse) => "`{part}` não é aceito: use `{other}`.",
+        (Locale::En, Msg::SqlRegexp) => "`{part}` is not accepted: use `LIKE '%a%'`, or `$regex` in JavaScript.",
+        (Locale::PtBr, Msg::SqlRegexp) => "`{part}` não é aceito: use `LIKE '%a%'`, ou `$regex` em JavaScript.",
+        (Locale::En, Msg::SqlNeedless) => "`{part}` is not accepted, and changes nothing: take it out.",
+        (Locale::PtBr, Msg::SqlNeedless) => "`{part}` não é aceito, e não muda nada: tire essa parte.",
+        (Locale::En, Msg::SqlEmptyList) => "`{part}` has no values: an IN needs at least one.",
+        (Locale::PtBr, Msg::SqlEmptyList) => "`{part}` não tem valores: um IN precisa de pelo menos um.",
+        (Locale::En, Msg::SqlEscapedQuote) => "`{part}` ends at its `\\'`: for a `'` inside a text, write `''`.",
+        (Locale::PtBr, Msg::SqlEscapedQuote) => "`{part}` termina no `\\'`: para um `'` dentro de um texto, escreva `''`.",
+        (Locale::En, Msg::SqlCountDistinctMany) => "`{part}` is not accepted: COUNT takes one value. Use a GROUP BY of them, or JavaScript.",
+        (Locale::PtBr, Msg::SqlCountDistinctMany) => "`{part}` não é aceito: o COUNT aceita um valor. Use um GROUP BY deles, ou JavaScript.",
+        (Locale::En, Msg::SqlUnknownFunction) => "`{part}` is not a function of a SELECT on MongoDB. There are: {list}.",
+        (Locale::PtBr, Msg::SqlUnknownFunction) => "`{part}` não é uma função de um SELECT no MongoDB. Há: {list}.",
+        (Locale::En, Msg::SqlArguments) => "`{part}` does not take these arguments: write `{part}{usage}`.",
+        (Locale::PtBr, Msg::SqlArguments) => "`{part}` não aceita esses argumentos: escreva `{part}{usage}`.",
+        (Locale::En, Msg::SqlTooDeep) => "The expression has more than {n} levels, one inside another: make it simpler, or use JavaScript.",
+        (Locale::PtBr, Msg::SqlTooDeep) => "A expressão tem mais de {n} níveis, um dentro do outro: simplifique, ou use JavaScript.",
+        (Locale::En, Msg::SqlQualifier) => "`{part}` is not what this SELECT calls the collection: use `{name}`.",
+        (Locale::PtBr, Msg::SqlQualifier) => "`{part}` não é como este SELECT chama a coleção: use `{name}`.",
+        (Locale::En, Msg::SqlDuplicateColumn) => "`{part}` is the name of two columns: give one of them another name with `AS`.",
+        (Locale::PtBr, Msg::SqlDuplicateColumn) => "`{part}` é o nome de duas colunas: dê outro nome a uma delas com `AS`.",
+        (Locale::En, Msg::SqlSecondAll) => "`{part}` is not accepted: only one column may be a `*`. Name the others.",
+        (Locale::PtBr, Msg::SqlSecondAll) => "`{part}` não é aceito: só uma coluna pode ser um `*`. Diga as outras.",
+        (Locale::En, Msg::SqlNoOrder) => "`{part}` is not the position of a column of this SELECT: order by the name of a field.",
+        (Locale::PtBr, Msg::SqlNoOrder) => "`{part}` não é a posição de uma coluna deste SELECT: ordene pelo nome de um campo.",
+        (Locale::En, Msg::SqlDateAndNumber) => "`{part}` with a date would count milliseconds: use an interval, as in `INTERVAL '7 days'`.",
+        (Locale::PtBr, Msg::SqlDateAndNumber) => "`{part}` com uma data contaria milissegundos: use um intervalo, como `INTERVAL '7 days'`.",
+        (Locale::En, Msg::SqlSubstringStart) => "`{part}` is not accepted: the first character of a SUBSTRING is 1.",
+        (Locale::PtBr, Msg::SqlSubstringStart) => "`{part}` não é aceito: o primeiro caractere de um SUBSTRING é 1.",
+        (Locale::En, Msg::SqlNotGrouped) => "`{part}` is not in the GROUP BY: add it there, or use it in an aggregate, as in `MAX(…)`.",
+        (Locale::PtBr, Msg::SqlNotGrouped) => "`{part}` não está no GROUP BY: ponha lá, ou use dentro de um agregado, como em `MAX(…)`.",
+        (Locale::En, Msg::SqlQuotedInHaving) => "`{part}` is a name, not in the GROUP BY. For a text, use single quotes: `'…'`.",
+        (Locale::PtBr, Msg::SqlQuotedInHaving) => "`{part}` é um nome, e não está no GROUP BY. Para um texto, use aspas simples: `'…'`.",
+        (Locale::En, Msg::SqlColumnInHaving) => "`{part}` is a column, which a HAVING does not see: repeat its expression, or write `{field}` for a field.",
+        (Locale::PtBr, Msg::SqlColumnInHaving) => "`{part}` é uma coluna, que um HAVING não vê: repita a expressão dela, ou escreva `{field}` se é um campo.",
+        (Locale::En, Msg::SqlAggregateInWhere) => "`{part}` is not accepted in a WHERE, which comes before the groups: use a HAVING.",
+        (Locale::PtBr, Msg::SqlAggregateInWhere) => "`{part}` não é aceito num WHERE, que vem antes dos grupos: use um HAVING.",
+        (Locale::En, Msg::SqlAggregateInGroupBy) => "`{part}` is an aggregate, not accepted in a GROUP BY: group by a field or an expression.",
+        (Locale::PtBr, Msg::SqlAggregateInGroupBy) => "`{part}` é um agregado, não aceito num GROUP BY: agrupe por um campo ou uma expressão.",
+        (Locale::En, Msg::SqlNestedAggregate) => "`{part}` is inside another aggregate, which is not accepted: use JavaScript, with two `$group`.",
+        (Locale::PtBr, Msg::SqlNestedAggregate) => "`{part}` está dentro de outro agregado, o que não é aceito: use JavaScript, com dois `$group`.",
+        (Locale::En, Msg::SqlNotANumber) => "`{part}` is not a number, which is all SUM and AVG take: use `CASE WHEN … THEN 1 END` to count.",
+        (Locale::PtBr, Msg::SqlNotANumber) => "`{part}` não é um número, o único que SUM e AVG aceitam: use `CASE WHEN … THEN 1 END` para contar.",
+        (Locale::En, Msg::SqlAllWithGroup) => "`{part}` is not accepted with a GROUP BY, a HAVING or an aggregate: name the columns.",
+        (Locale::PtBr, Msg::SqlAllWithGroup) => "`{part}` não é aceito com um GROUP BY, um HAVING ou um agregado: diga as colunas.",
+        (Locale::En, Msg::SqlColumnOrField) => "`{part}` may be a field or a column here: write `{field}`, or repeat the expression of the column.",
+        (Locale::PtBr, Msg::SqlColumnOrField) => "`{part}` pode ser um campo ou uma coluna: escreva `{field}`, ou repita a expressão da coluna.",
+        (Locale::En, Msg::SqlNoGroup) => "`{part}` is not the position of a column of this SELECT: group by a field or an expression.",
+        (Locale::PtBr, Msg::SqlNoGroup) => "`{part}` não é a posição de uma coluna deste SELECT: agrupe por um campo ou uma expressão.",
+        (Locale::En, Msg::SqlDistinctOrder) => "`{part}` is not a column of this SELECT DISTINCT: add it there, or order by one that is.",
+        (Locale::PtBr, Msg::SqlDistinctOrder) => "`{part}` não é uma coluna deste SELECT DISTINCT: ponha lá, ou ordene por uma que seja.",
+        (Locale::En, Msg::SqlNotACollection) => "`{part}` is none of the collections ({list}). With a JOIN, a field is written as in `{field}`.",
+        (Locale::PtBr, Msg::SqlNotACollection) => "`{part}` não é uma das coleções ({list}). Com um JOIN, um campo se escreve como em `{field}`.",
+        (Locale::En, Msg::SqlLaterCollection) => "`{part}` is joined after this ON, which does not see it: use it in its own ON.",
+        (Locale::PtBr, Msg::SqlLaterCollection) => "`{part}` só entra depois deste ON, que não vê essa coleção: use-a no ON dela.",
+        (Locale::En, Msg::SqlCollectionAsField) => "`{part}` is a collection, not a field: write one of its fields, as in `{field}`.",
+        (Locale::PtBr, Msg::SqlCollectionAsField) => "`{part}` é uma coleção, não um campo: escreva um campo dela, como em `{field}`.",
+        (Locale::En, Msg::SqlNoQualifierInGroup) => "`{part}` has to say its collection and be in the GROUP BY or in an aggregate, as in `{field}`.",
+        (Locale::PtBr, Msg::SqlNoQualifierInGroup) => "`{part}` precisa dizer a coleção e estar no GROUP BY ou num agregado, como em `{field}`.",
+        (Locale::En, Msg::SqlColumnNotSeen) => "`{part}` is a column, which is not seen here: write its expression, `{expression}`.",
+        (Locale::PtBr, Msg::SqlColumnNotSeen) => "`{part}` é uma coluna, que não é vista aqui: escreva a expressão dela, `{expression}`.",
+        (Locale::En, Msg::SqlColumnNotShown) => "`{part}` is a column, which is not seen here: repeat its expression.",
+        (Locale::PtBr, Msg::SqlColumnNotShown) => "`{part}` é uma coluna, que não é vista aqui: repita a expressão dela.",
+        (Locale::En, Msg::SqlFieldOrColumnPart) => "`{part}` may be the field `{field}` or, in the column, `{expression}`: write one of them.",
+        (Locale::PtBr, Msg::SqlFieldOrColumnPart) => "`{part}` pode ser o campo `{field}` ou, na coluna, `{expression}`: escreva um deles.",
+        (Locale::En, Msg::SqlConstantInGroupBy) => "`{part}` is a column with a single value: take it out of the GROUP BY, or write the field, `{field}`.",
+        (Locale::PtBr, Msg::SqlConstantInGroupBy) => "`{part}` é uma coluna de um valor só: tire do GROUP BY, ou escreva o campo, `{field}`.",
+        (Locale::En, Msg::SqlColumnNotSeenOrField) => "`{part}` is a column, not seen here: write its expression, `{expression}`, or the field, `{field}`.",
+        (Locale::PtBr, Msg::SqlColumnNotSeenOrField) => "`{part}` é uma coluna, não vista aqui: escreva a expressão dela, `{expression}`, ou o campo, `{field}`.",
+        (Locale::En, Msg::SqlAggregateOrField) => "`{part}` is `{expression}`, not accepted here: use a HAVING, or write the field, `{field}`.",
+        (Locale::PtBr, Msg::SqlAggregateOrField) => "`{part}` é `{expression}`, não aceito aqui: use um HAVING, ou escreva o campo, `{field}`.",
+        (Locale::En, Msg::SqlNoQualifier) => "`{part}` does not say which collection it is of, and there is a JOIN: write `{field}`.",
+        (Locale::PtBr, Msg::SqlNoQualifier) => "`{part}` não diz de qual coleção é, e há um JOIN: escreva `{field}`.",
+        (Locale::En, Msg::SqlQuotedNoQualifier) => "`{part}` is a name. For a text, use single quotes: `'…'`; for a field, `{field}`.",
+        (Locale::PtBr, Msg::SqlQuotedNoQualifier) => "`{part}` é um nome. Para um texto, use aspas simples: `'…'`; para um campo, `{field}`.",
+        (Locale::En, Msg::SqlDuplicateAlias) => "`{part}` is what this SELECT calls two collections: give one of them another alias.",
+        (Locale::PtBr, Msg::SqlDuplicateAlias) => "`{part}` é como este SELECT chama duas coleções: dê outro apelido a uma delas.",
+        (Locale::En, Msg::SqlNoJoinEquality) => "`{part}` has no equality of a field of each collection, as `{on}`, joined to the rest by AND.",
+        (Locale::PtBr, Msg::SqlNoJoinEquality) => "`{part}` não tem uma igualdade de um campo de cada coleção, como `{on}`, ligada por AND ao resto.",
+        (Locale::En, Msg::SqlAggregateInOn) => "`{part}` is not accepted in an ON, which comes before the groups: use a HAVING.",
+        (Locale::PtBr, Msg::SqlAggregateInOn) => "`{part}` não é aceito num ON, que vem antes dos grupos: use um HAVING.",
+        (Locale::En, Msg::SqlTextForObjectId) => "`{field}` was compared with a text. If it is an ObjectId, write `ObjectId('…')`.",
+        (Locale::PtBr, Msg::SqlTextForObjectId) => "`{field}` foi comparado com um texto. Se é um ObjectId, escreva `ObjectId('…')`.",
+        (Locale::En, Msg::SqlTextForDate) => "`{field}` was compared with a text. If it is a date, write `DATE '…'` or `TIMESTAMP '…'`.",
+        (Locale::PtBr, Msg::SqlTextForDate) => "`{field}` foi comparado com um texto. Se é uma data, escreva `DATE '…'` ou `TIMESTAMP '…'`.",
+        (Locale::En, Msg::SqlAliasInWhere) => "`{alias}`, in a WHERE or an aggregate, is a field, not the column: repeat the expression there.",
+        (Locale::PtBr, Msg::SqlAliasInWhere) => "`{alias}`, num WHERE ou num agregado, é um campo, não a coluna: repita a expressão ali.",
+        (Locale::En, Msg::SqlQuotedName) => "`{name}`, between double quotes, is a field. For a text, write `{text}`.",
+        (Locale::PtBr, Msg::SqlQuotedName) => "`{name}`, entre aspas duplas, é um campo. Para um texto, escreva `{text}`.",
+        (Locale::En, Msg::SqlCatalog) => "`{name}` is read as a collection here. To list the collections, run `show collections`.",
+        (Locale::PtBr, Msg::SqlCatalog) => "`{name}` é lido como uma coleção aqui. Para listar as coleções, rode `show collections`.",
+        (Locale::En, Msg::SqlInsteadOfInsert) => "`{part}` is not run here, only SELECT: to add documents use `insertOne` or `insertMany`.",
+        (Locale::PtBr, Msg::SqlInsteadOfInsert) => "`{part}` não roda aqui, só SELECT: para incluir documentos use `insertOne` ou `insertMany`.",
+        (Locale::En, Msg::SqlInsteadOfUpdate) => "`{part}` is not run here, only SELECT: to change documents use `updateOne` or `updateMany`.",
+        (Locale::PtBr, Msg::SqlInsteadOfUpdate) => "`{part}` não roda aqui, só SELECT: para mudar documentos use `updateOne` ou `updateMany`.",
+        (Locale::En, Msg::SqlInsteadOfDelete) => "`{part}` is not run here, only SELECT: to remove documents use `deleteOne` or `deleteMany`.",
+        (Locale::PtBr, Msg::SqlInsteadOfDelete) => "`{part}` não roda aqui, só SELECT: para apagar documentos use `deleteOne` ou `deleteMany`.",
+        (Locale::En, Msg::SqlInsteadOfCreate) => "`{part}` is not run here, only SELECT: use `db.createCollection`, or just insert a document.",
+        (Locale::PtBr, Msg::SqlInsteadOfCreate) => "`{part}` não roda aqui, só SELECT: use `db.createCollection`, ou só inclua um documento.",
+        (Locale::En, Msg::SqlInsteadOfDrop) => "`{part}` is not run here, only SELECT: to remove a collection use its method `drop`.",
+        (Locale::PtBr, Msg::SqlInsteadOfDrop) => "`{part}` não roda aqui, só SELECT: para apagar uma coleção use o método `drop` dela.",
+        (Locale::En, Msg::SqlInsteadOfAlter) => "`{part}` is not run here: a collection has no fixed columns. Change its documents with `updateMany`.",
+        (Locale::PtBr, Msg::SqlInsteadOfAlter) => "`{part}` não roda aqui: uma coleção não tem colunas fixas. Mude os documentos com `updateMany`.",
+        (Locale::En, Msg::SqlInsteadOfTruncate) => "`{part}` is not run here, only SELECT: to empty a collection use `deleteMany({})`.",
+        (Locale::PtBr, Msg::SqlInsteadOfTruncate) => "`{part}` não roda aqui, só SELECT: para esvaziar uma coleção use `deleteMany({})`.",
+        (Locale::En, Msg::SqlInsteadOfExplain) => "`{part}` is not run here: explain the SELECT alone in the app, or use `explain` on an `aggregate`.",
+        (Locale::PtBr, Msg::SqlInsteadOfExplain) => "`{part}` não roda aqui: peça o plano só do SELECT no app, ou use `explain` num `aggregate`.",
+        (Locale::En, Msg::SqlInsteadOfOther) => "`{part}` is not run here: of SQL, only SELECT is.",
+        (Locale::PtBr, Msg::SqlInsteadOfOther) => "`{part}` não roda aqui: de SQL, só SELECT.",
+        (Locale::En, Msg::SqlInsteadOfDescribe) => "`{part}` is not run here: for the fields of a collection, see a document with `findOne`.",
+        (Locale::PtBr, Msg::SqlInsteadOfDescribe) => "`{part}` não roda aqui: para os campos de uma coleção, veja um documento com `findOne`.",
+        (Locale::En, Msg::SqlInsteadOfIndexes) => "`{part}` is not run here: for the indexes of a collection, use its method `getIndexes`.",
+        (Locale::PtBr, Msg::SqlInsteadOfIndexes) => "`{part}` não roda aqui: para os índices de uma coleção, use o método `getIndexes` dela.",
+        (Locale::En, Msg::SqlShellCommand) => "The commands of the shell are in lowercase: write `{command}`.",
+        (Locale::PtBr, Msg::SqlShellCommand) => "Os comandos do shell são em minúsculas: escreva `{command}`.",
+        (Locale::En, Msg::SqlAfterBlankLine) => "`{part}` is a part of a SELECT, which ends at a blank line or a `;`: take out the one before it.",
+        (Locale::PtBr, Msg::SqlAfterBlankLine) => "`{part}` é uma parte de um SELECT, que termina numa linha em branco ou num `;`: tire o que vem antes.",
+        (Locale::En, Msg::SqlParentheses) => "To use SQL, take out the parentheses around the SELECT.",
+        (Locale::PtBr, Msg::SqlParentheses) => "Para usar SQL, tire os parênteses em volta do SELECT.",
+        (Locale::En, Msg::SqlHashComment) => "A comment starts with `--` or `//`, and not with `#`.",
+        (Locale::PtBr, Msg::SqlHashComment) => "Um comentário começa com `--` ou `//`, e não com `#`.",
+        (Locale::En, Msg::SqlOnlyTexts) => "CONCAT, LENGTH and TRIM take only texts: for a number or a date, write `CAST(… AS TEXT)`.",
+        (Locale::PtBr, Msg::SqlOnlyTexts) => "CONCAT, LENGTH e TRIM só aceitam textos: para um número ou uma data, escreva `CAST(… AS TEXT)`.",
+        (Locale::En, Msg::SqlNotRun) => "The SELECT could not be run: {error}",
+        (Locale::PtBr, Msg::SqlNotRun) => "O SELECT não pôde ser executado: {error}",
+        (Locale::En, Msg::SqlDbReplaced) => "a script gave `db` another value.",
+        (Locale::PtBr, Msg::SqlDbReplaced) => "um script deu outro valor a `db`.",
+        (Locale::En, Msg::SqlSelectAlone) => "To use SQL, write the columns on the same line as SELECT.",
+        (Locale::PtBr, Msg::SqlSelectAlone) => "Para usar SQL, escreva as colunas na mesma linha do SELECT.",
+        (Locale::En, Msg::SqlSelectSpace) => "To use SQL, write a space after SELECT.",
+        (Locale::PtBr, Msg::SqlSelectSpace) => "Para usar SQL, escreva um espaço depois do SELECT.",
+        (Locale::En, Msg::ResultNotesMore) => "… {key} shows all",
+        (Locale::PtBr, Msg::ResultNotesMore) => "… {key} mostra tudo",
     }
 }
 
@@ -3727,6 +5255,49 @@ mod tests {
             let title = format_template(text(l, Msg::ResultTitle), &args);
             let output = format_template(text(l, Msg::OutputRowsMore), &[("n", &500)]);
             assert!(title.contains(&output), "{title:?} vs {output:?}");
+        }
+    }
+
+    /// What the status bar says of MongoDB transactions fits a terminal of
+    /// 80 columns, with the default keys.
+    #[test]
+    fn mongo_transaction_texts_fit_the_status_bar() {
+        let keys = crate::app::keys::Bindings::defaults();
+        let commit = keys.key_hint(crate::app::keys::Action::Commit);
+        let rollback = keys.key_hint(crate::app::keys::Action::Rollback);
+        // The longest method that may run outside a transaction.
+        let args: [(&str, &dyn Display); 6] = [
+            ("commit", &commit),
+            ("rollback", &rollback),
+            ("secs", &60),
+            ("op", &"findOneAndReplace"),
+            ("n", &999),
+            ("key", &"Alt+5"),
+        ];
+        for l in [Locale::En, Locale::PtBr] {
+            for msg in [
+                Msg::MongoTxOpened,
+                Msg::MongoStandaloneNoTx,
+                Msg::MongoTxExpired,
+                Msg::MongoTxCheckFailed,
+                Msg::MongoTxCommitNotSent,
+                Msg::AiWritesExpired,
+            ] {
+                let said = format_template(text(l, msg), &args);
+                let width = crate::result::text_width(&said);
+                assert!(width <= 76, "{width}: {said}");
+            }
+            let counts = [
+                Msg::AiWritesCountSaved,
+                Msg::AiWritesCountLost,
+                Msg::AiWritesCountUnknown,
+            ];
+            let counts = counts.map(|msg| format_template(text(l, msg), &args));
+            let args: [(&str, &dyn Display); 2] =
+                [("counts", &counts.join(", ")), ("key", &"Alt+5")];
+            let said = format_template(text(l, Msg::AiWritesStatus), &args);
+            let width = crate::result::text_width(&said);
+            assert!(width <= 76, "{width}: {said}");
         }
     }
 

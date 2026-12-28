@@ -13,9 +13,10 @@ pub mod context;
 pub mod dialect;
 pub mod joins;
 
+pub(crate) use candidates::alphabetical;
 pub use candidates::{
-    complete, render_insertion, replace_range, Completion, Insertion, Item, ItemKind, KeywordCase,
-    MetaStatus, Request, MAX_ITEMS,
+    complete, path_end, render_insertion, replace_range, sampled_collections, Completion,
+    Insertion, Item, ItemKind, KeywordCase, MetaStatus, Request, MAX_ITEMS,
 };
 pub use context::{
     analyze, Clause, Context, ContextKind, Cte, DerivedColumn, Prefix, Scope, ScopeTable, Source,

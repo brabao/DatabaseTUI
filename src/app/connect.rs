@@ -57,12 +57,23 @@ pub enum PendingConnect {
     Completion {
         /// The connection and database the metadata is about.
         key: MetaKey,
+        /// The collections whose fields were asked for and that the worker
+        /// did not sample, by (database, collection).
+        samples: Vec<(String, String)>,
     },
 }
 
 /// Whether `e` means "ask the user for the password".
 pub(super) fn needs_password(e: &DbError) -> bool {
     matches!(e, DbError::PasswordRequired | DbError::AuthFailed(_))
+}
+
+/// Whether a failed test of `f` asks for a password: the test runs, and the
+/// connection uses one (a MongoDB form without a user does not).
+fn asks_password(f: &ConnectionFormState) -> bool {
+    f.test == TestState::Running
+        && !f.kind.caps().file_based
+        && f.saved_password_mode() != PasswordMode::None
 }
 
 /// The password mode of a network connection; `None` for SQLite.
@@ -109,7 +120,7 @@ impl App {
         }
         self.next_connect_test += 1;
         let form_id = self.next_connect_test;
-        let ctx = self.connect_ctx();
+        let ctx = self.unattended_ctx();
         let events = self.events.clone();
         let timeout = self.connect_timeout;
         let task = self.rt.spawn(async move {
@@ -166,13 +177,8 @@ impl App {
         }
         if let Err(e) = &result {
             if needs_password(e) {
-                let asks = |f: &ConnectionFormState| {
-                    f.test == TestState::Running
-                        && f.kind != crate::db::types::DriverKind::Sqlite
-                        && f.password_mode != PasswordMode::None
-                };
                 match self.modal.take() {
-                    Some(Modal::ConnectionForm(mut form)) if asks(&form) => {
+                    Some(Modal::ConnectionForm(mut form)) if asks_password(&form) => {
                         form.test = TestState::Idle;
                         let id = form.editing.clone().unwrap_or_default();
                         let name = form.name.trim().to_string();
@@ -576,8 +582,8 @@ impl App {
                     None => self.run_after_pick = None,
                 }
             }
-            PendingConnect::Completion { key } => {
-                self.completion_resume(&key);
+            PendingConnect::Completion { key, samples } => {
+                self.completion_resume(&key, &samples);
             }
             // Handled by `submit_password` (it needs the password).
             PendingConnect::Test(_) => {}
@@ -759,6 +765,20 @@ mod tests {
             identity_file: None,
             secrets: PasswordMode::Keyring,
         }
+    }
+
+    #[test]
+    fn a_failed_test_asks_for_a_password_unless_mongo_has_no_user() {
+        let mut f = ConnectionFormState::default();
+        f.kind = crate::db::types::DriverKind::Mongodb;
+        f.password_mode = PasswordMode::Ask;
+        f.test = TestState::Running;
+        assert!(needs_password(&DbError::PasswordRequired));
+        assert!(!asks_password(&f), "no user: no authentication");
+        f.user = "root".into();
+        assert!(asks_password(&f));
+        f.test = TestState::Idle;
+        assert!(!asks_password(&f));
     }
 
     #[test]

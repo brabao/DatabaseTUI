@@ -9,19 +9,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::app::{TestApp, TIMEOUT};
+use common::completion::{
+    close_tab, count, ctrl, ctrl_space, labels, labels_of, later, list, loaded, mongo_key,
+    mongo_tab, ok_entries, pick_first, release_until, retype, run_text, selected_label, state,
+    tables, text, warnings_about,
+};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use databasetui::app::completion::Trigger;
 use databasetui::app::event::AppEvent;
 use databasetui::app::layout::Focus;
-use databasetui::app::App;
 use databasetui::db::testing::{
-    register_fake, register_fake_ssh, FakeBehaviour, FakeConnect, FakeExec, FakeServer, FakeSsh,
-    FAKE_SSH_PREFIX,
+    register_fake, register_fake_docs, register_fake_ssh, FakeBehaviour, FakeConnect, FakeDocs,
+    FakeExec, FakeServer, FakeSsh, FAKE_SSH_PREFIX,
 };
 use databasetui::db::types::{DriverKind, ForeignKey, StatementKind};
 use databasetui::db::worker::MetadataRequest;
 use databasetui::db::DbError;
-use databasetui::editor::completion::CompletionState;
 use databasetui::editor::vim::Mode;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::metadata::{LoadState, MetaKey};
@@ -70,14 +73,6 @@ fn pg_key() -> MetaKey {
     MetaKey::new("f1", Some("app"))
 }
 
-fn state(app: &App, key: &MetaKey, schema: &str) -> Option<LoadState> {
-    app.metadata().schema_state(key, schema).cloned()
-}
-
-fn loaded(app: &App, key: &MetaKey, schema: &str) -> bool {
-    state(app, key, schema) == Some(LoadState::Loaded)
-}
-
 /// The schema loads of `requests`: (kind, schema), in order.
 fn schema_requests(requests: &[MetadataRequest]) -> Vec<(&'static str, String)> {
     requests
@@ -89,43 +84,6 @@ fn schema_requests(requests: &[MetadataRequest]) -> Vec<(&'static str, String)> 
             _ => None,
         })
         .collect()
-}
-
-fn count(server: &FakeServer, request: &MetadataRequest) -> usize {
-    server
-        .metadata_requests()
-        .iter()
-        .filter(|r| *r == request)
-        .count()
-}
-
-fn tables(schema: &str) -> MetadataRequest {
-    MetadataRequest::Tables {
-        schema: schema.into(),
-    }
-}
-
-/// F6, Enter on the first connection, then (once the list came) Enter on
-/// the database highlighted.
-fn pick_first(t: &mut TestApp) {
-    t.plain(KeyCode::F(6));
-    t.plain(KeyCode::Enter);
-    t.pump_until("the databases", TIMEOUT, |a| {
-        matches!(
-            a.modal(),
-            Some(Modal::DatabasePicker { items: Some(_), .. })
-        )
-    });
-    t.plain(KeyCode::Enter);
-    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
-}
-
-fn warnings_about(app: &App, text: &str) -> usize {
-    app.output()
-        .entries
-        .iter()
-        .filter(|e| e.status == RunStatus::Warning && e.sql.contains(text))
-        .count()
 }
 
 fn run_palette(t: &mut TestApp, title: Msg) {
@@ -456,20 +414,6 @@ fn ddl_server(name: &str) -> (String, FakeServer) {
     (host, server)
 }
 
-fn run_text(t: &mut TestApp, sql: &str) {
-    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
-    t.type_str(sql);
-    t.plain(KeyCode::F(5));
-}
-
-fn ok_entries(app: &App, sql: &str) -> usize {
-    app.output()
-        .entries
-        .iter()
-        .filter(|e| e.sql == sql && e.status == RunStatus::Ok)
-        .count()
-}
-
 #[test]
 fn ddl_refreshes_schema() {
     let (host, server) = ddl_server("ddl_refreshes_schema");
@@ -640,16 +584,6 @@ fn reload_snippets_reads_file() {
     let line = trf(Msg::SnippetsInvalid, &[("line", &3), ("msg", &"")]);
     let line = line.trim_end_matches(": ").to_string();
     t.pump_until("the warning", TIMEOUT, |a| warnings_about(a, &line) == 1);
-}
-
-/// Closes the active tab (`Ctrl+W`).
-fn close_tab(t: &mut TestApp) {
-    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
-    // The restored console has text: discard it.
-    if matches!(t.app.modal(), Some(Modal::Confirm { .. })) {
-        t.plain(KeyCode::Enter);
-    }
-    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
 }
 
 /// Waits until the search path of `key` and every schema in it loaded.
@@ -1092,11 +1026,6 @@ fn palette_reload_asks_again_what_the_tree_shows() {
 
 // ---- Keys, auto-open, accepting and snippets in the editor (design §6.6, §6.7) ----
 
-/// Far enough in the future for any pending auto-open.
-fn later() -> Instant {
-    Instant::now() + Duration::from_secs(10)
-}
-
 /// A fake PostgreSQL server with `orders(id, customer_id, total)` and
 /// `customers(id, name)` in `public`, `orders.customer_id` referencing
 /// `customers.id`.
@@ -1133,34 +1062,6 @@ fn shop(name: &str) -> TestApp {
     wait_loaded(&mut t, &pg_key());
     assert_eq!(t.app.tabs().active().buffer.text(), "");
     t
-}
-
-fn text(t: &TestApp) -> String {
-    t.app.tabs().active().buffer.text()
-}
-
-fn list(t: &TestApp) -> Option<&CompletionState> {
-    t.app.tabs().active().completion.as_ref()
-}
-
-fn labels(t: &TestApp) -> Vec<String> {
-    list(t)
-        .map(|l| l.items.iter().map(|i| i.label.clone()).collect())
-        .unwrap_or_default()
-}
-
-fn selected_label(t: &TestApp) -> Option<String> {
-    list(t)
-        .and_then(|l| l.selected_item())
-        .map(|i| i.label.clone())
-}
-
-fn ctrl(t: &mut TestApp, c: char) {
-    t.key(KeyCode::Char(c), KeyModifiers::CONTROL);
-}
-
-fn ctrl_space(t: &mut TestApp) {
-    ctrl(t, ' ');
 }
 
 /// The active tab's snippet placeholders as `(text, active)`.
@@ -2005,16 +1906,6 @@ fn billing(name: &str) -> (TestApp, Arc<Notify>) {
     (t, hold)
 }
 
-/// Lets held answers through, one per signal, until `pred` holds.
-fn release_until(t: &mut TestApp, hold: &Notify, pred: impl Fn(&App) -> bool) {
-    let deadline = Instant::now() + TIMEOUT;
-    while !pred(&t.app) {
-        assert!(Instant::now() < deadline, "timed out loading");
-        hold.notify_one();
-        t.pump_for(Duration::from_millis(20));
-    }
-}
-
 #[test]
 fn typing_a_schema_opens_the_list_when_it_loads() {
     let (mut t, hold) = billing("typing_a_schema_opens_the_list_when_it_loads");
@@ -2042,6 +1933,27 @@ fn typing_a_schema_does_not_open_once_the_cursor_moved() {
         t.pump_for(Duration::from_millis(50));
         assert!(list(&t).is_none(), "{leave:?}: {:?}", labels(&t));
     }
+}
+
+/// A tab left with the mouse while its list waited does not open it once back there (a key
+/// would drop the wait by itself).
+#[test]
+fn a_waiting_tab_left_with_the_mouse_does_not_open_once_back() {
+    let (mut t, hold) = billing("a_waiting_tab_left_with_the_mouse_does_not_open_once_back");
+    let tab = t.app.tabs().active().id;
+    ctrl(&mut t, 't');
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().id, tab);
+    t.type_str("select * from billing.");
+    t.app.poll_timers(later());
+    assert!(list(&t).is_none(), "nothing to show yet");
+    for (title, first) in [("console-2", false), ("console-1", true)] {
+        let (x, y) = t.find_on_screen(title);
+        t.click(x, y);
+        assert_eq!(t.app.tabs().active().id == tab, first);
+    }
+    release_until(&mut t, &hold, |a| loaded(a, &pg_key(), "billing"));
+    assert!(list(&t).is_none(), "{:?}", labels(&t));
 }
 
 #[test]
@@ -2139,5 +2051,324 @@ fn keyword_named_column_in_cte() {
     let got = labels(&t);
     for col in ["next", "skip", "first", "key", "rows", "zone", "current"] {
         assert!(got.contains(&col.to_string()), "{col}: {got:?}");
+    }
+}
+
+// ---- MongoDB (plan 2b, task 13) ----
+
+fn cursor_col(t: &TestApp) -> usize {
+    t.app.tabs().active().buffer.cursor().col
+}
+
+#[test]
+fn mongo_completion_lists_collections_and_methods() {
+    let host = "fake://mongo_completion_lists_collections_and_methods";
+    register_fake_docs(FakeDocs::new(host).collection(
+        "test",
+        "pedidos",
+        vec![bson::doc! {"_id": 1}],
+    ));
+    let mut t = mongo_tab(host, Some("test"));
+    t.type_str("db.");
+    t.app.poll_timers(later());
+    t.pump_until("the collections", TIMEOUT, |a| {
+        labels_of(a).first().map(String::as_str) == Some("pedidos")
+    });
+    assert!(
+        labels(&t).contains(&"getSiblingDB".to_string()),
+        "{:?}",
+        labels(&t)
+    );
+    t.type_str("pe");
+    assert_eq!(selected_label(&t).as_deref(), Some("pedidos"));
+    t.plain(KeyCode::Enter);
+    assert_eq!((text(&t), cursor_col(&t)), ("db.pedidos".to_string(), 10));
+    t.type_str(".fi");
+    t.app.poll_timers(later());
+    assert_eq!(selected_label(&t).as_deref(), Some("find"));
+    t.plain(KeyCode::Enter);
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        ("db.pedidos.find()".to_string(), 16)
+    );
+    t.plain(KeyCode::End);
+    t.type_str(".so");
+    t.app.poll_timers(later());
+    assert_eq!(selected_label(&t).as_deref(), Some("sort"));
+    t.plain(KeyCode::Enter);
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        ("db.pedidos.find().sort()".to_string(), 23)
+    );
+}
+
+/// Text that is not ASCII before the cursor (a comment, a string and a
+/// collection name): the analysis gets byte offsets on char boundaries and
+/// what accepting writes lands where the chars are.
+#[test]
+fn mongo_completion_after_non_ascii_text() {
+    let host = "fake://mongo_completion_after_non_ascii_text";
+    register_fake_docs(FakeDocs::new(host).collection("test", "açaí", vec![bson::doc! {"_id": 1}]));
+    let mut t = mongo_tab(host, Some("test"));
+    let before = "// café ☕\nprint(\"é\")\n";
+    t.type_str(before);
+    t.type_str("db.a");
+    t.app.poll_timers(later());
+    t.pump_until("the collection", TIMEOUT, |a| {
+        labels_of(a).first().map(String::as_str) == Some("açaí")
+    });
+    t.plain(KeyCode::Enter);
+    let written = "db.getCollection(\"açaí\")";
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        (format!("{before}{written}"), written.chars().count())
+    );
+    t.type_str(".fi");
+    t.app.poll_timers(later());
+    assert_eq!(selected_label(&t).as_deref(), Some("find"));
+    t.plain(KeyCode::Enter);
+    let line = format!("{written}.find()");
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        (format!("{before}{line}"), line.chars().count() - 1)
+    );
+}
+
+#[test]
+fn accepting_an_odd_collection_name_runs() {
+    let host = "fake://accepting_an_odd_collection_name_runs";
+    register_fake_docs(FakeDocs::new(host).collection("test", "a-b", vec![bson::doc! {"_id": 1}]));
+    let mut t = mongo_tab(host, Some("test"));
+    t.type_str("db.a");
+    t.app.poll_timers(later());
+    t.pump_until("the collection", TIMEOUT, |a| {
+        labels_of(a).first().map(String::as_str) == Some("a-b")
+    });
+    t.plain(KeyCode::Enter);
+    let written = "db.getCollection(\"a-b\")";
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        (written.to_string(), written.len())
+    );
+    t.type_str(".find()");
+    assert_eq!(text(&t), format!("{written}.find()"));
+    t.plain(KeyCode::F(5));
+    t.pump_until("the row", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 1
+    });
+}
+
+/// Inside a string and where the insertion brings quotes, `Enter` replaces the whole name, as
+/// `Tab` does: the text left is the name chosen.
+#[test]
+fn mongo_enter_replaces_the_whole_quoted_name() {
+    let host = "fake://mongo_enter_replaces_the_whole_quoted_name";
+    let docs = || vec![bson::doc! {"_id": 1}];
+    register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "pedidos", docs())
+            .collection("test", "a-b", docs()),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    let stages = "db.pedidos.aggregate([{$set: {\"end.cidade\": 1}}, {$sort: ";
+    for (before, after, label, want) in [
+        (
+            "db.getCollection(\"".to_string(),
+            "a-b\")",
+            "pedidos",
+            "db.getCollection(\"pedidos\")".to_string(),
+        ),
+        (
+            format!("{stages}{{en"),
+            "d: 1}}])",
+            "end.cidade",
+            format!("{stages}{{\"end.cidade\": 1}}}}])"),
+        ),
+        (
+            format!("{stages}{{end.ci"),
+            "d: 1}}])",
+            "end.cidade",
+            format!("{stages}{{\"end.cidade\": 1}}}}])"),
+        ),
+    ] {
+        ctrl(&mut t, 'a');
+        t.plain(KeyCode::Delete);
+        t.type_str(&format!("{before}{after}"));
+        for _ in after.chars() {
+            t.plain(KeyCode::Left);
+        }
+        ctrl_space(&mut t);
+        t.pump_until("the item", TIMEOUT, |a| {
+            labels_of(a).iter().any(|l| l == label)
+        });
+        while selected_label(&t).as_deref() != Some(label) {
+            t.plain(KeyCode::Down);
+        }
+        t.plain(KeyCode::Enter);
+        assert_eq!(text(&t), want);
+    }
+}
+
+#[test]
+fn mongo_completion_loads_names_only() {
+    let host = "fake://mongo_completion_loads_names_only";
+    let server = register_fake(
+        DriverKind::Mongodb,
+        FakeBehaviour::new(host).tables("test", &["pedidos"]),
+    );
+    let mut t = mongo_tab(host, None);
+    let key = mongo_key();
+    // The tab's quiet load first: `Ctrl+Space` then finds it loaded and
+    // asks for nothing again.
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &key, "test"));
+    t.type_str("db.");
+    ctrl_space(&mut t);
+    let tab = t.app.tabs().active().id;
+    assert_eq!(
+        t.app.completion_catalog(tab),
+        Some((key.clone(), Some(vec!["test".to_string()])))
+    );
+    t.pump_until("the list", TIMEOUT, |a| {
+        labels_of(a).contains(&"pedidos".to_string())
+    });
+    assert_eq!(count(&server, &tables("test")), 1);
+    let requests = server.metadata_requests();
+    assert!(
+        !requests.iter().any(|r| matches!(
+            r,
+            MetadataRequest::Columns { .. }
+                | MetadataRequest::ForeignKeys { .. }
+                | MetadataRequest::SearchPath
+        )),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn mongo_use_lists_databases() {
+    let host = "fake://mongo_use_lists_databases";
+    register_fake_docs(
+        FakeDocs::new(host)
+            .collection("loja", "a", vec![bson::doc! {"_id": 1}])
+            .collection("test", "b", vec![bson::doc! {"_id": 1}]),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    t.type_str("use ");
+    ctrl_space(&mut t);
+    t.pump_until("the databases", TIMEOUT, |a| {
+        labels_of(a) == ["loja", "test"]
+    });
+    assert!(list(&t)
+        .unwrap()
+        .items
+        .iter()
+        .all(|i| i.kind == ItemKind::Schema));
+    t.plain(KeyCode::Enter);
+    assert_eq!(text(&t), "use loja");
+}
+
+#[test]
+fn sibling_database_collections_load_quietly() {
+    let host = "fake://sibling_database_collections_load_quietly";
+    let server = register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "a", vec![bson::doc! {"_id": 1}])
+            .collection("loja", "clientes", vec![bson::doc! {"_id": 1}]),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    t.type_str("db.getSiblingDB('loja').");
+    t.app.poll_timers(later());
+    t.pump_until("loja's collections", TIMEOUT, |a| {
+        labels_of(a).first().map(String::as_str) == Some("clientes")
+    });
+    assert!(server.ops().contains(&"listCollections loja".to_string()));
+    assert!(
+        !labels(&t).contains(&"a".to_string()),
+        "not the tab's database"
+    );
+    assert!(t.app.modal().is_none(), "loaded quietly");
+}
+
+#[test]
+fn mongo_ddl_refreshes_completion() {
+    // `FakeExec::Ddl` stands in for stage 3's first MongoDB DDL (decision 23).
+    let host = "fake://mongo_ddl_refreshes_completion";
+    let server = register_fake(
+        DriverKind::Mongodb,
+        FakeBehaviour::new(host)
+            .tables("test", &["pedidos"])
+            .respond("db.createCollection('x')", FakeExec::Ddl),
+    );
+    let mut t = mongo_tab(host, None);
+    let key = mongo_key();
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &key, "test"));
+    t.type_str("db.");
+    ctrl_space(&mut t);
+    assert_eq!(count(&server, &tables("test")), 1);
+    run_text(&mut t, "db.createCollection('x')");
+    t.pump_until("the run", TIMEOUT, |a| {
+        ok_entries(a, "db.createCollection('x')") == 1
+    });
+    t.pump_until("the reload", TIMEOUT, |a| {
+        count(&server, &tables("test")) == 2 && loaded(a, &key, "test")
+    });
+    assert!(!server
+        .metadata_requests()
+        .contains(&MetadataRequest::SearchPath));
+}
+
+#[test]
+fn typing_db_dot_before_names_arrive_opens_when_they_do() {
+    let host = "fake://typing_db_dot_before_names_arrive_opens_when_they_do";
+    let hold = Arc::new(Notify::new());
+    register_fake(
+        DriverKind::Mongodb,
+        FakeBehaviour::new(host)
+            .meta_hold(hold.clone())
+            .tables("test", &["pedidos"]),
+    );
+    let mut t = mongo_tab(host, None);
+    let started = Instant::now();
+    t.type_str("db.");
+    t.app.poll_timers(later());
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "typing never waits"
+    );
+    assert_eq!(text(&t), "db.");
+    // The database methods show at once; the collections are still loading.
+    let open = list(&t).expect("the list opens with the methods");
+    assert_eq!(open.status, MetaStatus::Loading);
+    assert!(labels(&t).contains(&"getName".to_string()));
+    assert!(!labels(&t).contains(&"pedidos".to_string()));
+    // Let every answer through, one per signal: the collections join the open list.
+    let deadline = Instant::now() + TIMEOUT;
+    while labels(&t).first().map(String::as_str) != Some("pedidos") {
+        assert!(
+            Instant::now() < deadline,
+            "the names never came: {:?}",
+            labels(&t)
+        );
+        hold.notify_one();
+        t.pump_for(Duration::from_millis(20));
+    }
+    assert_eq!(list(&t).unwrap().status, MetaStatus::Ready);
+}
+
+/// In an SQL tab, `$` and a quote open nothing and close the list, as ever.
+#[test]
+fn dollar_and_a_quote_are_not_sql_triggers() {
+    let mut t = shop("dollar_and_a_quote_are_not_sql_triggers");
+    for key in ['$', '"', '\''] {
+        retype(&mut t, "");
+        t.type_str("SELECT * FROM orders WHERE ");
+        t.plain(KeyCode::Char(key));
+        t.app.poll_timers(later());
+        assert!(list(&t).is_none(), "{key}");
+        t.plain(KeyCode::Backspace);
+        ctrl_space(&mut t);
+        assert!(list(&t).is_some());
+        t.plain(KeyCode::Char(key));
+        assert!(list(&t).is_none(), "{key}");
     }
 }

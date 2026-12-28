@@ -9,6 +9,7 @@ pub mod job;
 
 use std::io::{self, Write};
 
+use crate::db::mongo::convert::document_json;
 use crate::db::types::{Column, Value};
 use crate::i18n::{tr, Msg};
 use crate::result::{flat_char, text_width};
@@ -87,6 +88,10 @@ pub struct ExportOptions {
     pub table: String,
     /// Dialect used to quote identifiers and encode bytes in SQL.
     pub dialect: Dialect,
+    /// Rows are MongoDB documents: JSON and JSON Lines write each one in
+    /// relaxed Extended JSON ([`document_json`]) instead of the grid's
+    /// text. The other formats ignore it.
+    pub documents: bool,
 }
 
 /// A cell of the buffered aligned-text output.
@@ -181,9 +186,28 @@ impl<W: Write> Exporter<W> {
         }
     }
 
+    /// Adds columns that appear after rows were written (document
+    /// databases); later rows carry a value for them after the existing
+    /// ones. JSON and JSON Lines take them in. The other formats already
+    /// wrote their header (or fixed their columns), so they leave them out
+    /// and drop those values from later rows. Returns how many columns were
+    /// left out.
+    pub fn add_columns(&mut self, more: &[Column]) -> usize {
+        if !matches!(self.format, Format::Json | Format::JsonLines) {
+            return more.len();
+        }
+        self.names.extend(more.iter().map(|c| c.name.clone()));
+        // Recomputed from the start, so the new keys stay unique; the
+        // existing keys come out the same.
+        self.keys = unique_keys(&self.names);
+        0
+    }
+
     /// Writes a batch of rows (buffered for [`Format::Text`]).
     pub fn write_rows(&mut self, rows: &[Vec<Value>]) -> io::Result<()> {
         for row in rows {
+            // Values of columns left out (`add_columns`) are dropped.
+            let row = &row[..row.len().min(self.names.len())];
             match self.format {
                 Format::Csv => {
                     let line = join_csv(row.iter().map(csv_value));
@@ -195,9 +219,9 @@ impl<W: Write> Exporter<W> {
                 }
                 Format::Json => {
                     let sep = if self.rows == 0 { "[\n  " } else { ",\n  " };
-                    write!(self.w, "{sep}{}", json_object(&self.keys, row))?;
+                    write!(self.w, "{sep}{}", self.json_row(row))?;
                 }
-                Format::JsonLines => writeln!(self.w, "{}", json_object(&self.keys, row))?,
+                Format::JsonLines => writeln!(self.w, "{}", self.json_row(row))?,
                 Format::Markdown => {
                     let cells: Vec<String> = row.iter().map(|v| md_field(&v.full_text())).collect();
                     writeln!(self.w, "| {} |", cells.join(" | "))?;
@@ -228,6 +252,17 @@ impl<W: Write> Exporter<W> {
             self.rows += 1;
         }
         Ok(())
+    }
+
+    /// `row` as one compact JSON object: a document in Extended JSON with
+    /// `documents`, else the grid's values under the unique keys.
+    fn json_row(&self, row: &[Value]) -> String {
+        if self.opts.documents {
+            // Document fields are unique: the raw names are the keys.
+            document_json(&self.names, row)
+        } else {
+            json_object(&self.keys, row)
+        }
     }
 
     /// Number of rows written (or buffered) so far.
@@ -454,7 +489,7 @@ fn join_csv<'a>(fields: impl Iterator<Item = std::borrow::Cow<'a, str>>) -> Stri
 
 fn csv_value(v: &Value) -> std::borrow::Cow<'_, str> {
     match v {
-        Value::Null => "".into(),
+        Value::Null | Value::Missing => "".into(),
         other => csv_field(&other.full_text()).into_owned().into(),
     }
 }
@@ -470,7 +505,7 @@ fn csv_field(s: &str) -> std::borrow::Cow<'_, str> {
 
 fn tsv_value(v: &Value) -> String {
     match v {
-        Value::Null => String::new(),
+        Value::Null | Value::Missing => String::new(),
         other => tsv_field(&other.full_text()),
     }
 }
@@ -511,7 +546,8 @@ fn html_escape(s: &str) -> String {
 }
 
 /// JSON keys in column order; repeated names become `name_2`, `name_3`, ...
-fn unique_keys(names: &[String]) -> Vec<String> {
+/// Each key is already quoted, as [`json_object`] takes them.
+pub(crate) fn unique_keys(names: &[String]) -> Vec<String> {
     let mut used = std::collections::HashSet::new();
     names
         .iter()
@@ -527,17 +563,26 @@ fn unique_keys(names: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn json_string(s: &str) -> String {
+pub(crate) fn json_string(s: &str) -> String {
     // Serializing a string cannot fail.
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-fn json_object(keys: &[String], row: &[Value]) -> String {
+/// A row as one compact JSON object, as the JSON export writes it: `keys`
+/// (quoted, from [`unique_keys`]) in column order, a [`Value::Missing`]
+/// field left out.
+pub(crate) fn json_object(keys: &[String], row: &[Value]) -> String {
     let mut out = String::from("{");
-    for (i, (k, v)) in keys.iter().zip(row).enumerate() {
-        if i > 0 {
+    let mut first = true;
+    for (k, v) in keys.iter().zip(row) {
+        // An absent field leaves the key out of the object.
+        if matches!(v, Value::Missing) {
+            continue;
+        }
+        if !first {
             out.push(',');
         }
+        first = false;
         out.push_str(k);
         out.push(':');
         out.push_str(&json_value(v));
@@ -683,19 +728,24 @@ pub(crate) fn pretty_json(s: &str) -> String {
 
 fn json_value(v: &Value) -> String {
     match v {
-        Value::Null => "null".into(),
+        Value::Null | Value::Missing => "null".into(),
         Value::Bool(b) => b.to_string(),
         Value::Int(i) => i.to_string(),
         Value::Float(f) if f.is_finite() => serde_json::Number::from_f64(*f)
             .map_or_else(|| json_string(&v.full_text()), |n| n.to_string()),
         Value::Decimal(s) if is_json_number(s) => s.clone(),
-        // serde_json only validates; the original text is embedded so key
-        // order and number precision are untouched.
-        Value::Json(s) => match serde_json::from_str::<serde::de::IgnoredAny>(s) {
-            Ok(_) => minify_json(s),
-            Err(_) => json_string(s),
-        },
+        Value::Json(s) => json_or_string(s),
         other => json_string(&other.full_text()),
+    }
+}
+
+/// `s` embedded as it is (minified) when it is valid JSON, else as a JSON
+/// string. serde_json only validates: the original text is kept, so key
+/// order and number precision are untouched.
+pub(crate) fn json_or_string(s: &str) -> String {
+    match serde_json::from_str::<serde::de::IgnoredAny>(s) {
+        Ok(_) => minify_json(s),
+        Err(_) => json_string(s),
     }
 }
 
@@ -733,7 +783,7 @@ fn sql_string(s: &str, dialect: Dialect) -> String {
 
 fn sql_value(v: &Value, dialect: Dialect) -> String {
     match v {
-        Value::Null => "NULL".into(),
+        Value::Null | Value::Missing => "NULL".into(),
         Value::Bool(true) => "TRUE".into(),
         Value::Bool(false) => "FALSE".into(),
         Value::Int(i) => i.to_string(),
@@ -792,6 +842,7 @@ mod tests {
             headers: true,
             table: "people".into(),
             dialect: Dialect::Sqlite,
+            documents: false,
         }
     }
 
@@ -877,6 +928,176 @@ mod tests {
     }
 
     #[test]
+    fn missing_in_every_format() {
+        let c = cols(&["a", "b"]);
+        let missing = vec![vec![Value::Int(1), Value::Missing]];
+        let empty = vec![vec![Value::Int(1), Value::Text(String::new())]];
+        let render = |f: Format, r: &[Vec<Value>]| to_string(f, &opts(), &c, r);
+        // JSON and JSON Lines omit the key.
+        assert_eq!(render(Format::Json, &missing), "[\n  {\"a\":1}\n]\n");
+        assert_eq!(render(Format::JsonLines, &missing), "{\"a\":1}\n");
+        // SQL INSERT writes NULL.
+        assert_eq!(
+            render(Format::SqlInsert, &missing),
+            "INSERT INTO people (a, b) VALUES (1, NULL);\n"
+        );
+        // The rest render as an empty cell.
+        assert_eq!(render(Format::Csv, &missing), "a,b\n1,\n");
+        assert_eq!(render(Format::Tsv, &missing), "a\tb\n1\t\n");
+        for f in [
+            Format::Csv,
+            Format::Tsv,
+            Format::Markdown,
+            Format::Html,
+            Format::Text,
+        ] {
+            assert_eq!(render(f, &missing), render(f, &empty), "{f:?}");
+        }
+        // Missing is not NULL: tabular NULL still shows its word.
+        let null = vec![vec![Value::Int(1), Value::Null]];
+        assert_ne!(
+            render(Format::Markdown, &null),
+            render(Format::Markdown, &missing)
+        );
+    }
+
+    #[test]
+    fn missing_edges_in_json() {
+        let c = cols(&["a", "b"]);
+        let render = |f: Format, r: &[Vec<Value>]| to_string(f, &opts(), &c, r);
+        // A row whose only field is absent is an empty object.
+        let only = vec![vec![Value::Missing]];
+        let only_c = cols(&["a"]);
+        assert_eq!(
+            to_string(Format::Json, &opts(), &only_c, &only),
+            "[\n  {}\n]\n"
+        );
+        assert_eq!(
+            to_string(Format::JsonLines, &opts(), &only_c, &only),
+            "{}\n"
+        );
+        // An absent first field leaves no leading comma.
+        let first = vec![vec![Value::Missing, Value::Int(2)]];
+        assert_eq!(render(Format::Json, &first), "[\n  {\"b\":2}\n]\n");
+        assert_eq!(render(Format::JsonLines, &first), "{\"b\":2}\n");
+    }
+
+    #[test]
+    fn late_columns_in_every_format() {
+        let c = cols(&["a"]);
+        let first = vec![vec![Value::Int(1)]];
+        let later = vec![vec![Value::Int(2), Value::Text("x".into())]];
+        for f in Format::ALL {
+            let mut ex = Exporter::new(Vec::new(), f, opts(), &c).unwrap();
+            ex.write_rows(&first).unwrap();
+            let left_out = ex.add_columns(&cols(&["b"]));
+            ex.write_rows(&later).unwrap();
+            assert_eq!(ex.rows_written(), 2, "{f:?}");
+            let out = String::from_utf8(ex.finish().unwrap()).unwrap();
+            if matches!(f, Format::Json | Format::JsonLines) {
+                // JSON keeps every column.
+                assert_eq!(left_out, 0, "{f:?}");
+                let all = to_string(
+                    f,
+                    &opts(),
+                    &cols(&["a", "b"]),
+                    &[
+                        vec![Value::Int(1), Value::Missing],
+                        vec![Value::Int(2), Value::Text("x".into())],
+                    ],
+                );
+                assert_eq!(out, all, "{f:?}");
+            } else {
+                // The header is written: the new column is left out.
+                assert_eq!(left_out, 1, "{f:?}");
+                let header_only =
+                    to_string(f, &opts(), &c, &[first[0].clone(), vec![Value::Int(2)]]);
+                assert_eq!(out, header_only, "{f:?}");
+            }
+        }
+        // Repeated names stay unique across the late columns.
+        let mut ex = Exporter::new(Vec::new(), Format::JsonLines, opts(), &c).unwrap();
+        assert_eq!(ex.add_columns(&cols(&["a"])), 0);
+        ex.write_rows(&[vec![Value::Int(1), Value::Int(2)]])
+            .unwrap();
+        let out = String::from_utf8(ex.finish().unwrap()).unwrap();
+        assert_eq!(out, "{\"a\":1,\"a_2\":2}\n");
+    }
+
+    #[test]
+    fn json_export_of_documents_is_extended_json() {
+        let columns = cols(&["_id", "at", "n", "far", "d", "u", "big", "nan", "gone"]);
+        let row = vec![
+            Value::Other("ObjectId(\"65a1b2c3d4e5f60718293a4b\")".into()),
+            Value::Timestamp("2026-12-12T10:00:00.000Z".into()),
+            Value::Int(1),
+            Value::Other(r#"{"$date":{"$numberLong":"253402300800000"}}"#.into()),
+            Value::Decimal("1.10".into()),
+            Value::Uuid("6f1c1e2a-1b2c-4d3e-8f40-5a6b7c8d9e0f".into()),
+            Value::Int(9_007_199_254_740_993),
+            Value::Float(f64::NAN),
+            Value::Missing,
+        ];
+        let opts = ExportOptions {
+            headers: true,
+            table: "t".into(),
+            dialect: Dialect::Generic,
+            documents: true,
+        };
+        let out = to_string(
+            Format::JsonLines,
+            &opts,
+            &columns,
+            std::slice::from_ref(&row),
+        );
+        assert_eq!(
+            out.trim_end(),
+            concat!(
+                r#"{"_id":{"$oid":"65a1b2c3d4e5f60718293a4b"},"at":{"$date":"2026-12-12T10:00:00.000Z"},"#,
+                r#""n":1,"far":{"$date":{"$numberLong":"253402300800000"}},"d":{"$numberDecimal":"1.10"},"#,
+                r#""u":{"$uuid":"6f1c1e2a-1b2c-4d3e-8f40-5a6b7c8d9e0f"},"big":9007199254740993,"#,
+                r#""nan":{"$numberDouble":"NaN"}}"#
+            )
+        );
+        // Without `documents` the grid's text stays.
+        let plain = ExportOptions {
+            documents: false,
+            ..opts
+        };
+        let out = to_string(
+            Format::JsonLines,
+            &plain,
+            &columns[..1],
+            &[row[..1].to_vec()],
+        );
+        assert!(
+            out.contains(r#""ObjectId(\"65a1b2c3d4e5f60718293a4b\")""#),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn json_documents_take_in_late_columns() {
+        let opts = ExportOptions {
+            documents: true,
+            ..opts()
+        };
+        let mut ex = Exporter::new(Vec::new(), Format::Json, opts, &cols(&["_id"])).unwrap();
+        ex.write_rows(&[vec![Value::Other(
+            "ObjectId(\"65a1b2c3d4e5f60718293a4b\")".into(),
+        )]])
+        .unwrap();
+        assert_eq!(ex.add_columns(&cols(&["n"])), 0);
+        ex.write_rows(&[vec![Value::Missing, Value::Int(2)]])
+            .unwrap();
+        let out = String::from_utf8(ex.finish().unwrap()).unwrap();
+        assert_eq!(
+            out,
+            "[\n  {\"_id\":{\"$oid\":\"65a1b2c3d4e5f60718293a4b\"}},\n  {\"n\":2}\n]\n"
+        );
+    }
+
+    #[test]
     fn csv_and_text_without_headers() {
         let (c, r) = fixture();
         let o = ExportOptions {
@@ -947,6 +1168,7 @@ mod tests {
             headers: true,
             table: "public.Orders".into(),
             dialect: Dialect::Sqlite,
+            documents: false,
         };
         assert_eq!(
             to_string(Format::SqlInsert, &o, &c, &r),

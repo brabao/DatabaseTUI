@@ -9,7 +9,8 @@ use jiff::Timestamp;
 use super::history::HistoryCommand;
 use super::layout::{compute, BottomTab, Focus};
 use super::nav::NavInput;
-use super::tabs::{EditorTab, Outcome, PendingRun};
+use super::tabs::{EditorTab, Outcome, PendingRun, TabQuestion};
+use super::tx::TxNews;
 use super::{App, Control, PendingConnect};
 use crate::config::connections::ConnectionConfig;
 use crate::config::settings::InsideStatement;
@@ -20,13 +21,15 @@ use crate::db::worker::{
 use crate::db::DbError;
 use crate::editor::{Buffer, Pos, RunMark};
 use crate::i18n::{tr, trf, Msg};
-use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
-use crate::result::{GridOutcome, GridVisual, ResultSet};
+use crate::lang::{split_statements, Language};
+use crate::output::{may_have_stayed, outcome_text, EntryUpdate, NewEntry, RunSource, RunStatus};
+use crate::result::{GridOutcome, GridState, GridVisual, ResultSet};
+use crate::result_text::{TextFlavor, TextView};
 use crate::sql::params::{BoundParams, Origin, RunParams};
 use crate::sql::safety::{destructive, DestructiveReason};
-use crate::sql::{is_explain, parts_at, split_statements, Dialect};
+use crate::sql::{is_explain, parts_at, Dialect};
 use crate::ssh::ConnectStage;
-use crate::ui::modal::{statement_start, RunPartItem, RunPartState};
+use crate::ui::modal::{statement_start, OpNotes, RunPartItem, RunPartState};
 use crate::ui::result_panel::page_height;
 use crate::ui::statusbar::MessageLevel;
 
@@ -37,7 +40,7 @@ pub(super) type ChosenPart = (String, usize);
 
 /// What the Run does with the active editor state.
 #[derive(Debug)]
-enum ToRun {
+pub(super) enum ToRun {
     /// Runs these statements, each with its byte offset in the buffer.
     Run(Vec<(String, usize)>),
     /// Asks which of these parts of the statement under the cursor runs
@@ -53,9 +56,9 @@ enum ToRun {
 /// part `mode` picks, or the question which. Each comes with its byte
 /// offset in the buffer's text (for a selection, where the selection
 /// starts plus the statement's offset in it).
-fn statements_to_run(
+pub(super) fn statements_to_run(
     tab: &mut EditorTab,
-    dialect: Dialect,
+    lang: Language,
     mode: InsideStatement,
     part: Option<&ChosenPart>,
 ) -> ToRun {
@@ -70,13 +73,13 @@ fn statements_to_run(
     }
     if let Some((sel, start)) = tab.run_selection() {
         return ToRun::Run(
-            split_statements(&sel, dialect)
+            split_statements(&sel, lang)
                 .into_iter()
                 .map(|r| (sel[r.clone()].to_string(), start + r.start))
                 .collect(),
         );
     }
-    tab.sync_tokens(dialect);
+    tab.sync_tokens(lang);
     let buf = &tab.buffer;
     let cursor = buf.byte_offset(buf.cursor());
     let Some(r) = tab.tokens.statement_at(buf, cursor) else {
@@ -86,6 +89,10 @@ fn statements_to_run(
     if mode == InsideStatement::Largest {
         return ToRun::Run(vec![(stmt, r.start)]);
     }
+    // Parts (subqueries, CTE bodies) are an SQL feature.
+    let Some(dialect) = lang.sql_dialect() else {
+        return ToRun::Run(vec![(stmt, r.start)]);
+    };
     let parts = parts_at(&stmt, cursor.saturating_sub(r.start), dialect);
     match (parts.first(), mode) {
         (None, _) => ToRun::Run(vec![(stmt, r.start)]),
@@ -258,11 +265,14 @@ impl App {
             self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
             return;
         };
-        let dialect = self.dialect_of(self.tabs.active().id);
+        let lang = self.language_of(self.tabs.active().id);
+        // Parameters, EXPLAIN detection and the destructive/ANALYZE
+        // confirmations are SQL features: without a dialect they are skipped
+        // (a MongoDB explain runs only reads, and refuses the rest).
+        let dialect = lang.sql_dialect();
         let part = consent.part.take();
         let mode = self.execution.inside_statement;
-        let located = match statements_to_run(self.tabs.active_mut(), dialect, mode, part.as_ref())
-        {
+        let located = match statements_to_run(self.tabs.active_mut(), lang, mode, part.as_ref()) {
             ToRun::Run(located) => located,
             ToRun::Ask(items) => {
                 self.modal = Some(super::Modal::RunPart(RunPartState {
@@ -290,9 +300,14 @@ impl App {
         // The parameters come first: everything after (the checks, the
         // confirmations, the run) is about the statements with their values.
         let params = consent.params.take();
-        let Some((located, origins, params)) =
-            self.fill_params(&cfg, dialect, kind, located, statements, params)
-        else {
+        let filled = match dialect {
+            Some(d) => self.fill_params(&cfg, d, kind, located, statements, params),
+            None => {
+                let none = vec![None; located.len()];
+                Some((located, none, None))
+            }
+        };
+        let Some((located, origins, params)) = filled else {
             // The values come back with the part to run.
             if let Some(super::Modal::Params(st)) = self.modal.as_mut() {
                 st.part = part;
@@ -300,7 +315,9 @@ impl App {
             return;
         };
         let statements: Vec<String> = located.iter().map(|(sql, _)| sql.clone()).collect();
-        if kind != RunKind::Query && statements.iter().any(|s| is_explain(s, dialect)) {
+        if kind != RunKind::Query
+            && dialect.is_some_and(|d| statements.iter().any(|s| is_explain(s, d)))
+        {
             let key = self.bindings.key_hint(super::keys::Action::Run);
             self.set_status(
                 trf(Msg::AlreadyExplain, &[("key", &key)]),
@@ -313,10 +330,13 @@ impl App {
         let aborting_tx = consent.aborting_tx;
         let confirmed = consent.confirmed(kind, &statements);
         if confirmed.is_none() {
-            let asked = match kind {
-                RunKind::Query => self.ask_destructive(&cfg, dialect, &statements),
-                RunKind::Explain { analyze: true } => self.ask_analyze(&cfg, dialect, &statements),
-                RunKind::Explain { analyze: false } => false,
+            let asked = match (dialect, kind) {
+                (None, _) => false,
+                (Some(d), RunKind::Query) => self.ask_destructive(&cfg, d, &statements),
+                (Some(d), RunKind::Explain { analyze: true }) => {
+                    self.ask_analyze(&cfg, d, &statements)
+                }
+                (Some(_), RunKind::Explain { analyze: false }) => false,
             };
             if asked {
                 self.confirming_params = params;
@@ -334,9 +354,11 @@ impl App {
         {
             // The new run would cancel the running statement, which
             // aborts the transaction (PostgreSQL `TX!`; SQLite rolls it
-            // back when the statement is a write). Not an EXPLAIN's: the
+            // back when the statement is a write; MongoDB `TX!`, when it
+            // interrupts an operation in it). Not an EXPLAIN's: the
             // network drivers run it under a savepoint that the cancel
-            // goes back to, and SQLite's EXPLAIN QUERY PLAN writes nothing.
+            // goes back to, SQLite's EXPLAIN QUERY PLAN writes nothing and
+            // MongoDB's runs outside the transaction.
             self.modal = Some(super::Modal::Confirm {
                 title: tr(Msg::TxCloseTitle).to_string(),
                 message: tr(Msg::RerunAbortsTx).to_string(),
@@ -350,7 +372,7 @@ impl App {
             });
             return;
         }
-        let mode = self.next_session_mode(tab);
+        let mode = self.wanted_tx_mode(tab);
         let new_session = tab.session.is_none().then(|| self.next_session_id());
         self.next_run += 1;
         let run_id = self.next_run;
@@ -371,8 +393,8 @@ impl App {
             tab.connecting_via = None;
             tab.connecting_hop = None;
         }
-        // A pending page is discarded quietly by the worker: its entry gets
-        // the rows loaded so far now.
+        // A query's pending page is discarded quietly by the worker: its
+        // entry gets the rows loaded so far now.
         let page_update = pending_page_update(tab);
         let evicted = if tab.running.is_some() {
             // The worker reports the old run's outcome.
@@ -391,6 +413,7 @@ impl App {
             });
         }
         tab.running = Some(run_id);
+        tab.last_run = run_id;
         // A drain goes on: the new run waits behind it.
         tab.confirmed_run = confirmed;
         tab.run_params = params;
@@ -403,7 +426,7 @@ impl App {
             tab.key.clone(),
             cfg.id.clone(),
             cfg.name.clone(),
-            dialect,
+            lang,
             &located,
         );
         run.buffer_version = tab.buffer.version();
@@ -411,9 +434,11 @@ impl App {
             st.origin = origin;
         }
         run.kind = kind;
+        // A choice not answered yet comes before this run in the session.
         run.database = tab
-            .session_database
-            .clone()
+            .use_pending()
+            .cloned()
+            .or_else(|| tab.session_database.clone())
             .or_else(|| tab.database.clone());
         let count = run.statements.len();
         tab.pending = Some(run);
@@ -550,8 +575,9 @@ impl App {
 
     /// Cancels the active tab's run. When rows are already on screen this
     /// means "stop fetching": the rows stay, the result is marked stopped
-    /// (still partial) and the run's final `Failed { Cancelled }` only
-    /// reaches the history (updating the entry recorded at the first page).
+    /// (still partial) and the run's end only reaches the history (updating
+    /// the entry recorded at the first page), and the status when the
+    /// statement had written (see [`statement_event`]).
     pub(super) fn cancel_run(&mut self) {
         let tab = self.tabs.active_mut();
         let (Some(s), Some(_)) = (&tab.session, tab.running) else {
@@ -559,6 +585,7 @@ impl App {
             return;
         };
         s.send(SessionCommand::Cancel);
+        tab.take_question();
         if let Some(run) = tab.pending.as_mut() {
             run.cancel_requested = true;
         }
@@ -573,6 +600,89 @@ impl App {
                 self.record(e);
             }
             self.set_status(tr(Msg::RunCancelled), MessageLevel::Warning);
+        }
+    }
+
+    /// Shows the question of the active tab's script
+    /// ([`Modal::ConfirmOp`](crate::ui::modal::Modal::ConfirmOp)) once no
+    /// other dialog is open, and closes the dialog of a question that is
+    /// gone or is not the active tab's. Runs after every event and before
+    /// every draw.
+    ///
+    /// On a terminal too small to draw it the dialog stays open, so that its
+    /// keys never reach the editor, and takes no yes. Its silence starts when
+    /// the user can see it: again after that, and after an SSH question that
+    /// had put it aside.
+    ///
+    /// The question of the AI agent's script
+    /// ([`Modal::AiConfirm`](crate::ui::modal::Modal::AiConfirm)) follows the
+    /// same rules, once its AI tab is focused ([`App::ai_show_confirm`]).
+    pub(super) fn sync_op_question(&mut self) {
+        use super::Modal::ConfirmOp;
+        self.stashed_modal.take_if(|m| m.asks_about_op());
+        self.ai_show_confirm();
+        let now = self.op_now();
+        let seen = !compute(self.area, &self.vis, &self.sizes).too_small;
+        let tab = self.tabs.active();
+        if let Some(ConfirmOp {
+            tab: of, question, ..
+        }) = &self.modal
+        {
+            let asks = tab.question.as_ref().map(|q| q.question);
+            if *of != tab.id || asks != Some(*question) {
+                self.modal = None;
+            }
+        }
+        if let (Some(q), None) = (&tab.question, &self.modal) {
+            self.modal = Some(super::Modal::confirm_op(
+                tab.id,
+                q.question,
+                tab.pending
+                    .as_ref()
+                    .map(|run| run.connection_name.clone())
+                    .unwrap_or_default(),
+                q.detail.clone(),
+                q.class,
+                OpNotes {
+                    no_tx: self.lacks_manual_mode(tab),
+                    capped: q.capped,
+                    production: false,
+                    leaves_tx: q.leaves_tx,
+                    saves_earlier: q.saves_earlier,
+                },
+            ));
+        }
+        if let Some(m) = self.modal.as_mut() {
+            m.set_confirm_op_seen(seen, now, self.last_y);
+        }
+    }
+
+    /// The [`Modal::ConfirmOp`](crate::ui::modal::Modal::ConfirmOp) open was
+    /// answered: tells the script, unless that question is gone. So was the
+    /// AI agent's.
+    pub(super) fn answer_op_question(&mut self, allow: bool) {
+        if matches!(self.modal, Some(super::Modal::AiConfirm { .. })) {
+            return self.ai_confirm_answered(allow);
+        }
+        let Some(super::Modal::ConfirmOp { tab, question, .. }) = self.modal.take() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(tab) else {
+            return;
+        };
+        let asks = tab.question.as_ref().map(|q| q.question);
+        let asked = (asks == Some(question))
+            .then(|| tab.take_question())
+            .flatten();
+        if let (Some(q), Some(s)) = (asked, &tab.session) {
+            s.send(SessionCommand::ConfirmOpAnswer {
+                run_id: q.run_id,
+                question: q.question,
+                allow,
+            });
+        }
+        if tab.no_tx_unsaid.take() == Some(self.status_count) {
+            self.set_status(tr(Msg::MongoStandaloneNoTx), MessageLevel::Warning);
         }
     }
 
@@ -600,6 +710,12 @@ impl App {
     /// Records a notice about connection `conn_id` as a [`RunStatus::Warning`]
     /// Output entry, through the same path as executions.
     pub(super) fn record_notice(&mut self, conn_id: &str, text: String) {
+        self.record_notice_of(conn_id, None, text);
+    }
+
+    /// [`App::record_notice`], of the tab with key `tab_key`: shown with the
+    /// tab's other entries.
+    fn record_notice_of(&mut self, conn_id: &str, tab_key: Option<String>, text: String) {
         let connection_name = self
             .store
             .get(conn_id)
@@ -615,12 +731,22 @@ impl App {
             partial: false,
             duration_ms: 0,
             error: None,
-            tab_key: None,
+            tab_key,
             stmt_offset: None,
             error_pos: None,
             database: None,
             source: RunSource::User,
         });
+    }
+
+    /// [`App::record_notice_of`] tab `id`, about its connection.
+    fn record_tab_notice(&mut self, id: u64, text: String) {
+        let Some(tab) = self.tabs.get(id) else {
+            return;
+        };
+        if let Some(conn) = tab.connection_id.clone() {
+            self.record_notice_of(&conn, Some(tab.key.clone()), text);
+        }
     }
 
     /// Sends a command to the history writer task.
@@ -637,6 +763,12 @@ impl App {
     /// at their first page (the worker reports nothing after `Close`).
     /// Every session close goes through here.
     pub(super) fn close_sessions(&mut self, which: impl Fn(&EditorTab) -> bool) {
+        for t in self.tabs.iter().filter(|t| which(t) && t.has_open_tx()) {
+            if let (Some(s), Some(conn)) = (&t.session, &t.connection_id) {
+                self.closed_in_tx
+                    .insert(s.id, (conn.clone(), t.key.clone()));
+            }
+        }
         let cmds: Vec<HistoryCommand> = self
             .tabs
             .iter_mut()
@@ -656,7 +788,8 @@ impl App {
         }
     }
 
-    /// Result: moves the cursor of the result tab shown.
+    /// Result: moves the cursor of the result tab shown (or scrolls its
+    /// text).
     pub(super) fn grid_nav(&mut self, n: NavInput) {
         if self.shows_plan() {
             return self.plan_nav(n);
@@ -669,7 +802,11 @@ impl App {
         let Some(t) = tab.results.active_mut() else {
             return;
         };
-        if t.grid.nav(&t.rs, n, h) == GridOutcome::NeedMore {
+        let outcome = match t.text.as_mut() {
+            Some(text) => text.nav(&t.rs, n, h),
+            None => t.grid.nav(&t.rs, n, h),
+        };
+        if outcome == GridOutcome::NeedMore {
             self.fetch_more();
         }
     }
@@ -692,10 +829,29 @@ impl App {
     /// The grid's visual keys with the vim keymap (`GRID_VIM_HELP`): `v`,
     /// `V` and `Ctrl+v` start, switch or leave a visual mode, `o` goes to
     /// the selection's other corner and `Esc` leaves visual mode. Any other
-    /// key, or another panel, does nothing.
+    /// key, or another panel, does nothing. In the text view the visual
+    /// keys only say how to get back to the grid.
     pub(super) fn grid_visual_key(&mut self, k: &KeyEvent) {
         let grid = self.focus == Focus::Bottom && self.vis.bottom == Some(BottomTab::Result);
         if !grid || self.shows_plan() {
+            return;
+        }
+        let edit: fn(&mut GridState) = match (k.code, k.modifiers - KeyModifiers::SHIFT) {
+            (KeyCode::Char('v'), KeyModifiers::NONE) => |g| g.toggle_visual(GridVisual::Cells),
+            (KeyCode::Char('V'), KeyModifiers::NONE) => |g| g.toggle_visual(GridVisual::Rows),
+            (KeyCode::Char('v' | 'V'), KeyModifiers::CONTROL) => {
+                |g| g.toggle_visual(GridVisual::Columns)
+            }
+            (KeyCode::Char('o'), KeyModifiers::NONE) => |g| g.other_corner(),
+            (KeyCode::Esc, _) => |g| g.leave_visual(),
+            _ => return,
+        };
+        if self.shows_text() {
+            // The visual keys are the grid's, like its other actions;
+            // `Esc` has no visual mode to leave there.
+            if k.code != KeyCode::Esc {
+                self.say_grid_only();
+            }
             return;
         }
         let Some(t) = self.tabs.active_mut().results.active_mut() else {
@@ -704,18 +860,7 @@ impl App {
         if t.rs.columns().is_empty() || t.rs.error.is_some() {
             return;
         }
-        let mods = k.modifiers - KeyModifiers::SHIFT;
-        let g = &mut t.grid;
-        match (k.code, mods) {
-            (KeyCode::Char('v'), KeyModifiers::NONE) => g.toggle_visual(GridVisual::Cells),
-            (KeyCode::Char('V'), KeyModifiers::NONE) => g.toggle_visual(GridVisual::Rows),
-            (KeyCode::Char('v' | 'V'), KeyModifiers::CONTROL) => {
-                g.toggle_visual(GridVisual::Columns);
-            }
-            (KeyCode::Char('o'), KeyModifiers::NONE) => g.other_corner(),
-            (KeyCode::Esc, _) => g.leave_visual(),
-            _ => {}
-        }
+        edit(&mut t.grid);
     }
 
     /// Result: shows the previous result tab.
@@ -844,6 +989,36 @@ impl App {
     /// (its agent session) or the tab that owns it. The answer to a
     /// Commit/Rollback may end the app (a quit that waited for it).
     pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) -> Control {
+        let news = TxNews::of(&ev);
+        let agreed = self.ai_commit_agreed(id);
+        let count = self.status_count;
+        // Its tab, when what the event says does not tell which it is about.
+        let unnamed = match &ev {
+            SessionEvent::TxNotice(Msg::MongoTxExpired | Msg::MongoTxCheckFailed) => {
+                let tab = self.tabs.by_session(id).map(|t| t.id);
+                tab.or_else(|| self.ai_mongo_tab(id))
+            }
+            // An agent's on MongoDB may lose its transaction with any of
+            // these.
+            SessionEvent::TxNotice(_)
+            | SessionEvent::TxState { .. }
+            | SessionEvent::Failed { .. }
+            | SessionEvent::Disconnected { .. }
+            | SessionEvent::WorkerDied { .. }
+            | SessionEvent::ConnectFailed(_) => self.ai_mongo_tab(id),
+            _ => None,
+        };
+        let control = self.on_session_event(id, ev);
+        let said = self.status.clone().filter(|_| self.status_count != count);
+        self.tell_asked_txs(id, news, said.as_ref(), agreed);
+        if let Some(tab) = unnamed.filter(|_| said.is_some()) {
+            self.name_tab_in_status(tab);
+        }
+        control
+    }
+
+    /// Does what [`App::on_session`] says.
+    fn on_session_event(&mut self, id: SessionId, ev: SessionEvent) -> Control {
         if let SessionEvent::Connecting {
             stage: ConnectStage::Warnings(warnings),
         } = &ev
@@ -875,7 +1050,13 @@ impl App {
             return self.on_ai_session(id, ev);
         }
         let Some(tab) = self.tabs.by_session(id) else {
-            return Control::Continue; // the tab was closed
+            // The tab was closed. What was saved is not undone with it.
+            if let SessionEvent::TxSavedBy { op, .. } = &ev {
+                if let Some((conn, key)) = self.closed_in_tx.get(&id).cloned() {
+                    self.record_notice_of(&conn, Some(key), tx_saved_by(op));
+                }
+            }
+            return Control::Continue;
         };
         let tab_id = tab.id;
         if let (Some(v), Some(conn)) = (&version, &tab.connection_id) {
@@ -883,16 +1064,29 @@ impl App {
         }
         let mut picked = None;
         match &ev {
-            SessionEvent::Connected { database, .. } => {
+            SessionEvent::Connected {
+                database,
+                manual_tx,
+                tx_limit,
+                ..
+            } => {
+                tab.manual_tx = *manual_tx;
+                tab.tx_limit = *tx_limit;
                 tab.connecting = false;
+                tab.session_down = false;
                 tab.connecting_via = None;
                 tab.connecting_hop = None;
                 tab.session_database.clone_from(database);
             }
-            // A database picked while connecting (a `UseDatabase` the
-            // session never answered) is not lost: the next session opens
-            // there.
-            SessionEvent::ConnectFailed(_) => picked = tab.use_pending.take(),
+            // A database picked while connecting or before the session was
+            // gone (a `UseDatabase` it never answered) is not lost: the next
+            // session opens there.
+            SessionEvent::ConnectFailed(_)
+            | SessionEvent::Disconnected { .. }
+            | SessionEvent::WorkerDied { .. } => {
+                picked = tab.uses_pending.pop_back();
+                tab.uses_pending.clear();
+            }
             _ => {}
         }
         if let Some(db) = picked {
@@ -944,38 +1138,103 @@ impl App {
             }
             ev => ev,
         };
+        if let SessionEvent::TxSavedBy { run_id, op } = &ev {
+            let text = tx_saved_by(op);
+            self.asked_tx_saved(tab_id, &text);
+            if let Some(run) = self.tabs.get_mut(tab_id).and_then(|t| t.run_mut(*run_id)) {
+                run.tells_tx();
+            }
+            self.record_tab_notice(tab_id, text);
+            return Control::Continue;
+        }
+        if let SessionEvent::TxNotice(msg @ (Msg::MongoTxExpired | Msg::MongoTxCheckFailed)) = &ev {
+            // The bar says it too, until the next key. The statements that
+            // wrote in it stay as Ok in the Output.
+            self.record_tab_notice(tab_id, tr(*msg).to_owned());
+        }
         let done = match &ev {
             SessionEvent::TxDone { op, result } => Some((*op, result.clone())),
             _ => None,
         };
-        let ddl =
-            matches!(&ev, SessionEvent::Done { summary, .. } if summary.kind == StatementKind::Ddl);
+        let ddl = match &ev {
+            SessionEvent::Done { summary, .. } => summary.kind == StatementKind::Ddl,
+            // Cancelled with nothing undone: what it created or dropped stays.
+            SessionEvent::Failed {
+                error: DbError::CancelledAfterWrites { kind, .. },
+                ..
+            } => *kind == StatementKind::Ddl,
+            _ => false,
+        };
         // A COMMIT or ROLLBACK typed as SQL counts as the command.
         let typed_tx = match &ev {
             SessionEvent::Done { run_id, index, .. } => self.typed_tx_end(tab_id, *run_id, *index),
             _ => None,
         };
         let connected = matches!(&ev, SessionEvent::Connected { .. });
+        let down = matches!(
+            &ev,
+            SessionEvent::ConnectFailed(_)
+                | SessionEvent::Disconnected { .. }
+                | SessionEvent::WorkerDied { .. }
+        );
+        let asks = matches!(&ev, SessionEvent::ConfirmOp { .. });
+        let mongo = self.language_of(tab_id) == Language::MongoShell;
+        let instead = mongo.then(|| self.mongo_tx_status(tab_id, &ev)).flatten();
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return Control::Continue;
         };
+        let was = tab.tx;
         let (cmds, status) = on_tab_event(tab, ev, &mut self.next_entry_key);
+        let asks = asks && tab.question.is_some();
+        let opened = mongo && was == TxState::Idle && tab.tx == TxState::Open;
+        let over = mongo && was == TxState::Open && tab.tx != TxState::Open;
         for c in cmds {
             self.send_history(c);
         }
-        if let Some((msg, level)) = status {
+        if over {
+            self.unsay_mongo_tx_opened(tab_id);
+        }
+        if let Some((msg, level)) = instead.or(status) {
             self.set_status(msg, level);
+        }
+        if opened {
+            self.say_mongo_tx_opened(tab_id);
+        }
+        if asks {
+            // The status bar says that it waits (`App::status_main`), which
+            // an older message would hide. That the server has no
+            // transactions, the dialog says meanwhile.
+            let no_tx = tr(Msg::MongoStandaloneNoTx);
+            let hidden = self.status.take().is_some_and(|(m, _)| m.contains(no_tx));
+            let count = self.status_count;
+            if let Some(tab) = self.tabs.get_mut(tab_id).filter(|_| hidden) {
+                tab.no_tx_unsaid = Some(count);
+            }
         }
         if connected {
             self.completion_tab_connected(tab_id);
+            let lacks = |t: &EditorTab| self.lacks_manual_mode(t);
+            if self.tabs.get(tab_id).is_some_and(lacks) {
+                self.prepend_status(tr(Msg::MongoStandaloneNoTx).into(), MessageLevel::Warning);
+            }
+        }
+        if mongo && (connected || down) && self.tabs.active().id == tab_id {
+            // Whether fields may be sampled changed with the connection.
+            self.completion_metadata_arrived();
         }
         if ddl {
             self.after_ddl(tab_id);
+            if mongo {
+                // Saved already, whatever the mode: a MongoDB session runs
+                // no DDL in its transaction.
+                self.completion_tx_done(tab_id, TxOp::Commit, true);
+            }
         }
         if let Some((op, result)) = &done {
             self.completion_tx_done(tab_id, *op, result.is_ok());
         }
         if let Some(op) = typed_tx {
+            self.asked_tx_ends_typed(tab_id);
             self.completion_tx_done(tab_id, op, true);
         }
         match done {
@@ -1064,6 +1323,11 @@ impl App {
     }
 }
 
+/// What the Output says when operation `op` committed the open transaction.
+fn tx_saved_by(op: &str) -> String {
+    trf(Msg::MongoTxSavedBy, &[("op", &op)])
+}
+
 /// The oldest supported version of `product` ([`Product::minimum`], the
 /// one `ServerVersion::below_minimum` checks against), as the warning
 /// shows it: `13` (PostgreSQL numbers its majors alone), `8.0`, `10.6`;
@@ -1129,6 +1393,7 @@ fn stopped_update(key: u64, rows: u64) -> HistoryCommand {
     HistoryCommand::Update {
         key,
         update: EntryUpdate {
+            kind: None,
             status: RunStatus::Ok,
             rows: Some(rows),
             partial: true,
@@ -1140,15 +1405,20 @@ fn stopped_update(key: u64, rows: u64) -> HistoryCommand {
 /// When the tab's current statement holds a full page waiting for
 /// `FetchMore` and its entry was recorded at the first page, takes that
 /// entry's key and returns its update with the rows loaded so far. Used
-/// before a new run supersedes it: the worker discards a pending page
-/// quietly, so no `Done`/`Failed` will ever update the entry. A run still
-/// fetching is not pending and gets its `Failed { Cancelled }` instead.
+/// before a new run supersedes it: the worker discards a query's pending
+/// page quietly, so no `Done`/`Failed` will ever update the entry. The others
+/// report their end, which updates it: a run still fetching, a write that
+/// returns rows and a MongoDB statement, which may have written.
 fn pending_page_update(tab: &mut EditorTab) -> Option<HistoryCommand> {
     if !tab.page_pending() {
         return None;
     }
     let run = tab.pending.as_mut()?;
-    let key = run.take_entry_key(run.current?)?;
+    let index = run.current?;
+    if run.lang == Language::MongoShell || run.kind(index) != StatementKind::Select {
+        return None;
+    }
+    let key = run.take_entry_key(index)?;
     Some(stopped_update(key, run.rows_seen))
 }
 
@@ -1235,6 +1505,45 @@ fn session_event(
             })
         }
         SessionEvent::CancelFailed { error } => Some((error.localized(), MessageLevel::Warning)),
+        // Nobody is asked for a run that was replaced: the worker has been
+        // told and withdraws the question by itself.
+        SessionEvent::ConfirmOp { run_id, .. } if tab.running != Some(run_id) => None,
+        SessionEvent::ConfirmOp {
+            run_id,
+            question,
+            op,
+            class,
+            detail,
+            leaves_tx,
+            saves_earlier,
+            capped,
+        } => {
+            let stopping = tab.pending.as_ref().is_some_and(|r| r.cancel_requested);
+            if !stopping {
+                if let Some(run) = tab.pending.as_mut() {
+                    run.asks();
+                }
+                tab.question = Some(TabQuestion {
+                    run_id,
+                    question,
+                    op,
+                    class,
+                    detail,
+                    capped,
+                    leaves_tx,
+                    saves_earlier,
+                });
+            } else if let Some(s) = &tab.session {
+                // `F9` came first: never a question, and a script the cancel
+                // missed must not wait for an answer.
+                s.send(SessionCommand::ConfirmOpAnswer {
+                    run_id,
+                    question,
+                    allow: false,
+                });
+            }
+            None
+        }
         ev => return statement_event(tab, ev, next_key),
     };
     (Vec::new(), status)
@@ -1267,6 +1576,7 @@ fn session_ended(tab: &mut EditorTab, msg: String) -> (Vec<HistoryCommand>, Stat
     );
     // The worker is gone: nothing to close.
     tab.forget_session_state();
+    tab.session_down = true;
     (cmds, Some((msg, MessageLevel::Error)))
 }
 
@@ -1307,11 +1617,13 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
         .collect();
     tab.session = None;
     tab.connecting = false;
+    tab.session_down = true;
     tab.connecting_via = None;
     tab.connecting_hop = None;
-    tab.use_pending = None;
+    tab.uses_pending.clear();
     tab.running = None;
     tab.fetching = false;
+    tab.question = None;
     tab.results.clear();
     if aborted {
         return (entries, Some((msg, MessageLevel::Warning)));
@@ -1350,13 +1662,23 @@ fn replaced_runs(tab: &mut EditorTab, run_id: u64) -> Vec<NewEntry> {
 /// History (R13): a statement whose first page fills up while more rows
 /// remain is appended right away, partial, under a fresh key from
 /// `next_key`; its `Done`/`Failed` then updates that entry with the final
-/// outcome. Any other statement is appended once, when it ends.
+/// outcome, its kind included: a MongoDB script only says at its end that it
+/// wrote. Any other statement is appended once, when it ends.
+///
+/// The end of a superseded run (stopped with `F9`, or replaced by a new run)
+/// changes nothing on screen, except the status when the statement wrote:
+/// what it wrote stays, whatever the user was told when it was stopped. When
+/// a newer run took its place, the text says it is about the previous one.
 fn statement_event(
     tab: &mut EditorTab,
     ev: SessionEvent,
     next_key: &mut u64,
 ) -> (Vec<HistoryCommand>, Status) {
     let current = |tab: &EditorTab, run_id: u64| tab.running == Some(run_id);
+    if let SessionEvent::Done { run_id, .. } | SessionEvent::Failed { run_id, .. } = &ev {
+        // A statement takes its question with it.
+        tab.question.take_if(|q| q.run_id == *run_id);
+    }
     match ev {
         // Handled by `on_tab_event` and `session_event` (and
         // `DatabaseChanged` by the app, which also updates the file's
@@ -1365,14 +1687,19 @@ fn statement_event(
         SessionEvent::Connecting { .. }
         | SessionEvent::Connected { .. }
         | SessionEvent::Metadata { .. }
+        | SessionEvent::Located { .. }
+        | SessionEvent::Elsewhere { .. }
         | SessionEvent::ConnectFailed(_)
         | SessionEvent::Disconnected { .. }
         | SessionEvent::WorkerDied { .. }
         | SessionEvent::TxState { .. }
         | SessionEvent::TxDone { .. }
         | SessionEvent::TxNotice(_)
+        | SessionEvent::TxSavedBy { .. }
+        | SessionEvent::Writes { .. }
         | SessionEvent::Draining { .. }
         | SessionEvent::CancelFailed { .. }
+        | SessionEvent::ConfirmOp { .. }
         | SessionEvent::DatabaseChanged { .. } => (Vec::new(), None),
         SessionEvent::Plan {
             run_id,
@@ -1391,15 +1718,21 @@ fn statement_event(
             }
             let replaced = replaced_runs(tab, run_id);
             tab.set_run_mark(run_id, index, RunMark::Running);
+            // Told after every move of the session before it.
+            let here = tab.session_database.clone();
             let mut conn = None;
             if let Some(run) = tab.run_mut(run_id) {
                 conn = Some(run.connection_id.clone());
                 run.current = Some(index);
                 run.rows_seen = 0;
                 run.rows_complete = false;
+                run.wrote = None;
                 if let Some(st) = run.statements.get_mut(index) {
                     st.at = Some(Timestamp::now());
                     st.started = Some(Instant::now());
+                    st.database = here;
+                    st.waited = Duration::ZERO;
+                    st.asked = None;
                 }
             }
             if current(tab, run_id) {
@@ -1420,9 +1753,34 @@ fn statement_event(
         SessionEvent::Columns { run_id, columns } => {
             if current(tab, run_id) {
                 if let Some(t) = tab.results.current_mut() {
-                    t.rs = ResultSet::new(columns);
+                    // Text printed before the columns stays.
+                    t.rs.replace_keeping_log(ResultSet::new(columns));
                     t.grid = Default::default();
                     t.aggregates = Default::default();
+                }
+            }
+            (Vec::new(), None)
+        }
+        SessionEvent::Log { run_id, text } => {
+            if current(tab, run_id) {
+                if let Some(t) = tab.results.current_mut() {
+                    t.rs.push_log(text);
+                }
+            }
+            (Vec::new(), None)
+        }
+        SessionEvent::Wrote { run_id, kind } => {
+            if let Some(run) = tab.run_mut(run_id) {
+                run.wrote = Some(kind);
+            }
+            (Vec::new(), None)
+        }
+        SessionEvent::MoreColumns { run_id, columns } => {
+            // The cursor, the selection and the scroll stay: the new
+            // columns go after the existing ones.
+            if current(tab, run_id) {
+                if let Some(t) = tab.results.current_mut() {
+                    t.rs.extend_columns(columns);
                 }
             }
             (Vec::new(), None)
@@ -1481,14 +1839,20 @@ fn statement_event(
             elapsed,
             rows_fetched,
         } => {
-            // A MySQL `CALL` may return results the grid does not show.
-            let extra = (summary.extra_results > 0 && current(tab, run_id)).then(|| {
+            let status = if !current(tab, run_id) {
+                // It had its effects before the run was stopped or replaced.
+                let effects =
+                    !matches!(summary.kind, StatementKind::Select | StatementKind::Explain);
+                effects.then(|| {
+                    let text = outcome_text(summary.kind, summary.rows_affected, false);
+                    trf(Msg::StoppedRunDone, &[("summary", &text)])
+                })
+            } else {
+                // A MySQL `CALL` may return results the grid does not show.
                 let n = summary.extra_results;
-                (
-                    trf(Msg::ExtraResultsDropped, &[("n", &n)]),
-                    MessageLevel::Warning,
-                )
-            });
+                (n > 0).then(|| trf(Msg::ExtraResultsDropped, &[("n", &n)]))
+            };
+            let status = status.map(|msg| (msg, MessageLevel::Warning));
             let rows = match summary.kind {
                 StatementKind::Select => Some(rows_fetched),
                 _ => summary.rows_affected,
@@ -1507,12 +1871,14 @@ fn statement_event(
                     // Recorded at its first page: the final count. Rows that
                     // never all arrived (stopped, or cut short because later
                     // statements followed) leave the result partial.
+                    // The count of a write is whole all the same.
                     Some(key) => Some(HistoryCommand::Update {
                         key,
                         update: EntryUpdate {
+                            kind: Some(summary.kind),
                             status: RunStatus::Ok,
                             rows,
-                            partial: !run.rows_complete,
+                            partial: summary.kind == StatementKind::Select && !run.rows_complete,
                             error: None,
                         },
                     }),
@@ -1543,6 +1909,14 @@ fn statement_event(
                 }
                 if without_rows && !planned {
                     tab.results.finish_without_rows(index, is_last);
+                    // What it printed is all there is to see: show it as
+                    // text. Only MongoDB prints, so its rows would be
+                    // documents.
+                    if let Some(t) = tab.results.current_mut().filter(|t| {
+                        t.index == index && t.rs.columns().is_empty() && !t.rs.log.is_empty()
+                    }) {
+                        t.text = Some(TextView::new(TextFlavor::Documents));
+                    }
                 }
             }
             tab.set_run_mark(run_id, index, RunMark::Ok);
@@ -1552,7 +1926,7 @@ fn statement_event(
                     .into_iter()
                     .map(|entry| HistoryCommand::Append { key: None, entry }),
             );
-            (cmds, extra)
+            (cmds, status)
         }
         SessionEvent::Failed {
             run_id,
@@ -1563,7 +1937,7 @@ fn statement_event(
             // A run the worker dropped before it started (`F9` behind a
             // drain) reports this alone: older runs never start either.
             let replaced = replaced_runs(tab, run_id);
-            let cancelled = error == DbError::Cancelled;
+            let cancelled = error.is_cancelled();
             let mark = if cancelled {
                 RunMark::Cancelled
             } else {
@@ -1574,34 +1948,67 @@ fn statement_event(
                 DbError::Query { position, .. } => *position,
                 _ => None,
             };
+            // What a cancelled statement had written, which stays.
+            let wrote = match &error {
+                DbError::CancelledAfterWrites {
+                    kind,
+                    affected,
+                    in_flight,
+                    ..
+                } => Some((*kind, *affected, *in_flight)),
+                _ => None,
+            };
             let msg = error.localized();
             let e = tab.run_mut(run_id).and_then(|run| {
+                // What stays of a statement that did not end well, or may.
+                let left = wrote.map(|(kind, ..)| kind).or(run.wrote);
+                let stored = match left {
+                    Some(_) => Some(may_have_stayed(&msg)),
+                    None => (!cancelled).then(|| msg.clone()),
+                };
                 if let Some(key) = run.take_entry_key(index) {
                     // Recorded at its first page. Stopping a paged query
                     // keeps it `ok`, with the rows loaded and a `+`.
+                    if let Some((kind, rows, in_flight)) = wrote {
+                        // Its rows were being shown, so it had ended well but
+                        // for them, unless a write is still unanswered.
+                        let (status, error) = if in_flight {
+                            (RunStatus::Cancelled, stored)
+                        } else {
+                            (RunStatus::Ok, None)
+                        };
+                        let update = EntryUpdate {
+                            kind: Some(kind),
+                            status,
+                            rows,
+                            partial: false,
+                            error,
+                        };
+                        return Some(HistoryCommand::Update { key, update });
+                    }
                     if cancelled {
                         return Some(stopped_update(key, run.rows_seen));
                     }
                     let update = EntryUpdate {
+                        kind: left,
                         status: RunStatus::Error,
                         rows: None,
                         partial: false,
-                        error: Some(msg.clone()),
+                        error: stored,
                     };
                     return Some(HistoryCommand::Update { key, update });
                 }
-                let (status, error) = if cancelled {
-                    (RunStatus::Cancelled, None)
-                } else {
-                    (RunStatus::Error, Some(msg.clone()))
-                };
                 let o = Outcome {
-                    kind: run.kind(index),
-                    status,
+                    kind: left.unwrap_or_else(|| run.kind(index)),
+                    status: if cancelled {
+                        RunStatus::Cancelled
+                    } else {
+                        RunStatus::Error
+                    },
                     rows: None,
                     partial: false,
                     elapsed,
-                    error,
+                    error: stored,
                 };
                 run.record(index, o).map(|mut entry| {
                     entry.error_pos = position;
@@ -1617,6 +2024,14 @@ fn statement_event(
                     .map(|st| st.sql.clone())
                     .unwrap_or_default();
                 tab.results.fail(index, &sql, msg.clone(), Some(elapsed));
+                // What it printed, and what it wrote that stays, is shown as
+                // text, which ends with the error (as for `Done`, only
+                // MongoDB prints). So is an error that says what stays by
+                // itself: it is longer than a row, and text moves sideways.
+                let shown = tab.results.current_mut();
+                if let Some(t) = shown.filter(|t| wrote.is_some() || !t.rs.log.is_empty()) {
+                    t.text = Some(TextView::at_end(TextFlavor::Documents));
+                }
                 status = Some(if cancelled {
                     (msg, MessageLevel::Warning)
                 } else {
@@ -1625,6 +2040,15 @@ fn statement_event(
                         MessageLevel::Error,
                     )
                 });
+            } else if wrote.is_some() {
+                // A newer run is what the tab shows: the text must not read
+                // as its outcome.
+                let msg = if tab.last_run > run_id {
+                    trf(Msg::ReplacedRunCancelled, &[("msg", &msg)])
+                } else {
+                    msg
+                };
+                status = Some((msg, MessageLevel::Warning));
             }
             // A failure always ends the run: nothing is superseded.
             let _ = finish_statement(tab, run_id, index, true);
@@ -1656,6 +2080,11 @@ fn failure_status(tab: &EditorTab, index: usize, position: Option<usize>, msg: S
         };
         error_cursor(&tab.buffer, sql, Some(st.offset), Some(p), edited)
     });
+    with_place(at, msg)
+}
+
+/// `msg` with the line and column (1-based, the column in chars) of the error, when it is known.
+pub(super) fn with_place(at: Option<Pos>, msg: String) -> String {
     match at {
         Some(at) => trf(
             Msg::ErrorAt,
@@ -1732,7 +2161,7 @@ mod tests {
 
     /// The statements `statements_to_run` runs, when it does not ask.
     fn run_of(tab: &mut EditorTab, mode: InsideStatement) -> Vec<(String, usize)> {
-        match statements_to_run(tab, Dialect::Sqlite, mode, None) {
+        match statements_to_run(tab, Language::Sql(Dialect::Sqlite), mode, None) {
             ToRun::Run(v) => v,
             ToRun::Ask(items) => panic!("asks: {items:?}"),
         }
@@ -1773,7 +2202,12 @@ mod tests {
         let tab = tabs.active_mut();
         // On the `1`, 10 bytes into the text plus 22 into the statement.
         tab.buffer.set_cursor(Pos { line: 1, col: 22 });
-        match statements_to_run(tab, Dialect::Sqlite, InsideStatement::Ask, None) {
+        match statements_to_run(
+            tab,
+            Language::Sql(Dialect::Sqlite),
+            InsideStatement::Ask,
+            None,
+        ) {
             ToRun::Ask(items) => {
                 let got: Vec<_> = items.iter().map(|i| (i.sql.as_str(), i.offset)).collect();
                 assert_eq!(got, [("select 1", 25), (stmt, 10)]);
@@ -1791,13 +2225,23 @@ mod tests {
         // A part chosen earlier runs while the text still holds it.
         let part = ("select 1".to_string(), 25);
         assert!(matches!(
-            statements_to_run(tab, Dialect::Sqlite, InsideStatement::Ask, Some(&part)),
+            statements_to_run(
+                tab,
+                Language::Sql(Dialect::Sqlite),
+                InsideStatement::Ask,
+                Some(&part)
+            ),
             ToRun::Run(v) if v == [part.clone()]
         ));
         // Not once it changed: the run starts over.
         let stale = ("select 2".to_string(), 25);
         assert!(matches!(
-            statements_to_run(tab, Dialect::Sqlite, InsideStatement::Ask, Some(&stale)),
+            statements_to_run(
+                tab,
+                Language::Sql(Dialect::Sqlite),
+                InsideStatement::Ask,
+                Some(&stale)
+            ),
             ToRun::Ask(_)
         ));
     }
@@ -1839,7 +2283,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "conn".into(),
-            Dialect::Sqlite,
+            Language::Sql(Dialect::Sqlite),
             &[("select 1".to_string(), 0), (sql.to_string(), 10)],
         );
         r.buffer_version = tab.buffer.version();
@@ -1894,7 +2338,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "conn".into(),
-            Dialect::Sqlite,
+            Language::Sql(Dialect::Sqlite),
             &[(sql.to_string(), 0)],
         )
     }
@@ -2111,6 +2555,127 @@ mod tests {
     }
 
     #[test]
+    fn a_question_lives_as_long_as_its_run() {
+        use crate::db::mongo::barrier::OpClass;
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut key = 0;
+        let asks = |run_id, question| SessionEvent::ConfirmOp {
+            run_id,
+            question,
+            op: "db.c.drop".into(),
+            class: OpClass::Destructive,
+            detail: "test.c.drop()".into(),
+            leaves_tx: false,
+            saves_earlier: false,
+            capped: false,
+        };
+        let shown = |tab: &EditorTab| tab.question.as_ref().map(|q| (q.run_id, q.question));
+        let start = |tab: &mut EditorTab, id: u64| {
+            tab.pending = Some(run(id, "db.c.drop()"));
+            tab.running = Some(id);
+            tab.question = None;
+        };
+        let mut on = |tab: &mut EditorTab, ev| {
+            let _ = on_tab_event(tab, ev, &mut key);
+        };
+
+        start(tab, 2);
+        // One of a run that was replaced is not shown.
+        on(tab, asks(1, 7));
+        assert_eq!(shown(tab), None);
+        on(tab, asks(2, 8));
+        assert_eq!(shown(tab), Some((2, 8)));
+        // The end of an older run leaves it; its own takes it away.
+        on(tab, failed(1));
+        assert_eq!(shown(tab), Some((2, 8)));
+        on(tab, failed(2));
+        assert_eq!(shown(tab), None);
+
+        start(tab, 3);
+        on(tab, asks(3, 9));
+        let _ = tab.supersede();
+        assert_eq!(shown(tab), None);
+
+        // `F9` was pressed before it came.
+        start(tab, 4);
+        tab.pending.as_mut().unwrap().cancel_requested = true;
+        on(tab, asks(4, 10));
+        assert_eq!(shown(tab), None);
+
+        for ended in [
+            SessionEvent::WorkerDied {
+                message: "x".into(),
+            },
+            SessionEvent::Disconnected {
+                error: DbError::Cancelled,
+                tx_lost: false,
+            },
+            SessionEvent::ConnectFailed(DbError::Cancelled),
+        ] {
+            start(tab, 5);
+            on(tab, asks(5, 11));
+            assert_eq!(shown(tab), Some((5, 11)));
+            on(tab, ended);
+            assert_eq!(shown(tab), None);
+        }
+    }
+
+    /// The time a question waits is left out of the duration of a statement whose session is
+    /// closed, before the answer too.
+    #[test]
+    fn a_question_takes_no_time() {
+        use crate::db::mongo::barrier::OpClass;
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let sql = "db.c.drop()".to_string();
+        for answered in [true, false] {
+            tab.pending = Some(run(1, &sql));
+            tab.running = Some(1);
+            let started = SessionEvent::Started {
+                run_id: 1,
+                index: 0,
+                sql: sql.clone(),
+            };
+            let asks = SessionEvent::ConfirmOp {
+                run_id: 1,
+                question: 1,
+                op: "db.c.drop".into(),
+                class: OpClass::Destructive,
+                detail: sql.clone(),
+                leaves_tx: false,
+                saves_earlier: false,
+                capped: false,
+            };
+            let _ = on_tab_event(tab, started, &mut 0);
+            let _ = on_tab_event(tab, asks, &mut 0);
+            std::thread::sleep(Duration::from_millis(300));
+            if answered {
+                assert!(tab.take_question().is_some());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let entry = tab.pending.as_mut().unwrap().interrupted().unwrap();
+            let took = entry.duration_ms;
+            assert!(
+                (if answered { 50 } else { 0 }..250).contains(&took),
+                "{took} ms"
+            );
+            tab.question = None;
+        }
+    }
+
+    fn failed(run_id: u64) -> SessionEvent {
+        SessionEvent::Failed {
+            run_id,
+            index: 0,
+            error: DbError::Cancelled,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    #[test]
     fn minimum_versions_as_shown() {
         assert_eq!(minimum_version(Product::Postgres), "13");
         assert_eq!(minimum_version(Product::Mysql), "8.0");
@@ -2234,6 +2799,65 @@ mod tests {
         assert_eq!(tab.running, Some(2));
     }
 
+    #[test]
+    fn extend_columns_keeps_cursor_and_widths() {
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut k = 0;
+        tab.pending = Some(run(1, "find"));
+        tab.running = Some(1);
+        let col = |name: &str| Column {
+            name: name.into(),
+            type_name: String::new(),
+        };
+        for ev in [
+            SessionEvent::Started {
+                run_id: 1,
+                index: 0,
+                sql: "find".into(),
+            },
+            SessionEvent::Columns {
+                run_id: 1,
+                columns: vec![col("a")],
+            },
+            SessionEvent::Rows {
+                run_id: 1,
+                rows: rows(1, 2),
+                complete: false,
+            },
+        ] {
+            statement_event(tab, ev, &mut k);
+        }
+        let t = tab.results.current_mut().unwrap();
+        t.grid.select(0, 0, false);
+        t.grid.select(1, 0, true);
+        let grid = t.grid;
+        assert_eq!((grid.row, grid.col, grid.anchor), (1, 0, Some((0, 0))));
+
+        let ev = SessionEvent::MoreColumns {
+            run_id: 1,
+            columns: vec![col("endereco_completo")],
+        };
+        let (cmds, status) = statement_event(tab, ev, &mut k);
+        assert!(cmds.is_empty() && status.is_none());
+        let t = tab.results.current().unwrap();
+        // The cursor and the selection stay where they were.
+        assert_eq!(t.grid, grid);
+        assert_eq!(t.rs.columns().len(), 2);
+        assert_eq!(t.rs.rows()[0], vec![Value::Int(1), Value::Missing]);
+        assert!(t.rs.widths()[1] >= "endereco_completo".len() as u16);
+        assert!(!t.rs.complete);
+
+        // A stale run's columns do not touch the grid.
+        let ev = SessionEvent::MoreColumns {
+            run_id: 7,
+            columns: vec![col("z")],
+        };
+        statement_event(tab, ev, &mut k);
+        assert_eq!(tab.results.current().unwrap().rs.columns().len(), 2);
+    }
+
     /// A tab whose run 1 loaded two full pages (1000 rows) of a query and
     /// waits for `FetchMore`; its entry was appended at the first page.
     /// Returns the entry's key.
@@ -2291,6 +2915,15 @@ mod tests {
         // Once only.
         assert_eq!(pending_page_update(tab), None);
 
+        // A MongoDB statement, which may have written, reports its end: that
+        // is what updates the entry.
+        let tab = tabs.active_mut();
+        let key = two_pages_loaded(tab, &mut next_key);
+        tab.pending.as_mut().unwrap().lang = Language::MongoShell;
+        assert_eq!(pending_page_update(tab), None);
+        let run = tab.pending.as_mut().unwrap();
+        assert_eq!(run.take_entry_key(0), Some(key));
+
         // A run still fetching gets its `Failed { Cancelled }`: no update.
         let tab = tabs.active_mut();
         let key = two_pages_loaded(tab, &mut next_key);
@@ -2343,7 +2976,7 @@ mod tests {
                 "t1".into(),
                 "c".into(),
                 "conn".into(),
-                Dialect::Sqlite,
+                Language::Sql(Dialect::Sqlite),
                 &with_offsets,
             )
         };

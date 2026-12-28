@@ -307,3 +307,58 @@ fn history_records_cli_runs() {
         1
     );
 }
+
+const MONGO_TOML: &str = "\n[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind = \"mongodb\"\n\
+    host = \"fake://cli-mongo\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n";
+
+#[test]
+fn cli_takes_mongodb_scripts_up_to_the_connection() {
+    let h = Home::new();
+    let path = h.config_dir().join("connections.toml");
+    let mut toml = std::fs::read_to_string(&path).unwrap();
+    toml.push_str(MONGO_TOML);
+    std::fs::write(&path, toml).unwrap();
+    let o = h.run(&[
+        "query",
+        "-c",
+        "mongo",
+        "// only a comment",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert_eq!(
+        json(&o)["error"]["message"],
+        "Nothing to run: the script has no statement."
+    );
+    let o = h.run(&[
+        "query",
+        "--url",
+        "mongodb://ana:Zq9xK7pw@h/db",
+        "db.c.find()",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    let message = json(&o)["error"]["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("a password in the URL"), "{message}");
+    let all = format!("{}{}", stdout(&o), stderr(&o));
+    assert!(!all.contains("Zq9xK7pw"), "{all}");
+    // A bad [mongodb] is a warning only for MongoDB connections.
+    std::fs::write(
+        h.config_dir().join("config.toml"),
+        "[mongodb]\nsample_size = 0\n",
+    )
+    .unwrap();
+    let o = h.run(&["query", "-c", "demo", "select 1 as one"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("warning"), "{}", stderr(&o));
+    // `--timeout` takes whole seconds (args.rs).
+    let o = h.run(&["query", "-c", "mongo", "db.c.find()", "--timeout", "1"]);
+    assert!(
+        stderr(&o).contains("databasetui: warning: ") && stderr(&o).contains("sample_size"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!stderr(&o).contains("not supported"), "{}", stderr(&o));
+}

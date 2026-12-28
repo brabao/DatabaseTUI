@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
@@ -22,10 +23,12 @@ use crate::app::nav::NAV_HELP;
 use crate::app::tx::{AfterTx, TxTarget};
 use crate::config::connections::{display_order, sections, ConnectionConfig};
 use crate::config::settings::{ProviderKind, ProviderSettings};
+use crate::db::mongo::barrier::OpClass;
 use crate::db::worker::RunKind;
 use crate::export::job::{ExportRequest, ExportScope};
 use crate::export::{ExportOptions, Format};
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::Language;
 use crate::secrets::Secret;
 use crate::sql::safety::DestructiveReason;
 use crate::sql::Dialect;
@@ -35,6 +38,7 @@ use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::theme::{engine_color, Theme};
 
 mod ai_models;
+mod confirm_op;
 mod connection_form;
 mod form_docker;
 mod form_ssh;
@@ -44,6 +48,7 @@ mod ssh;
 
 pub use ai_models::{AiModelsState, CatalogState, ModelRow};
 use ai_models::{AI_MODELS_HEIGHT, AI_MODELS_WIDTH};
+pub use confirm_op::{AgentOp, OpNotes, OpWait, CONFIRM_OP_GRACE, CONFIRM_OP_Y_GRACE};
 use connection_form::{
     form_cursor, form_field_rows, form_height, form_key, form_view, list_rows, FORM_WIDTH,
 };
@@ -59,6 +64,15 @@ use ssh::{
     HostKeyView, SSH_WIDTH,
 };
 
+/// What a [`Modal::AiConfirm`] says of the database it names: nothing ran yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiBack {
+    /// The session is no longer where the last yes was for.
+    Moved,
+    /// The server did not say where the session is.
+    Unread,
+}
+
 /// Why the agent's statement needs the user's consent
 /// ([`Modal::AiConfirm`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +81,15 @@ pub enum AiConfirmKind {
     ImplicitCommit,
     /// It is destructive, on a production connection.
     Destructive(DestructiveReason),
+    /// An operation of its MongoDB script waits to be told whether it may
+    /// run.
+    MongoOp {
+        /// What the operation does.
+        class: OpClass,
+        /// It runs outside the agent's transaction, where no rollback undoes
+        /// it.
+        leaves_tx: bool,
+    },
 }
 
 /// What a confirmation does when accepted.
@@ -204,7 +227,9 @@ pub enum Modal {
     },
     /// The AI agent of question `conv` wants to run `sql`, which needs the
     /// user's consent (design §5.3): `Enter` runs it, `Esc` declines (the
-    /// agent is told). The agent waits meanwhile.
+    /// agent is told). The agent waits meanwhile. About an operation of its
+    /// MongoDB script ([`AiConfirmKind::MongoOp`]) it takes the keys of
+    /// [`Modal::ConfirmOp`] instead, by the same rules.
     AiConfirm {
         /// The question whose tool call waits.
         conv: ConversationId,
@@ -212,8 +237,13 @@ pub enum Modal {
         kind: AiConfirmKind,
         /// The connection it would run on (`name` or `name/database`).
         connection: String,
-        /// The statement.
+        /// Why the database is not the one of the last question, or not known.
+        back: Option<AiBack>,
+        /// The statement; on MongoDB, the operation as it will be sent, all
+        /// of it.
         sql: String,
+        /// The question of the script, with [`AiConfirmKind::MongoOp`].
+        op: Option<AgentOp>,
     },
     /// Asks for the AI provider's API key. `Enter` saves it (in the
     /// keyring), `Ctrl+D` deletes the saved one, `Esc` closes.
@@ -253,6 +283,29 @@ pub enum Modal {
         /// [`statement_start`]) and why it is destructive. All of them;
         /// the dialog shows the first [`CONFIRM_SHOWN`].
         items: Vec<(String, DestructiveReason)>,
+    },
+    /// The script of tab `tab`, on a production connection, waits to be
+    /// told whether an operation may run. `y` runs it; `n` or `Esc` stops
+    /// the script there; `Enter` does nothing. It opens by itself, so the
+    /// letters count only after a silence ([`CONFIRM_OP_GRACE`]), and `y`
+    /// only a while after the last one ([`CONFIRM_OP_Y_GRACE`]). Made by
+    /// [`Modal::confirm_op`].
+    ConfirmOp {
+        /// Id of the tab.
+        tab: u64,
+        /// The question this dialog answers.
+        question: u64,
+        /// The name of the connection the script runs on, for the title.
+        connection: String,
+        /// The call as it will be sent. All of it is shown, wrapped, and
+        /// scrolled when the screen is too short.
+        detail: String,
+        /// What the operation does.
+        class: OpClass,
+        /// What else the dialog says of it.
+        notes: OpNotes,
+        /// When it takes an answer.
+        wait: OpWait,
     },
     /// The EXPLAIN ANALYZE of tab `tab` holds statements that write
     /// (design §6.4): they really run and are undone afterwards. `Enter`
@@ -332,7 +385,7 @@ const CONFIRM_WIDTH: u16 = 80;
 /// (each run of whitespace, line breaks included, becomes one space), cut
 /// to its first 60 characters, with `…` when cut.
 pub fn statement_start(sql: &str, dialect: Dialect) -> String {
-    let from = crate::sql::tokenize(sql, dialect)
+    let from = crate::lang::tokenize(sql, crate::lang::Language::Sql(dialect))
         .into_iter()
         .find(|t| {
             !matches!(
@@ -728,6 +781,8 @@ pub struct ExportFormState {
     pub error: Option<Msg>,
     /// Dialect used to quote SQL INSERT output.
     pub dialect: Dialect,
+    /// The rows are MongoDB documents ([`ExportOptions::documents`]).
+    pub documents: bool,
     /// The export job (its id) this dialog shows connecting: the fields
     /// are read-only, the dialog says `Connecting…` and `Esc` cancels the
     /// export. `None` while the form is being filled.
@@ -749,12 +804,14 @@ impl ExportFormState {
             field: ExportField::Format,
             error: None,
             dialect: req.options.dialect,
+            documents: req.options.documents,
             connecting: Some(id),
         }
     }
 
     /// A dialog on the format field, exporting the loaded rows to
-    /// `~/{stem}.{extension}`.
+    /// `~/{stem}.{extension}`; `documents`: the rows are MongoDB documents
+    /// ([`ExportOptions::documents`]).
     pub fn new(
         format: Format,
         stem: &str,
@@ -762,6 +819,7 @@ impl ExportFormState {
         table: String,
         headers: bool,
         dialect: Dialect,
+        documents: bool,
     ) -> Self {
         ExportFormState {
             format,
@@ -774,6 +832,7 @@ impl ExportFormState {
             field: ExportField::Format,
             error: None,
             dialect,
+            documents,
             connecting: None,
         }
     }
@@ -874,6 +933,7 @@ impl ExportFormState {
                 headers: self.headers,
                 table: table.to_string(),
                 dialect: self.dialect,
+                documents: self.documents,
             },
             source: None,
         })
@@ -977,6 +1037,9 @@ pub struct PaletteState {
     pub selected: usize,
     /// Actions matching `query`, best first.
     pub matches: Vec<Action>,
+    /// The language of the tab it opened on: an action of another one is not
+    /// listed ([`Action::is_for`]).
+    lang: Language,
 }
 
 impl Default for PaletteState {
@@ -986,12 +1049,18 @@ impl Default for PaletteState {
 }
 
 impl PaletteState {
-    /// An empty palette listing every action.
+    /// An empty palette on a tab with no connection.
     pub fn new() -> Self {
+        Self::on(Language::GENERIC)
+    }
+
+    /// An empty palette on a tab whose language is `lang`, listing every action for it.
+    pub fn on(lang: Language) -> Self {
         let mut p = PaletteState {
             query: String::new(),
             selected: 0,
             matches: Vec::new(),
+            lang,
         };
         p.refresh();
         p
@@ -1002,7 +1071,7 @@ impl PaletteState {
         let actions: Vec<Action> = Action::ALL
             .iter()
             .copied()
-            .filter(|a| *a != Action::CommandPalette)
+            .filter(|a| *a != Action::CommandPalette && a.is_for(self.lang))
             .collect();
         let titles: Vec<&str> = actions.iter().map(|a| tr(a.title())).collect();
         self.matches = crate::fuzzy::rank(&self.query, titles)
@@ -1089,6 +1158,10 @@ pub enum ModalOutcome {
     AiModelPicked,
     /// Accept the [`Modal::AiNotice`] (the app takes it from the dialog).
     AiNoticeAccept,
+    /// Whether the operation of the [`Modal::ConfirmOp`] (or of the agent's
+    /// [`Modal::AiConfirm`]) may run (the app
+    /// answers its question and closes it).
+    OpAnswer(bool),
     /// Trust the host key of the [`Modal::SshHostKey`] (the app answers
     /// its question and closes it).
     SshTrust,
@@ -1186,7 +1259,7 @@ impl Modal {
     pub fn click_field(&mut self, hit: FieldHit) -> bool {
         match (self, hit) {
             (Modal::ConnectionForm(f), FieldHit::Form(field)) if f.fields().contains(&field) => {
-                f.field = field;
+                f.focus(field);
             }
             (Modal::Export(st), _) if st.connecting.is_some() => return false,
             (Modal::Export(st), FieldHit::Export(field)) if st.fields().contains(&field) => {
@@ -1217,8 +1290,19 @@ impl Modal {
         true
     }
 
-    /// Handles a key; `conn_count` is the number of saved connections.
+    /// Handles a key pressed now; `conn_count` is the number of saved
+    /// connections.
     pub fn handle_key(&mut self, key: KeyEvent, conn_count: usize) -> ModalOutcome {
+        self.handle_key_at(key, conn_count, Instant::now())
+    }
+
+    /// [`Modal::handle_key`] of a key pressed at `now`.
+    pub fn handle_key_at(
+        &mut self,
+        key: KeyEvent,
+        conn_count: usize,
+        now: Instant,
+    ) -> ModalOutcome {
         if key.kind == KeyEventKind::Release {
             return ModalOutcome::Stay;
         }
@@ -1226,6 +1310,9 @@ impl Modal {
             return outcome;
         }
         if let Some(outcome) = self.params_key(&key) {
+            return outcome;
+        }
+        if let Some(outcome) = self.confirm_op_key(&key, now) {
             return outcome;
         }
         if key.code == KeyCode::Esc {
@@ -1389,6 +1476,8 @@ impl Modal {
             Modal::SshHostKey { .. } | Modal::SshPrompt { .. } => ModalOutcome::Stay,
             // Handled by `params_key`.
             Modal::Params(_) => ModalOutcome::Stay,
+            // Handled by `confirm_op_key`.
+            Modal::ConfirmOp { .. } => ModalOutcome::Stay,
             Modal::RunPart(st) => st.handle_key(&key),
             Modal::AiModels(st) => st.handle_key(&key),
         }
@@ -1523,6 +1612,14 @@ impl ModalView<'_> {
             Modal::ConfirmDestructive { .. } => {
                 vec![B::enter(Msg::BtnRunAnyway).danger(), cancel()]
             }
+            Modal::ConfirmOp { .. } => vec![
+                B::ch(Msg::BtnRunAnyway, 'y', "y").danger(),
+                B::ch(Msg::BtnRefuse, 'n', "n"),
+            ],
+            Modal::AiConfirm { op: Some(_), .. } => vec![
+                B::ch(Msg::BtnAllow, 'y', "y").danger(),
+                B::ch(Msg::BtnDeny, 'n', "n"),
+            ],
             Modal::AiConfirm { .. } => vec![B::enter(Msg::BtnAllow), B::esc(Msg::BtnDeny)],
             Modal::Prompt { .. } => vec![B::enter(Msg::BtnOk), cancel()],
             Modal::ConnectionForm(f) if f.docker_picker.is_some() => {
@@ -1588,6 +1685,24 @@ impl ModalView<'_> {
                 priority: 1,
             })
             .collect()
+    }
+
+    /// Marks on the borders of `rect`, near the right corners, that the
+    /// contents go on above (`up`) and below (`down`).
+    fn scroll_marks(&self, rect: Rect, buf: &mut Buffer, up: bool, down: bool) {
+        // The close mark takes the cell two from the corner.
+        let x = rect
+            .right()
+            .saturating_sub(if self.buttons { 5 } else { 3 });
+        let mark = Style::default().fg(self.theme.accent);
+        if up {
+            buf[(x, rect.y)].set_symbol("▲").set_style(mark);
+        }
+        if down {
+            buf[(x, rect.bottom().saturating_sub(1))]
+                .set_symbol("▼")
+                .set_style(mark);
+        }
     }
 
     /// Where the bar starts (column, row) and how many columns it may take.
@@ -1705,6 +1820,9 @@ impl ModalView<'_> {
 
     /// Rectangle the modal occupies within `area`.
     pub fn rect(&self, area: Rect) -> Rect {
+        if let Some(op) = self.modal.asked_op() {
+            return op.rect(area);
+        }
         let (w, h) = match self.modal {
             Modal::Confirm { message, .. } => {
                 // Border and padding take 4 columns; one blank row below.
@@ -1722,11 +1840,12 @@ impl ModalView<'_> {
             Modal::AiConfirm {
                 kind,
                 connection,
+                back,
                 sql,
                 ..
             } => {
                 let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
-                let lines = ai_confirm_lines(*kind, connection, sql, self.theme);
+                let lines = ai_confirm_lines(*kind, connection, *back, sql, self.theme);
                 let rows = wrapped_rows(&lines, inner);
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
@@ -1736,6 +1855,8 @@ impl ModalView<'_> {
                 let rows = wrapped_rows(&destructive_lines(items, self.theme), inner);
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
+            // Above.
+            Modal::ConfirmOp { .. } => (CONFIRM_WIDTH, 3),
             Modal::ConfirmAnalyze {
                 items,
                 production,
@@ -2098,6 +2219,7 @@ impl Widget for ModalView<'_> {
         if rect.width < 4 || rect.height < 3 {
             return;
         }
+        let op = self.modal.asked_op();
         let title = match self.modal {
             Modal::Confirm { title, .. } | Modal::Prompt { title, .. } => title.clone(),
             Modal::ConnectionForm(f) if f.docker_picker.is_some() => {
@@ -2123,13 +2245,16 @@ impl Widget for ModalView<'_> {
                 crate::i18n::trf(Msg::PasswordTitle, &[("name", conn_name)])
             }
             Modal::TxClose { .. } => tr(Msg::TxCloseTitle).into(),
-            Modal::AiConfirm { .. } => tr(Msg::AiConfirmTitle).into(),
+            Modal::AiConfirm { .. } => {
+                op.map_or_else(|| tr(Msg::AiConfirmTitle).into(), |op| op.title(area))
+            }
             Modal::AiKey { provider, .. } => {
                 crate::i18n::trf(Msg::AiKeyTitle, &[("provider", &provider.name())])
             }
             Modal::AiModels(_) => tr(Msg::AiModelsTitle).into(),
             Modal::AiNotice { .. } => tr(Msg::AiNoticeTitle).into(),
             Modal::ConfirmDestructive { .. } => tr(Msg::ProductionTitle).into(),
+            Modal::ConfirmOp { .. } => op.map_or_else(String::new, |op| op.title(area)),
             Modal::ConfirmAnalyze { .. } => tr(Msg::AnalyzeTitle).into(),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyTitle).into(),
             Modal::SshPrompt { title, .. } => title.clone(),
@@ -2159,7 +2284,10 @@ impl Widget for ModalView<'_> {
             Modal::ConfirmDestructive { .. }
             | Modal::ConfirmAnalyze { .. }
             | Modal::AiNotice { .. }
-            | Modal::AiConfirm { .. } => tr(Msg::ConfirmHint),
+            | Modal::ConfirmOp { .. }
+            | Modal::AiConfirm { .. } => {
+                op.map_or_else(|| tr(Msg::ConfirmHint), |op| op.hint(area))
+            }
             Modal::AiKey { .. } => tr(Msg::AiKeyHint),
             Modal::AiModels(_) => tr(Msg::AiModelsHint),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyHint),
@@ -2207,6 +2335,13 @@ impl Widget for ModalView<'_> {
         }
         let text = Style::default().fg(t.text);
         let lines: Vec<Line> = match self.modal {
+            Modal::ConfirmOp { .. } | Modal::AiConfirm { op: Some(_), .. } => {
+                let view = op.map(|op| op.view(area, t));
+                view.map_or_else(Vec::new, |view| {
+                    self.scroll_marks(rect, buf, view.up, view.down);
+                    view.lines
+                })
+            }
             Modal::Confirm { message, .. } => vec![Line::styled(message.clone(), text)],
             Modal::TxClose {
                 tab_title, target, ..
@@ -2216,9 +2351,10 @@ impl Widget for ModalView<'_> {
             Modal::AiConfirm {
                 kind,
                 connection,
+                back,
                 sql,
                 ..
-            } => ai_confirm_lines(*kind, connection, sql, t),
+            } => ai_confirm_lines(*kind, connection, *back, sql, t),
             Modal::AiKey {
                 provider,
                 input,
@@ -2254,20 +2390,7 @@ impl Widget for ModalView<'_> {
                     usize::from(inner.width),
                     usize::from(inner.height),
                 );
-                // The marks sit on the borders, near the right corners.
-                // The close mark takes the cell two from the corner.
-                let x = rect
-                    .right()
-                    .saturating_sub(if self.buttons { 5 } else { 3 });
-                let mark = Style::default().fg(t.accent);
-                if view.up {
-                    buf[(x, rect.y)].set_symbol("▲").set_style(mark);
-                }
-                if view.down {
-                    buf[(x, rect.bottom().saturating_sub(1))]
-                        .set_symbol("▼")
-                        .set_style(mark);
-                }
+                self.scroll_marks(rect, buf, view.up, view.down);
                 view.lines
             }
             Modal::ConnectionPicker { selected } => {
@@ -2429,7 +2552,7 @@ impl Widget for ModalView<'_> {
             }
             _ => 0,
         };
-        if let Modal::TextView(_) = self.modal {
+        if op.is_some() || matches!(self.modal, Modal::TextView(_)) {
             // Already the visible window, cut to the width.
             Paragraph::new(lines).render(inner, buf);
             return;
@@ -2454,12 +2577,13 @@ fn tx_close_message(tab: &str, target: TxTarget) -> String {
 /// Lines of the statement the [`Modal::AiConfirm`] shows at most.
 const AI_CONFIRM_SQL_LINES: usize = 8;
 
-/// The lines of the [`Modal::AiConfirm`]: the connection, why it asks, a
-/// blank line and the statement (its first [`AI_CONFIRM_SQL_LINES`]
-/// lines).
+/// The lines of the [`Modal::AiConfirm`]: the connection, why the question
+/// is `back`, why it asks, a blank line and the statement (its first
+/// [`AI_CONFIRM_SQL_LINES`] lines).
 fn ai_confirm_lines(
     kind: AiConfirmKind,
     connection: &str,
+    back: Option<AiBack>,
     sql: &str,
     t: &Theme,
 ) -> Vec<Line<'static>> {
@@ -2468,19 +2592,25 @@ fn ai_confirm_lines(
         AiConfirmKind::Destructive(reason) => {
             crate::i18n::trf(Msg::AiConfirmDestructive, &[("reason", &tr(reason.msg()))])
         }
+        AiConfirmKind::MongoOp { class, .. } => class.localized().to_string(),
     };
     let color = match kind {
-        AiConfirmKind::ImplicitCommit => t.warning,
+        AiConfirmKind::ImplicitCommit | AiConfirmKind::MongoOp { .. } => t.warning,
         AiConfirmKind::Destructive(_) => t.production,
     };
-    let mut out = vec![
-        Line::styled(
-            crate::i18n::trf(Msg::AiConfirmConnection, &[("name", &connection)]),
-            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-        ),
-        Line::styled(why, Style::default().fg(color)),
-        Line::default(),
-    ];
+    let mut out = vec![Line::styled(
+        crate::i18n::trf(Msg::AiConfirmConnection, &[("name", &connection)]),
+        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+    )];
+    if let Some(back) = back {
+        let back = tr(match back {
+            AiBack::Moved => Msg::AiConfirmMoved,
+            AiBack::Unread => Msg::AiConfirmUnread,
+        });
+        out.push(Line::styled(back, Style::default().fg(t.warning)));
+    }
+    out.push(Line::styled(why, Style::default().fg(color)));
+    out.push(Line::default());
     let lines: Vec<&str> = sql.trim().lines().collect();
     out.extend(
         lines
@@ -2849,6 +2979,8 @@ fn export_lines(st: &ExportFormState, t: &Theme, width: usize) -> Vec<Line<'stat
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::connection_form::*;
     use super::*;
     use crate::config::connections::{ConnectionParams, PasswordMode, TlsMode, TxDefault};
@@ -2917,6 +3049,7 @@ mod tests {
             "t".into(),
             true,
             Dialect::Sqlite,
+            false,
         ))
     }
 
@@ -3011,6 +3144,7 @@ mod tests {
                         headers: false,
                         table: "people".into(),
                         dialect: Dialect::Sqlite,
+                        documents: false,
                     }
                 );
             }
@@ -3290,6 +3424,33 @@ mod tests {
         assert!(password.is_none());
     }
 
+    #[test]
+    fn edit_form_keeps_the_mongo_options() {
+        let mongo = crate::config::connections::MongoParams {
+            srv: true,
+            auth_source: Some("admin".into()),
+            replica_set: Some("rs0".into()),
+            options: "w=majority".into(),
+        };
+        let mut c = net_conn(TxDefault::Default);
+        c.kind = DriverKind::Mongodb;
+        if let ConnectionParams::Network { mongo: m, port, .. } = &mut c.params {
+            *m = Some(mongo);
+            *port = 27017;
+        }
+        let f = ConnectionFormState::edit(&c);
+        let (saved, _) = f.validate(|| "new".into()).unwrap();
+        assert_eq!(saved, c);
+        // Another engine has no MongoDB options.
+        let mut f = ConnectionFormState::edit(&c);
+        f.kind = DriverKind::Postgres;
+        let (saved, _) = f.validate(|| "new".into()).unwrap();
+        assert!(
+            matches!(saved.params, ConnectionParams::Network { mongo: None, .. }),
+            "{saved:?}"
+        );
+    }
+
     fn net_conn(transactions: TxDefault) -> ConnectionConfig {
         ConnectionConfig {
             id: "pg1".into(),
@@ -3310,6 +3471,7 @@ mod tests {
                 tls_ca: Some("/etc/ca.pem".into()),
                 ssh: None,
                 docker: None,
+                mongo: None,
             },
         }
     }
@@ -3659,6 +3821,7 @@ mod tests {
                 tls_ca: None,
                 ssh: None,
                 docker: None,
+                mongo: None,
             }
         );
         assert_eq!(password.as_ref().map(Secret::expose), Some("s3cret"));
@@ -3874,6 +4037,133 @@ mod tests {
         insta::assert_snapshot!("network_form_tunnel_80x24", term.backend());
     }
 
+    /// A MongoDB form as typed by hand, focused on the URI field.
+    fn mongo_modal() -> Modal {
+        let f = ConnectionFormState {
+            name: "loja".into(),
+            kind: DriverKind::Mongodb,
+            host: "db.example.com".into(),
+            port: "27017".into(),
+            user: "app".into(),
+            password: Some(Secret::new("abc".into())),
+            database: "loja".into(),
+            auth_source: "admin".into(),
+            replica_set: "rs0".into(),
+            mongo_options: "w=majority".into(),
+            field: FormField::Uri,
+            ..Default::default()
+        };
+        Modal::ConnectionForm(Box::new(f))
+    }
+
+    #[test]
+    fn mongo_form_snapshots() {
+        init(Locale::PtBr);
+        let mut m = mongo_modal();
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(text.contains(tr(Msg::FormUriHint)), "{text}");
+        assert!(text.contains(tr(Msg::FormTlsMongoDefault)), "{text}");
+        assert!(!text.contains("verify-ca"), "{text}");
+        assert!(text.contains(tr(Msg::FormTransactions)), "{text}");
+        assert!(text.contains(tr(Msg::FormPort)), "{text}");
+        assert!(text.contains(tr(Msg::FormSsh)), "{text}");
+        insta::assert_snapshot!("mongo_form_80x24", term.backend());
+
+        let term = crate::i18n::with_locale(Locale::En, || render_term(&m, 80, 24));
+        let text = screen_text(&term);
+        assert!(
+            text.contains("Paste URI") && text.contains("Auth source"),
+            "{text}"
+        );
+        insta::assert_snapshot!("mongo_form_en_80x24", term.backend());
+
+        focus(&mut m, FormField::Srv);
+        m.handle_key(key(KeyCode::Right), 0);
+        assert!(form_of(&m).mongo_srv);
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(!text.contains(tr(Msg::FormPort)), "{text}");
+        assert!(!text.contains(tr(Msg::FormSsh)), "{text}");
+        insta::assert_snapshot!("mongo_form_srv_80x24", term.backend());
+    }
+
+    #[test]
+    fn pasted_uri_note_shows_until_the_next_key() {
+        init(Locale::PtBr);
+        let mut m = mongo_modal();
+        m.paste("mongodb://h1:27018,h2,h3/?replicaSet=rs1");
+        let f = form_of(&m);
+        assert_eq!(
+            (
+                f.host.as_str(),
+                f.port.as_str(),
+                f.replica_set.as_str(),
+                f.uri.as_str()
+            ),
+            ("h1", "27018", "rs1", "")
+        );
+        let note = trf(Msg::FormUriFirstHost, &[("n", &3)]);
+        assert_eq!(f.uri_note, Some((note.clone(), false)));
+        // Wrapped under the fields, in the form's width.
+        let text = screen_text(&render_term(&m, 80, 24));
+        let head: String = note.chars().take(30).collect();
+        assert!(text.contains(&head), "{text}");
+        m.handle_key(key(KeyCode::Tab), 0);
+        assert_eq!(form_of(&m).uri_note, None);
+
+        // A URI typed by hand is read when the focus leaves the field.
+        focus(&mut m, FormField::Uri);
+        type_in(&mut m, "mongodb://x/?authMechanism=PLAIN");
+        assert_eq!(form_of(&m).host, "h1");
+        m.handle_key(key(KeyCode::Tab), 0);
+        let f = form_of(&m);
+        assert!(
+            matches!(&f.uri_note, Some((t, true)) if t.contains("PLAIN")),
+            "{f:?}"
+        );
+        assert_eq!(f.uri, "mongodb://x/?authMechanism=PLAIN");
+        // And before saving: Enter on the field with a bad URI saves nothing.
+        focus(&mut m, FormField::Uri);
+        assert!(matches!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::Stay
+        ));
+        assert!(matches!(&form_of(&m).uri_note, Some((_, true))));
+    }
+
+    #[test]
+    fn a_refused_uri_shows_without_its_password() {
+        init(Locale::PtBr);
+        let mut m = mongo_modal();
+        m.paste("mongodb://u:hunter2@h/?authMechanism=GSSAPI");
+        assert_eq!(
+            form_of(&m).uri,
+            "mongodb://u:hunter2@h/?authMechanism=GSSAPI"
+        );
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("mongodb://u:•••••••@h/"), "{text}");
+        // The cursor stays after the whole (masked) value.
+        focus(&mut m, FormField::Uri);
+        let area = Rect::new(0, 0, 80, 24);
+        let theme = Theme::default();
+        let v = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+            bindings: &Bindings::defaults(),
+            buttons: false,
+            icons: IconSet::default(),
+        };
+        let (x, y) = v.cursor(area).expect("cursor");
+        let term = render_term(&m, 80, 24);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(x - 1, y)].symbol(), "I");
+        assert_eq!(buf[(x, y)].symbol(), " ");
+    }
+
     #[test]
     fn password_input_scrolls_past_width() {
         init(Locale::PtBr);
@@ -3956,6 +4246,7 @@ mod tests {
             "t".into(),
             true,
             Dialect::Generic,
+            false,
         );
         st.path = format!("/var/folders/{}/T/big.csv", "y".repeat(150));
         st.connecting = Some(1);
@@ -4357,6 +4648,269 @@ mod tests {
             ModalOutcome::Confirmed(ModalAction::RunDestructive(7))
         );
         assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+    }
+
+    /// A [`Modal::ConfirmOp`] about `detail`, seen since `now`.
+    fn confirm_op_at(detail: &str, now: Instant) -> Modal {
+        let mut m = Modal::confirm_op(
+            7,
+            1,
+            "p".into(),
+            detail.into(),
+            OpClass::Destructive,
+            OpNotes::default(),
+        );
+        m.set_confirm_op_seen(true, now, None);
+        m
+    }
+
+    fn confirm_op_modal(detail: &str) -> Modal {
+        confirm_op_at(detail, Instant::now())
+    }
+
+    #[test]
+    fn confirm_op_takes_only_a_letter_after_a_silence() {
+        init(Locale::PtBr);
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut m = confirm_op_at("loja.c.drop()", start);
+        // The app reads a held key's repeats as presses: every key counts.
+        let ignored = [
+            key(KeyCode::Char('y')),
+            key(KeyCode::Char('N')),
+            key(KeyCode::Enter),
+            key(KeyCode::Down),
+            key(KeyCode::Char('x')),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+        ];
+        for (i, k) in ignored.into_iter().enumerate() {
+            let at = ms(399 * (i as u64 + 1));
+            assert_eq!(m.handle_key_at(k, 0, at), ModalOutcome::Stay, "{k:?}");
+        }
+        let last = 399 * ignored.len() as u64;
+        assert!(m.is_silent(ms(last + 399)));
+        assert!(!m.is_silent(ms(last + 400)));
+        for (c, allow) in [('y', true), ('Y', true), ('n', false), ('N', false)] {
+            let k = key(KeyCode::Char(c));
+            let got = m.clone().handle_key_at(k, 0, ms(last + 400));
+            assert_eq!(got, ModalOutcome::OpAnswer(allow));
+        }
+        // So does one it has no use for long after the dialog opened, and a
+        // repeat where the terminal tells it from a press.
+        let late = ms(60_000);
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        for k in [key(KeyCode::Char('b')), held] {
+            let mut m = m.clone();
+            assert_eq!(m.handle_key_at(k, 0, late), ModalOutcome::Stay);
+            assert!(m.is_silent(late + Duration::from_millis(399)));
+        }
+        // `Esc` never waits.
+        let mut m = confirm_op_at("loja.c.drop()", start);
+        assert_eq!(
+            m.handle_key_at(key(KeyCode::Esc), 0, start),
+            ModalOutcome::OpAnswer(false)
+        );
+    }
+
+    #[test]
+    fn confirm_op_is_silent_until_seen() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut m = Modal::confirm_op(
+            7,
+            1,
+            "p".into(),
+            "x".into(),
+            OpClass::Admin,
+            OpNotes::default(),
+        );
+        assert!(m.is_silent(ms(60_000)));
+        m.set_confirm_op_seen(true, ms(100), None);
+        assert!(m.is_silent(ms(499)) && !m.is_silent(ms(500)));
+        // Still in view: it goes on.
+        m.set_confirm_op_seen(true, ms(200), None);
+        assert!(m.is_silent(ms(499)) && !m.is_silent(ms(500)));
+        m.restart_silence(ms(900));
+        assert!(m.is_silent(ms(1299)) && !m.is_silent(ms(1300)));
+        // Out of view nothing ends it; back in view it starts again.
+        m.set_confirm_op_seen(false, ms(2000), None);
+        m.restart_silence(ms(2000));
+        assert!(m.is_silent(ms(60_000)));
+        m.set_confirm_op_seen(true, ms(3000), None);
+        assert!(m.is_silent(ms(3399)) && !m.is_silent(ms(3400)));
+    }
+
+    #[test]
+    fn confirm_op_takes_a_y_only_a_second_after_the_last_one() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut m = Modal::confirm_op(
+            7,
+            1,
+            "p".into(),
+            "x".into(),
+            OpClass::Admin,
+            OpNotes::default(),
+        );
+        m.set_confirm_op_seen(true, ms(100), Some(start));
+        let press = |m: &Modal, c, at| m.clone().handle_key_at(key(KeyCode::Char(c)), 0, at);
+        for c in ['y', 'Y'] {
+            assert_eq!(press(&m, c, ms(999)), ModalOutcome::Stay);
+            assert_eq!(press(&m, c, ms(1000)), ModalOutcome::OpAnswer(true));
+        }
+        // A no needs only the silence.
+        assert_eq!(press(&m, 'n', ms(499)), ModalOutcome::Stay);
+        assert_eq!(press(&m, 'n', ms(500)), ModalOutcome::OpAnswer(false));
+        // The `y` that came too early starts the silence again.
+        m.handle_key_at(key(KeyCode::Char('y')), 0, ms(999));
+        assert!(m.is_silent(ms(1398)) && !m.is_silent(ms(1399)));
+    }
+
+    /// The rows inside the dialog of `m` on a `w` by `h` screen, and whether
+    /// its borders say that it goes on above and below.
+    fn confirm_op_rows(m: &Modal, w: u16, h: u16, buttons: bool) -> (Vec<String>, bool, bool) {
+        let area = Rect::new(0, 0, w, h);
+        let v = view_of(m, buttons);
+        let r = v.rect(area);
+        let mut buf = Buffer::empty(area);
+        v.render(area, &mut buf);
+        let row = |y: u16, from: u16, to: u16| -> String {
+            (from..to).map(|x| buf[(x, y)].symbol()).collect()
+        };
+        (
+            (r.y + 1..r.bottom() - 1)
+                .map(|y| row(y, r.x + 2, r.right() - 2))
+                .collect(),
+            row(r.y, r.x, r.right()).contains('▲'),
+            row(r.bottom() - 1, r.x, r.right()).contains('▼'),
+        )
+    }
+
+    #[test]
+    fn confirm_op_wraps_a_long_operation_whole() {
+        init(Locale::PtBr);
+        // One word of 280 characters, then runs of spaces: nothing is
+        // dropped where a row ends.
+        let detail = format!(
+            "loja.{}.deleteMany({{\"a\": \"{}x\"}}) {}",
+            "c".repeat(280),
+            " ".repeat(90),
+            "palavra ".repeat(12)
+        );
+        assert!(detail.chars().count() > 450);
+        let m = confirm_op_modal(&detail);
+        let (rows, up, down) = confirm_op_rows(&m, 80, 24, false);
+        assert!(!up && !down);
+        let (shown, foot) = rows.split_at(rows.len() - 3);
+        assert_eq!(shown.concat().trim_end(), detail.trim_end());
+        assert_eq!(foot[0].trim_end(), tr(Msg::MongoClassDestructive));
+        assert_eq!(foot[1].trim_end(), "");
+        assert_eq!(foot[2].trim_end(), tr(Msg::MongoConfirmOp));
+    }
+
+    /// A note takes a row of its own, not one of the operation's, whether or
+    /// not that one scrolls.
+    #[test]
+    fn confirm_op_shows_its_notes() {
+        init(Locale::PtBr);
+        let (no_tx, capped) = (true, true);
+        let none = OpNotes::default();
+        for (notes, says) in [
+            (OpNotes { no_tx, ..none }, vec![Msg::MongoStandaloneNoTx]),
+            (OpNotes { capped, ..none }, vec![Msg::MongoConfirmCapped]),
+            (
+                OpNotes {
+                    no_tx,
+                    capped,
+                    ..OpNotes::default()
+                },
+                vec![Msg::MongoStandaloneNoTx, Msg::MongoConfirmCapped],
+            ),
+            (
+                OpNotes {
+                    capped,
+                    leaves_tx: true,
+                    saves_earlier: true,
+                    ..none
+                },
+                vec![
+                    Msg::MongoConfirmCapped,
+                    Msg::MongoConfirmLeavesTx,
+                    Msg::MongoConfirmSavesEarlier,
+                ],
+            ),
+        ] {
+            for detail in ["loja.c.drop()".to_string(), "abcdefghij".repeat(300)] {
+                confirm_op_shows(&detail, notes, &says);
+            }
+        }
+    }
+
+    fn confirm_op_shows(detail: &str, notes: OpNotes, says: &[Msg]) {
+        let class = OpClass::Destructive;
+        let mut m = Modal::confirm_op(7, 1, "p".into(), detail.into(), class, notes);
+        let mut seen = String::new();
+        for step in 0.. {
+            let (rows, up, down) = confirm_op_rows(&m, 80, 24, false);
+            assert_eq!(up, step > 0);
+            let (shown, foot) = rows.split_at(rows.len() - 3 - says.len());
+            let foot: Vec<&str> = foot.iter().map(|r| r.trim_end()).collect();
+            let class = class.localized();
+            let mut want = vec![class.as_str()];
+            want.extend(says.iter().map(|msg| tr(*msg)));
+            want.extend(["", tr(Msg::MongoConfirmOp)]);
+            assert_eq!(foot, want);
+            if !down {
+                seen.push_str(shown.concat().trim_end());
+                break;
+            }
+            seen.push_str(&shown[0]);
+            m.handle_key(key(KeyCode::Down), 0);
+            m.clamp_confirm_op(Rect::new(0, 0, 80, 24));
+        }
+        assert_eq!(seen, detail);
+    }
+
+    #[test]
+    fn confirm_op_scrolls_what_does_not_fit() {
+        init(Locale::PtBr);
+        // Wide characters: 38 to a row.
+        let detail: String = (0..38 * 30)
+            .map(|i| char::from_u32(0x4e00 + i).unwrap())
+            .collect();
+        let area = Rect::new(0, 0, 80, 24);
+        for buttons in [false, true] {
+            let mut m = confirm_op_modal(&detail);
+            let mut seen = String::new();
+            for step in 0.. {
+                let (rows, up, down) = confirm_op_rows(&m, 80, 24, buttons);
+                // The question never scrolls away.
+                assert_eq!(rows[rows.len() - 1].trim_end(), tr(Msg::MongoConfirmOp));
+                assert_eq!(up, step > 0);
+                // A wide character leaves a blank cell after it.
+                let text = |r: &String| r.replace(' ', "");
+                if !down {
+                    seen.extend(rows[..rows.len() - 3].iter().map(text));
+                    break;
+                }
+                seen.push_str(&text(&rows[0]));
+                assert_eq!(m.handle_key(key(KeyCode::Down), 0), ModalOutcome::Stay);
+                m.clamp_confirm_op(area);
+            }
+            assert_eq!(seen, detail);
+            // Past the end is the end: one step back moves.
+            m.handle_key(key(KeyCode::End), 0);
+            m.clamp_confirm_op(area);
+            let last = confirm_op_rows(&m, 80, 24, buttons).0;
+            m.handle_key(key(KeyCode::Up), 0);
+            assert_ne!(confirm_op_rows(&m, 80, 24, buttons).0, last);
+            m.handle_key(key(KeyCode::Home), 0);
+            assert!(!confirm_op_rows(&m, 80, 24, buttons).1);
+        }
+        let text = screen_text(&render_term(&confirm_op_modal(&detail), 80, 24));
+        assert!(text.contains(tr(Msg::MongoConfirmOpScrollHint)), "{text}");
     }
 
     #[test]
@@ -5143,6 +5697,10 @@ mod tests {
             }),
             [(BtnRunAnyway, "Enter", true), (BtnCancel, "Esc", false)]
         );
+        assert_eq!(
+            summary(&confirm_op_modal("x")),
+            [(BtnRunAnyway, "y", true), (BtnRefuse, "n", false)]
+        );
     }
 
     #[test]
@@ -5425,6 +5983,7 @@ mod tests {
             password_from: Some("POSTGRES_PASSWORD"),
             database: Some("app".into()),
             database_from: Some("POSTGRES_DB"),
+            auth_source: None,
             link: DockerLink {
                 target,
                 container_port: None,

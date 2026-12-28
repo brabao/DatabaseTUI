@@ -1,33 +1,39 @@
-//! Running the CLI's work on a database: one statement per call, in its
-//! own transaction, bounded by a row limit, a deadline and Ctrl+C; and the
-//! structure lookups (design §9).
+//! Running the CLI's work on a database: one statement per call (on
+//! MongoDB, one script), in its own transaction, bounded by a row limit, a
+//! deadline and Ctrl+C; and the structure lookups (design §9).
 
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::access::Plan;
+use super::script::run_script;
+pub(crate) use super::script::take_what_stayed;
+use super::script::{is_kept_line, is_partial_line};
 use super::target::Target;
 use super::{CliError, ErrorCode};
+use crate::db::mongo::engine::{is_cut_line, Log};
 use crate::db::types::{
-    Column, DriverKind, ExecSummary, ForeignKey, SchemaInfo, SinkMsg, TableDetail, TableInfo,
-    TxMode, Value,
+    Column, DriverKind, ExecSummary, ForeignKey, Product, SchemaInfo, SinkMsg, TableDetail,
+    TableInfo, TxMode, Value,
 };
 use crate::db::{open_session, ConnectContext, DbError, Release, Session};
+use crate::lang::Language;
 
-/// How long a cancelled statement may take to stop before the CLI gives up
-/// waiting for it.
-const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long a cancelled statement, or the rollback of a script, may take
+/// before the CLI or the MCP server gives up waiting for it.
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Why a run stopped early.
-enum Stop {
+pub(super) enum Stop {
     Timeout,
     Interrupted,
 }
 
 impl Stop {
-    fn error(self) -> CliError {
+    pub(super) fn error(self) -> CliError {
         match self {
             Stop::Timeout => CliError::new(ErrorCode::Timeout, "Timed out.")
                 .with_hint("Raise --timeout (seconds) or make the statement cheaper."),
@@ -51,6 +57,16 @@ pub struct QueryOutcome {
     pub elapsed: Duration,
     /// The statement committed by itself (MySQL/MariaDB DDL).
     pub implicit_commit: bool,
+    /// What a MongoDB script printed, all its statements together, up to
+    /// [`LOG_LIMIT`](crate::db::mongo::engine::LOG_LIMIT) bytes (empty for
+    /// SQL).
+    pub log: Vec<String>,
+    /// Whether what a MongoDB script wrote was all or nothing: `false` when some of it ran
+    /// outside a transaction. `None` when it wrote nothing, and for SQL.
+    pub atomic: Option<bool>,
+    /// The cancel of the rest of a result cut at the limit did not complete: it could stop
+    /// whatever the session runs next, so the session is to be closed.
+    pub cancel_pending: bool,
 }
 
 /// What `describe` returned.
@@ -81,8 +97,8 @@ pub async fn connect(
         })
 }
 
-/// Runs one statement accepted by [`super::access::decide`] in a session
-/// of its own.
+/// Runs what [`super::access::decide_in`] accepted in a session of its
+/// own (see [`execute_on`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_query(
     target: &Target,
@@ -114,10 +130,14 @@ pub async fn run_query(
     .await
 }
 
-/// Runs one statement accepted by [`super::access::decide`] in `session`,
-/// which is read-only for [`Plan::ReadOnly`] (it may have run statements
-/// before). A write runs in its own transaction: committed when it
-/// succeeds, rolled back otherwise.
+/// Runs what [`super::access::decide_in`] accepted in `session`, which is
+/// read-only for [`Plan::ReadOnly`] (it may have run statements before).
+/// SQL is one statement; a write runs in its own transaction: committed
+/// when it succeeds, rolled back otherwise. MongoDB is a script,
+/// each statement run on `session` in a fresh context, and the result is
+/// the last one's; a write plan runs it in one transaction where the
+/// server has them, and the session's barrier refuses what the connection
+/// does not take.
 pub async fn execute_on(
     session: &mut dyn Session,
     kind: DriverKind,
@@ -127,6 +147,10 @@ pub async fn execute_on(
     deadline: Instant,
     interrupt: impl Future<Output = ()>,
 ) -> Result<QueryOutcome, CliError> {
+    if Language::for_kind(kind) == Language::MongoShell {
+        let write = plan != Plan::ReadOnly;
+        return run_script(session, sql, write, limit, deadline, interrupt).await;
+    }
     tokio::pin!(interrupt);
     let read_only = plan == Plan::ReadOnly;
     if let Plan::Write { .. } = plan {
@@ -135,62 +159,29 @@ pub async fn execute_on(
             .await
             .map_err(CliError::from_db)?;
     }
-    let cancel = session.cancel_handle();
-    let cancel_on_limit = read_only && session.release_policy(sql) == Release::CancelThenDrain;
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let mut rx = Some(rx);
-    let mut columns = Vec::new();
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut truncated = false;
+    // SQL prints nothing.
+    let mut log = Log::default();
+    let mut collect = Collector::new(limit, true, &mut log);
     let started = Instant::now();
-    let result: Result<ExecSummary, CliError> = {
-        let exec = session.execute(sql, tx);
-        tokio::pin!(exec);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut interrupt => break Err(stop(&cancel, exec.as_mut(), Stop::Interrupted).await),
-                _ = tokio::time::sleep_until(deadline) => break Err(stop(&cancel, exec.as_mut(), Stop::Timeout).await),
-                msg = async {
-                    match rx.as_mut() {
-                        Some(r) => r.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => match msg {
-                    Some(msg) => {
-                        if take(msg, limit, &mut columns, &mut rows, &mut truncated) {
-                            // A write is never cancelled (that would undo
-                            // it): the session reads and drops the rest.
-                            rx = None;
-                            if cancel_on_limit {
-                                tokio::spawn(cancel.start());
-                            }
-                        }
-                    }
-                    None => rx = None,
-                },
-                res = &mut exec => {
-                    // What the session sent before it ended.
-                    if let Some(r) = rx.as_mut() {
-                        while let Ok(msg) = r.try_recv() {
-                            if take(msg, limit, &mut columns, &mut rows, &mut truncated) {
-                                break;
-                            }
-                        }
-                    }
-                    break match res {
-                    Ok(summary) => Ok(summary),
-                    Err(DbError::Cancelled) if truncated => Ok(ExecSummary {
-                        kind: crate::sql::classify(sql, crate::sql::Dialect::for_kind(kind)),
-                        rows_affected: None,
-                        extra_results: 0,
-                    }),
-                    Err(e) => Err(CliError::from_db(e)),
-                }},
-            }
-        }
-    };
-    let elapsed = started.elapsed();
+    let result = run_one(
+        session,
+        kind,
+        sql,
+        read_only,
+        &mut collect,
+        deadline,
+        interrupt.as_mut(),
+        CliError::from_db,
+    )
+    .await;
+    let elapsed = collect.ended.duration_since(started);
+    let Collector {
+        columns,
+        rows,
+        truncated,
+        cancel_pending,
+        ..
+    } = collect;
     if let Plan::Write { implicit_commit } = plan {
         return match result {
             Ok(summary) => {
@@ -202,6 +193,9 @@ pub async fn execute_on(
                     summary,
                     elapsed,
                     implicit_commit,
+                    log: Vec::new(),
+                    atomic: None,
+                    cancel_pending,
                 })
             }
             Err(e) => {
@@ -210,6 +204,7 @@ pub async fn execute_on(
             }
         };
     }
+    let result = result.map_err(|e| e.with_cancel_pending(cancel_pending));
     result.map(|summary| QueryOutcome {
         columns,
         rows,
@@ -217,45 +212,227 @@ pub async fn execute_on(
         summary,
         elapsed,
         implicit_commit: false,
+        log: Vec::new(),
+        atomic: None,
+        cancel_pending,
     })
 }
 
-/// Adds a streamed message to the result. Returns `true` when this message
-/// went past the limit (the rest is not wanted).
-fn take(
-    msg: SinkMsg,
-    limit: Option<usize>,
-    columns: &mut Vec<Column>,
-    rows: &mut Vec<Vec<Value>>,
-    truncated: &mut bool,
-) -> bool {
-    match msg {
-        SinkMsg::Columns(c) => *columns = c,
-        SinkMsg::Rows(batch) => {
-            for row in batch {
-                if limit.is_some_and(|l| rows.len() >= l) {
-                    *truncated = true;
-                    return true;
-                }
-                rows.push(row);
+/// Runs one statement on `session`, its messages going to `collect`,
+/// until it ends, `deadline` passes or `interrupt` fires (then it is
+/// cancelled). A database error becomes a CLI error through `db_error`.
+/// The cancel of a result cut at the limit is waited for too, within
+/// [`STOP_GRACE`], the deadline and the interrupt ([`Collector::cancel_pending`]);
+/// [`Collector::ended`] is from before that wait.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_one<I: Future<Output = ()>>(
+    session: &mut dyn Session,
+    kind: DriverKind,
+    sql: &str,
+    read_only: bool,
+    collect: &mut Collector<'_>,
+    deadline: Instant,
+    mut interrupt: Pin<&mut I>,
+    db_error: impl Fn(DbError) -> CliError,
+) -> Result<ExecSummary, CliError> {
+    let cancel = session.cancel_handle();
+    let cancel_on_limit =
+        read_only && collect.result && session.release_policy(sql) == Release::CancelThenDrain;
+    // A result nobody wants is dropped at its first message: a small buffer
+    // keeps what the session reads before it sees that.
+    let (tx, rx) = tokio::sync::mpsc::channel(if collect.result { 8 } else { 1 });
+    let mut rx = Some(rx);
+    let exec = session.execute(sql, tx);
+    tokio::pin!(exec);
+    // The cancel of what is past the limit; one still there at the end is
+    // dropped, so it is not sent after this returns.
+    let mut cut = tokio::task::JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            // Without the receiver a statement busy sending rows goes on, and stops.
+            _ = &mut interrupt => {
+                drop(rx.take());
+                return Err(stop(&cancel, exec.as_mut(), Stop::Interrupted).await);
             }
+            _ = tokio::time::sleep_until(deadline) => {
+                drop(rx.take());
+                return Err(stop(&cancel, exec.as_mut(), Stop::Timeout).await);
+            }
+            msg = async {
+                match rx.as_mut() {
+                    Some(r) => r.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match msg {
+                Some(msg) => {
+                    if collect.take(msg) {
+                        // A write is never cancelled (that would undo it, or
+                        // leave it half done), nor a statement before the
+                        // last of a script: the session reads and drops the
+                        // rest, or stops reading once it sees the receiver
+                        // gone.
+                        rx = None;
+                        if cancel_on_limit {
+                            cut.spawn(cancel.start());
+                        }
+                    }
+                }
+                None => rx = None,
+            },
+            res = &mut exec => {
+                // What the session sent before it ended.
+                if let Some(r) = rx.as_mut() {
+                    while let Ok(msg) = r.try_recv() {
+                        if collect.take(msg) {
+                            break;
+                        }
+                    }
+                }
+                break match res {
+                    Ok(summary) => Ok(summary),
+                    Err(DbError::Cancelled) if collect.truncated => Ok(ExecSummary {
+                        kind: crate::lang::classify(sql, Language::for_kind(kind)),
+                        rows_affected: None,
+                        extra_results: 0,
+                    }),
+                    Err(e) => Err(db_error(e)),
+                };
+            },
         }
+    };
+    // The wait below is not the statement's.
+    collect.ended = Instant::now();
+    if !cut.is_empty() {
+        let grace = deadline.min(Instant::now() + STOP_GRACE);
+        collect.cancel_pending = tokio::select! {
+            biased;
+            _ = cut.join_next() => false,
+            _ = interrupt => true,
+            _ = tokio::time::sleep_until(grace) => true,
+        };
     }
-    false
+    result
 }
 
-/// Cancels the running statement and waits (a bounded time) for it to
-/// stop, so that a write can then be rolled back.
-async fn stop<F>(
-    cancel: &crate::db::CancelHandle,
-    exec: std::pin::Pin<&mut F>,
-    why: Stop,
-) -> CliError
+/// What a run keeps of the messages one statement sends.
+pub(super) struct Collector<'a> {
+    /// The most rows kept.
+    limit: Option<usize>,
+    /// The statement's result is wanted (SQL, or the last statement of a
+    /// script); otherwise nothing past its log is.
+    result: bool,
+    /// Result columns.
+    pub(super) columns: Vec<Column>,
+    /// Rows, at most the limit.
+    pub(super) rows: Vec<Vec<Value>>,
+    /// More rows existed than the limit.
+    pub(super) truncated: bool,
+    /// The cancel of the rest of the result did not complete
+    /// ([`QueryOutcome::cancel_pending`]).
+    pub(super) cancel_pending: bool,
+    /// When the statement ended, before the wait for the cancel of the rest of its result; its
+    /// start until then, and when it was stopped.
+    pub(super) ended: Instant,
+    /// The log of the whole script.
+    log: &'a mut Log,
+    /// The bytes of log this statement sent so far.
+    printed: usize,
+    /// The last lines, when they read as the ones a session ends a failed
+    /// statement's log with (the count, what may be partial, or both in
+    /// this order): out of `log`, whose limit could cut them, until the
+    /// statement goes on ([`Collector::release`]) or fails.
+    pub(super) held: Vec<String>,
+}
+
+impl<'a> Collector<'a> {
+    pub(super) fn new(limit: Option<usize>, result: bool, log: &'a mut Log) -> Self {
+        Collector {
+            limit,
+            result,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            truncated: false,
+            cancel_pending: false,
+            ended: Instant::now(),
+            log,
+            printed: 0,
+            held: Vec::new(),
+        }
+    }
+
+    /// Puts the lines held back in the log: the script printed them.
+    pub(super) fn release(&mut self) {
+        for line in std::mem::take(&mut self.held) {
+            self.printed += line.len();
+            self.log.push(line);
+        }
+    }
+
+    /// Adds a streamed message. Returns `true` when the rest is not wanted:
+    /// this message went past the limit, or it is the first one of a result
+    /// nobody wants.
+    fn take(&mut self, msg: SinkMsg) -> bool {
+        let second = matches!(&msg, SinkMsg::Log(line) if is_partial_line(line))
+            && matches!(&self.held[..], [first] if is_kept_line(first));
+        if !second {
+            self.release();
+        }
+        match msg {
+            SinkMsg::Log(line) if is_kept_line(&line) || is_partial_line(&line) => {
+                self.held.push(line)
+            }
+            SinkMsg::Log(line) => {
+                // A statement the engine cut by itself cuts the script's
+                // log there too, with one cut line.
+                if is_cut_line(&line, self.printed) {
+                    self.log.cut();
+                } else {
+                    self.printed += line.len();
+                    self.log.push(line);
+                }
+            }
+            // Nobody is there to answer: dropping the question is a no.
+            SinkMsg::Confirm(question) => drop(question),
+            // The counts of the whole script say it.
+            SinkMsg::Wrote(_) => {}
+            // The session knows it, and nothing here waits for a person.
+            SinkMsg::Database(_) => {}
+            _ if !self.result => return true,
+            SinkMsg::Columns(c) => self.columns = c,
+            SinkMsg::MoreColumns(more) => {
+                // Rows kept so far have no value for the new columns.
+                let total = self.columns.len() + more.len();
+                for row in self.rows.iter_mut() {
+                    row.resize(total, Value::Missing);
+                }
+                self.columns.extend(more);
+            }
+            SinkMsg::Rows(batch) => {
+                for row in batch {
+                    if self.limit.is_some_and(|l| self.rows.len() >= l) {
+                        self.truncated = true;
+                        return true;
+                    }
+                    self.rows.push(row);
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Cancels the running statement and waits for it to stop and for the
+/// cancel to complete, both within [`STOP_GRACE`], so that a write can then
+/// be rolled back. They go on together: the statement may hold what the
+/// cancel waits for (the only connection of a pool). What has not completed
+/// by then is dropped, so no cancel is sent after this returns.
+async fn stop<F>(cancel: &crate::db::CancelHandle, exec: Pin<&mut F>, why: Stop) -> CliError
 where
     F: Future,
 {
-    let _ = cancel.cancel().await;
-    let _ = tokio::time::timeout(STOP_GRACE, exec).await;
+    let cancelled = cancel.start();
+    let _ = tokio::time::timeout(STOP_GRACE, async { tokio::join!(cancelled, exec) }).await;
     why.error()
 }
 
@@ -273,6 +450,18 @@ pub fn split_table(arg: &str) -> (Option<&str>, &str) {
     match arg.split_once('.') {
         Some((schema, table)) => (Some(schema), table),
         None => (None, arg),
+    }
+}
+
+/// The schema (if given) and the table of `arg` in language `lang`: SQL
+/// splits `schema.table` ([`split_table`]); a MongoDB collection name is
+/// taken whole, dots included, and its database comes from elsewhere
+/// (names with dots, such as `logs.2026`, are common, and guessing where
+/// to cut would be wrong without a word).
+pub fn split_name(lang: Language, arg: &str) -> (Option<&str>, &str) {
+    match lang {
+        Language::Sql(_) => split_table(arg),
+        Language::MongoShell => (None, arg),
     }
 }
 
@@ -296,7 +485,8 @@ pub async fn describe(
         .describe_table(schema, table)
         .await
         .map_err(CliError::from_db)?;
-    if detail.columns.is_empty() {
+    // An empty collection has no fields; a missing one is already an error.
+    if detail.columns.is_empty() && s.server_version().product != Product::Mongodb {
         return Err(
             CliError::new(ErrorCode::Database, format!("No table '{schema}.{table}'."))
                 .with_hint("List them with 'databasetui tables'."),
@@ -313,22 +503,27 @@ pub async fn describe(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
+    use crate::config::connections::{
+        ConnectionConfig, ConnectionParams, MongoParams, TlsMode, TxDefault,
+    };
+    use crate::db::testing::{fake_mongo_config, register_fake_docs, FakeDocs};
     use crate::db::types::DriverKind;
     use crate::secrets::{MemorySecretStore, Secrets};
+    use crate::sql::Dialect;
     use crate::ssh::{SshEnv, Tunnels};
+    use bson::doc;
     use sqlx::sqlite::SqliteConnectOptions;
     use sqlx::{ConnectOptions, Connection};
     use std::path::Path;
     use std::sync::Arc;
 
-    const WRITE: Plan = Plan::Write {
+    pub(in crate::headless) const WRITE: Plan = Plan::Write {
         implicit_commit: false,
     };
 
-    fn ctx() -> ConnectContext {
+    pub(in crate::headless) fn ctx() -> ConnectContext {
         let env = SshEnv::isolated(Path::new("/nonexistent/dbtui-tests"));
         ConnectContext::headless(
             Secrets::new(Arc::new(MemorySecretStore::new())),
@@ -385,11 +580,11 @@ mod tests {
         n
     }
 
-    fn later() -> Instant {
+    pub(in crate::headless) fn later() -> Instant {
         Instant::now() + Duration::from_secs(30)
     }
 
-    fn never() -> std::future::Pending<()> {
+    pub(in crate::headless) fn never() -> std::future::Pending<()> {
         std::future::pending()
     }
 
@@ -502,6 +697,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(o.summary.rows_affected, Some(1));
+        assert_eq!(o.atomic, None, "only MongoDB says it");
         assert_eq!(count(&p, "select count(*) from t where a = 9").await, 1);
     }
 
@@ -520,7 +716,8 @@ mod tests {
             never(),
         )
         .await;
-        assert_eq!(r.unwrap_err().code, ErrorCode::Database);
+        let e = r.unwrap_err();
+        assert_eq!((e.code, e.atomic), (ErrorCode::Database, None));
         assert_eq!(count(&p, "select count(*) from t").await, 5);
     }
 
@@ -611,9 +808,132 @@ mod tests {
         );
     }
 
+    /// Nobody answers here, and the statement goes on to say so itself, even
+    /// when its result is not wanted.
+    #[test]
+    fn a_question_is_a_no() {
+        use crate::db::mongo::barrier::OpClass;
+        use crate::db::types::OpQuestion;
+        for result in [true, false] {
+            let mut log = Log::default();
+            let mut c = Collector::new(None, result, &mut log);
+            let (question, mut answer) =
+                OpQuestion::new("db.c.drop".into(), OpClass::Destructive, "x".into());
+            assert!(!c.take(SinkMsg::Confirm(question)));
+            let closed = tokio::sync::oneshot::error::TryRecvError::Closed;
+            assert_eq!(answer.try_recv(), Err(closed));
+        }
+    }
+
+    #[test]
+    fn headless_collect_pads_rows() {
+        let col = |name: &str| Column {
+            name: name.into(),
+            type_name: String::new(),
+        };
+        let mut log = Log::default();
+        let mut c = Collector::new(None, true, &mut log);
+        for msg in [
+            SinkMsg::Columns(vec![col("a")]),
+            SinkMsg::Rows(vec![vec![Value::Int(1)]]),
+            SinkMsg::MoreColumns(vec![col("b")]),
+            SinkMsg::Rows(vec![vec![Value::Int(2), Value::Text("x".into())]]),
+        ] {
+            assert!(!c.take(msg));
+        }
+        let Collector {
+            columns,
+            rows,
+            truncated,
+            ..
+        } = c;
+        assert_eq!(columns, [col("a"), col("b")]);
+        assert_eq!(
+            rows,
+            [
+                vec![Value::Int(1), Value::Missing],
+                vec![Value::Int(2), Value::Text("x".into())]
+            ]
+        );
+        assert!(!truncated);
+        // The rendered table stays aligned.
+        let table = crate::export::to_string(
+            crate::export::Format::Csv,
+            &crate::export::ExportOptions {
+                headers: true,
+                table: "t".into(),
+                dialect: crate::sql::Dialect::Generic,
+                documents: false,
+            },
+            &columns,
+            &rows,
+        );
+        assert_eq!(table, "a,b\n1,\n2,x\n");
+    }
+
     #[test]
     fn splits_tables() {
         assert_eq!(split_table("public.orders"), (Some("public"), "orders"));
         assert_eq!(split_table("orders"), (None, "orders"));
+    }
+
+    /// A MongoDB connection to the fake document server at `host`, on database `loja`.
+    pub(in crate::headless) fn mongo_target(host: &str) -> Target {
+        let mut cfg = fake_mongo_config(host);
+        let ConnectionParams::Network {
+            database,
+            tls,
+            mongo,
+            ..
+        } = &mut cfg.params
+        else {
+            unreachable!("a MongoDB connection is a network one")
+        };
+        *database = Some("loja".into());
+        *tls = TlsMode::Disable;
+        *mongo = Some(MongoParams::default());
+        Target { cfg, ad_hoc: false }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mongo_describe_takes_the_collection_name_whole() {
+        register_fake_docs(
+            FakeDocs::new("fake://run-describe")
+                .collection("outro", "a.b", vec![doc! {"_id": 1, "x": "y"}])
+                .collection("loja", "vazia", vec![]),
+        );
+        let mut s = connect(
+            &mongo_target("fake://run-describe"),
+            Some("outro"),
+            &ctx(),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+        let (schema, name) = split_name(Language::MongoShell, "a.b");
+        assert_eq!((schema, name), (None, "a.b"));
+        let db = default_schema(s.as_mut()).await.unwrap();
+        assert_eq!(db, "outro");
+        let d = describe(s.as_mut(), &db, name).await.unwrap();
+        assert_eq!(
+            d.detail
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["_id", "x"]
+        );
+        // An empty collection is not "No table".
+        assert!(describe(s.as_mut(), "loja", "vazia")
+            .await
+            .unwrap()
+            .detail
+            .columns
+            .is_empty());
+        assert_eq!(
+            split_name(Language::Sql(Dialect::Postgres), "public.t"),
+            (Some("public"), "t")
+        );
     }
 }

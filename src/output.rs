@@ -15,7 +15,7 @@ use sqlx::{ConnectOptions, Connection, Row, SqliteConnection};
 use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::StatementKind;
 use crate::fuzzy::fold;
-use crate::i18n::{tr, trf, Msg};
+use crate::i18n::{text, tr, trf, Locale, Msg};
 use crate::ui::input_line::{InputOutcome, LineInput};
 
 /// Maximum number of history entries kept on disk and in memory.
@@ -248,6 +248,7 @@ impl HistoryEntry {
 
     /// Applies the final outcome `u` (the duration stays as recorded).
     pub fn apply(&mut self, u: &EntryUpdate) {
+        self.kind = u.kind.unwrap_or(self.kind);
         self.status = u.status;
         self.rows = u.rows;
         self.partial = u.partial;
@@ -260,6 +261,9 @@ impl HistoryEntry {
 /// it stays the time to the first page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntryUpdate {
+    /// What the statement turned out to be, when only its end says so (a MongoDB script is
+    /// recorded as a query, and may have written); `None` keeps the kind recorded.
+    pub kind: Option<StatementKind>,
     /// How it ended.
     pub status: RunStatus,
     /// Rows returned or affected, when known.
@@ -318,9 +322,41 @@ async fn has_column(conn: &mut SqliteConnection, name: &str) -> Result<bool> {
     )
 }
 
+/// What a statement of `kind` that ended well did, in a few words: `rows`
+/// returned (`partial`: more exist) or written, when known.
+pub fn outcome_text(kind: StatementKind, rows: Option<u64>, partial: bool) -> String {
+    let n = rows.unwrap_or(0);
+    match kind {
+        StatementKind::Select if partial => trf(Msg::OutputRowsMore, &[("n", &n)]),
+        StatementKind::Select => trf(Msg::OutputRows, &[("n", &n)]),
+        StatementKind::Explain => tr(Msg::OutputPlan).to_string(),
+        // A write whose count is not known did not write 0 rows.
+        _ if rows.is_none() => tr(Msg::OutputOk).to_string(),
+        StatementKind::Insert => trf(Msg::OutputInserted, &[("n", &n)]),
+        StatementKind::Update => trf(Msg::OutputUpdated, &[("n", &n)]),
+        StatementKind::Delete => trf(Msg::OutputDeleted, &[("n", &n)]),
+        _ => tr(Msg::OutputOk).to_string(),
+    }
+}
+
 /// One-line, localized summary of what an execution did.
 pub fn summary_text(e: &HistoryEntry) -> String {
+    let outcome = outcome_of(e);
+    if says_may_have_stayed(e) {
+        // First: a row of the Output panel may have no room for the rest.
+        return format!("{}{outcome}", tr(Msg::OutputPartial));
+    }
+    outcome
+}
+
+/// [`summary_text`] without its marker.
+fn outcome_of(e: &HistoryEntry) -> String {
     match e.status {
+        RunStatus::Cancelled if says_may_have_stayed(e) => format!(
+            "{}{}",
+            tr(Msg::OutputCancelled),
+            tr(Msg::HistoryMayHaveStayed)
+        ),
         RunStatus::Cancelled => tr(Msg::OutputCancelled).to_string(),
         // A notice has no outcome: its text is the entry.
         RunStatus::Warning => String::new(),
@@ -330,21 +366,36 @@ pub fn summary_text(e: &HistoryEntry) -> String {
                 .as_deref()
                 .and_then(|m| m.lines().next())
                 .unwrap_or("");
-            trf(Msg::OutputError, &[("msg", &first)])
+            trf(Msg::OutputError, &[("msg", &without_js_prefix(first))])
         }
-        RunStatus::Ok => {
-            let n = e.rows.unwrap_or(0);
-            match e.kind {
-                StatementKind::Select if e.partial => trf(Msg::OutputRowsMore, &[("n", &n)]),
-                StatementKind::Select => trf(Msg::OutputRows, &[("n", &n)]),
-                StatementKind::Insert => trf(Msg::OutputInserted, &[("n", &n)]),
-                StatementKind::Update => trf(Msg::OutputUpdated, &[("n", &n)]),
-                StatementKind::Delete => trf(Msg::OutputDeleted, &[("n", &n)]),
-                StatementKind::Explain => tr(Msg::OutputPlan).to_string(),
-                _ => tr(Msg::OutputOk).to_string(),
-            }
-        }
+        RunStatus::Ok => outcome_text(e.kind, e.rows, e.partial),
     }
+}
+
+/// The text of an error without the `Error: ` JavaScript starts it with, for the places that
+/// put a prefix of the app's own before it.
+pub(crate) fn without_js_prefix(message: &str) -> &str {
+    message.strip_prefix("Error: ").unwrap_or(message)
+}
+
+/// The error text the history keeps of a run whose writes stayed, or may have: `message`, its
+/// first line (the one the Output panel shows) saying so.
+pub(crate) fn may_have_stayed(message: &str) -> String {
+    let end = message.find('\n').unwrap_or(message.len());
+    let mut noted = message.to_owned();
+    noted.insert_str(end, tr(Msg::HistoryMayHaveStayed));
+    noted
+}
+
+/// Whether the first line of the stored error says that something the run wrote may have
+/// stayed, in whichever language the run that stored it spoke.
+fn says_may_have_stayed(e: &HistoryEntry) -> bool {
+    let first = e.error.as_deref().and_then(|m| m.lines().next());
+    first.is_some_and(|line| {
+        [Locale::En, Locale::PtBr]
+            .into_iter()
+            .any(|l| line.ends_with(text(l, Msg::HistoryMayHaveStayed)))
+    })
 }
 
 /// Creates `path` owner-only (0600) if missing and tightens an existing file.
@@ -463,14 +514,18 @@ impl HistoryStore {
     /// Records the final outcome of entry `id` (its duration is kept) and
     /// returns the updated entry. Fails when the entry no longer exists.
     pub async fn update(&mut self, id: i64, u: &EntryUpdate) -> Result<HistoryEntry> {
-        sqlx::query("UPDATE history SET status = ?, rows = ?, partial = ?, error = ? WHERE id = ?")
-            .bind(u.status.as_str())
-            .bind(u.rows.map(|r| i64::try_from(r).unwrap_or(i64::MAX)))
-            .bind(u.partial)
-            .bind(&u.error)
-            .bind(id)
-            .execute(&mut self.conn)
-            .await?;
+        sqlx::query(
+            "UPDATE history SET kind = COALESCE(?, kind), status = ?, rows = ?, partial = ?, \
+             error = ? WHERE id = ?",
+        )
+        .bind(u.kind.map(kind_str))
+        .bind(u.status.as_str())
+        .bind(u.rows.map(|r| i64::try_from(r).unwrap_or(i64::MAX)))
+        .bind(u.partial)
+        .bind(&u.error)
+        .bind(id)
+        .execute(&mut self.conn)
+        .await?;
         let row = sqlx::query(concat!(
             "SELECT ",
             entry_columns!(),
@@ -1069,6 +1124,7 @@ mod tests {
         assert_eq!(r[1].stmt_offset, None);
         // An update keeps them.
         let u = EntryUpdate {
+            kind: None,
             status: RunStatus::Error,
             rows: None,
             partial: false,
@@ -1077,6 +1133,20 @@ mod tests {
         let updated = s.update(r[0].id, &u).await.unwrap();
         assert_eq!(updated.stmt_offset, Some(12));
         assert_eq!(updated.database.as_deref(), Some("app"));
+        // The kind too, unless the update brings one.
+        assert_eq!(updated.kind, StatementKind::Select);
+        let u = EntryUpdate {
+            kind: Some(StatementKind::Insert),
+            status: RunStatus::Ok,
+            rows: Some(1),
+            partial: false,
+            error: None,
+        };
+        let updated = s.update(r[0].id, &u).await.unwrap();
+        assert_eq!(updated.kind, StatementKind::Insert);
+        let mut unsaved = r[0].clone();
+        unsaved.apply(&u);
+        assert_eq!(unsaved, updated);
     }
 
     #[tokio::test]
@@ -1091,6 +1161,7 @@ mod tests {
         n.duration_ms = 12;
         let saved = s.append(n).await.unwrap();
         let u = EntryUpdate {
+            kind: None,
             status: RunStatus::Ok,
             rows: Some(500),
             partial: false,
@@ -1107,6 +1178,7 @@ mod tests {
         assert_eq!(r[0], updated);
 
         let u = EntryUpdate {
+            kind: None,
             status: RunStatus::Error,
             rows: None,
             partial: false,
@@ -1179,6 +1251,31 @@ mod tests {
         );
         e.status = RunStatus::Cancelled;
         assert_eq!(summary_text(&e), tr(Msg::OutputCancelled));
+        e.error = Some("Interrupted.".into());
+        assert_eq!(summary_text(&e), tr(Msg::OutputCancelled));
+        // The note the command line or the MCP server stored, in whichever language, is
+        // shown in the reader's.
+        for stored in [Locale::En, Locale::PtBr] {
+            let note = crate::i18n::text(stored, Msg::HistoryMayHaveStayed);
+            e.error = Some(format!("Interrupted.{note}\nmore"));
+            assert_eq!(
+                summary_text(&e),
+                format!(
+                    "{}{}{}",
+                    tr(Msg::OutputPartial),
+                    tr(Msg::OutputCancelled),
+                    tr(Msg::HistoryMayHaveStayed)
+                )
+            );
+            let mut failed = e.clone();
+            failed.status = RunStatus::Error;
+            let first = format!("Interrupted.{note}");
+            let error = trf(Msg::OutputError, &[("msg", &first)]);
+            assert_eq!(
+                summary_text(&failed),
+                format!("{}{error}", tr(Msg::OutputPartial))
+            );
+        }
     }
 
     fn hist_tab(tab: &str, conn: &str, sql: &str) -> HistoryEntry {

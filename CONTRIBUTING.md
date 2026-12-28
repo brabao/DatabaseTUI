@@ -28,7 +28,7 @@ All of them must be clean. Update `CHANGELOG.md` under `[Unreleased]`.
 
 ## Integration tests
 
-The PostgreSQL, MySQL and MariaDB drivers are tested against real servers in
+The PostgreSQL, MySQL, MariaDB and MongoDB drivers are tested against real servers in
 Docker (`tests/net_*.rs`). Without `DBTUI_IT=1` these tests print
 `skipped: set DBTUI_IT=1 (see CONTRIBUTING.md)` and pass, so `cargo test` needs no
 Docker. To run them you need Docker with the Compose plugin (2.23.1 or newer, for
@@ -55,22 +55,36 @@ transaction that is rolled back, or under names no other test uses.
 | `mysql84` | `mysql:8.4` | 33084 |
 | `mariadb106` | `mariadb:10.6` | 33106 |
 | `mariadb114` | `mariadb:11.4` | 33114 |
+| `mongo60` | `mongo:6.0` | 27060 |
+| `mongo80` | `mongo:8.0` | 27080 |
+| `mongo80-rs` | `mongo:8.0`, a replica set of one member | 27081 |
 | `ssh-bastion` | built from `tests/docker/sshd` | 2222 |
 | `ssh-inner` | the `ssh-bastion` image (built once) | none |
 
-Every server has user `dbtui` and database `dbtui`; PostgreSQL also has a database
-`other`. The password, `p@ss:w/ord ção"'\`, mixes the characters that break naive
-quoting in URLs, shells and SQL (`tests/common/net.rs` has it as `PASSWORD`).
-PostgreSQL runs with TLS on, using the Debian "snakeoil" self-signed certificate that
-ships in the image: enough for `tls = "require"`, which does not verify the
-certificate. MySQL and MariaDB 11.4 make their own self-signed certificates, and
-MariaDB 10.6 gets one generated when its container starts. The two SSH servers
+Every server has database `dbtui` and, except `mongo60` and `mongo80-rs` (no
+authentication), user `dbtui`; PostgreSQL also has a database `other`. The password,
+`p@ss:w/ord ção"'\`, mixes the characters that break naive quoting in URLs, shells and
+SQL (`tests/common/net.rs` has it as `PASSWORD`). PostgreSQL runs with TLS on, using the
+Debian "snakeoil" self-signed certificate that ships in the image: enough for
+`tls = "require"`, which does not verify the certificate. MySQL and MariaDB 11.4 make
+their own self-signed certificates, and MariaDB 10.6 gets one generated when its
+container starts. Of the MongoDB servers, `mongo60` and `mongo80-rs` run without
+authentication (the tests connect with no user and no password), and `mongo80` has user
+`dbtui`, defined in `admin`, and TLS optional (`preferTLS`) with the certificate of
+`tests/fixtures/tls`, signed by the test CA there (`ca.pem`, for the names `localhost`,
+`mongo60`, `mongo80` and `127.0.0.1`). `mongo80-rs` is the one with transactions, which a
+standalone server does not have: the tests of a write that is all or nothing need it. Its
+health check creates the replica set, whose member is `localhost:27081`: the driver goes
+on to that address, so the container listens on the published port. The MongoDB tests
+(`tests/net_mongo*.rs`) work in collections named after the test and the process id, which
+they drop at the end; `tests/net_cli.rs` and `tests/net_mcp.rs` also run against the three
+of them (`scripts/it.sh mongo60 mongo80 mongo80-rs`). The two SSH servers
 (`tests/net_ssh.rs`) are OpenSSH on Alpine, built by Compose the first time they start:
 user `dbtui` with the same password and the test-only key of `tests/fixtures/ssh`.
-`ssh-bastion` reaches every other service by name; `ssh-inner` is not published, so
-only a ProxyJump through `ssh-bastion` reaches it. One test restarts `ssh-bastion`
-(`docker compose restart`). The CI job `integration` runs
-`scripts/it.sh --down` on every pull request and on `main`.
+`ssh-bastion` reaches every other service by name; `ssh-inner` is not published, so only
+a ProxyJump through `ssh-bastion` reaches it. One test restarts `ssh-bastion`
+(`docker compose restart`). The CI job `integration` runs `scripts/it.sh --down` on
+every pull request and on `main`.
 
 Run the integration tests whenever you change `src/db/` (and before a pull request that
 touches a network driver). A single test runs the usual way once the servers are up:
@@ -107,10 +121,10 @@ DBTUI_IT=1 DBTUI_IT_SERVICES=pg18 cargo test --test net_pg cancel
 
 ### Adding a server to the matrix
 
-1. Add a service to `compose.yaml` from the `x-postgres`, `x-mysql` or `x-mariadb`
-   anchor, with the image tag and a host port that follows the pattern (`543NN` for
-   PostgreSQL, `33NNN` for MySQL and MariaDB).
-2. Add a `Target` with the same name, engine and port to `PG` or `MY` in
+1. Add a service to `compose.yaml` from the `x-postgres`, `x-mysql`, `x-mariadb` or
+   `x-mongo` anchor, with the image tag and a host port that follows the pattern
+   (`543NN` for PostgreSQL, `33NNN` for MySQL and MariaDB, `270NN` for MongoDB).
+2. Add a `Target` with the same name, engine and port to `PG`, `MY` or `MONGO` in
    `tests/common/net.rs` (and grow the array's length).
 3. Add a row to the table above, and run `scripts/it.sh <service>`. Tests that depend on
    the version (features, error texts) branch on the server version they read, not on
@@ -190,6 +204,40 @@ described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    in `Product::minimum`.
 5. Add integration tests (`tests/net_<name>.rs`) and a service to the matrix (see above),
    and document the minimum supported server version.
+
+A driver that does not speak SQL (MongoDB, `src/db/mongo/`) also brings its own
+`Language` in `src/lang/` (lexing, statement splitting, the statement under the cursor and
+classification for the editor and the worker, with its pure text functions in a module of
+its own, like `src/mongo/`) and its own `TextFlavor` in `src/result_text.rs` (how its rows
+read in the text view of a result). The `match`es on `Language` show where the SQL-only
+features (formatter, `EXPLAIN`, parameters, completion) must answer for it. The rules that
+read a statement before it runs do not work for a script, so such a driver judges each
+operation as it is about to be sent (`src/db/mongo/barrier.rs`): it refuses what a read-only
+session may not do, asks through `SinkMsg::Confirm` on production, and reports what it wrote
+in `Session::write_counts`, which the command line and the MCP server use for `atomic`. See
+[ARCHITECTURE](docs/ARCHITECTURE.md#mongodb-stage-3).
+
+## The MongoDB driver version
+
+`mongodb` and `mongodb-internal-macros` are pinned to `~3.10.2` in `Cargo.toml`. The 3.10
+line's `rustls-tls` uses the `ring` provider; 3.11 hard-codes aws-lc and declares Rust
+1.94.1, above our `rust-version`. `mongodb-internal-macros` is pinned too because 3.10.2
+asks for `^3.10.2`, which resolves to 3.11.0; a pin only in `Cargo.lock` would be lost at
+the next `cargo update`. The system's root certificates reach the driver through a PEM
+file (`tlsCAFile`, see [ARCHITECTURE](docs/ARCHITECTURE.md#mongodb-stage-2a)).
+
+Moving to 3.11 or newer needs the upstream driver to offer `ring` again (a pull request
+upstream for a ring-based TLS feature, or a user-supplied rustls configuration). Whatever
+the version, `scripts/check-tls-deps.sh` must stay clean: it fails when `aws-lc-rs`,
+`aws-lc-sys`, `openssl-sys` or `openssl` enter the dependency tree, and it runs in CI on
+every pull request and for every release target. Check `rust-version` of the new
+dependencies with `cargo +1.94 check --all-targets --locked`.
+
+The MongoDB integration tests use the test-only certificates of `tests/fixtures/tls`:
+`ca.pem` (the test CA, whose key was deleted) and `server.pem` (the server's certificate
+and key, EC P-256, valid for 100 years, for `localhost`, `127.0.0.1`, `mongo60` and
+`mongo80`). They are public and protect nothing. To add a name, regenerate both with
+`tests/fixtures/tls/generate.sh` (it needs `openssl`) and commit them together.
 
 ## EXPLAIN and the formatter: fixtures and benches
 

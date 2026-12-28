@@ -2,8 +2,15 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+use super::caps::Caps;
+use super::mongo::barrier::OpClass;
+pub use super::mongo::writes::WriteCounts;
 
 /// Supported database engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -17,9 +24,37 @@ pub enum DriverKind {
     Mysql,
     /// MariaDB.
     Mariadb,
+    /// MongoDB.
+    Mongodb,
 }
 
 impl DriverKind {
+    /// What this engine can do, known before connecting.
+    pub fn caps(self) -> Caps {
+        match self {
+            DriverKind::Sqlite => Caps {
+                database_level: false,
+                file_based: true,
+                default_port: None,
+            },
+            DriverKind::Postgres => Caps {
+                database_level: true,
+                file_based: false,
+                default_port: Some(5432),
+            },
+            DriverKind::Mysql | DriverKind::Mariadb => Caps {
+                database_level: false,
+                file_based: false,
+                default_port: Some(3306),
+            },
+            DriverKind::Mongodb => Caps {
+                database_level: false,
+                file_based: false,
+                default_port: Some(27017),
+            },
+        }
+    }
+
     /// The product a connection of this kind expects to reach.
     pub fn product(self) -> Product {
         match self {
@@ -27,6 +62,7 @@ impl DriverKind {
             DriverKind::Postgres => Product::Postgres,
             DriverKind::Mysql => Product::Mysql,
             DriverKind::Mariadb => Product::Mariadb,
+            DriverKind::Mongodb => Product::Mongodb,
         }
     }
 }
@@ -50,9 +86,11 @@ pub enum TxState {
     Idle,
     /// A transaction is open.
     Open,
-    /// The open transaction failed and only accepts a rollback (PostgreSQL).
+    /// The open transaction failed and only accepts a rollback (PostgreSQL, MongoDB). A commit
+    /// rolls it back; on MongoDB it is also an error, which says why.
     Failed,
-    /// The state cannot be known (e.g. after a procedure that may commit).
+    /// The state cannot be known (e.g. after a procedure that may commit, or a commit that got
+    /// no answer).
     Unknown,
 }
 
@@ -72,6 +110,9 @@ pub struct SyncedState {
 /// A single cell value in a result set.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
+    /// The field is absent from this row's document (document databases);
+    /// distinct from `Null`. No SQL driver produces it.
+    Missing,
     /// SQL NULL.
     Null,
     /// Boolean.
@@ -107,6 +148,7 @@ impl Value {
     /// Renders the value for display in a grid cell.
     pub fn display(&self) -> Cow<'_, str> {
         match self {
+            Value::Missing => Cow::Borrowed(""),
             Value::Null => Cow::Borrowed("NULL"),
             Value::Bool(b) => Cow::Owned(b.to_string()),
             Value::Int(i) => Cow::Owned(i.to_string()),
@@ -202,6 +244,107 @@ pub enum SinkMsg {
     Columns(Vec<Column>),
     /// A batch of rows.
     Rows(Vec<Vec<Value>>),
+    /// Columns that appear after rows were sent (document databases); they
+    /// go after the existing ones, and rows sent before have no value for
+    /// them.
+    MoreColumns(Vec<Column>),
+    /// Text the statement printed (MongoDB `print`, a write's reply); sent
+    /// before `Columns`, but for the last messages: the line of a statement that
+    /// failed after it had written, and the notes of a `SELECT` on MongoDB that
+    /// found nothing. The sessions of SQL databases never send it.
+    Log(String),
+    /// The statement waits for a person to say whether an operation may run
+    /// (MongoDB on a production connection, or in the AI agent's session).
+    /// Dropping it is a no.
+    Confirm(OpQuestion),
+    /// The statement is about to fail and what it wrote stays, or may: the
+    /// strongest kind of its writes (MongoDB). Sent before the lines of the
+    /// log that say so, and not for one that is cancelled, whose error is
+    /// [`DbError::CancelledAfterWrites`](super::DbError::CancelledAfterWrites).
+    Wrote(StatementKind),
+    /// The statement is on another database than the last one told (MongoDB: a script
+    /// that assigns `db`). Sent before what makes the statement wait: a question, and
+    /// the columns and the rows, which nobody may read to the end.
+    Database(String),
+}
+
+/// A question of a running statement, which waits for the answer. The first
+/// answer is the only one, and dropping every clone without one is a no.
+#[derive(Debug, Clone)]
+pub struct OpQuestion {
+    /// Tells this question from any other of the process.
+    pub id: u64,
+    /// The operation, e.g. `db.c.drop`.
+    pub op: String,
+    /// What the operation does.
+    pub class: OpClass,
+    /// The call as it will be sent: `shop.c.deleteMany({})`. Nothing in it is
+    /// cut, but the documents to insert are counted, with the start of the
+    /// first one, and the items of a `bulkWrite` that nobody is asked about
+    /// are only counted. When all of it is too long, a first line says that
+    /// this is only a part.
+    pub detail: String,
+    /// Whether the operation runs outside the session's transaction, where
+    /// no rollback undoes it, or it could not be found out that it stays
+    /// there. `false` in autocommit, where there is none.
+    pub leaves_tx: bool,
+    /// Whether a transaction with earlier work is open, which running the
+    /// operation commits first. Only with [`OpQuestion::leaves_tx`].
+    pub saves_earlier: bool,
+    /// Whether the operation runs outside because its collection is capped,
+    /// where a new document may remove the oldest ones. Only with
+    /// [`OpQuestion::leaves_tx`].
+    pub capped: bool,
+    /// The session's current database while the operation waits, when it is known.
+    /// Not always the one that the operation is sent to.
+    pub database: Option<String>,
+    /// Where the answer goes; `None` once given.
+    answer: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+}
+
+impl OpQuestion {
+    /// A question that says nothing of the transaction, and where its answer
+    /// arrives: an error there (every clone was dropped) is a no.
+    pub fn new(
+        op: String,
+        class: OpClass,
+        detail: String,
+    ) -> (OpQuestion, oneshot::Receiver<bool>) {
+        static LAST_ID: AtomicU64 = AtomicU64::new(0);
+        let (tx, rx) = oneshot::channel();
+        let question = OpQuestion {
+            id: LAST_ID.fetch_add(1, Ordering::Relaxed) + 1,
+            op,
+            class,
+            detail,
+            leaves_tx: false,
+            saves_earlier: false,
+            capped: false,
+            database: None,
+            answer: Arc::new(Mutex::new(Some(tx))),
+        };
+        (question, rx)
+    }
+
+    /// Answers the question; ignored when it already has an answer or nobody
+    /// waits for it any more.
+    pub fn answer(&self, allow: bool) {
+        let tx = self
+            .answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(tx) = tx {
+            let _ = tx.send(allow);
+        }
+    }
+}
+
+/// The same question, not one that reads the same.
+impl PartialEq for OpQuestion {
+    fn eq(&self, other: &OpQuestion) -> bool {
+        Arc::ptr_eq(&self.answer, &other.answer)
+    }
 }
 
 /// Channel used by sessions to stream results; a full channel applies backpressure.
@@ -261,7 +404,7 @@ pub struct TableColumns {
 }
 
 /// An index.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexInfo {
     /// Index name.
     pub name: String,
@@ -269,6 +412,10 @@ pub struct IndexInfo {
     pub columns: Vec<String>,
     /// Whether the index enforces uniqueness.
     pub unique: bool,
+    /// Documents expire this many seconds after the indexed date (MongoDB TTL index).
+    pub ttl_seconds: Option<i64>,
+    /// The index covers only the documents or rows a filter selects.
+    pub partial: bool,
 }
 
 /// A foreign key constraint.
@@ -316,6 +463,8 @@ pub enum Product {
     Mysql,
     /// MariaDB.
     Mariadb,
+    /// MongoDB.
+    Mongodb,
 }
 
 impl Product {
@@ -326,6 +475,7 @@ impl Product {
             Product::Postgres => "PostgreSQL",
             Product::Mysql => "MySQL",
             Product::Mariadb => "MariaDB",
+            Product::Mongodb => "MongoDB",
         }
     }
 
@@ -337,6 +487,7 @@ impl Product {
             Product::Postgres => Some((13, 0, 0)),
             Product::Mysql => Some((8, 0, 0)),
             Product::Mariadb => Some((10, 6, 0)),
+            Product::Mongodb => Some((6, 0, 0)),
         }
     }
 }
@@ -415,6 +566,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_question_takes_one_answer_and_no_answer_is_a_no() {
+        let ask = || OpQuestion::new("db.c.drop".into(), OpClass::Destructive, "x".into());
+        let (q, mut answer) = ask();
+        q.clone().answer(false);
+        q.answer(true);
+        assert_eq!(answer.try_recv(), Ok(false));
+        let (q, mut answer) = ask();
+        let other = q.clone();
+        drop(q);
+        assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        // The same question, not one that reads the same.
+        assert!(other == other.clone() && other != ask().0 && other.id != ask().0.id);
+        drop(other);
+        assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    #[test]
+    fn missing_displays_empty() {
+        assert_eq!(Value::Missing.display(), "");
+        assert_eq!(Value::Missing.full_text(), "");
+    }
+
+    #[test]
     fn display_null_and_bytes() {
         assert_eq!(Value::Null.display(), "NULL");
         assert_eq!(Value::Bytes(vec![0xde, 0xad]).display(), "0xdead");
@@ -430,6 +604,17 @@ mod tests {
         assert!(!maria.differs_from(DriverKind::Mariadb));
         let pg = ServerVersion::new(Product::Postgres, "18.1".into());
         assert!(!pg.differs_from(DriverKind::Postgres));
+    }
+
+    #[test]
+    fn mongodb_product() {
+        assert_eq!(DriverKind::Mongodb.product(), Product::Mongodb);
+        assert_eq!(Product::Mongodb.name(), "MongoDB");
+        assert_eq!(Product::Mongodb.minimum(), Some((6, 0, 0)));
+        assert_eq!(
+            serde_json::to_string(&DriverKind::Mongodb).unwrap(),
+            "\"mongodb\""
+        );
     }
 
     #[test]

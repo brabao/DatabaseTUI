@@ -7,16 +7,16 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
 use super::tx::Tracker;
 use super::types::{
     ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState, TableColumns,
-    TableDetail, TableInfo, TxMode, TxState, Value,
+    TableDetail, TableInfo, TxMode, TxState, Value, WriteCounts,
 };
-use super::{CancelHandle, ConnectTarget, DbError, Release, Session};
+use super::{CancelHandle, ConnectTarget, DbError, Release, ReleaseHandle, Session};
 use crate::plan::RawPlan;
 use crate::secrets::Secret;
 use crate::sql::{tokenize, Dialect, TokenKind};
@@ -632,6 +632,20 @@ impl Session for Tunneled {
     fn tx_state(&self) -> TxState {
         self.inner.tx_state()
     }
+    async fn manual_tx(&mut self) -> Result<bool, DbError> {
+        let res = self.inner.manual_tx().await;
+        lost_through(res, &self.lease).await
+    }
+    fn tx_limit(&self) -> Option<Duration> {
+        self.inner.tx_limit()
+    }
+    fn tx_check_at(&self) -> Option<Instant> {
+        self.inner.tx_check_at()
+    }
+    async fn check_tx(&mut self) -> Result<(), DbError> {
+        let res = self.inner.check_tx().await;
+        lost_through(res, &self.lease).await
+    }
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
         let res = self.inner.set_tx_mode(mode).await;
         lost_through(res, &self.lease).await
@@ -651,6 +665,12 @@ impl Session for Tunneled {
     fn current_database(&self) -> Option<&str> {
         self.inner.current_database()
     }
+    fn reset_context(&mut self) {
+        self.inner.reset_context()
+    }
+    fn write_counts(&self) -> WriteCounts {
+        self.inner.write_counts()
+    }
     fn sync_after(&self) -> bool {
         self.inner.sync_after()
     }
@@ -660,6 +680,9 @@ impl Session for Tunneled {
     }
     fn release_policy(&self, sql: &str) -> Release {
         self.inner.release_policy(sql)
+    }
+    fn release_handle(&self, sql: &str) -> ReleaseHandle {
+        self.inner.release_handle(sql)
     }
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
         let res = self.inner.list_databases().await;
@@ -874,6 +897,21 @@ mod tests {
         assert_eq!(connect_failed_through(auth.clone(), &lease), auth);
     }
 
+    /// A connect target for `config`, without a database or password, as the app makes one.
+    fn target(config: crate::config::connections::ConnectionConfig) -> ConnectTarget {
+        ConnectTarget {
+            config,
+            database: None,
+            password: None,
+            timeout: Duration::from_secs(5),
+            via: None,
+            read_only: false,
+            agent: false,
+            attended: false,
+            mongo: crate::config::settings::MongoSettings::default(),
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_session_through_a_dead_tunnel_says_so() {
         use crate::config::connections::{
@@ -890,35 +928,28 @@ mod tests {
                 FakeExec::Fail(DbError::ConnectionLost("eof".into())),
             ),
         );
-        let target = ConnectTarget {
-            config: ConnectionConfig {
-                id: "t".into(),
-                name: "t".into(),
-                group: None,
-                kind: DriverKind::Postgres,
-                production: false,
-                transactions: TxDefault::Default,
-                ai_notice_accepted: false,
-                ai_notice_accepted_for: Vec::new(),
-                params: ConnectionParams::Network {
-                    host: host.into(),
-                    port: 5432,
-                    user: "u".into(),
-                    database: None,
-                    password: PasswordMode::None,
-                    tls: TlsMode::Prefer,
-                    tls_ca: None,
-                    ssh: None,
-                    docker: None,
-                },
+        let target = target(ConnectionConfig {
+            id: "t".into(),
+            name: "t".into(),
+            group: None,
+            kind: DriverKind::Postgres,
+            production: false,
+            transactions: TxDefault::Default,
+            ai_notice_accepted: false,
+            ai_notice_accepted_for: Vec::new(),
+            params: ConnectionParams::Network {
+                host: host.into(),
+                port: 5432,
+                user: "u".into(),
+                database: None,
+                password: PasswordMode::None,
+                tls: TlsMode::Prefer,
+                tls_ca: None,
+                ssh: None,
+                docker: None,
+                mongo: None,
             },
-            database: None,
-            password: None,
-            timeout: Duration::from_secs(5),
-            via: None,
-            read_only: false,
-            agent: false,
-        };
+        });
         let driver = fake_driver(&target.config).unwrap();
         let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 5432);
         let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease.clone());
@@ -941,6 +972,98 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         assert!(s.execute("select 1", tx).await.is_ok());
         assert!(s.has_database_level());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tunneled_forwards_reset_context() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-reset";
+        register_fake_docs(FakeDocs::new(host));
+        let target = target(fake_mongo_config(host));
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        assert!(s.execute("use outro", tx).await.is_ok());
+        while rx.try_recv().is_ok() {}
+        assert_eq!(s.current_database(), Some("outro"));
+        // Without the forward, the trait's empty default leaves the session on `outro`.
+        s.reset_context();
+        assert_eq!(
+            s.current_database(),
+            Some(crate::db::mongo::DEFAULT_DATABASE)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunneled_session_reports_its_writes() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-writes";
+        register_fake_docs(FakeDocs::new(host));
+        let target = target(fake_mongo_config(host));
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(s.execute("db.c.insertOne({_id: 1})", tx).await.is_ok());
+        // Without the forward: the trait's default, which counts nothing.
+        let counts = s.write_counts();
+        assert_eq!((counts.done, counts.affected), (1, Some(1)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunneled_session_says_whether_it_has_manual_mode() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-manual-tx";
+        register_fake_docs(FakeDocs::new(host));
+        let target = target(fake_mongo_config(host));
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        // Without the forward: the trait's default, which has it.
+        assert_eq!(s.manual_tx().await, Ok(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunneled_session_is_released_by_the_state_of_the_moment() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-release";
+        register_fake_docs(FakeDocs::new(host).replica_set());
+        let target = target(fake_mongo_config(host));
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        s.set_tx_mode(TxMode::Manual).await.unwrap();
+        let js = "db.c.insertOne({_id: 1})";
+        let release = s.release_handle(js);
+        assert_eq!(release.now(), Release::CancelThenDrain);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(s.execute(js, tx).await.is_ok());
+        // Without the forward: still the answer of before the statement.
+        assert_eq!(release.now(), Release::DrainOnly);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunneled_session_checks_its_transaction() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-check";
+        let lifetime = Duration::from_secs(30);
+        let docs = FakeDocs::new(host).replica_set().tx_lifetime(lifetime);
+        let server = register_fake_docs(docs);
+        let mut target = target(fake_mongo_config(host));
+        target.attended = true;
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        // Without the forwards: the trait's defaults, which have nothing to check.
+        assert_eq!(s.manual_tx().await, Ok(true));
+        assert_eq!(s.tx_limit(), Some(lifetime));
+        s.set_tx_mode(TxMode::Manual).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(s.execute("db.c.insertOne({_id: 1})", tx).await.is_ok());
+        assert!(s.tx_check_at().is_some());
+        server.expire_tx();
+        assert!(matches!(s.check_tx().await, Err(DbError::TxExpired(_))));
     }
 
     #[test]

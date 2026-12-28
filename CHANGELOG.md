@@ -7,6 +7,107 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- MongoDB connections (preview), for MongoDB 6.0 or newer:
+  - **Connecting:** MongoDB in the connection form, with a field that fills it from a pasted
+    `mongodb://` or `mongodb+srv://` URI (the password goes to the keyring or is asked,
+    never to `connections.toml`), TLS with the system's certificates, SSH tunnels that still
+    check the server's certificate by its name, and Docker containers.
+  - **Editor:** a tab runs mongosh-style JavaScript in an embedded engine: queries,
+    aggregations, `use`, `show dbs`, `show collections`, variables and loops, with documents
+    in the result grid.
+  - **SQL:** a `SELECT` typed on a MongoDB connection runs, translated to an `aggregate`: one
+    collection or a `JOIN`, conditions with the `NULL` of SQL, groups and aggregates, `ORDER BY`
+    and `LIMIT`. It works in the editor, with highlighting, autocomplete and `EXPLAIN`, in the
+    command line, in MCP and for the AI agent, and "Show generated JavaScript" in the command
+    palette opens what it became. What cannot be translated with the same meaning is refused,
+    with the part and its place.
+  - **Autocomplete:** databases, collections and methods and, inside the arguments, the
+    collection's fields with their types (from a sample of its documents) and the `$`
+    operators of filters, updates, pipeline stages, accumulators and expressions.
+  - **Writing:** inserts, updates, replacements and deletes, `bulkWrite`, `findOneAnd*`,
+    indexes, collections and views, `$out` and `$merge`. The reply of a write to documents
+    opens as text, and the summary and the history count the documents written.
+    Outside a transaction each operation is saved on its own: a script that fails or is
+    cancelled says how many write operations had completed, since what they wrote stays, and
+    whether the one that failed may have changed some documents.
+  - **Transactions:** manual mode with `F7` and `F8` on a replica set or a sharded cluster,
+    where production connections start in it. The first write opens the transaction, and the
+    status bar and the Output say when the server ended it (after about 60 seconds).
+    `createIndex`, `drop`, `$out` and the other operations that do not fit in one first commit
+    what it holds, and the Output says so. A standalone server has no transactions: its tabs stay in autocommit.
+  - **EXPLAIN:** `Ctrl+E` and `Alt+E` show the plan of a `find` or an `aggregate` as a tree and
+    never write; `cursor.explain()` returns it as a document in scripts, the command line and
+    MCP.
+  - **AI agent:** it writes shell scripts, read-only on any server. In Free mode, on a replica
+    set or a sharded cluster, its writes wait for your `F7` or `F8`; it asks before each
+    operation that a transaction does not take, and the AI tab says which writes were saved,
+    which were not and which nobody knows.
+  - **Production:** the script stops before each destructive or administrative operation, and
+    before any that would save what waits in the transaction, and asks. `y` runs it; `n` or `Esc` ends the script there.
+  - **Databases tree:** databases and collections, with each collection's fields (inferred
+    from a sample of its documents) and indexes (unique, TTL and partial marked).
+  - **Command line:** `query` runs a whole script and returns the last statement's result,
+    with what `print` wrote in `log`; `schemas`, `tables` and `describe` list databases,
+    collections and their fields; `--url` takes `mongodb://` and `mongodb+srv://`.
+  - **MCP server:** `query` and `execute` take a script as `script` or `sql`, each call in a
+    fresh context, and `list_connections` says each connection's `language`.
+  - **Writing from the command line and MCP:** read-only unless `--write` (and
+    `--allow-production` on production, where destructive operations stay refused);
+    administrative operations are always refused. On a replica set or a sharded cluster the
+    script runs in one transaction. `atomic` in the answer is `false` when something ran
+    outside it (a standalone server, changes to the structure (`createCollection`,
+    `createView`, `createIndex`, `createIndexes`, `dropIndex`, `dropIndexes`,
+    `renameCollection`, `drop`, `dropDatabase`),
+    `$out`, `$merge`, capped or time-series collections), so what a failed script wrote may
+    stay.
+  - **Settings:** `[mongodb]` in `config.toml` sets how many documents are sampled per
+    collection (`sample_size`) and the memory and stack a script may use
+    (`memory_limit_mb`, `stack_limit_kb`).
+  - Guides in English and Portuguese: MongoDB, and SQL on MongoDB.
+- A text view of the result (`t` in the Result panel, or its Text button): the rows as JSON,
+  after what the statement printed. MongoDB documents show there, and copy and export as
+  JSON and JSON Lines, in relaxed Extended JSON (`$oid`, `$date`, …), in the order of their
+  keys; the other formats write the grid's text. A MongoDB statement that fails after
+  printing something opens in it, with the error at the end.
+
+### Changed
+
+- `describe` (CLI) and `describe_table` (MCP) report each index's TTL and whether it is
+  partial (`ttl_seconds` and `partial` in JSON, `TTL 3600s` and `partial` in text).
+- JSON from the command line (`--format json`) and from the MCP server keeps each row's keys
+  in column order, and the other objects' keys in the order they are built, instead of
+  sorting them alphabetically.
+- When a statement had already changed data by the time its run was stopped or replaced, the
+  status bar says so: `The stopped statement had completed: …`, with what it did.
+- The time shown for a query cancelled while it waited for you to load more rows no longer
+  counts that wait.
+- The MCP server interrupts the calls still running when its client closes the connection,
+  and undoes what they were writing, before it exits. A client that sends requests and closes
+  the input at once gets the answers of those calls as interrupted: keep it open until they
+  arrive.
+
+### Fixed
+
+- AI agent, on MySQL and MariaDB above all: the dialog before a statement could name another
+  database than the one where it ran. It now names the one where it runs, and a yes counts only
+  for that one: if the session has moved since, nothing runs and the question comes back, and a
+  statement is refused when the server does not say which database the session is in.
+- The AI agent is told its database after a `USE` of its own, and stays there through a change
+  of mode and a lost connection, until you choose a database for the tab (with its transaction
+  open, once that ends; on MongoDB, at once). `o` opens a call's console on the database where the
+  call ran.
+- The time you take to answer the agent's question, and a commit before its statement, no longer
+  count in `query_timeout`.
+- Two databases chosen for a tab while a statement runs: the tab ends in the last one. One chosen
+  just before the connection is lost is kept.
+- MCP server: after a query cut at its row limit, the next statement on the same connection
+  could fail as cancelled.
+- A commit or a rollback sent right after a statement that was waiting for the previous
+  result to be released ran before that statement: it said that it had committed, and what
+  the statement wrote stayed in an open transaction.
+
 ## [0.18.0] - 2026-12-25
 
 ### Added

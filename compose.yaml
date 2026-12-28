@@ -18,6 +18,17 @@
 # `tls = require`, which does not verify the certificate). MySQL and MariaDB
 # 11.4 make their own self-signed certificates; MariaDB 10.6 gets one at
 # startup.
+#
+# MongoDB: `mongo60` has no authentication (any user name, no password);
+# `mongo80` has user `dbtui` (defined in `admin`) with the password below,
+# and TLS optional (`preferTLS`) with the test-only certificate of
+# tests/fixtures/tls, signed by the test CA there (`ca.pem`), for the names
+# localhost, mongo60, mongo80 and 127.0.0.1 (its network alias
+# `mongo80-unlisted` is deliberately not among them). `mongo80-rs` is a replica
+# set of one member (`rs0`), the server with transactions, without
+# authentication. The driver talks to the member by the address in the set's
+# configuration, `localhost:27081`, so the server listens on that same port
+# inside the container, where the health check starts the set.
 
 x-password: &password 'p@ss:w/ord ção"''\'
 
@@ -87,6 +98,13 @@ x-sshd: &sshd
     timeout: 5s
     retries: 60
 
+x-mongo: &mongo
+  healthcheck: &mongo-healthcheck
+    test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+    interval: 1s
+    timeout: 5s
+    retries: 120
+
 services:
   # The only service that builds the image; `ssh-inner` reuses it, so the
   # same image is never built twice in parallel.
@@ -132,6 +150,54 @@ services:
     <<: *mariadb
     image: mariadb:11.4
     ports: ["33114:3306"]
+  mongo60:
+    <<: *mongo
+    image: mongo:6.0
+    ports: ["27060:27017"]
+  mongo80:
+    <<: *mongo
+    image: mongo:8.0
+    ports: ["27080:27017"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: dbtui
+      MONGO_INITDB_ROOT_PASSWORD: *password
+    # Healthy only on the final server: the entrypoint's temporary one (no `--auth`)
+    # answers a ping before `dbtui` exists, and after creating it until it stops. This
+    # logs in as `dbtui` (the password from the environment, unchanged by the shell)
+    # and asks for `--auth` on the command line.
+    healthcheck:
+      <<: *mongo-healthcheck
+      test: ["CMD-SHELL", "mongosh --quiet -u dbtui -p \"$$MONGO_INITDB_ROOT_PASSWORD\"
+             --authenticationDatabase admin
+             --eval \"quit(db.adminCommand({getCmdLineOpts: 1}).argv.includes('--auth') ? 0 : 1)\""]
+    volumes:
+      - ./tests/fixtures/tls:/tls:ro
+    # A name outside the certificate's: through the bastion, a connection to it with
+    # verified TLS must fail (the certificate is checked by the database's name).
+    networks:
+      default:
+        aliases: [mongo80-unlisted]
+    command: ["--tlsMode", "preferTLS", "--tlsCertificateKeyFile", "/tls/server.pem",
+              "--tlsCAFile", "/tls/ca.pem", "--tlsAllowConnectionsWithoutCertificates"]
+  mongo80-rs:
+    image: mongo:8.0
+    ports: ["27081:27081"]
+    command: ["--replSet", "rs0", "--bind_ip_all", "--port", "27081"]
+    # Healthy only as the primary. Until the set exists `hello` has no `setName`; the first
+    # check creates it, and one that finds the server still loading it fails and is repeated.
+    healthcheck:
+      <<: *mongo-healthcheck
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --port
+        - "27081"
+        - --eval
+        - >-
+          if (!db.hello().setName)
+          rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'localhost:27081'}]});
+          quit(db.hello().isWritablePrimary ? 0 : 1)
 
 configs:
   # The exact password, without a newline (see tests/docker/sshd).

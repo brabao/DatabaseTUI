@@ -762,6 +762,7 @@ async fn query_table(
                 name,
                 columns,
                 unique,
+                ..Default::default()
             })
             .collect(),
         foreign_keys,
@@ -1532,6 +1533,7 @@ mod tests {
                     tls_ca: None,
                     ssh: None,
                     docker: None,
+                    mongo: None,
                 },
             },
             database: database.map(str::to_owned),
@@ -1540,6 +1542,8 @@ mod tests {
             via: None,
             read_only: false,
             agent: false,
+            attended: false,
+            mongo: crate::config::settings::MongoSettings::default(),
         }
     }
 

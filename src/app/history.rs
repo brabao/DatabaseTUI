@@ -278,6 +278,7 @@ mod tests {
         first.partial = true;
         first.duration_ms = 12;
         let update = EntryUpdate {
+            kind: None,
             status: RunStatus::Ok,
             rows: Some(1200),
             partial: false,
@@ -355,6 +356,7 @@ mod tests {
         let path = dir.path().join("history.sqlite");
         let n = MAX_TRACKED as u64 + 1;
         let update = EntryUpdate {
+            kind: None,
             status: RunStatus::Ok,
             rows: Some(9),
             partial: false,

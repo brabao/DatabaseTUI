@@ -63,6 +63,62 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   databasetui faz depois de `CALL`, `SET … autocommit` e `USE` para acompanhar o estado da
   transação, zeram o `SHOW WARNINGS`, que então não descreve mais o seu statement.
 
+## MongoDB
+
+- Os campos de uma coleção, no painel Bancos, no autocomplete e para o agente de IA, vêm de
+  uma amostra dos seus documentos (100 por padrão, `sample_size` em
+  [`[mongodb]`](config.md#mongodb)), então um campo que poucos documentos têm pode não
+  aparecer, e a amostra muda a cada vez que a coleção carrega.
+- Os caminhos de campo vão até 3 nomes (`a.b.c`), e só os 100 primeiros elementos de cada
+  array são olhados. Um campo cujo nome tem ponto (`"a.b"`) aparece com o mesmo nome do
+  campo `b` dentro do documento `a`, na árvore e na descrição da coleção.
+- O autocomplete não sugere os estágios que só o Atlas (`$search`, `$vectorSearch`…) ou um
+  cluster shardado (`$shardedDataDistribution`) tem, e não há snippets, nem num `SELECT`.
+- De SQL, só o `SELECT` roda, sem `WITH`, `UNION`, subconsultas, funções de janela nem
+  `RIGHT JOIN`, e algumas respostas não são as de um banco SQL. O que ele aceita e o que é
+  diferente está em [SQL no MongoDB](../guides/mongodb-sql.md).
+- Num `SELECT`, o tipo de uma coluna cujo primeiro valor vem depois dos 100 primeiros documentos é
+  `null` no JSON da linha de comando e do MCP. Os valores estão certos.
+- Uma coleção criada pela primeira inserção nela não é sugerida até os metadados recarregarem
+  (`R` no painel Bancos, ou "Recarregar metadados").
+- As transações pedem um replica set ou um cluster shardado: num servidor standalone a aba fica
+  em autocommit. O servidor encerra uma cerca de 60 segundos depois que ela abre, e uma operação
+  que falha nela perde tudo o que ela guarda, porque não há savepoints. Mudanças de estrutura,
+  `$out`, `$merge`, comandos administrativos e escritas em coleções capped ou time-series rodam
+  fora e antes fazem o commit do que a transação guarda (veja
+  [Transações](../guides/transactions.md#mongodb)).
+- Enquanto uma página de resultados espera para ser lida, o databasetui não olha se o servidor
+  encerrou a transação: você fica sabendo no próximo statement, página ou commit.
+- Para perceber que o servidor encerrou a transação, o databasetui lê um documento da coleção em
+  que você escreveu por último. Um usuário do banco que pode escrever nela, mas não ler, perde a
+  transação nesse momento.
+- O explain só aceita um `SELECT`, ou um `find` ou `aggregate` com que o statement termine, e nunca
+  vê o que a transação aberta escreveu.
+- Um script cancelado ou que falhou deixa o que já tinha escrito fora de uma transação. A
+  mensagem conta as operações de escrita que completaram; de um `updateMany`, um
+  `deleteMany`, um `$out` ou um `$merge` que falhou ela só diz que alguns documentos podem
+  ter mudado.
+- `insertOne` e `insertMany` não põem o `_id` que geram no objeto do script: pegue-o na
+  resposta (`insertedId`, `insertedIds`).
+- Os argumentos de uma chamada podem somar até 16 MB, então um `insertMany` ou `bulkWrite`
+  grande precisa ser dividido.
+- Um `bulkWrite` com `{ordered: false}` informa só o primeiro erro, e numa transação para
+  nele.
+- Um laço de corpo vazio com `;` (`while (next());`) é erro de sintaxe fora de um bloco ou de
+  uma função, porque o `;` termina o statement: escreva `while (next()) {}`.
+- Um script enviado pela linha de comando ou pelo MCP devolve só o resultado do último
+  statement; o que um statement anterior achou não aparece (imprima para ver no `log`).
+- O `describe` (e o `describe_table` do MCP) recebe inteiro um nome de coleção com ponto:
+  `a.b` é a coleção `a.b`, nunca a `b` de um database `a`. Dê o database com `-d` (no MCP,
+  `schema` ou `database`).
+- As coleções `system.*` não aparecem na árvore, no `show collections`, no `tables` nem no
+  `list_tables`, e o `describe` não as descreve.
+- O `log` de uma resposta do MCP para em 16 KB (as primeiras linhas, e depois uma linha
+  dizendo que foi cortado); a linha de comando guarda até 1 MB.
+- O agente de IA só funciona no modo Leitura num servidor standalone, que não tem uma transação
+  para você confirmar (veja [Agente de IA](../guides/ai-agent.md#mongodb)).
+- O Formatar SQL deixa um script do MongoDB como está, e um `SELECT` dentro dele também.
+
 ## Autocomplete
 
 - `SET search_path` e `ATTACH` digitados numa aba não mudam as sugestões
@@ -85,7 +141,9 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   checagem do statement. Uma transação somente leitura protege dados e schema, mas não
   impede funções administrativas que não escrevem em tabela (como `pg_terminate_backend`)
   nem extensões que abrem outra conexão (como `dblink`). Para uma garantia total, use uma
-  conexão cujo usuário de banco só tenha `SELECT`.
+  conexão cujo usuário de banco só tenha `SELECT`. O MongoDB não tem sessão somente leitura: lá
+  é o próprio databasetui que recusa o que não é leitura, e a garantia total é um usuário com o
+  papel `read`.
 - O agente tem uma sessão de banco própria: ele não vê o que a sua aba ainda não
   confirmou, e a sua aba não vê as alterações pendentes do agente. Essa sessão mantém o
   `sql_mode` sem `ANSI_QUOTES` e `NO_BACKSLASH_ESCAPES` (MySQL, MariaDB) ou
@@ -95,8 +153,10 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   do MariaDB que faz commit sozinho (DDL) efetiva de uma vez tudo o que está pendente
   depois que você o aprova, e não pode ser desfeito.
 - Uma transação do modo Livre parada há 10 minutos é desfeita pelo servidor no PostgreSQL e
-  no MariaDB. O MySQL não tem esse ajuste: nele, as alterações pendentes seguram o lock
-  nas linhas até você fazer commit ou rollback.
+  no MariaDB. O MySQL não tem esse ajuste: nele, as alterações pendentes seguram o lock nas
+  linhas até você fazer commit ou rollback. No MongoDB o servidor encerra a transação cerca
+  de 60 segundos depois que ela abre, parada ou não, e qualquer comando do agente que falha
+  desfaz o que ainda não teve commit.
 - As APIs da Anthropic, da OpenAI e da xAI, o OpenRouter e o Ollama são suportados (não a API do
   Google diretamente, nem o LM Studio e outros servidores locais); não há mascaramento de colunas, e as linhas que o
   agente lê são enviadas ao provedor (com um modelo local, um programa na sua máquina). As conversas não são salvas entre execuções, e o

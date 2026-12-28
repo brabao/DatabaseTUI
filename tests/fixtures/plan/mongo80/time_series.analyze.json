@@ -1,0 +1,290 @@
+{
+  "explainVersion": "2",
+  "queryPlanner": {
+    "namespace": "shop.system.buckets.readings",
+    "parsedQuery": {
+      "control.max.v": {
+        "$_internalExprGt": 50
+      }
+    },
+    "indexFilterSet": false,
+    "queryHash": "4FC898C5",
+    "planCacheShapeHash": "4FC898C5",
+    "planCacheKey": "D4AC9861",
+    "optimizationTimeMillis": 0,
+    "optimizedPipeline": true,
+    "maxIndexedOrSolutionsReached": false,
+    "maxIndexedAndSolutionsReached": false,
+    "maxScansToExplodeReached": false,
+    "prunedSimilarIndexes": false,
+    "winningPlan": {
+      "isCached": false,
+      "queryPlan": {
+        "stage": "GROUP",
+        "planNodeId": 3,
+        "inputStage": {
+          "stage": "UNPACK_TS_BUCKET",
+          "planNodeId": 2,
+          "include": [
+            "v",
+            "m"
+          ],
+          "computedMetaProjFields": [],
+          "includeMeta": true,
+          "eventFilter": {
+            "v": {
+              "$gt": 50
+            }
+          },
+          "wholeBucketFilter": {},
+          "inputStage": {
+            "stage": "COLLSCAN",
+            "planNodeId": 1,
+            "filter": {
+              "control.max.v": {
+                "$_internalExprGt": 50
+              }
+            },
+            "direction": "forward"
+          }
+        }
+      },
+      "slotBasedPlan": {
+        "slots": "$$RESULT=s19 env: { s9 = Nothing (nothing) }",
+        "stages": "[3] project [s19 = newBsonObj(\"_id\", s16, \"total\", s18)] \n[3] project [s18 = doubleDoubleSumFinalize(s17)] \n[3] block_to_row blocks[s13, s15] row[s16, s17] s8 \n[3] block_group bitset = s8 [s13] [s15 = valueBlockAggDoubleDoubleSum(s11, s10)] [s15 = aggDoubleDoubleSum(s10)] [s14] [s10] spillSlots[s12] mergingExprs[aggMergeDoubleDoubleSums(s12)] \n[3] project [s13 = (s1 ?: null), s14 = cellFoldValues_P(cellBlockGetFlatValuesBlock(s5), s5)] \n[2] filter {!(valueBlockNone(s8, true))} \n[2] project [s8 = valueBlockLogicalAnd(s7, cellFoldValues_F(valueBlockFillEmpty(valueBlockGtScalar(cellBlockGetFlatValuesBlock(s6), 50), false), s6))] \n[2] ts_bucket_to_cellblock s3 pathReqs[s5 = ProjectPath(Get(v)/Id), s6 = FilterPath(Get(v)/Traverse/Id)] bitmap = s7 \n[1] filter {\n    let [\n        l5.0 = traverseP(s2, lambda(l6.0) { traverseP(getField(move(l6.0), \"max\"), lambda(l7.0) { getField(move(l7.0), \"v\") }, 1) }, 1) \n    ] \n    in ((isArray(l5.0) ?: false) || (((l5.0 <=> 50) > 0) ?: ((exists(l5.0) && typeMatch(l5.0, -65)) > true))) \n} \n[1] scan s3 s4 none none none none none none lowPriority [s1 = meta, s2 = control] @\"00000000-0000-0000-0000-000000000000\" true false "
+      }
+    },
+    "rejectedPlans": []
+  },
+  "executionStats": {
+    "executionSuccess": true,
+    "nReturned": 4,
+    "executionTimeMillis": 1,
+    "totalKeysExamined": 0,
+    "totalDocsExamined": 24,
+    "executionStages": {
+      "stage": "project",
+      "planNodeId": 3,
+      "nReturned": 4,
+      "executionTimeMillisEstimate": 0,
+      "opens": 1,
+      "closes": 1,
+      "saveState": 0,
+      "restoreState": 0,
+      "isEOF": 1,
+      "projections": {
+        "19": "newBsonObj(\"_id\", s16, \"total\", s18) "
+      },
+      "inputStage": {
+        "stage": "project",
+        "planNodeId": 3,
+        "nReturned": 4,
+        "executionTimeMillisEstimate": 0,
+        "opens": 1,
+        "closes": 1,
+        "saveState": 0,
+        "restoreState": 0,
+        "isEOF": 1,
+        "projections": {
+          "18": "doubleDoubleSumFinalize(s17) "
+        },
+        "inputStage": {
+          "stage": "block_to_row",
+          "planNodeId": 3,
+          "nReturned": 4,
+          "executionTimeMillisEstimate": 0,
+          "opens": 1,
+          "closes": 1,
+          "saveState": 0,
+          "restoreState": 0,
+          "isEOF": 1,
+          "inputStage": {
+            "stage": "block_group",
+            "planNodeId": 3,
+            "nReturned": 1,
+            "executionTimeMillisEstimate": 0,
+            "opens": 1,
+            "closes": 1,
+            "saveState": 0,
+            "restoreState": 0,
+            "isEOF": 1,
+            "groupBySlots": [
+              13
+            ],
+            "blockExpressions": {
+              "15": "valueBlockAggDoubleDoubleSum(s11, s10) "
+            },
+            "rowExpressions": {
+              "15": "aggDoubleDoubleSum(s10) "
+            },
+            "initExprs": {
+              "15": null
+            },
+            "blockDataInSlots": [
+              14
+            ],
+            "accumulatorDataSlots": [
+              10
+            ],
+            "mergingExprs": {
+              "12": "aggMergeDoubleDoubleSums(s12) "
+            },
+            "usedDisk": false,
+            "spills": 0,
+            "spilledBytes": 0,
+            "spilledRecords": 0,
+            "spilledDataStorageSize": 0,
+            "blockAccumulations": 24,
+            "blockAccumulatorTotalCalls": 24,
+            "elementWiseAccumulations": 0,
+            "inputStage": {
+              "stage": "project",
+              "planNodeId": 3,
+              "nReturned": 24,
+              "executionTimeMillisEstimate": 0,
+              "opens": 1,
+              "closes": 2,
+              "saveState": 0,
+              "restoreState": 0,
+              "isEOF": 1,
+              "projections": {
+                "13": "(s1 ?: null) ",
+                "14": "cellFoldValues_P(cellBlockGetFlatValuesBlock(s5), s5) "
+              },
+              "inputStage": {
+                "stage": "filter",
+                "planNodeId": 2,
+                "nReturned": 24,
+                "executionTimeMillisEstimate": 0,
+                "opens": 1,
+                "closes": 2,
+                "saveState": 0,
+                "restoreState": 0,
+                "isEOF": 1,
+                "numTested": 24,
+                "filter": "!(valueBlockNone(s8, true)) ",
+                "inputStage": {
+                  "stage": "project",
+                  "planNodeId": 2,
+                  "nReturned": 24,
+                  "executionTimeMillisEstimate": 0,
+                  "opens": 1,
+                  "closes": 1,
+                  "saveState": 0,
+                  "restoreState": 0,
+                  "isEOF": 1,
+                  "projections": {
+                    "8": "valueBlockLogicalAnd(s7, cellFoldValues_F(valueBlockFillEmpty(valueBlockGtScalar(cellBlockGetFlatValuesBlock(s6), 50), false), s6)) "
+                  },
+                  "inputStage": {
+                    "stage": "ts_bucket_to_cellblock",
+                    "planNodeId": 2,
+                    "nReturned": 24,
+                    "executionTimeMillisEstimate": 0,
+                    "opens": 1,
+                    "closes": 1,
+                    "saveState": 0,
+                    "restoreState": 0,
+                    "isEOF": 1,
+                    "numCellBlocksProduced": 48,
+                    "numStorageBlocks": 24,
+                    "numStorageBlocksDecompressed": 24,
+                    "inputStage": {
+                      "stage": "filter",
+                      "planNodeId": 1,
+                      "nReturned": 24,
+                      "executionTimeMillisEstimate": 0,
+                      "opens": 1,
+                      "closes": 1,
+                      "saveState": 0,
+                      "restoreState": 0,
+                      "isEOF": 1,
+                      "numTested": 24,
+                      "filter": "\n    let [\n        l5.0 = traverseP(s2, lambda(l6.0) { traverseP(getField(move(l6.0), \"max\"), lambda(l7.0) { getField(move(l7.0), \"v\") }, 1) }, 1) \n    ] \n    in ((isArray(l5.0) ?: false) || (((l5.0 <=> 50) > 0) ?: ((exists(l5.0) && typeMatch(l5.0, -65)) > true))) \n",
+                      "inputStage": {
+                        "stage": "scan",
+                        "planNodeId": 1,
+                        "nReturned": 24,
+                        "executionTimeMillisEstimate": 0,
+                        "opens": 1,
+                        "closes": 1,
+                        "saveState": 0,
+                        "restoreState": 0,
+                        "isEOF": 1,
+                        "numReads": 24,
+                        "recordSlot": 3,
+                        "recordIdSlot": 4,
+                        "scanFieldNames": [
+                          "meta",
+                          "control"
+                        ],
+                        "scanFieldSlots": [
+                          1,
+                          2
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "queryShapeHash": "33E84C8F27FB1A205ACB3313D8AE836B4F24BB6A8DEA88B371563A535AB0E815",
+  "command": {
+    "aggregate": "system.buckets.readings",
+    "pipeline": [
+      {
+        "$_internalUnpackBucket": {
+          "timeField": "t",
+          "metaField": "m",
+          "bucketMaxSpanSeconds": 3600,
+          "assumeNoMixedSchemaData": true,
+          "usesExtendedRange": false,
+          "fixedBuckets": false
+        }
+      },
+      {
+        "$match": {
+          "v": {
+            "$gt": 50
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": "$m",
+          "total": {
+            "$sum": "$v"
+          }
+        }
+      }
+    ],
+    "cursor": {},
+    "collation": {
+      "locale": "simple"
+    }
+  },
+  "serverInfo": {
+    "host": "mongo",
+    "port": 27017,
+    "version": "8.0.40",
+    "gitVersion": "0000000000000000000000000000000000000000"
+  },
+  "serverParameters": {
+    "internalQueryFacetBufferSizeBytes": 104857600,
+    "internalQueryFacetMaxOutputDocSizeBytes": 104857600,
+    "internalLookupStageIntermediateDocumentMaxSizeBytes": 104857600,
+    "internalDocumentSourceGroupMaxMemoryBytes": 104857600,
+    "internalQueryMaxBlockingSortMemoryUsageBytes": 104857600,
+    "internalQueryProhibitBlockingMergeOnMongoS": 0,
+    "internalQueryMaxAddToSetBytes": 104857600,
+    "internalDocumentSourceSetWindowFieldsMaxMemoryBytes": 104857600,
+    "internalQueryFrameworkControl": "trySbeRestricted",
+    "internalQueryPlannerIgnoreIndexWithCollationForRegex": 1
+  },
+  "ok": 1.0
+}

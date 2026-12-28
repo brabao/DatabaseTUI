@@ -3,6 +3,13 @@
 //! mostly distinct (a number suffix, 3 000 tables per name, plus `id` and
 //! `created_at` everywhere) or all 200 000 distinct.
 //!
+//! The MongoDB shell has the same budget (plan 2b, decision 24): a script of
+//! 10 000 lines with the cursor at the end, over a database of 10 000
+//! collections, measured as the app computes a list after one key: the
+//! tab's statement starts, warm, reused past an edit near the end, then the
+//! analysis of the cursor's statement and the list. A `SELECT` in the middle of
+//! 20 000 lines has it too.
+//!
 //! Ignored by default; run it with
 //! `cargo test --release --test complete_bench -- --ignored --nocapture`.
 
@@ -11,7 +18,10 @@ use std::time::{Duration, Instant};
 
 use databasetui::db::types::{ColumnInfo, SchemaInfo, TableColumns, TableInfo, TableType};
 use databasetui::db::worker::MetadataResponse;
-use databasetui::metadata::{Catalog, MetaKey, MetadataCache};
+use databasetui::metadata::{Catalog, LoadState, MetaKey, MetadataCache};
+use databasetui::mongo::complete as mongo_complete;
+use databasetui::mongo::sql::select_at;
+use databasetui::mongo::StatementStarts;
 use databasetui::snippets::SnippetStore;
 use databasetui::sql::complete::{analyze, complete, KeywordCase, Request};
 use databasetui::sql::Dialect;
@@ -236,4 +246,89 @@ fn ten_thousand_tables_under_budget() {
         }
     }
     assert!(over.is_empty(), "over the {BUDGET:?} budget: {over:#?}");
+}
+
+#[test]
+#[ignore = "time budget; run in release with --ignored"]
+fn mongo_ten_thousand_lines_under_budget() {
+    let key = MetaKey::new("m", None);
+    let mut cache = MetadataCache::default();
+    cache.set_tables_only(&key);
+    cache.set_schema_state(&key, "test", LoadState::Pending);
+    let tables = (0..10_000)
+        .map(|i| TableInfo {
+            schema: "test".into(),
+            name: format!("c{i:05}"),
+            kind: TableType::Table,
+            partition_of: None,
+        })
+        .collect();
+    assert!(cache.apply(
+        &key,
+        0,
+        MetadataResponse::Tables {
+            schema: "test".into(),
+            tables
+        }
+    ));
+    let path = vec!["test".to_string()];
+    let cat = Catalog::new(&cache, &key, Some(&path));
+    let script = "db.c00042.find({a: 1})\n".repeat(10_000);
+    // The app reads a statement as SQL when it is a `SELECT`, to its end.
+    let list_at = |starts: &mut StatementStarts, src: &str, cursor: usize| {
+        let from = starts.window_start(src, cursor);
+        let Some(select) = select_at(&src[from..], cursor - from) else {
+            let ctx = mongo_complete::analyze(&src[from..], cursor - from);
+            return mongo_complete::complete(&mongo_complete::Request {
+                context: &ctx,
+                catalog: Some(&cat),
+                database: "test",
+                manual: false,
+            });
+        };
+        let start = from + select.start;
+        let statement = &src[start..from + select.end];
+        complete(&Request {
+            context: &analyze(statement, cursor - start, Dialect::Mongodb),
+            catalog: Some(&cat),
+            snippets: &SnippetStore::builtin_only(),
+            dialect: Dialect::Mongodb,
+            keyword_case: KeywordCase::Preserve,
+            manual: false,
+        })
+    };
+    let mut over = Vec::new();
+    for tail in [
+        "db.",
+        "db.c0004",
+        "db.c00042.f",
+        "db.c00042.find().",
+        "SELECT |",
+        "SELECT * FROM c0004",
+        "SELECT up| FROM c00042 c JOIN c00043 d ON c.a = d.b WHERE d.b = 1",
+    ] {
+        let (before, after) = tail.split_once('|').unwrap_or((tail, ""));
+        // The script goes on after a `SELECT`, which a blank line ends; the cursor of the rest
+        // is at the end.
+        let rest = match tail.starts_with("SELECT") {
+            true => format!("\n\n{script}"),
+            false => String::new(),
+        };
+        // The tab's starts, warm from a list at the end of the script.
+        let mut starts = StatementStarts::default();
+        let start = Instant::now();
+        starts.window_start(&format!("{script}{rest}"), script.len());
+        eprintln!("mongo warm-up split: {:.3?}", start.elapsed());
+        // One edit near the end, then the list, as the app computes it.
+        let src = format!("{script}{before}{after}{rest}");
+        let start = Instant::now();
+        let list = list_at(&mut starts, &src, script.len() + before.len());
+        let took = start.elapsed();
+        eprintln!("mongo {tail:?}: {} items in {took:.3?}", list.items.len());
+        assert!(!list.items.is_empty(), "{tail}");
+        if took > Duration::from_millis(5) {
+            over.push(format!("mongo {tail:?}: {took:.3?}"));
+        }
+    }
+    assert!(over.is_empty(), "over budget: {over:?}");
 }

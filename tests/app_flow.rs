@@ -775,6 +775,25 @@ fn non_last_returning_write_records_rows_affected() {
     assert_eq!(summary_text(insert), inserted);
 }
 
+/// `F9` on the page of a write that returns rows: SQLite had made the
+/// change, and the status says so instead of `Run cancelled`.
+#[test]
+fn stopping_the_page_of_a_returning_write_says_it_completed() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("insert into n select x + 5000 from n returning x;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        a.tabs().active().page_pending()
+    });
+    t.plain(KeyCode::F(9));
+    let inserted = trf(Msg::OutputInserted, &[("n", &1200)]);
+    let said = trf(Msg::StoppedRunDone, &[("summary", &inserted)]);
+    t.pump_until("the status of the write", TIMEOUT, |a| status_is(a, &said));
+    assert_eq!(TestApp::result_rows(&t.app), 500);
+    wait_summary(&mut t, &inserted);
+}
+
 #[test]
 fn error_after_first_page_updates_entry() {
     let mut t = TestApp::new();
@@ -1310,6 +1329,89 @@ fn export_all_reruns_query() {
     assert_eq!(text.lines().count(), 1201);
     // The grid still holds only its first page.
     assert_eq!(TestApp::result_rows(&t.app), 500);
+}
+
+/// Columns that appear after the first rows widen the grid, and an export
+/// of every row to CSV (its header already written) leaves them out with a
+/// warning.
+#[test]
+fn late_columns_widen_the_grid_and_warn_in_csv_exports() {
+    use databasetui::ui::statusbar::MessageLevel;
+    let host = "fake://late_columns_widen_the_grid_and_warn_in_csv_exports";
+    let sql = "select doc from c";
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).respond(
+            sql,
+            FakeExec::RowsThenColumns {
+                columns: vec!["a".into()],
+                rows: vec![vec![Value::Int(1)]],
+                more: vec!["b".into()],
+                // Past the first page: the grid can export every row.
+                later: (2..=600)
+                    .map(|i| vec![Value::Int(i), Value::Text("x".into())])
+                    .collect(),
+            },
+        ),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml(host, "none"));
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    t.type_str(sql);
+    t.plain(KeyCode::F(5));
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    let rs = TestApp::result(&t.app).unwrap();
+    assert_eq!(rs.columns().len(), 2);
+    assert_eq!(rs.rows()[0], [Value::Int(1), Value::Missing]);
+    assert_eq!(rs.rows()[1], [Value::Int(2), Value::Text("x".into())]);
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    let out = t.tmp.path().join("late.csv");
+    fill_export(&mut t, &out, true);
+    t.plain(KeyCode::Enter);
+    let done = format!(
+        "{}. {}",
+        trf(Msg::Exported, &[("n", &600), ("path", &out.display())]),
+        trf(Msg::ExportColumnsLeftOut, &[("n", &1)])
+    );
+    t.pump_until("export done", TIMEOUT, |a| status_is(a, &done));
+    assert_eq!(t.app.status_message().unwrap().1, MessageLevel::Warning);
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.starts_with("a\n1\n2\n"), "{text}");
+    assert!(text.ends_with("\n600\n"));
+    assert_eq!(text.lines().count(), 601);
+}
+
+/// What a statement prints stays in its result when the columns arrive
+/// after it, and a statement that only prints keeps its tab.
+#[test]
+fn log_survives_the_columns_that_follow_it() {
+    let host = "fake://log_survives_the_columns_that_follow_it";
+    let sql = "find";
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).respond(
+            sql,
+            FakeExec::LogThen {
+                lines: vec!["one".into(), "two".into()],
+                then: Box::new(FakeExec::Rows {
+                    columns: vec!["x".into()],
+                    rows: vec![vec![Value::Int(1)]],
+                }),
+            },
+        ),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml(host, "none"));
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    t.type_str(sql);
+    t.plain(KeyCode::F(5));
+    t.pump_until("rows", TIMEOUT, |a| TestApp::result_rows(a) >= 1);
+    let rs = TestApp::result(&t.app).unwrap();
+    assert_eq!(rs.log, ["one", "two"]);
+    assert_eq!(rs.rows()[0], [Value::Int(1)]);
 }
 
 #[test]
@@ -4043,6 +4145,363 @@ fn tx_close_commit_fails_keeps_tab() {
     assert_eq!(server.commits(), 0);
 }
 
+/// The transaction ended with its session while the dialog was open: neither
+/// answer closes the tab as if its work had been saved (or undone on request).
+#[test]
+fn the_close_dialog_after_the_connection_is_lost_closes_nothing() {
+    for key in ['c', 'r'] {
+        let name = format!("close_dialog_after_lost_{key}");
+        let (mut t, _server) = fake_pg_app(&name, |b| b);
+        pick_fake_database(&mut t, 0);
+        t.type_str("begin");
+        run_all(&mut t, TxState::Open);
+        let id = t.app.tabs().active().id;
+        let session = tab_session(&t.app).expect("a session");
+        t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+        let lost = SessionEvent::Disconnected {
+            error: DbError::ConnectionLost("gone".into()),
+            tx_lost: true,
+        };
+        t.send(AppEvent::Session(session, lost));
+        let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
+        assert!(said.contains(tr(Msg::TxLost)), "{said}");
+        t.plain(KeyCode::Char(key));
+        assert!(status_is(&t.app, &said), "{:?}", t.app.status_message());
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        assert_eq!(t.app.tabs().active().id, id);
+    }
+}
+
+/// The statement running behind the dialog ended with no transaction open.
+#[test]
+fn the_close_dialog_checks_again_that_there_is_a_transaction() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, server) = fake_pg_app("close_dialog_checks_again", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx(
+                "insert 2",
+                FakeExec::Fail(DbError::Query {
+                    message: "deadlock found".into(),
+                    position: None,
+                }),
+                TxState::Idle,
+            )
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+    gate.notify_one();
+    t.pump_until("the end of the transaction", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().tx == TxState::Idle
+    });
+    assert_eq!(t.plain(KeyCode::Char('c')), Control::Continue);
+    // What ended it, again.
+    let said = t.app.status_message().map(|(m, _)| m.to_string());
+    assert!(said.is_some_and(|m| m.contains("deadlock found")));
+    t.pump_for(Duration::from_millis(50));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(t.app.tabs().active().id, id);
+    assert_eq!(server.commits(), 0);
+}
+
+/// Feeds what arrives for a while: none of it ends the app.
+fn stays_open(t: &mut TestApp) {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while let Ok(ev) =
+        t.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        assert_eq!(t.app.handle(ev), Control::Continue);
+    }
+}
+
+/// The transaction asked about ended, and another one is open by the time
+/// the dialog is answered: the answer is not about that one.
+#[test]
+fn the_close_dialog_answers_only_for_the_transaction_it_asked_about() {
+    for key in ['c', 'r'] {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (mut t, server) = fake_pg_app(&format!("close_dialog_other_tx_{key}"), |b| {
+            b.respond("select gated", FakeExec::Gated(gate.clone()))
+                .respond_tx("insert 2", FakeExec::Affected(1), TxState::Idle)
+        });
+        pick_fake_database(&mut t, 0);
+        t.type_str("begin");
+        run_all(&mut t, TxState::Open);
+        let id = t.app.tabs().active().id;
+        t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        t.type_str("select gated; insert 2; begin;");
+        t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        t.plain(KeyCode::F(5));
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+        gate.notify_one();
+        t.pump_until("the second transaction", TIMEOUT, |a| {
+            a.tabs().active().running.is_none() && a.tabs().active().tx == TxState::Open
+        });
+        assert_eq!(t.plain(KeyCode::Char(key)), Control::Continue);
+        // Not "no open transaction": there is one.
+        assert!(status_is(&t.app, tr(Msg::TxAskedOver)));
+        stays_open(&mut t);
+        assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        assert_eq!(t.app.tabs().active().id, id);
+        assert_eq!(t.app.tabs().active().tx, TxState::Open);
+        assert_eq!((server.commits(), server.rollbacks()), (0, 0));
+    }
+}
+
+/// The same answer with a rollback: that the transaction is gone is all it
+/// asked for, so the action goes on.
+#[test]
+fn a_rollback_answered_before_the_transaction_ended_goes_on() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, _server) = fake_pg_app("close_dialog_rollback_first", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx("insert 2", FakeExec::Affected(1), TxState::Idle)
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('r'));
+    gate.notify_one();
+    // Then the unsaved console asks as usual.
+    t.pump_until("the discard question", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::Confirm { .. }))
+    });
+}
+
+/// The answer came first, the transaction asked about ended, and the commit
+/// found another one open: that one was committed, and the status bar says
+/// so before anything else.
+#[test]
+fn a_commit_of_a_later_transaction_is_still_said() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, server) = fake_pg_app("close_dialog_later_commit", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx("insert 2", FakeExec::Affected(1), TxState::Idle)
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2; begin;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('c'));
+    gate.notify_one();
+    t.pump_until("the commit", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && !status_is(a, tr(Msg::TxBusy))
+    });
+    stays_open(&mut t);
+    let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
+    let want = format!("{} · {}", tr(Msg::TxCommitted), tr(Msg::NoTransaction));
+    assert_eq!(said, want);
+    assert_eq!(server.commits(), 1);
+    assert_eq!(t.app.tabs().active().id, id);
+    assert_eq!(t.app.tabs().active().tx, TxState::Idle);
+}
+
+/// The same of a transaction that waited for its turn: its tab has another
+/// one open.
+#[test]
+fn a_waiting_tab_with_another_transaction_is_not_said_to_have_none() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, server) = fake_pg_app("close_dialog_waiting_other_tx", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx("insert 2", FakeExec::Affected(1), TxState::Idle)
+    });
+    for _ in 0..2 {
+        t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        pick_fake_database(&mut t, 0);
+        t.type_str("begin");
+        run_all(&mut t, TxState::Open);
+    }
+    let title = t.app.tabs().active().title.clone();
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2; begin;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    let asked = tx_close(&t.app).map(|(tab, _)| tab).expect("the question");
+    assert_ne!(asked, t.app.tabs().active().id);
+    gate.notify_one();
+    t.pump_until("the second transaction", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().tx == TxState::Open
+    });
+    t.plain(KeyCode::Char('c'));
+    t.pump_until("the first tab's commit", TIMEOUT, |a| {
+        a.tabs().get(asked).unwrap().tx == TxState::Idle
+    });
+    stays_open(&mut t);
+    let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
+    let want = format!("{title}: {}", tr(Msg::TxAskedOver));
+    assert!(said.starts_with(&want), "{said}");
+    assert_eq!(server.commits(), 1);
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
+}
+
+/// A `COMMIT` typed in the run behind the dialog lost nothing: the answer
+/// is about the transaction open after it.
+#[test]
+fn the_close_dialog_goes_on_after_a_typed_commit() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, server) = fake_pg_app("close_dialog_typed_commit", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; commit; begin;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+    gate.notify_one();
+    t.pump_until("the second transaction", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().tx == TxState::Open
+    });
+    t.plain(KeyCode::Char('c'));
+    // Then the unsaved console asks as usual.
+    t.pump_until("the discard question", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::Confirm { .. }))
+    });
+    assert_eq!(server.commits(), 1);
+}
+
+/// The answer came first, and waits for a statement that ends the
+/// transaction: the commit after it has nothing to commit.
+#[test]
+fn a_commit_answered_before_the_transaction_ended_closes_nothing() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, _server) = fake_pg_app("close_dialog_answered_first", |b| {
+        b.respond("select gated", FakeExec::Gated(gate.clone()))
+            .respond_tx(
+                "insert 2",
+                FakeExec::Fail(DbError::Query {
+                    message: "deadlock found".into(),
+                    position: None,
+                }),
+                TxState::Idle,
+            )
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select gated; insert 2;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('c'));
+    assert!(status_is(&t.app, tr(Msg::TxBusy)));
+    gate.notify_one();
+    t.pump_until("the end of the run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    stays_open(&mut t);
+    let said = t.app.status_message().map(|(m, _)| m.to_string());
+    assert!(
+        said.as_ref().is_some_and(|m| m.contains("deadlock found")),
+        "{said:?}"
+    );
+    assert_eq!(t.app.tabs().active().id, id);
+}
+
+/// Two tabs in a transaction on the same connection; the first is asked
+/// about, the second loses its session meanwhile: the action stops there.
+#[test]
+fn a_session_lost_while_its_transaction_waits_stops_the_action() {
+    for delete in [true, false] {
+        let name = format!("tx_waiting_lost_{delete}");
+        let (mut t, server) = fake_pg_app(&name, |b| b);
+        for _ in 0..2 {
+            t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+            pick_fake_database(&mut t, 0);
+            t.type_str("begin");
+            run_all(&mut t, TxState::Open);
+        }
+        let title = t.app.tabs().active().title.clone();
+        let session = tab_session(&t.app).expect("a session");
+        if delete {
+            t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+            t.select_tree_row("fake");
+            t.plain(KeyCode::Char('d'));
+            t.plain(KeyCode::Enter);
+        } else {
+            t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        }
+        let asked = tx_close(&t.app).map(|(tab, _)| tab).expect("the question");
+        assert_ne!(asked, t.app.tabs().active().id);
+        let lost = SessionEvent::Disconnected {
+            error: DbError::ConnectionLost("gone".into()),
+            tx_lost: true,
+        };
+        t.send(AppEvent::Session(session, lost));
+        t.plain(KeyCode::Char('c'));
+        t.pump_until("the first transaction's end", TIMEOUT, |a| {
+            a.tabs().get(asked).unwrap().tx == TxState::Idle
+        });
+        stays_open(&mut t);
+        let said = t.app.status_message().map(|(m, _)| m.to_string()).unwrap();
+        assert!(said.starts_with(&format!("{title}: ")), "{said}");
+        assert!(said.contains(tr(Msg::TxLost)), "{said}");
+        assert_eq!(server.commits(), 1);
+        assert_eq!(t.app.tabs().len(), 3);
+        let conn = t.app.tabs().active().connection_id.as_deref();
+        assert_eq!(conn, Some("f1"), "deleted");
+    }
+}
+
+/// A statement running in manual mode may hold a transaction, so it waits
+/// for its turn too; when it held none, nothing was lost and the app quits.
+#[test]
+fn a_read_that_ends_while_it_waits_its_turn_stops_nothing() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (mut t, _server) = fake_pg_app("tx_waiting_read", |b| {
+        b.respond_tx("select gated", FakeExec::Gated(gate.clone()), TxState::Idle)
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    pick_fake_database(&mut t, 0);
+    palette_action(&mut t, Msg::KeyToggleTxMode);
+    t.type_str("select gated");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the statement", TIMEOUT, |a| !a.tabs().active().connecting);
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+    gate.notify_one();
+    t.pump_until("the end of the read", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    t.plain(KeyCode::Char('c'));
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ev = t.rx.recv_timeout(left).expect("the app quits");
+        if t.app.handle(ev) == Control::Quit {
+            break;
+        }
+    }
+}
+
 #[test]
 fn production_opens_manual() {
     let mut t = sqlite_app_with("production = true\n");
@@ -5215,13 +5674,16 @@ fn connect_failure_resets_use_pending() {
     t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
     // `other` while connecting: a `USE` waits for the session.
     pick_fake_database(&mut t, 1);
-    assert_eq!(t.app.tabs().active().use_pending.as_deref(), Some("other"));
+    assert_eq!(
+        t.app.tabs().active().use_pending().map(String::as_str),
+        Some("other")
+    );
     hold.notify_one();
     t.pump_until("the failure", TIMEOUT, |a| {
         a.tabs().active().session.is_none()
     });
     let tab = t.app.tabs().active();
-    assert_eq!(tab.use_pending, None);
+    assert_eq!(tab.use_pending(), None);
     // The database picked is not lost: the next session opens there.
     assert_eq!(tab.database.as_deref(), Some("other"));
     let server = register_fake(DriverKind::Mysql, FakeBehaviour::new(host).databases(&dbs));
@@ -5229,6 +5691,96 @@ fn connect_failure_resets_use_pending() {
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
     assert_eq!(server.connected_to(), [Some("other".to_string())]);
     assert!(t.screen().contains(" my/other "));
+}
+
+/// A database picked while a statement runs is not lost with the session either.
+#[test]
+fn a_lost_session_keeps_the_database_just_picked() {
+    let lost = SessionEvent::Disconnected {
+        error: DbError::ConnectionLost("gone".into()),
+        tx_lost: false,
+    };
+    let died = SessionEvent::WorkerDied {
+        message: "boom".into(),
+    };
+    for (i, end) in [lost, died].into_iter().enumerate() {
+        let host = format!("fake://lost_session_keeps_picked_{i}");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let behaviour = FakeBehaviour::new(&host).databases(&["app", "other"]);
+        let gated = FakeExec::Gated(gate.clone());
+        let behaviour = behaviour.respond("select gated", gated);
+        let server = register_fake(DriverKind::Mysql, behaviour);
+        let mut t = TestApp::with_connections_toml(&fake_mysql_toml(&host));
+        pick_fake_database(&mut t, 0);
+        t.type_str("select gated");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the statement", TIMEOUT, |_| {
+            server.executed().iter().any(|s| s == "select gated")
+        });
+        pick_fake_database(&mut t, 1);
+        assert_eq!(
+            t.app.tabs().active().use_pending().map(String::as_str),
+            Some("other")
+        );
+        // Closed now, it opens there next time.
+        let saved = t.app.session_state();
+        assert_eq!(saved.tabs[0].database.as_deref(), Some("other"));
+        let session = tab_session(&t.app).expect("a session");
+        t.send(AppEvent::Session(session, end));
+        let tab = t.app.tabs().active();
+        assert!(tab.session.is_none() && tab.use_pending().is_none());
+        assert_eq!(tab.database.as_deref(), Some("other"));
+        t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        t.type_str("select 1");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+        assert_eq!(server.connected_to().last(), Some(&Some("other".into())));
+    }
+}
+
+/// The `USE` may be what finds that the server closed the connection: the database is as much
+/// the one chosen as when the session ends without an answer to it.
+#[test]
+fn a_connection_lost_at_the_use_keeps_the_database() {
+    let refused = DbError::Query {
+        message: "no right".into(),
+        position: None,
+    };
+    let lost = DbError::ConnectionLost("gone".into());
+    // Any other error is an answer: the tab stays where it is.
+    for (i, (error, stays_in)) in [(refused, "app"), (lost, "other")].into_iter().enumerate() {
+        let host = format!("fake://lost_at_the_use_{i}");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let behaviour = FakeBehaviour::new(&host)
+            .databases(&["app", "other"])
+            .respond("select gated", FakeExec::Gated(gate.clone()))
+            .use_error(error);
+        let server = register_fake(DriverKind::Mysql, behaviour);
+        let mut t = TestApp::with_connections_toml(&fake_mysql_toml(&host));
+        pick_fake_database(&mut t, 0);
+        t.type_str("select gated");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the statement", TIMEOUT, |_| {
+            server.executed().iter().any(|s| s == "select gated")
+        });
+        pick_fake_database(&mut t, 1);
+        let tab = t.app.tabs().active();
+        assert_eq!(tab.use_pending().map(String::as_str), Some("other"));
+        gate.notify_one();
+        t.pump_until("the answers", TIMEOUT, |a| {
+            a.tabs().active().use_pending().is_none()
+        });
+        let tab = t.app.tabs().active();
+        assert_eq!(tab.database.as_deref(), Some(stays_in));
+        assert!(t.screen().contains(&format!(" my/{stays_in} ")));
+        // What the header shows is where the next statement runs.
+        t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        t.type_str("select 1");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+        let ran = server.executed_in().pop().expect("a statement");
+        assert_eq!(ran, (Some(stays_in.to_owned()), "select 1".to_owned()));
+    }
 }
 
 #[test]
@@ -6929,22 +7481,88 @@ fn rescan_on_list_open_and_save_a_linked_connection() {
     assert!(text.contains("[connection.docker]"), "{text}");
 }
 
-// --- New console on the Databases selection (`n`) ---
+/// A saved MongoDB connection `f1` (`mongo`) on the fake document server at
+/// `host`, without a user (no authentication) and without a database.
+fn fake_mongo_toml(host: &str) -> String {
+    format!(
+        "[[connection]]\nid = \"f1\"\nname = \"mongo\"\nkind = \"mongodb\"\nhost = \"{host}\"\n\
+         port = 27017\nuser = \"\"\npassword = \"none\"\n"
+    )
+}
 
-/// Moves the Databases selection to the first row labelled `label`.
-fn select_tree_row(t: &mut TestApp, label: &str) {
-    let rows = t.app.db_tree_rows();
-    let target = rows
+#[test]
+fn choosing_a_mongo_database_in_the_tree_uses_it() {
+    use databasetui::db::testing::{register_fake_docs, FakeDocs};
+    let host = "fake://choosing_a_mongo_database_in_the_tree_uses_it";
+    let server = register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "z", vec![bson::doc! {"_id": 1}])
+            .collection("loja", "a", vec![bson::doc! {"_id": 1}]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mongo_toml(host));
+    // A first run on the default database opens the session.
+    pick_fake_database(&mut t, 0);
+    t.type_str("db.getName()");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 1
+    });
+    let session = tab_session(&t.app).expect("a session");
+    // The picker (connection, then database) lists `loja`; choosing it is a
+    // `UseDatabase` in the same session, and the tab follows once it is done.
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.pump_until("the databases", TIMEOUT, |a| {
+        database_picker(a).is_some_and(|(_, items, _)| items.is_some())
+    });
+    let (_, items, _) = database_picker(&t.app).unwrap();
+    let loja = items
+        .unwrap()
         .iter()
-        .position(|r| r.label == label)
-        .unwrap_or_else(|| panic!("no row {label:?} in {rows:?}"));
-    while t.app.tree_selected_index() > target {
-        t.plain(KeyCode::Up);
-    }
-    while t.app.tree_selected_index() < target {
+        .position(|d| d == "loja")
+        .expect("loja listed");
+    while database_picker(&t.app).is_some_and(|(_, _, s)| s < loja) {
         t.plain(KeyCode::Down);
     }
+    while database_picker(&t.app).is_some_and(|(_, _, s)| s > loja) {
+        t.plain(KeyCode::Up);
+    }
+    t.plain(KeyCode::Enter);
+    t.pump_until("the tab uses loja", TIMEOUT, |a| {
+        a.tabs().active().database.as_deref() == Some("loja")
+    });
+    assert_eq!(tab_session(&t.app), Some(session));
+    t.plain(KeyCode::Esc);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Delete);
+    t.type_str("db.getName()");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the second run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+            && TestApp::result(a).is_some_and(|r| format!("{:?}", r.rows()).contains("loja"))
+    });
+    let s = t.screen();
+    assert!(s.contains(" mongo/loja "), "{s}");
+    // Completion's catalog is the tab's database (the key has no database,
+    // the path is the one the tab names), as on MySQL.
+    let tab = t.app.tabs().active().id;
+    let (key, path) = t.app.completion_catalog(tab).unwrap();
+    assert_eq!(key, MetaKey::new("f1", None));
+    assert_eq!(path, Some(vec!["loja".to_string()]));
+    // Its load takes that path from the tab: no search path is asked of the
+    // session.
+    t.app
+        .ensure_completion_metadata(tab, databasetui::app::completion::Trigger::Explicit);
+    t.pump_until("the path", TIMEOUT, |a| {
+        a.completion_search_path_state(&key) == Some(&LoadState::Loaded)
+    });
+    // The collections of the tab's database load, as on MySQL.
+    t.pump_until("the collections", TIMEOUT, |_| {
+        server.ops().contains(&"listCollections loja".to_string())
+    });
 }
+
+// --- New console on the Databases selection (`n`) ---
 
 #[test]
 fn n_on_a_connection_opens_a_console_there() {
@@ -6975,7 +7593,7 @@ fn n_on_a_connection_opens_a_console_there() {
 fn n_on_a_postgres_database_opens_it_there() {
     let (mut t, _server) = two_databases_expanded("n_on_a_postgres_database_opens_it_there");
     // A row inside `other` (its schema) uses `other`.
-    select_tree_row(&mut t, "other");
+    t.select_tree_row("other");
     t.plain(KeyCode::Down);
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
@@ -6984,12 +7602,84 @@ fn n_on_a_postgres_database_opens_it_there() {
     assert_eq!(tab.database.as_deref(), Some("other"));
     // The connection's own row: the database F6 would offer first.
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "fake");
+    t.select_tree_row("fake");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.title, "console-3");
     assert_eq!(tab.database.as_deref(), Some("app"));
     assert!(t.screen().contains(" fake/app "), "{}", t.screen());
+}
+
+/// A choice waits for the statement that runs. A second one goes after it, also when it is of
+/// the database the tab still shows; with nothing waiting, that one sends nothing.
+#[test]
+fn the_last_mysql_database_chosen_while_a_statement_runs_wins() {
+    let host = "fake://the_last_mysql_database_chosen";
+    let gate = Arc::new(tokio::sync::Notify::new());
+    register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host)
+            .databases(&["app", "crm"])
+            .respond("select 1", FakeExec::Gated(gate.clone())),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    pick_fake_database(&mut t, 0);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the session", TIMEOUT, |a| {
+        a.tabs().active().session_database.as_deref() == Some("app")
+    });
+    pick_fake_database(&mut t, 0);
+    assert_eq!(t.app.tabs().active().use_pending(), None);
+    pick_fake_database(&mut t, 1);
+    pick_fake_database(&mut t, 0);
+    assert_eq!(
+        t.app.tabs().active().use_pending().map(String::as_str),
+        Some("app")
+    );
+    gate.notify_one();
+    t.pump_until("the end", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().use_pending().is_none()
+    });
+    t.pump_for(Duration::from_millis(100));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.session_database.as_deref(), Some("app"));
+    assert_eq!(tab.database.as_deref(), Some("app"));
+}
+
+/// `F5` right behind `F6`: the history names the database chosen, which the session was told of
+/// first; the one it stayed in, when it could not go there.
+#[test]
+fn the_history_names_the_mysql_database_the_run_went_to() {
+    let host = "fake://the_history_names_the_mysql_database";
+    let with = |databases: &[&str]| {
+        register_fake(
+            DriverKind::Mysql,
+            FakeBehaviour::new(host).databases(databases),
+        )
+    };
+    with(&["app", "crm", "gone"]);
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    pick_fake_database(&mut t, 0);
+    // The list stays; the server of the tab's session has lost a database.
+    with(&["app", "crm"]);
+    let mut names = Vec::new();
+    for (i, choice) in [None, Some(1), Some(2)].into_iter().enumerate() {
+        if let Some(index) = choice {
+            pick_fake_database(&mut t, index);
+            assert!(t.app.tabs().active().use_pending().is_some());
+        } else {
+            t.type_str("select 1");
+        }
+        t.plain(KeyCode::F(5));
+        t.pump_until("the entry", TIMEOUT, |a| {
+            a.tabs().active().running.is_none() && a.output().entries.len() == i + 1
+        });
+        let mut entries: Vec<_> = t.app.output().entries.iter().cloned().collect();
+        entries.sort_by_key(|e| e.at);
+        names.push(entries[i].database.clone().unwrap());
+    }
+    assert_eq!(names, ["app", "crm", "crm"]);
 }
 
 #[test]
@@ -7007,27 +7697,27 @@ fn n_on_a_mysql_schema_uses_it_as_database() {
     t.plain(KeyCode::F(2));
     t.plain(KeyCode::Enter);
     screen_until(&mut t, "crm");
-    select_tree_row(&mut t, "crm");
+    t.select_tree_row("crm");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.connection_id.as_deref(), Some("f1"));
     assert_eq!(tab.database.as_deref(), Some("crm"));
     // A table row: the schema it is in.
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "crm");
+    t.select_tree_row("crm");
     t.plain(KeyCode::Enter);
     screen_until(&mut t, "leads");
-    select_tree_row(&mut t, "leads");
+    t.select_tree_row("leads");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.title, "console-3");
     assert_eq!(tab.database.as_deref(), Some("crm"));
     // A column row (a leaf): the schema of the folder it is in.
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "leads");
+    t.select_tree_row("leads");
     t.plain(KeyCode::Enter);
     screen_until(&mut t, tr(Msg::FolderColumns));
-    select_tree_row(&mut t, tr(Msg::FolderColumns));
+    t.select_tree_row(tr(Msg::FolderColumns));
     t.plain(KeyCode::Enter);
     screen_until(&mut t, "id");
     let leaf = t
@@ -7051,8 +7741,77 @@ fn n_on_a_group_does_nothing() {
         "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n",
     );
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "gestcom");
+    t.select_tree_row("gestcom");
     t.plain(KeyCode::Char('n'));
     assert_eq!(t.app.tabs().len(), 1);
     assert_eq!(t.app.focus(), Focus::Databases);
+}
+
+/// Each choice of database has an answer of its own, in the order they were made.
+#[test]
+fn two_choices_of_database_get_an_answer_each() {
+    let host = "fake://two_choices_of_database";
+    let with = |databases: &[&str]| {
+        register_fake(
+            DriverKind::Mysql,
+            FakeBehaviour::new(host).databases(databases),
+        )
+    };
+    for (choices, ran) in [([2, 0], "app"), ([1, 2], "crm"), ([2, 1], "crm")] {
+        with(&["app", "crm", "gone"]);
+        let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+        pick_fake_database(&mut t, 0);
+        let server = with(&["app", "crm"]);
+        t.type_str("select 1");
+        let run = |t: &mut TestApp, n: usize| {
+            t.plain(KeyCode::F(5));
+            t.pump_until("the entry", TIMEOUT, |a| {
+                let tab = a.tabs().active();
+                let answered = tab.running.is_none() && tab.use_pending().is_none();
+                answered && a.output().entries.len() == n
+            });
+        };
+        run(&mut t, 1);
+        for index in choices {
+            pick_fake_database(&mut t, index);
+        }
+        run(&mut t, 2);
+        let entries = &t.app.output().entries;
+        let last = entries.iter().max_by_key(|e| e.at).unwrap();
+        assert_eq!(last.database.as_deref(), Some(ran), "{choices:?}");
+        assert_eq!(
+            server.executed_in().last().unwrap().0.as_deref(),
+            Some(ran),
+            "{choices:?}"
+        );
+        let shown = t.app.tabs().active().database.clone();
+        assert_eq!(shown.as_deref(), Some(ran), "{choices:?}");
+    }
+}
+
+/// The history has the database where each statement of a run started.
+#[test]
+fn each_statement_of_a_run_has_its_own_database() {
+    let host = "fake://each_statement_of_a_run_has_its_own_database";
+    let server = register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host).databases(&["app", "crm"]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    pick_fake_database(&mut t, 0);
+    t.type_str("select 1;\nuse crm;\nselect 2;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the entries", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.output().entries.len() == 3
+    });
+    let mut entries: Vec<_> = t.app.output().entries.iter().cloned().collect();
+    entries.sort_by_key(|e| e.at);
+    let said: Vec<_> = entries
+        .iter()
+        .map(|e| (e.database.clone(), e.sql.clone()))
+        .collect();
+    assert_eq!(said, server.executed_in());
+    let names: Vec<_> = said.iter().map(|(db, _)| db.as_deref()).collect();
+    assert_eq!(names, [Some("app"), Some("app"), Some("crm")]);
 }

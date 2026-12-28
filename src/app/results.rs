@@ -1,16 +1,16 @@
 //! Result grid actions of the [`App`]: copying the selected cell or range,
-//! and exporting the result to a file.
+//! exporting the result to a file, and the text view of a result.
 
 use std::path::Path;
 
 use super::connect::{needs_password, PendingConnect};
+use super::keys::Action;
 use super::layout::{BottomTab, Focus, PanelKey};
 use super::App;
 use crate::clipboard::CopyResult;
 use crate::clipboard::OSC52_MAX;
 use crate::db::types::{Column, Value};
 use crate::db::worker::SessionCommand;
-use crate::db::DbError;
 use crate::export::job::{
     is_rerunnable, spawn_file_export, spawn_query_export, ConnectSpec, ExportEvent, ExportHandle,
     ExportRequest, ExportScope, QuerySource,
@@ -18,9 +18,11 @@ use crate::export::job::{
 use crate::export::{guess_table, CappedWriter, ExportOptions, Exporter, Format};
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::{language_for, Language};
 use crate::result::{
     clamp_range, find_cell_within, pretty_value, FindOutcome, ResultTab, SearchResume,
 };
+use crate::result_text::{TextFlavor, TextView};
 use crate::sql::Dialect;
 use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::modal::{CopyAsState, ExportFormState, Modal, ModalAction, TextViewState};
@@ -39,6 +41,9 @@ pub(super) struct RunningExport {
     pub(super) request: ExportRequest,
     /// The connection an "all rows" export connects to.
     pub(super) conn: Option<String>,
+    /// Columns the file left out ([`ExportEvent::ColumnsLeftOut`]), told
+    /// with the job's outcome.
+    pub(super) left_out: usize,
 }
 
 /// Table name used in `INSERT` statements when the SQL gives none.
@@ -86,20 +91,26 @@ fn format_range(
     exporter.finish().ok().map(CappedWriter::into_string)
 }
 
+/// The dialect `SQL INSERT` is written in for a result in `lang`: that of
+/// its SQL, or generic SQL for MongoDB's documents.
+fn insert_dialect(lang: Language) -> Dialect {
+    match lang {
+        Language::Sql(d) => d,
+        Language::MongoShell => Dialect::Generic,
+    }
+}
+
 impl App {
     /// Result: copies the selected cell (its full value) or range (in the
     /// current copy format) of the result tab shown.
     pub(super) fn copy_selection(&mut self) {
-        let dialect = self.active_dialect();
-        // Over the OSC 52 budget the copy cannot reach the terminal anyway:
-        // stop formatting as soon as it is exceeded. With the system
-        // clipboard in use there is no such limit and the whole text is
-        // built here, synchronously.
-        let cap = if self.clipboard.uses_system() {
-            usize::MAX
-        } else {
-            OSC52_MAX / 4 * 3
-        };
+        if self.shows_text() {
+            return self.copy_result_text();
+        }
+        let lang = self.active_language();
+        let dialect = insert_dialect(lang);
+        let documents = lang == Language::MongoShell;
+        let cap = self.copy_cap();
         let copied = {
             let Some(tab) = self.tabs.active().results.active() else {
                 return self.nothing_to_copy();
@@ -120,6 +131,7 @@ impl App {
                     headers: self.copy_headers,
                     table: guess_table(&tab.sql, dialect).unwrap_or_else(|| DEFAULT_TABLE.into()),
                     dialect,
+                    documents,
                 };
                 let n = rows.len();
                 format_range(
@@ -140,14 +152,30 @@ impl App {
             }
         };
         match copied {
-            Some((text, status)) => {
-                if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
-                    self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
-                } else {
-                    self.set_status(status, MessageLevel::Info);
-                }
-            }
+            Some((text, status)) => self.copy_saying(text, status),
             None => self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning),
+        }
+    }
+
+    /// Copies `text`; `status` says what was copied unless it is too large for the
+    /// terminal.
+    fn copy_saying(&mut self, text: String, status: String) {
+        if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
+            self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
+        } else {
+            self.set_status(status, MessageLevel::Info);
+        }
+    }
+
+    /// Bytes a copy may take before it is given up. Over the OSC 52 budget
+    /// the copy cannot reach the terminal anyway: formatting stops as soon
+    /// as it is exceeded. With the system clipboard in use there is no such
+    /// limit and the whole text is built here, synchronously.
+    fn copy_cap(&self) -> usize {
+        if self.clipboard.uses_system() {
+            usize::MAX
+        } else {
+            OSC52_MAX / 4 * 3
         }
     }
 
@@ -174,11 +202,7 @@ impl App {
 
     /// Copies `text` and reports it as a copied value.
     pub(super) fn copy_text(&mut self, text: String) {
-        if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
-            self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
-        } else {
-            self.set_status(tr(Msg::CopiedCell), MessageLevel::Info);
-        }
+        self.copy_saying(text, tr(Msg::CopiedCell).to_string());
     }
 
     /// Result: opens the "Copy as…" dialog with the current copy settings
@@ -199,16 +223,17 @@ impl App {
         }));
     }
 
-    /// Dialect of the connection that produced the result shown, or else
+    /// Language of the connection that produced the result shown, or else
     /// of the active tab's connection.
-    fn active_dialect(&self) -> Dialect {
+    fn active_language(&self) -> Language {
         let tab = self.tabs.active();
-        tab.results
+        let cfg = tab
+            .results
             .active()
             .and_then(|r| r.connection_id.as_deref())
             .or(tab.connection_id.as_deref())
-            .and_then(|id| self.store.get(id))
-            .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind))
+            .and_then(|id| self.store.get(id));
+        language_for(cfg)
     }
 
     /// The result tab shown, when it holds rows that can be exported.
@@ -224,7 +249,8 @@ impl App {
     /// is offered when the result is not complete and its statement can run
     /// again without writing ([`is_rerunnable`]).
     pub(super) fn open_export(&mut self) {
-        let dialect = self.active_dialect();
+        let lang = self.active_language();
+        let dialect = insert_dialect(lang);
         let Some(tab) = self.exportable() else {
             self.set_status(tr(Msg::NothingToExport), MessageLevel::Warning);
             return;
@@ -237,10 +263,11 @@ impl App {
         let st = ExportFormState::new(
             self.export_format,
             &stem,
-            !tab.rs.complete && is_rerunnable(&tab.sql, dialect),
+            !tab.rs.complete && is_rerunnable(&tab.sql, lang),
             table,
             self.export_headers,
             dialect,
+            lang == Language::MongoShell,
         );
         self.modal = Some(Modal::Export(st));
     }
@@ -310,7 +337,7 @@ impl App {
                 let spec = ConnectSpec {
                     config: cfg,
                     database: source.database.clone(),
-                    ctx: self.connect_ctx(),
+                    ctx: self.unattended_ctx(),
                     timeout: self.connect_timeout,
                 };
                 let sql = source.sql.clone();
@@ -331,6 +358,7 @@ impl App {
                 handle,
                 request: req,
                 conn,
+                left_out: 0,
             },
         );
         self.set_status(trf(Msg::Exporting, &[("n", &0)]), MessageLevel::Info);
@@ -441,7 +469,7 @@ impl App {
                 }
                 // Cancelled while the attempt was failing anyway, or given
                 // up at an SSH question.
-                if job.handle.is_cancelled() || error == DbError::Cancelled {
+                if job.handle.is_cancelled() || error.is_cancelled() {
                     self.set_status(tr(Msg::ExportCancelled), MessageLevel::Warning);
                     return;
                 }
@@ -459,13 +487,21 @@ impl App {
                     MessageLevel::Error,
                 );
             }
+            ExportEvent::ColumnsLeftOut { id, columns } => {
+                if let Some(job) = self.exports.get_mut(&id) {
+                    job.left_out = columns;
+                }
+            }
             ExportEvent::Done { id, rows, path } => {
                 self.close_connecting_dialog(id);
-                self.exports.remove(&id);
-                self.set_status(
-                    trf(Msg::Exported, &[("n", &rows), ("path", &path.display())]),
-                    MessageLevel::Info,
-                );
+                let left_out = self.exports.remove(&id).map_or(0, |j| j.left_out);
+                let done = trf(Msg::Exported, &[("n", &rows), ("path", &path.display())]);
+                if left_out > 0 {
+                    let warning = trf(Msg::ExportColumnsLeftOut, &[("n", &left_out)]);
+                    self.set_status(format!("{done}. {warning}"), MessageLevel::Warning);
+                } else {
+                    self.set_status(done, MessageLevel::Info);
+                }
             }
             ExportEvent::Failed { id, message } => {
                 self.close_connecting_dialog(id);
@@ -612,7 +648,94 @@ impl App {
     fn nothing_to_copy(&mut self) {
         self.set_status(tr(Msg::NothingToCopy), MessageLevel::Warning);
     }
+
+    /// Result: shows the result tab shown as text, or as the grid again
+    /// (nothing on a plan, which has its own text). MongoDB rows read as
+    /// documents, the others as the JSON export's objects. Showing the
+    /// text ends the grid's visual mode.
+    pub(super) fn toggle_result_text(&mut self) {
+        let flavor = match self.active_language() {
+            Language::MongoShell => TextFlavor::Documents,
+            Language::Sql(_) => TextFlavor::Rows,
+        };
+        let Some(t) = self.tabs.active_mut().results.active_mut() else {
+            return;
+        };
+        if t.plan.is_some() {
+            return;
+        }
+        t.text = match t.text {
+            Some(_) => None,
+            None => {
+                if let Some(s) = t.search.as_mut() {
+                    s.editing = false;
+                }
+                // The text has no cells to select: a visual selection ends.
+                t.grid.leave_visual();
+                Some(TextView::new(flavor))
+            }
+        };
+    }
+
+    /// Whether the result tab shown is in the text view.
+    pub(super) fn shows_text(&self) -> bool {
+        self.tabs
+            .active()
+            .results
+            .active()
+            .is_some_and(|t| t.plan.is_none() && t.text.is_some())
+    }
+
+    /// In the text view the grid's own actions (`a` is one of them) only
+    /// say how to get back to the grid; returns whether `a` was stopped.
+    pub(super) fn grid_only_in_text(&mut self, a: Action) -> bool {
+        if !GRID_ONLY.contains(&a) || !self.shows_text() {
+            return false;
+        }
+        self.say_grid_only();
+        true
+    }
+
+    /// Says that what was asked works in the grid, and which key goes back
+    /// to it.
+    pub(super) fn say_grid_only(&mut self) {
+        let key = self.bindings.key_hint(Action::ResultText);
+        self.set_status(
+            trf(Msg::ResultTextGridOnly, &[("key", &key)]),
+            MessageLevel::Warning,
+        );
+    }
+
+    /// Result, text view: copies the whole text.
+    /// Like the grid's copy, it stops past [`App::copy_cap`].
+    fn copy_result_text(&mut self) {
+        let cap = self.copy_cap();
+        let text = self.tabs.active_mut().results.active_mut().and_then(|t| {
+            let view = t.text.as_mut()?;
+            view.sync(&t.rs);
+            let lines = view.line_count();
+            (lines > 0).then(|| view.full_text_within(&t.rs, cap).map(|text| (text, lines)))
+        });
+        match text {
+            Some(Some((text, lines))) => {
+                self.copy_saying(text, trf(Msg::CopiedText, &[("n", &lines)]));
+            }
+            Some(None) => self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning),
+            None => self.nothing_to_copy(),
+        }
+    }
 }
+
+/// The result actions that need the grid (see [`App::grid_only_in_text`]).
+const GRID_ONLY: [Action; 7] = [
+    Action::ResultSearch,
+    Action::ResultNextMatch,
+    Action::ResultPrevMatch,
+    Action::ViewCell,
+    Action::ResultSelectAll,
+    Action::ResultSelectColumn,
+    Action::CopyAs,
+];
 
 #[cfg(test)]
 mod tests {
@@ -630,6 +753,7 @@ mod tests {
             headers: true,
             table: "t".into(),
             dialect: Dialect::Generic,
+            documents: false,
         };
         for f in Format::ALL {
             assert_eq!(

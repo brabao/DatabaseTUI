@@ -25,6 +25,7 @@
 mod fake;
 mod serve;
 mod socket;
+pub mod socks;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,7 @@ use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMod
 use crate::i18n::{tr, Msg};
 use crate::secrets::{Secret, Secrets, SshSecretKind};
 
+pub(crate) use socket::remove_ca_leftovers;
 pub use socket::socket_root;
 use socket::{Listener, TunnelDir};
 
@@ -1049,6 +1051,7 @@ mod tests {
                     secrets: PasswordMode::Ask,
                 }),
                 docker: None,
+                mongo: None,
             },
         }
     }

@@ -7,11 +7,12 @@ Turn on an SSH tunnel in the connection form to reach a database that only a bas
 
 ![Opening an SSH tunnel through a bastion](../../media/ssh-tunnel.gif)
 
-Turn on **SSH tunnel** in the connection form (PostgreSQL, MySQL and MariaDB; SQLite is a
-local file) to reach a database that only a bastion host can see. databasetui opens the SSH
+Turn on **SSH tunnel** in the connection form (PostgreSQL, MySQL, MariaDB and MongoDB;
+SQLite is a local file) to reach a database that only a bastion host can see. databasetui opens the SSH
 connection itself, in the background (no `ssh` binary is needed, except for a
 `ProxyCommand`), and the database driver talks to a private Unix socket that the tunnel
-forwards to the database host and port of the form. The tunnel is shared by every tab and
+forwards to the database host and port of the form. For MongoDB it is a port of `127.0.0.1`
+in place of the socket, with a random user and password of its own. The tunnel is shared by every tab and
 session of the same saved connection and closes after about a minute without use.
 
 In `connections.toml` the tunnel is a sub-table of the connection:

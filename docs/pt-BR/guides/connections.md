@@ -1,9 +1,9 @@
 ---
 title: Conexões
-description: Conectar ao SQLite, PostgreSQL, MySQL e MariaDB.
+description: Conectar ao SQLite, PostgreSQL, MySQL, MariaDB e MongoDB.
 ---
 
-Adicione, edite e teste conexões no painel Bancos, escolha como as senhas são guardadas, selecione uma database por aba e veja como valores, versões e cancelamento funcionam no PostgreSQL, MySQL e MariaDB.
+Adicione, edite e teste conexões no painel Bancos, escolha como as senhas são guardadas, selecione uma database por aba e veja como valores, versões e cancelamento funcionam em cada banco.
 
 ![Gerenciando conexões](../../media/connections.gif)
 
@@ -18,19 +18,19 @@ formulário.
 | Container | Com origem `docker`: o container que a conexão segue; `Enter` escolhe outro |
 | Nome | O nome mostrado na árvore e nas abas |
 | Grupo | Opcional: a pasta em que a conexão fica, como a empresa ou o cliente a que ela pertence; veja abaixo |
-| Tipo | `sqlite`, `postgres`, `mysql` ou `mariadb`; trocá-lo sugere a porta padrão (5432 ou 3306), a não ser que você tenha digitado uma |
+| Tipo | `sqlite`, `postgres`, `mysql`, `mariadb` ou `mongodb` (veja o guia do [MongoDB](mongodb.md)); trocá-lo sugere a porta padrão (5432, 3306 ou 27017), a não ser que você tenha digitado uma |
 | Caminho | Só SQLite: o arquivo do banco |
 | Host, Porta, Usuário | Onde e como quem conectar |
 | Senha | Digitada mascarada (`•`). Ao editar, deixe vazia para manter a senha salva |
 | Modo da senha | `keyring` (padrão), `perguntar` ou `nenhuma`; veja abaixo |
-| Database | A database a abrir (PostgreSQL) ou o schema padrão (MySQL, MariaDB); vazio usa o padrão do servidor |
+| Database | A database a abrir (PostgreSQL) ou o schema padrão (MySQL, MariaDB); vazio usa o padrão do servidor. No MongoDB, onde o `db` começa; vazio é `test` |
 | TLS | `disable`; `prefer` (padrão: TLS quando o servidor oferece, sem TLS se não); `require` (TLS, sem conferir o certificado); `verify-ca` (o certificado precisa ser assinado por uma CA confiável); `verify-full` (confere também o nome do host) |
 | CA | Só com `verify-ca` / `verify-full`: um arquivo PEM confiável além das raízes do sistema |
 | Túnel SSH | Bancos de rede: `não` (padrão) ou `sim`; veja [Túneis SSH](ssh-tunnels.md) |
 | SSH host, SSH usuário, SSH porta, SSH chave | Com o túnel ligado: um alias do `ssh_config` ou um nome de host, e substituições opcionais do que o `~/.ssh/config` diz |
 | Segredos SSH | `keyring` (padrão), `ask` ou `none`: onde ficam senhas SSH e passphrases de chave |
 | Produção | Marca a conexão como de produção (veja [Conexões de produção](production-safety.md#conexões-de-produção)) |
-| Transações | `padrão` (manual em conexões de produção, autocommit nas outras), `auto` ou `manual` |
+| Transações | `padrão` (manual em conexões de produção, autocommit nas outras), `auto` ou `manual`; um servidor MongoDB standalone fica sempre em autocommit (veja [Transações](transactions.md#mongodb)) |
 
 ## Grupos
 
@@ -53,15 +53,16 @@ No `connections.toml`, o grupo é a chave `group` da conexão (veja
 
 ## Containers Docker
 
-Quando o Docker roda um container PostgreSQL, MySQL ou MariaDB nesta máquina, o formulário
-começa com uma linha Origem: `✎ manual` ou `🐳 docker`. Escolher `docker` lista os
-containers, primeiro os que estão rodando (`●`), depois os parados (`○`): o banco, o
+Quando o Docker roda um container PostgreSQL, MySQL, MariaDB ou MongoDB nesta máquina, o
+formulário começa com uma linha Origem: `✎ manual` ou `🐳 docker`. Escolher `docker` lista
+os containers, primeiro os que estão rodando (`●`), depois os parados (`○`): o banco, o
 projeto e o serviço do Compose (`loja · db`) ou o nome do container, a imagem e o endereço
-que ele publica. `↑` / `↓` andam, `Enter` (ou um clique) escolhe, `Esc` volta ao formulário.
+que ele publica. `↑` / `↓` andam, `Enter` (ou um clique) escolhe, `Esc` volta ao
+formulário.
 
 Escolher um container preenche Tipo, Host, Porta, Usuário, Senha, Database e, se estiver
 vazio, Nome. Usuário, senha e database vêm das variáveis de ambiente do container
-(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`…; sem usuário próprio, um container
+(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`, `MONGO_INITDB_ROOT_USERNAME`…; sem usuário próprio, um container
 MySQL ou MariaDB fica com `root` e a senha de root), e cada um desses campos diz em cinza de
 onde veio o valor (`de POSTGRES_USER`). Variáveis terminadas em `_FILE` não são lidas: digite
 essa senha você mesmo. A senha é guardada como o Modo da senha manda, como qualquer outra.
@@ -123,23 +124,24 @@ próxima vez que você abrir o app.
 Uma conexão PostgreSQL lista sob o seu nó todas as databases do
 servidor que aceitam conexão (os templates ficam de fora), com a padrão marcada com `*`;
 cada database expandida abre a sua própria conexão para os metadados. MySQL e MariaDB
-listam os schemas direto, como o SQLite. `F6` escolhe a conexão da aba e depois a
+listam os schemas direto, como o SQLite, e o MongoDB lista as suas databases. `F6` escolhe a conexão da aba e depois a
 database (a lista carrega em segundo plano, com a database padrão selecionada). O rótulo
 da aba fica `[conexão/database] título`. Escolher outra database abre uma sessão nova no
-PostgreSQL e executa `USE` no MySQL e no MariaDB; um `USE` que você mesmo executa também
-atualiza o rótulo. Os arquivos e a sessão lembram a database de cada aba.
+PostgreSQL e executa `USE` no MySQL e no MariaDB; no MongoDB a aba mantém a sessão e as
+variáveis. Um `USE` (no MongoDB, `use`) que você mesmo executa também atualiza o rótulo. Os arquivos e a sessão lembram a database de cada aba.
 
 Para começar um console numa conexão sem passar pelo `F6`, selecione-a no painel Bancos e
 aperte `n`: um console novo abre nessa conexão e ganha o foco. Numa linha de database,
-schema ou tabela, o console usa a database daquela linha (no MySQL e no MariaDB, o schema é
-a database); na linha da própria conexão, a database configurada na conexão (no PostgreSQL
-sem uma, o nome do usuário, como ao conectar). O botão `❯` na borda de cima do painel faz o
-mesmo.
+schema, tabela ou coleção, o console usa a database daquela linha (no MySQL e no MariaDB, o
+schema é a database); na linha da própria conexão, a database configurada na conexão (no
+PostgreSQL sem uma, o nome do usuário, como ao conectar; no MongoDB sem uma, `test`, como no
+mongosh). Numa conexão MongoDB o console recebe JavaScript no estilo do mongosh e
+[SELECT](mongodb-sql.md), como qualquer aba nela. O botão `❯` na borda de cima do painel faz o mesmo.
 
 ## Versões do servidor
 
-Servidores mais antigos que PostgreSQL 13, MySQL 8.0 e MariaDB
-10.6 geram um aviso na barra de status, uma vez por conexão e execução, e o databasetui conecta
+Servidores mais antigos que PostgreSQL 13, MySQL 8.0, MariaDB 10.6
+e MongoDB 6.0 geram um aviso na barra de status, uma vez por conexão e execução, e o databasetui conecta
 mesmo assim. Um servidor MariaDB salvo como `mysql` (ou o contrário) é usado como o que
 ele realmente é, com um aviso.
 
@@ -156,13 +158,19 @@ o cliente oficial.
 
 ## Cancelar
 
-`F9` envia o cancelamento do próprio banco por uma conexão extra curta
-(`pg_cancel_backend` no PostgreSQL, `KILL QUERY` no MySQL e no MariaDB), um por toque; se
-o statement não parar em 5 segundos, toque de novo. O databasetui espera o cancelamento
-terminar antes de começar qualquer outra coisa naquela conexão, então um cancelamento
-atrasado nunca atinge o statement seguinte; se a conexão extra não responder em 5
-segundos, ele fecha a conexão da aba (a próxima execução reconecta). Um pedido de
-cancelamento que falha aparece na barra de status e a consulta continua.
+`F9` envia o cancelamento do próprio banco por uma conexão extra curta (`pg_cancel_backend`
+no PostgreSQL, `KILL QUERY` no MySQL e no MariaDB) ou, no MongoDB, pede ao servidor que
+encerre a operação (`killOp`), um por toque; se o statement não parar em 5 segundos, toque
+de novo. O databasetui espera o cancelamento terminar antes de começar qualquer outra coisa
+naquela conexão, então um cancelamento atrasado nunca atinge o statement seguinte; se a
+conexão extra não responder em 5 segundos, ele fecha a conexão da aba (a próxima execução
+reconecta). Um pedido de cancelamento que falha aparece na barra de status e a consulta
+continua.
+
+No MongoDB, o que o script escreveu antes do cancelamento fica, a não ser que estivesse numa
+transação, e a mensagem diz quantas operações de escrita foram (veja
+[Escrita](mongodb.md#escrita)). Numa transação, cancelar um statement que escreveu não deixa
+nada para o commit (veja [Transações](transactions.md#mongodb)).
 
 Uma execução nova numa aba cujo resultado ainda tem linhas a buscar primeiro cancela esse
 resultado no servidor. Dentro de uma transação PostgreSQL, onde cancelar abortaria a

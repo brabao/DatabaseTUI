@@ -84,20 +84,20 @@ databasetui query    -c vendas "select id, total
     docs: 'guides/cli',
     title: { en: 'Read-only by default', 'pt-br': 'Só leitura por padrão' },
     body: {
-      en: 'Without a flag the CLI only reads, and the session itself is read-only, so the database refuses writes too. `--write` allows them; production connections also need `--allow-production`.',
+      en: 'Without a flag the CLI only reads: a SQL session is itself read-only, so the database refuses writes too, and a MongoDB write is refused before it is sent. `--write` allows them; production connections also need `--allow-production`.',
       'pt-br':
-        'Sem flag, a CLI só lê, e a própria sessão é somente leitura, então o banco também recusa escritas. `--write` as permite; conexões de produção também pedem `--allow-production`.',
+        'Sem flag, a CLI só lê: a própria sessão SQL é somente leitura, então o banco também recusa escritas, e uma escrita no MongoDB é recusada antes de ser enviada. `--write` as permite; conexões de produção também pedem `--allow-production`.',
     },
     points: {
       en: [
         '`DROP`, `TRUNCATE` and `DELETE`/`UPDATE` without `WHERE` are always refused on production',
-        'One statement per call, in its own transaction: committed on success, rolled back on an error, a timeout or `Ctrl+C`',
+        'One SQL statement per call (on MongoDB, one script), in its own transaction where the server has them: committed on success, rolled back on an error, a timeout or `Ctrl+C`',
         'Errors come as JSON with a code and a hint, so an agent always reads valid JSON',
         'Exit codes for scripts: `0` success, `3` refused by the rules, `4` timed out',
       ],
       'pt-br': [
         '`DROP`, `TRUNCATE` e `DELETE`/`UPDATE` sem `WHERE` são sempre recusados em produção',
-        'Uma instrução por chamada, na sua própria transação: confirmada quando dá certo, desfeita num erro, num tempo esgotado ou no `Ctrl+C`',
+        'Uma instrução SQL por chamada (no MongoDB, um script), na sua própria transação quando o servidor as tem: confirmada quando dá certo, desfeita num erro, num tempo esgotado ou no `Ctrl+C`',
         'Os erros saem em JSON com um código e uma dica, então um agente sempre lê JSON válido',
         'Códigos de saída para scripts: `0` sucesso, `3` recusado pelas regras, `4` tempo esgotado',
       ],
@@ -287,24 +287,24 @@ claude mcp add databasetui -- \\
     docs: 'guides/ai-agent',
     title: { en: 'AI agent', 'pt-br': 'Agente de IA' },
     body: {
-      en: 'Ask why a query is slow: the agent reads the structure, runs `EXPLAIN ANALYZE` on a session of its own, suggests an index and measures again, showing every statement it ran. Read-only mode is enforced by the database; Free mode keeps its writes in a transaction that only you commit (`F7`) or roll back (`F8`).',
+      en: 'Ask why a query is slow: the agent reads the structure, runs `EXPLAIN ANALYZE` on a session of its own, suggests an index and measures again, showing every statement it ran. On SQL, Read-only mode is enforced by the database itself; Free mode keeps its writes in a transaction that only you commit (`F7`) or roll back (`F8`).',
       'pt-br':
-        'Pergunte por que uma consulta está lenta: o agente lê a estrutura, roda `EXPLAIN ANALYZE` numa sessão própria, sugere um índice e mede de novo, mostrando cada comando que executou. O modo Leitura é garantido pelo banco; o modo Livre mantém as escritas numa transação que só você confirma (`F7`) ou desfaz (`F8`).',
+        'Pergunte por que uma consulta está lenta: o agente lê a estrutura, roda `EXPLAIN ANALYZE` numa sessão própria, sugere um índice e mede de novo, mostrando cada comando que executou. No SQL, o modo Leitura é garantido pelo próprio banco; o modo Livre mantém as escritas numa transação que só você confirma (`F7`) ou desfaz (`F8`).',
     },
     points: {
       en: [
-        'Runs on Anthropic, OpenAI or xAI with your own key, on any OpenRouter model that can call tools, or on a local model with Ollama, chosen from one list',
-        'The API keys come from the environment or the system keyring, never from a file',
+        'Runs on Anthropic, OpenAI, xAI or any OpenRouter model that can call tools, with your own key (from the environment or the system keyring, never from a file), or on a local model with Ollama, chosen from one list',
         'One conversation per editor tab; its statements go to the Output history marked `[AI]`',
         'Rows sent to the model are capped by `max_rows`; a notice about what leaves your machine is accepted once per connection and provider',
         'Use a database user that only has `SELECT` for a full guarantee',
+        'On MongoDB it writes shell scripts, and asks before what a transaction cannot undo',
       ],
       'pt-br': [
-        'Roda na Anthropic, na OpenAI ou na xAI com a sua chave, em qualquer modelo do OpenRouter que use ferramentas ou num modelo local com o Ollama, escolhido numa lista só',
-        'As chaves de API vêm do ambiente ou do chaveiro do sistema, nunca de um arquivo',
+        'Roda na Anthropic, na OpenAI, na xAI ou em qualquer modelo do OpenRouter que use ferramentas, com a sua chave (do ambiente ou do chaveiro do sistema, nunca de um arquivo), ou num modelo local com o Ollama, escolhido numa lista só',
         'Uma conversa por aba do editor; os comandos dela entram no histórico da Saída marcados com `[IA]`',
         'As linhas enviadas ao modelo são limitadas por `max_rows`; um aviso sobre o que sai da sua máquina é aceito uma vez por conexão e provedor',
         'Use um usuário de banco que só tenha `SELECT` para uma garantia total',
+        'No MongoDB ele escreve scripts do shell, e pergunta antes do que uma transação não desfaz',
       ],
     },
   },
@@ -369,7 +369,7 @@ claude mcp add databasetui -- \\
     mode: 'tui',
     demo: 'connections',
     docs: 'guides/connections',
-    title: { en: 'PostgreSQL, MySQL, MariaDB and SQLite', 'pt-br': 'PostgreSQL, MySQL, MariaDB e SQLite' },
+    title: { en: 'PostgreSQL, MySQL, MariaDB, SQLite and MongoDB', 'pt-br': 'PostgreSQL, MySQL, MariaDB, SQLite e MongoDB' },
     body: {
       en: 'Add, edit and test connections in the Databases panel and browse their schemas as a tree. Connecting runs in the background and never blocks the interface.',
       'pt-br':
@@ -377,18 +377,18 @@ claude mcp add databasetui -- \\
     },
     points: {
       en: [
-        'SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+',
+        'SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ and MongoDB 6.0+, where a `SELECT` in SQL also runs',
         'TLS from `disable` to `verify-full`, with a CA file of your own',
         'Passwords in the system keyring, asked for when needed, or none; never written to a file',
         '`Ctrl+T` in the form tests a connection without saving it',
-        '`F9` sends the database’s own cancel: `pg_cancel_backend` or `KILL QUERY`',
+        '`F9` sends the database’s own cancel: `pg_cancel_backend`, `KILL QUERY` or `killOp`',
       ],
       'pt-br': [
-        'SQLite, PostgreSQL 13+, MySQL 8.0+ e MariaDB 10.6+',
+        'SQLite, PostgreSQL 13+, MySQL 8.0+, MariaDB 10.6+ e MongoDB 6.0+, onde um `SELECT` em SQL também roda',
         'TLS de `disable` a `verify-full`, com um arquivo de CA seu',
         'Senhas no keyring do sistema, pedidas quando precisa ou nenhuma; nunca gravadas em arquivo',
         '`Ctrl+T` no formulário testa a conexão sem salvar',
-        '`F9` envia o cancelamento do próprio banco: `pg_cancel_backend` ou `KILL QUERY`',
+        '`F9` envia o cancelamento do próprio banco: `pg_cancel_backend`, `KILL QUERY` ou `killOp`',
       ],
     },
   },
@@ -433,15 +433,15 @@ claude mcp add databasetui -- \\
       en: [
         'After `JOIN`: the whole clause, built from the foreign keys (`customers c ON c.id = o.customer_id`)',
         'After `alias.`: the columns of that table, with their types',
-        'Fuzzy matching that ignores case and accents',
-        'Names that need quoting are quoted for the dialect',
+        'Fuzzy matching that ignores case and accents; names that need quoting are quoted for the dialect',
+        'On MongoDB: collections, methods, the fields of a collection and the `$` operators, and the same collections and fields in a `SELECT`',
         'Metadata loads in the background, so typing never waits for the network',
       ],
       'pt-br': [
         'Depois de `JOIN`: a cláusula inteira, montada com as chaves estrangeiras (`customers c ON c.id = o.customer_id`)',
         'Depois de `alias.`: as colunas daquela tabela, com seus tipos',
-        'Busca aproximada que ignora maiúsculas e acentos',
-        'Nomes que precisam de aspas recebem as aspas do dialeto',
+        'Busca aproximada que ignora maiúsculas e acentos; nomes que precisam de aspas recebem as do dialeto',
+        'No MongoDB: coleções, métodos, os campos de uma coleção e os operadores `$`, e as mesmas coleções e campos num `SELECT`',
         'Os metadados carregam em segundo plano, então digitar nunca espera a rede',
       ],
     },
@@ -479,22 +479,22 @@ claude mcp add databasetui -- \\
     docs: 'guides/explain',
     title: { en: 'EXPLAIN as a tree', 'pt-br': 'EXPLAIN em árvore' },
     body: {
-      en: '`Ctrl+E` shows the plan of the statement under the cursor without running it. `Alt+E` runs it with `EXPLAIN ANALYZE` inside a transaction or a savepoint that is undone on every outcome.',
+      en: '`Ctrl+E` shows the plan of the statement under the cursor without running it. `Alt+E` runs it with `EXPLAIN ANALYZE` inside a transaction or a savepoint that is undone on every outcome; on MongoDB it only runs reads.',
       'pt-br':
-        '`Ctrl+E` mostra o plano do statement sob o cursor sem executá-lo. `Alt+E` executa com `EXPLAIN ANALYZE` dentro de uma transação ou de um savepoint que é desfeito em qualquer desfecho.',
+        '`Ctrl+E` mostra o plano do statement sob o cursor sem executá-lo. `Alt+E` executa com `EXPLAIN ANALYZE` dentro de uma transação ou de um savepoint que é desfeito em qualquer desfecho; no MongoDB ele só roda leituras.',
     },
     points: {
       en: [
         'Cost, estimated and real rows, loops, time and each node’s share',
         'The most expensive node is highlighted; row counts off by 10× or more are marked',
         '`v` shows every attribute of a node, `r` the raw text the database returned',
-        'PostgreSQL, MySQL, MariaDB and SQLite, each with its own `EXPLAIN`',
+        'PostgreSQL, MySQL, MariaDB and SQLite, each with its own `EXPLAIN`, and MongoDB’s `find`, `aggregate` and `SELECT`',
       ],
       'pt-br': [
         'Custo, linhas estimadas e reais, loops, tempo e a parte de cada nó',
         'O nó mais caro fica destacado; contagens erradas por 10× ou mais ficam marcadas',
         '`v` mostra todos os atributos de um nó, `r` o texto bruto que o banco devolveu',
-        'PostgreSQL, MySQL, MariaDB e SQLite, cada um com o seu `EXPLAIN`',
+        'PostgreSQL, MySQL, MariaDB e SQLite, cada um com o seu `EXPLAIN`, e o `find`, o `aggregate` e o `SELECT` do MongoDB',
       ],
     },
   },
@@ -531,22 +531,22 @@ claude mcp add databasetui -- \\
     docs: 'guides/transactions',
     title: { en: 'Transactions', 'pt-br': 'Transações' },
     body: {
-      en: 'In manual mode a transaction opens by itself before the first statement. The tab shows its state, and closing it or quitting with a transaction open asks you to commit or roll back first.',
+      en: 'In manual mode a transaction opens by itself before the first statement (on MongoDB, at the first write). The tab shows its state, and closing it or quitting with a transaction open asks you to commit or roll back first.',
       'pt-br':
-        'No modo manual uma transação abre sozinha antes do primeiro statement. A aba mostra o estado, e fechá-la ou sair com uma transação aberta pede commit ou rollback antes.',
+        'No modo manual uma transação abre sozinha antes do primeiro statement (no MongoDB, na primeira escrita). A aba mostra o estado, e fechá-la ou sair com uma transação aberta pede commit ou rollback antes.',
     },
     points: {
       en: [
         '`TX`, `TX!`, `TX?` and `MANUAL` on the tab label and the editor border',
         'Your own `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work in both modes',
         'On PostgreSQL, statements that cannot run in a transaction are refused before they are sent',
-        'Production connections start in manual mode',
+        'Production connections start in manual mode; MongoDB has it on replica sets and sharded clusters',
       ],
       'pt-br': [
         '`TX`, `TX!`, `TX?` e `MANUAL` no rótulo da aba e na borda do editor',
         'Os seus `BEGIN`, `COMMIT`, `ROLLBACK` e savepoints funcionam nos dois modos',
         'No PostgreSQL, statements que não podem rodar numa transação são recusados antes de serem enviados',
-        'Conexões de produção começam no modo manual',
+        'Conexões de produção começam no modo manual; o MongoDB o tem em replica sets e clusters shardados',
       ],
     },
   },
@@ -633,9 +633,9 @@ claude mcp add databasetui -- \\
     docs: 'guides/editor',
     title: { en: 'Command palette', 'pt-br': 'Paleta de comandos' },
     body: {
-      en: '`Ctrl+P` opens a fuzzy-searchable list of every action, and `Enter` runs it: typing `exp` finds “Export…”.',
+      en: '`Ctrl+P` opens a fuzzy-searchable list of the actions, and `Enter` runs the one chosen: typing `exp` finds “Export…”.',
       'pt-br':
-        '`Ctrl+P` abre uma lista de todas as ações com busca aproximada, e `Enter` executa: digitar `exp` acha “Exportar…”.',
+        '`Ctrl+P` abre uma lista das ações com busca aproximada, e `Enter` executa a escolhida: digitar `exp` acha “Exportar…”.',
     },
     points: {
       en: [

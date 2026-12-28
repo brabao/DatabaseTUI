@@ -1,0 +1,60 @@
+{
+  "explainVersion": "1",
+  "queryPlanner": {
+    "namespace": "shop.orders",
+    "parsedQuery": {
+      "total": {
+        "$gt": 500
+      }
+    },
+    "indexFilterSet": false,
+    "queryHash": "BB302AE4",
+    "planCacheShapeHash": "BB302AE4",
+    "planCacheKey": "B4A8E76C",
+    "optimizationTimeMillis": 0,
+    "maxIndexedOrSolutionsReached": false,
+    "maxIndexedAndSolutionsReached": false,
+    "maxScansToExplodeReached": false,
+    "prunedSimilarIndexes": false,
+    "winningPlan": {
+      "isCached": false,
+      "stage": "COLLSCAN",
+      "filter": {
+        "total": {
+          "$gt": 500
+        }
+      },
+      "direction": "forward"
+    },
+    "rejectedPlans": []
+  },
+  "queryShapeHash": "F2BE639D730E5DC9EC2D5E5AEC7376CC03A9BB9DAF14FC228D16C6428683C665",
+  "command": {
+    "find": "orders",
+    "filter": {
+      "total": {
+        "$gt": 500
+      }
+    },
+    "$db": "shop"
+  },
+  "serverInfo": {
+    "host": "mongo",
+    "port": 27017,
+    "version": "8.0.40",
+    "gitVersion": "0000000000000000000000000000000000000000"
+  },
+  "serverParameters": {
+    "internalQueryFacetBufferSizeBytes": 104857600,
+    "internalQueryFacetMaxOutputDocSizeBytes": 104857600,
+    "internalLookupStageIntermediateDocumentMaxSizeBytes": 104857600,
+    "internalDocumentSourceGroupMaxMemoryBytes": 104857600,
+    "internalQueryMaxBlockingSortMemoryUsageBytes": 104857600,
+    "internalQueryProhibitBlockingMergeOnMongoS": 0,
+    "internalQueryMaxAddToSetBytes": 104857600,
+    "internalDocumentSourceSetWindowFieldsMaxMemoryBytes": 104857600,
+    "internalQueryFrameworkControl": "trySbeRestricted",
+    "internalQueryPlannerIgnoreIndexWithCollationForRegex": 1
+  },
+  "ok": 1.0
+}

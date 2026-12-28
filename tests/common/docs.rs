@@ -158,3 +158,17 @@ pub fn frontmatter(md: &str) -> Option<Vec<(String, String)>> {
     }
     None
 }
+
+/// The fenced code blocks of `md`, each with its language, in order.
+pub fn code_blocks(md: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut lines = md.lines();
+    while let Some(line) = lines.next() {
+        let Some(language) = line.strip_prefix("```") else {
+            continue;
+        };
+        let body: Vec<_> = lines.by_ref().take_while(|line| *line != "```").collect();
+        out.push((language.to_owned(), body.join("\n")));
+    }
+    out
+}

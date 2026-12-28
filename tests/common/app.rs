@@ -433,6 +433,21 @@ impl TestApp {
         }
     }
 
+    /// Moves the Databases selection to the first row labelled `label`.
+    pub fn select_tree_row(&mut self, label: &str) {
+        let rows = self.app.db_tree_rows();
+        let target = rows
+            .iter()
+            .position(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no row {label:?} in {rows:?}"));
+        while self.app.tree_selected_index() > target {
+            self.plain(KeyCode::Up);
+        }
+        while self.app.tree_selected_index() < target {
+            self.plain(KeyCode::Down);
+        }
+    }
+
     /// Sends the keys written in vim notation (`"d2w<Esc>"`, `"<C-t>"`);
     /// returns what the last one did to the main loop.
     pub fn keys(&mut self, notation: &str) -> Control {
@@ -501,6 +516,29 @@ impl TestApp {
             self.app.tabs().active().connection_id.as_deref(),
             Some("c1")
         );
+    }
+
+    /// `F6` on the tab's connection, then the database `name` of its list.
+    pub fn choose_database(&mut self, name: &str) {
+        self.plain(KeyCode::F(6));
+        self.plain(KeyCode::Enter);
+        let listed = |a: &App| match a.modal() {
+            Some(Modal::DatabasePicker {
+                items, selected, ..
+            }) => Some((items.clone()?, *selected)),
+            _ => None,
+        };
+        self.pump_until("the databases", TIMEOUT, |a| listed(a).is_some());
+        let (items, selected) = listed(&self.app).unwrap();
+        let want = items.iter().position(|db| db == name).unwrap();
+        for _ in want..selected {
+            self.plain(KeyCode::Up);
+        }
+        for _ in selected..want {
+            self.plain(KeyCode::Down);
+        }
+        self.plain(KeyCode::Enter);
+        assert!(self.app.modal().is_none(), "{:?}", self.app.modal());
     }
 
     /// Rows loaded in the active result tab.

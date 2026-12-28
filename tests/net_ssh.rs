@@ -21,16 +21,13 @@ use databasetui::db::{open_session, ConnectContext, DbError, Session};
 use databasetui::i18n::{self, trf, Locale, Msg};
 use databasetui::secrets::Secret;
 use databasetui::ssh::prompt::ScriptedPrompter;
-use databasetui::ssh::{PromptAnswer, PromptRequest, SshEnv, SshError, Tunnels};
-use tempfile::TempDir;
+use databasetui::ssh::{PromptAnswer, PromptRequest, SshError};
 use tokio::sync::{mpsc as tmpsc, RwLock};
 
-use common::net::{config, enabled, running, secrets, service_running, Target, MY, PASSWORD, PG};
+use common::bastion::BastionHome;
+use common::net::{config, enabled, running, service_running, Target, MY, PASSWORD, PG};
 
 const CONNECT: Duration = Duration::from_secs(10);
-
-/// The test-only key of user `dbtui` on the SSH servers.
-const USER_KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ssh/id_ed25519");
 
 /// Every test holds it for reading; the one that restarts the bastion
 /// holds it for writing (the restart cuts every tunnel through it).
@@ -55,67 +52,6 @@ fn inner_port(t: &Target) -> u16 {
     match t.kind {
         DriverKind::Postgres => 5432,
         _ => 3306,
-    }
-}
-
-/// A home for the tunnels (under `/tmp`, so socket paths stay short), with
-/// an `ssh_config` whose `Host bastion` is the compose bastion.
-struct Home {
-    dir: TempDir,
-    tunnels: Tunnels,
-}
-
-impl Home {
-    /// A home whose `ssh_config` has `Host bastion`, then `extra`, then
-    /// `Host *` with the test key (unless `with_key` is false) and a
-    /// `known_hosts` of its own that takes new keys without asking.
-    fn new(with_key: bool, extra: &str) -> Home {
-        let dir = tempfile::Builder::new()
-            .prefix("dbtui-it")
-            .tempdir_in("/tmp")
-            .unwrap();
-        for sub in [".ssh", "run"] {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(dir.path().join(sub))
-                .unwrap();
-        }
-        let key = dir.path().join(".ssh/id_test");
-        if with_key {
-            // Git keeps no file modes: a private copy of the key.
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::copy(USER_KEY, &key).unwrap();
-            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let identity = if with_key {
-            format!("  IdentityFile {}\n", key.display())
-        } else {
-            String::new()
-        };
-        let config = format!(
-            "Host bastion\n  HostName 127.0.0.1\n  Port 2222\n  User dbtui\n\
-             {extra}\
-             Host *\n{identity}  UserKnownHostsFile {}\n  StrictHostKeyChecking accept-new\n",
-            dir.path().join("known_hosts").display()
-        );
-        std::fs::write(dir.path().join(".ssh/config"), config).unwrap();
-        let tunnels = Tunnels::new(SshEnv::isolated(dir.path()));
-        Home { dir, tunnels }
-    }
-
-    /// The known hosts recorded so far, one line each.
-    fn known_hosts(&self) -> Vec<String> {
-        std::fs::read_to_string(self.dir.path().join("known_hosts"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
-
-    /// A context with the database passwords and no SSH questions.
-    fn ctx(&self) -> ConnectContext {
-        ConnectContext::headless(secrets(), self.tunnels.clone())
     }
 }
 
@@ -213,7 +149,7 @@ async fn wait_active(s: &mut Box<dyn Session>, kind: DriverKind, prefix: &str) {
 async fn query_through_bastion() {
     let _bastion = BASTION.read().await;
     for t in targets() {
-        let home = Home::new(true, "");
+        let home = BastionHome::new(true, "");
         let ctx = home.ctx();
         let cfg = tunneled(&t, "bastion");
         let mut s = open(&cfg, &ctx).await;
@@ -224,7 +160,7 @@ async fn query_through_bastion() {
         assert_eq!(home.known_hosts().len(), 1, "{:?}", home.known_hosts());
         assert!(home.known_hosts()[0].starts_with("[127.0.0.1]:2222 "));
         drop((s, other));
-        home.tunnels.shutdown().await;
+        home.tunnels().shutdown().await;
     }
 }
 
@@ -232,7 +168,7 @@ async fn query_through_bastion() {
 async fn cancel_through_tunnel() {
     let _bastion = BASTION.read().await;
     for t in targets() {
-        let home = Home::new(true, "");
+        let home = BastionHome::new(true, "");
         let ctx = home.ctx();
         let cfg = tunneled(&t, "bastion");
         let mut s = open(&cfg, &ctx).await;
@@ -262,7 +198,7 @@ async fn cancel_through_tunnel() {
         // The session goes on.
         select_one(&mut s, t.name).await;
         drop((s, watcher));
-        home.tunnels.shutdown().await;
+        home.tunnels().shutdown().await;
     }
 }
 
@@ -270,7 +206,7 @@ async fn cancel_through_tunnel() {
 async fn transaction_and_tls_require() {
     let _bastion = BASTION.read().await;
     for t in targets() {
-        let home = Home::new(true, "");
+        let home = BastionHome::new(true, "");
         let ctx = home.ctx();
         let cfg = with_tls(tunneled(&t, "bastion"), TlsMode::Require);
         let mut s = open(&cfg, &ctx).await;
@@ -315,7 +251,7 @@ async fn transaction_and_tls_require() {
         assert_eq!(rows, vec![vec![Value::Int(0)]], "{}", t.name);
         s.rollback().await.unwrap();
         drop(s);
-        home.tunnels.shutdown().await;
+        home.tunnels().shutdown().await;
     }
 }
 
@@ -326,7 +262,7 @@ async fn password_auth() {
         return;
     };
     // No key anywhere (and no agent): the password, asked once.
-    let home = Home::new(false, "");
+    let home = BastionHome::new(false, "");
     let prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Secret(
         Secret::new(PASSWORD.to_owned()),
     )]));
@@ -346,7 +282,7 @@ async fn password_auth() {
         "{asked:?}"
     );
     drop(s);
-    home.tunnels.shutdown().await;
+    home.tunnels().shutdown().await;
 }
 
 #[tokio::test]
@@ -355,7 +291,7 @@ async fn forward_refused_wrong_db_host() {
     let Some(t) = targets().into_iter().next() else {
         return;
     };
-    let home = Home::new(true, "");
+    let home = BastionHome::new(true, "");
     let cfg = with_host(tunneled(&t, "bastion"), "nao-existe");
     match open_session(&cfg, None, &home.ctx(), CONNECT, false).await {
         Err(DbError::Ssh(e)) => assert!(
@@ -369,7 +305,7 @@ async fn forward_refused_wrong_db_host() {
         Err(e) => panic!("not an SSH error: {e:?}"),
         Ok(_) => panic!("connected to a host that does not exist"),
     }
-    home.tunnels.shutdown().await;
+    home.tunnels().shutdown().await;
 }
 
 #[tokio::test]
@@ -381,7 +317,7 @@ async fn proxyjump_to_inner() {
     let Some(t) = targets().into_iter().next() else {
         return;
     };
-    let home = Home::new(
+    let home = BastionHome::new(
         true,
         "Host inner\n  HostName ssh-inner\n  User dbtui\n  ProxyJump bastion\n",
     );
@@ -394,7 +330,7 @@ async fn proxyjump_to_inner() {
     assert!(known.iter().any(|l| l.starts_with("[127.0.0.1]:2222 ")));
     assert!(known.iter().any(|l| l.starts_with("ssh-inner ")));
     drop(s);
-    home.tunnels.shutdown().await;
+    home.tunnels().shutdown().await;
 }
 
 /// Runs `docker compose restart ssh-bastion` from the repository; false
@@ -424,7 +360,7 @@ async fn bastion_restart() {
     let Some(t) = targets().into_iter().next() else {
         return;
     };
-    let home = Home::new(true, "");
+    let home = BastionHome::new(true, "");
     let ctx = home.ctx();
     let cfg = tunneled(&t, "bastion");
     let mut s = open(&cfg, &ctx).await;
@@ -454,5 +390,5 @@ async fn bastion_restart() {
     select_one(&mut s, t.name).await;
     assert_eq!(home.known_hosts().len(), 1);
     drop(s);
-    home.tunnels.shutdown().await;
+    home.tunnels().shutdown().await;
 }

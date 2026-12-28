@@ -443,14 +443,32 @@ impl App {
         }
         let rs = &tab.rs;
         let ok = rs.error.is_none();
-        let selected = ok && clamp_range(rs, &tab.grid.selection()).is_some();
+        // In the text view the grid's own buttons rest; copy takes the
+        // text (an error's included).
+        let grid_on = tab.text.is_none();
+        let selected = match &tab.text {
+            Some(_) => rs.row_count() > 0 || !rs.log.is_empty() || !ok,
+            None => ok && clamp_range(rs, &tab.grid.selection()).is_some(),
+        };
         let cell = ok
+            && grid_on
             && rs
                 .rows()
                 .get(tab.grid.row)
                 .is_some_and(|row| tab.grid.col < row.len());
-        let rows = ok && rs.row_count() > 0;
+        let rows = ok && grid_on && rs.row_count() > 0;
+        let mut text = b(
+            Action::ResultText,
+            Icon::PlanRaw,
+            Msg::BtnText,
+            Msg::TipResultText,
+            1,
+            true,
+            2,
+        );
+        text.active = !grid_on;
         let mut grid = vec![
+            text,
             b(
                 Action::CopySelection,
                 Icon::Copy,
@@ -475,12 +493,12 @@ impl App {
                 Msg::BtnFind,
                 Msg::TipSearchResult,
                 2,
-                true,
+                grid_on,
                 2,
             ),
         ];
         // Match arrows only while there is a search to step through.
-        if tab.search.as_ref().is_some_and(|s| !s.text.is_empty()) {
+        if grid_on && tab.search.as_ref().is_some_and(|s| !s.text.is_empty()) {
             grid.push(b(
                 Action::ResultPrevMatch,
                 Icon::PrevMatch,
@@ -515,7 +533,7 @@ impl App {
             Msg::BtnSelectAll,
             Msg::TipSelectAll,
             3,
-            true,
+            grid_on,
             4,
         ));
         let export = ok && !rs.columns().is_empty();

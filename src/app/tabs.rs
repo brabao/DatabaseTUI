@@ -1,5 +1,6 @@
 //! Editor tabs: consoles and workspace files, each with its own session.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use jiff::Timestamp;
 
 use crate::config::settings::EditorDefaults;
+use crate::db::mongo::barrier::OpClass;
 use crate::db::types::{StatementKind, TxMode, TxState};
 use crate::db::worker::{RunKind, SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
 use crate::editor::completion::CompletionState;
@@ -15,9 +17,10 @@ use crate::editor::editorconfig::EditorSettings;
 use crate::editor::tokens::TokenCache;
 use crate::editor::vim::{Vim, VisualSpan};
 use crate::editor::{Buffer, EditorViewState, FindState, Pos, RunMark, SnippetSession};
+use crate::lang::{classify, Language};
+use crate::mongo::StatementStarts;
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::result::ResultTabs;
-use crate::sql::{classify, Dialect};
 use crate::workspace::LoadedFile;
 
 /// One statement of a run, as needed to build its history entry.
@@ -32,6 +35,13 @@ pub struct PendingStatement {
     pub at: Option<Timestamp>,
     /// Monotonic start, set together with `at`.
     pub started: Option<Instant>,
+    /// How long it waited for answers to its questions, not counted as its
+    /// own time.
+    pub waited: Duration,
+    /// When the question it waits on now was asked.
+    pub asked: Option<Instant>,
+    /// The database the session was in when it started, once it did.
+    pub database: Option<String>,
     /// Whether its history entry was already produced (each statement is
     /// recorded exactly once).
     pub recorded: bool,
@@ -41,6 +51,14 @@ pub struct PendingStatement {
     /// The statement as written, when its parameters were filled in: the
     /// editor holds that text, so an error's position maps back to it.
     pub origin: Option<crate::sql::params::Origin>,
+}
+
+impl PendingStatement {
+    /// How long it has waited for answers, the one it waits for now
+    /// included.
+    fn waiting(&self) -> Duration {
+        self.waited + self.asked.map_or(Duration::ZERO, |t| t.elapsed())
+    }
 }
 
 /// How a statement ended, for its history entry.
@@ -71,8 +89,8 @@ pub struct PendingRun {
     pub connection_id: String,
     /// Connection display name at the time of the run.
     pub connection_name: String,
-    /// Dialect used to classify failed statements.
-    pub dialect: Dialect,
+    /// Language used to classify failed statements.
+    pub lang: Language,
     /// The run's statements, in order.
     pub statements: Vec<PendingStatement>,
     /// Index of the statement that started last.
@@ -82,13 +100,21 @@ pub struct PendingRun {
     /// Whether the current statement's result set ended (a
     /// `Rows { complete: true }` arrived).
     pub rows_complete: bool,
+    /// What the current statement, about to fail, wrote and stays, or may:
+    /// the strongest kind ([`SessionEvent::Wrote`](crate::db::worker::SessionEvent::Wrote)).
+    pub wrote: Option<StatementKind>,
+    /// The session said which transaction the last statement leaves, before
+    /// its end ([`SessionEvent::TxSavedBy`](crate::db::worker::SessionEvent::TxSavedBy)):
+    /// what is left of the run only reads.
+    pub tx_told: bool,
     /// The user cancelled the run (`F9`): the worker ends it after the
     /// statement it reports next, even one that is not the last.
     pub cancel_requested: bool,
     /// [`Buffer::version`] of the tab's buffer when the run was sent: while
     /// it is unchanged, the statements' offsets still hold.
     pub buffer_version: u64,
-    /// Database the run uses, when known (recorded with its entries).
+    /// Database the run goes to, when known: the one recorded with a statement
+    /// that did not start, or whose session names none.
     pub database: Option<String>,
     /// What the run does with its statements.
     pub kind: RunKind,
@@ -104,7 +130,7 @@ impl PendingRun {
         tab_key: String,
         connection_id: String,
         connection_name: String,
-        dialect: Dialect,
+        lang: Language,
         statements: &[(String, usize)],
     ) -> Self {
         PendingRun {
@@ -112,7 +138,7 @@ impl PendingRun {
             tab_key,
             connection_id,
             connection_name,
-            dialect,
+            lang,
             statements: statements
                 .iter()
                 .map(|(sql, offset)| PendingStatement {
@@ -120,6 +146,9 @@ impl PendingRun {
                     offset: *offset,
                     at: None,
                     started: None,
+                    waited: Duration::ZERO,
+                    asked: None,
+                    database: None,
                     recorded: false,
                     entry_key: None,
                     origin: None,
@@ -128,6 +157,8 @@ impl PendingRun {
             current: None,
             rows_seen: 0,
             rows_complete: false,
+            wrote: None,
+            tx_told: false,
             cancel_requested: false,
             buffer_version: 0,
             database: None,
@@ -156,7 +187,7 @@ impl PendingRun {
             tab_key: Some(self.tab_key.clone()),
             stmt_offset: Some(st.offset),
             error_pos: None,
-            database: self.database.clone(),
+            database: st.database.clone().or_else(|| self.database.clone()),
             source: RunSource::User,
         })
     }
@@ -167,12 +198,40 @@ impl PendingRun {
         self.statements.get_mut(index)?.entry_key.take()
     }
 
-    /// Time since statement `index` started (zero if it has not).
+    /// Time since statement `index` started (zero if it has not), without
+    /// what it waited for answers.
     pub fn elapsed(&self, index: usize) -> Duration {
-        self.statements
-            .get(index)
-            .and_then(|s| s.started)
+        self.statements.get(index).map_or(Duration::ZERO, |s| {
+            s.started
+                .map_or(Duration::ZERO, |t| t.elapsed())
+                .saturating_sub(s.waiting())
+        })
+    }
+
+    /// Time since the run's first statement started (zero if it has not),
+    /// without what its statements waited for answers.
+    pub fn running_time(&self) -> Duration {
+        let started = self.statements.first().and_then(|s| s.started);
+        let waited = self.statements.iter().map(PendingStatement::waiting);
+        started
             .map_or(Duration::ZERO, |t| t.elapsed())
+            .saturating_sub(waited.sum())
+    }
+
+    /// The current statement asked something, and waits.
+    pub fn asks(&mut self) {
+        self.goes_on();
+        if let Some(s) = self.current.and_then(|i| self.statements.get_mut(i)) {
+            s.asked = Some(Instant::now());
+        }
+    }
+
+    /// The question of the current statement was answered, or is gone.
+    pub fn goes_on(&mut self) {
+        if let Some(s) = self.current.and_then(|i| self.statements.get_mut(i)) {
+            s.waited = s.waiting();
+            s.asked = None;
+        }
     }
 
     /// Classification of statement `index`: [`StatementKind::Explain`]
@@ -183,7 +242,19 @@ impl PendingRun {
         }
         self.statements
             .get(index)
-            .map_or(StatementKind::Other, |s| classify(&s.sql, self.dialect))
+            .map_or(StatementKind::Other, |s| classify(&s.sql, self.lang))
+    }
+
+    /// The session said which transaction the statement that started last
+    /// leaves. Only the last of the run says something of the rest of it.
+    pub fn tells_tx(&mut self) {
+        self.tx_told = self.current.is_some_and(|i| i + 1 == self.statements.len());
+    }
+
+    /// Whether the statement that started last has not said how it ended.
+    fn in_flight(&self) -> bool {
+        let st = self.current.and_then(|i| self.statements.get(i));
+        st.is_some_and(|st| !st.recorded || st.entry_key.is_some())
     }
 
     /// Entry for the statement in flight when its session was lost (or
@@ -244,6 +315,32 @@ pub struct ActiveSnippet {
     pub replaced: (usize, usize),
 }
 
+/// An operation a tab's running script waits to be told about: whether it
+/// may run ([`SessionEvent::ConfirmOp`](crate::db::worker::SessionEvent::ConfirmOp)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabQuestion {
+    /// The run that asks.
+    pub run_id: u64,
+    /// Which question it is: the answer names it, so that a late one never
+    /// counts for the question after it.
+    pub question: u64,
+    /// The operation, e.g. `db.c.drop`.
+    pub op: String,
+    /// What the operation does.
+    pub class: OpClass,
+    /// The call as it will be sent.
+    pub detail: String,
+    /// Its collection is capped
+    /// ([`OpQuestion::capped`](crate::db::types::OpQuestion::capped)).
+    pub capped: bool,
+    /// It runs outside the transaction
+    /// ([`OpQuestion::leaves_tx`](crate::db::types::OpQuestion::leaves_tx)).
+    pub leaves_tx: bool,
+    /// It saves what the transaction holds
+    /// ([`OpQuestion::saves_earlier`](crate::db::types::OpQuestion::saves_earlier)).
+    pub saves_earlier: bool,
+}
+
 /// An editor tab.
 #[derive(Debug)]
 pub struct EditorTab {
@@ -272,6 +369,9 @@ pub struct EditorTab {
     /// The buffer's tokens, shared by the highlighting, the statement
     /// under the cursor and the completion; see [`EditorTab::sync_tokens`].
     pub tokens: TokenCache,
+    /// The statement starts the MongoDB completion last found in the
+    /// buffer, reused across edits (see [`StatementStarts`]).
+    pub mongo_starts: StatementStarts,
     /// The find/replace bar, while open.
     pub find: Option<FindState>,
     /// The completion list, while open.
@@ -306,6 +406,27 @@ pub struct EditorTab {
     /// The mode the user chose (palette) for the next session on this
     /// connection id, before one exists. Ignored on another connection.
     pub chosen_mode: Option<(String, TxMode)>,
+    /// Whether sessions on the tab's connection have the manual mode, as the
+    /// last one said once connected
+    /// ([`SessionEvent::Connected`](crate::db::worker::SessionEvent::Connected)):
+    ///
+    /// - `Some(true)`: it has. Every SQL session says so.
+    /// - `Some(false)`: it has not, as on a standalone MongoDB server. Kept
+    ///   when the session is lost: the next one will not have it either.
+    /// - `None`: nobody knows, which is never a no. With a session, the
+    ///   server did not say, or it is still connecting; without one
+    ///   (`session` is `None`), none connected yet.
+    pub manual_tx: Option<bool>,
+    /// How long the server keeps a transaction of the tab's session open, when
+    /// it ends one by itself and said so.
+    pub tx_limit: Option<Duration>,
+    /// The user asked a MongoDB session for the manual mode before it was
+    /// known whether the server has it: the answer is still to be said.
+    pub manual_asked: bool,
+    /// The question on screen took from the status bar that the server has
+    /// no transactions, when it had been given so many messages: said again
+    /// once it is answered, unless another one came.
+    pub no_tx_unsaid: Option<u64>,
     /// The statements of the last run sent, when the user confirmed them
     /// (as destructive on a production connection, or as writes an EXPLAIN
     /// ANALYZE runs): the run redone after a password prompt does not ask
@@ -323,9 +444,10 @@ pub struct EditorTab {
     /// The database the session reported it is in (`Connected`,
     /// `DatabaseChanged`), which `database` may leave unnamed (`None`).
     pub session_database: Option<String>,
-    /// The database of a `UseDatabase` sent and not answered yet: the tab
-    /// takes it when the session confirms (`TxDone`).
-    pub use_pending: Option<String>,
+    /// The databases of the `UseDatabase` sent and not answered yet, in order:
+    /// the tab takes each one when the session confirms it (`TxDone`). The last
+    /// one is where the user wants to be ([`EditorTab::use_pending`]).
+    pub uses_pending: VecDeque<String>,
     /// A DDL statement ran inside the open manual transaction: the
     /// completion metadata is refreshed once it commits (a rollback
     /// clears the mark).
@@ -340,6 +462,9 @@ pub struct EditorTab {
     /// Whether the session is still connecting (spawned, neither
     /// `Connected` nor `ConnectFailed` yet).
     pub connecting: bool,
+    /// Whether the tab's last session was lost, or could not connect, and
+    /// none connected since: completion samples no documents for the tab.
+    pub session_down: bool,
     /// While connecting: the SSH host (the connection's `ssh.host`) whose
     /// tunnel is being set up (plan decision 8); `None` once the database
     /// itself is being connected to, or without a tunnel.
@@ -351,6 +476,9 @@ pub struct EditorTab {
     pub results: ResultTabs,
     /// Id of the run whose events update `results`.
     pub running: Option<u64>,
+    /// Id of the last run sent (0: none yet), kept once it ends: a run with
+    /// a lower one was replaced, or had ended.
+    pub last_run: u64,
     /// History bookkeeping of the current run.
     pub pending: Option<PendingRun>,
     /// Superseded runs whose final events may still arrive (kept for the
@@ -358,6 +486,9 @@ pub struct EditorTab {
     pub stale: Vec<PendingRun>,
     /// Whether a `FetchMore` was sent and its rows have not arrived yet.
     pub fetching: bool,
+    /// What the current run waits for a yes or a no about. Gone once it is
+    /// answered, the run ends, is stopped or replaced, or the session ends.
+    pub question: Option<TabQuestion>,
     /// The statements of the last run sent from the editor, marked in the
     /// gutter with how each went ([`EditorTab::gutter_marks`]).
     pub run_marks: Option<RunMarks>,
@@ -394,6 +525,11 @@ impl EditorTab {
         tab
     }
 
+    /// The database chosen last, while the session has yet to answer.
+    pub fn use_pending(&self) -> Option<&String> {
+        self.uses_pending.back()
+    }
+
     /// Makes `settings` the tab's and applies the indentation ones to its buffer.
     pub fn set_settings(&mut self, settings: EditorSettings) {
         self.buffer.set_indent_tabs(settings.indent_tabs);
@@ -414,6 +550,7 @@ impl EditorTab {
             draft_on_disk: false,
             view: EditorViewState::default(),
             tokens: TokenCache::new(),
+            mongo_starts: StatementStarts::default(),
             find: None,
             completion: None,
             completion_due: None,
@@ -426,22 +563,29 @@ impl EditorTab {
             tx: TxState::Idle,
             tx_mode: TxMode::Auto,
             chosen_mode: None,
+            manual_tx: None,
+            tx_limit: None,
+            manual_asked: false,
+            no_tx_unsaid: None,
             confirmed_run: None,
             run_params: None,
             run_part: None,
             session_database: None,
-            use_pending: None,
+            uses_pending: VecDeque::new(),
             ddl_pending: false,
             draining: None,
             session: None,
             connecting: false,
+            session_down: false,
             connecting_via: None,
             connecting_hop: None,
             results: ResultTabs::default(),
             running: None,
+            last_run: 0,
             pending: None,
             stale: Vec::new(),
             fetching: false,
+            question: None,
             run_marks: None,
         }
     }
@@ -458,10 +602,10 @@ impl EditorTab {
     }
 
     /// Brings [`EditorTab::tokens`] up to date with the buffer, lexed
-    /// under `dialect` (the connection's): cheap when little changed. Call
+    /// under `lang` (the connection's): cheap when little changed. Call
     /// it before drawing the editor and before reading the tokens.
-    pub fn sync_tokens(&mut self, dialect: Dialect) {
-        self.tokens.sync(&self.buffer, dialect);
+    pub fn sync_tokens(&mut self, lang: Language) {
+        self.tokens.sync(&self.buffer, lang);
     }
 
     /// The text F5 runs (before it is split into statements): the visual
@@ -575,7 +719,17 @@ impl EditorTab {
         }
         self.running = None;
         self.fetching = false;
+        self.question = None;
         entries
+    }
+
+    /// Takes the tab's question away: it was answered, or its run stops.
+    pub fn take_question(&mut self) -> Option<TabQuestion> {
+        let asked = self.question.take()?;
+        if let Some(run) = self.pending.as_mut() {
+            run.goes_on();
+        }
+        Some(asked)
     }
 
     /// Whether the session is draining a result of one of the tab's runs
@@ -666,16 +820,20 @@ impl EditorTab {
     pub fn forget_session_state(&mut self) {
         self.session = None;
         self.connecting = false;
+        self.session_down = false;
         self.connecting_via = None;
         self.connecting_hop = None;
         self.running = None;
         self.pending = None;
         self.stale.clear();
         self.fetching = false;
+        self.question = None;
+        self.manual_asked = false;
+        self.no_tx_unsaid = None;
         self.draining = None;
         self.tx = TxState::Idle;
         self.session_database = None;
-        self.use_pending = None;
+        self.uses_pending.clear();
         self.ddl_pending = false;
         // The next session starts in the connection's initial mode, which
         // the app puts in `tx_mode` (it knows the connection).
@@ -702,9 +860,16 @@ impl EditorTab {
         }
     }
 
-    /// A manual-mode run is going on (executing, or holding a page).
+    /// A manual-mode run is going on (executing, or holding a page). On
+    /// MongoDB also one stopped with `F9` until it says how it ended: it
+    /// may have written before the page it held. Not one that already said
+    /// what it leaves ([`PendingRun::tx_told`]).
     fn tx_pending_report(&self) -> bool {
-        self.tx_mode == TxMode::Manual && self.running.is_some()
+        let told = self.pending.as_ref().is_some_and(|r| r.tx_told);
+        let stopping =
+            |r: &PendingRun| r.lang == Language::MongoShell && r.in_flight() && !r.tx_told;
+        self.tx_mode == TxMode::Manual
+            && (self.running.is_some() && !told || self.stale.iter().any(stopping))
     }
 
     /// Stops the worker (if any) and forgets the run state. The worker
@@ -722,6 +887,8 @@ impl EditorTab {
             s.send(SessionCommand::Close);
         }
         self.forget_session_state();
+        // The next session may be on another server.
+        self.manual_tx = None;
         entries
     }
 }
@@ -1033,7 +1200,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "conn".into(),
-            Dialect::Sqlite,
+            Language::Sql(crate::sql::Dialect::Sqlite),
             &sqls,
         );
         r.current = Some(0);
@@ -1072,7 +1239,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "conn".into(),
-            Dialect::Sqlite,
+            Language::Sql(crate::sql::Dialect::Sqlite),
             &[("select 3".into(), 0)],
         ));
         tab.running = Some(2);
@@ -1095,7 +1262,7 @@ mod tests {
                 "t1".into(),
                 "c".into(),
                 "c".into(),
-                Dialect::Sqlite,
+                Language::Sql(crate::sql::Dialect::Sqlite),
                 &[("select 1".into(), 0)],
             ));
             tab.running = Some(id);
@@ -1111,7 +1278,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "c".into(),
-            Dialect::Sqlite,
+            Language::Sql(crate::sql::Dialect::Sqlite),
             &[("select 1".into(), 0)],
         ));
         tab.running = Some(20);
@@ -1141,6 +1308,27 @@ mod tests {
         }
         assert_eq!(tab.stale.len(), MAX_STALE);
         assert!(tab.run_mut(1).is_none());
+    }
+
+    /// A stopped script may hold a transaction until it says how it ended,
+    /// on MongoDB; a statement that did say so holds none, even when its run
+    /// had others that never started.
+    #[test]
+    fn a_stopped_mongo_script_may_hold_a_transaction_until_it_ends() {
+        let mut t = Tabs::new();
+        t.open_console();
+        let tab = t.active_mut();
+        tab.tx_mode = TxMode::Manual;
+        let mut run = started_run(1, &["db.c.find()", "db.c.find()"]);
+        run.statements[0].recorded = true;
+        run.statements[0].entry_key = Some(1);
+        tab.stale.push(run.clone());
+        assert!(!tab.tx_pending_report(), "SQL");
+        run.lang = Language::MongoShell;
+        tab.stale = vec![run];
+        assert!(tab.tx_pending_report());
+        tab.stale[0].statements[0].entry_key = None;
+        assert!(!tab.tx_pending_report());
     }
 
     #[test]

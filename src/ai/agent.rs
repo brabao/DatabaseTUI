@@ -18,6 +18,7 @@ use super::types::{
     AssistantTurn, Delta, ProviderError, StopReason, ToolCall, ToolOutput, Turn, Usage,
 };
 use crate::app::event::AppEvent;
+use crate::lang::Language;
 
 /// Identifies a conversation among the app's.
 pub type ConversationId = u64;
@@ -99,6 +100,8 @@ pub struct TurnSpec {
     pub history: Vec<Turn>,
     /// Maximum number of tool calls for this question.
     pub max_steps: usize,
+    /// The language the connection speaks: which tools the model gets.
+    pub language: Language,
 }
 
 /// Runs the agent loop for one question on `rt`. Only
@@ -124,8 +127,9 @@ async fn run(spec: TurnSpec, emit: impl Fn(AgentEvent) -> bool) {
         system,
         mut history,
         max_steps,
+        language,
     } = spec;
-    let tools = specs();
+    let tools = specs(language);
     let mut usage = Usage::default();
     let mut steps = 0usize;
     loop {
@@ -220,6 +224,7 @@ mod tests {
             system: "sys".into(),
             history: vec![Turn::User("q".into())],
             max_steps,
+            language: Language::GENERIC,
         }
     }
 

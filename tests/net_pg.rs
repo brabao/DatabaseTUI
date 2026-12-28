@@ -56,6 +56,11 @@ async fn query(
             match m {
                 SinkMsg::Columns(c) => cols = Some(c),
                 SinkMsg::Rows(r) => rows.extend(r),
+                SinkMsg::MoreColumns(_) => unreachable!("SQL drivers never send late columns"),
+                SinkMsg::Log(_) => unreachable!("SQL drivers never print"),
+                SinkMsg::Confirm(_) => unreachable!("SQL drivers never ask"),
+                SinkMsg::Wrote(_) => unreachable!("SQL drivers never say it"),
+                SinkMsg::Database(_) => unreachable!("SQL drivers never say it here"),
             }
         }
         (cols, rows)
@@ -111,6 +116,8 @@ fn start(rt: &Runtime, t: &Target) -> (SessionHandle, Events, ServerVersion) {
         version,
         has_database_level,
         database,
+        manual_tx: Some(true),
+        tx_limit: None,
     } = &ev[0]
     else {
         panic!("{}: {ev:?}", t.name);
@@ -712,7 +719,8 @@ fn metadata_lists() {
                 [IndexInfo {
                     name: "ci".into(),
                     columns: vec!["p_id".into()],
-                    unique: false
+                    unique: false,
+                    ..Default::default()
                 }]
             );
             let fk = ForeignKey {

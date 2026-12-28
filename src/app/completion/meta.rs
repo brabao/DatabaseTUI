@@ -1,18 +1,21 @@
-//! Completion metadata: loading each tab's search path and schemas
-//! through the metadata workers, and the `ensure_*` entry points.
+//! Completion metadata: loading each tab's search path and schemas, and the
+//! fields of the MongoDB collection a statement names, through the metadata
+//! workers, and the `ensure_*` entry points.
 
 use std::collections::{BTreeSet, HashSet};
 
 use super::Trigger;
 use crate::app::dbpanel::Asker;
 use crate::app::App;
-use crate::config::connections::ConnectionParams;
+use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::{DriverKind, StatementKind, TxMode};
 use crate::db::worker::{MetadataRequest, MetadataResponse, RunKind, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
-use crate::metadata::{default_database, has_database_level, LoadState, MetaKey};
-use crate::sql::{classify, tokenize, Dialect, TokenKind};
+use crate::lang::{classify, language_for, tokenize, Language, TokenKind};
+use crate::metadata::{default_database, has_database_level, Catalog, LoadState, MetaKey};
+use crate::sql::complete::MetaStatus;
+use crate::sql::Dialect;
 use crate::ui::statusbar::MessageLevel;
 
 /// Which loads that did not complete are started again.
@@ -71,6 +74,12 @@ pub(in crate::app) struct KeyLoad {
     conn_failed: HashSet<String>,
     /// Likewise for the search path.
     path_conn_failed: bool,
+    /// Likewise for the sampled collections, by (database, collection).
+    fields_conn_failed: HashSet<(String, String)>,
+    /// The sampled collections that stopped for want of a connection, or
+    /// needed a login, and that typing may ask for again: something
+    /// connected since. They keep their state until then.
+    fields_again: HashSet<(String, String)>,
     /// Whether the list of schemas is asked again by the next load: its
     /// worker closed before answering.
     list_again: bool,
@@ -172,15 +181,132 @@ impl App {
         }
     }
 
+    /// Samples the fields of MongoDB collection `collection` of `database`
+    /// for completion in tab `tab_id`, on `key`, unless they loaded or are
+    /// loading. What failed or needed a login keeps its state until it is
+    /// asked for again: by an explicit load, or by typing once a connection
+    /// is back, when it failed for want of one. It is the request the tree
+    /// sends when the collection is opened, to the same worker, and both
+    /// read the same answer: a collection is sampled once, whoever asks
+    /// first.
+    ///
+    /// A sample reads the person's documents, so nothing is asked, whatever
+    /// the `trigger`, for a collection that is not in the list loaded (a
+    /// name being typed), nor while the tab's session connects or after it
+    /// was lost. Only an explicit load may start the metadata worker for a
+    /// sample (which goes once it connects): typing needs it connected.
+    pub(super) fn ensure_fields(
+        &mut self,
+        tab_id: u64,
+        key: &MetaKey,
+        (database, collection): (&str, &str),
+        trigger: Trigger,
+    ) {
+        let explicit = trigger == Trigger::Explicit;
+        let sample = (database.to_string(), collection.to_string());
+        let again = |l: &KeyLoad| l.fields_again.contains(&sample);
+        let asks = match self.cache.detail_state(key, database, collection) {
+            None => true,
+            Some(LoadState::Pending | LoadState::Loaded) => false,
+            Some(LoadState::NeedsLogin | LoadState::Failed(_)) => {
+                explicit || self.completion_loads.get(key).is_some_and(again)
+            }
+        };
+        let connected = self.meta.get(key).is_some_and(|w| w.connected);
+        let open = self
+            .tabs
+            .get(tab_id)
+            .is_some_and(|tab| !tab.connecting && !tab.session_down);
+        if !asks || !open || !(explicit || connected) || !self.lists(key, database, collection) {
+            return;
+        }
+        let load = self.completion_loads.entry(key.clone()).or_default();
+        load.fields_conn_failed.remove(&sample);
+        load.fields_again.remove(&sample);
+        if !connected {
+            load.ask_password = true;
+            load.explicit = true;
+        }
+        let (schema, table) = sample;
+        let request = MetadataRequest::Table { schema, table };
+        if self.send_meta(key, request, Asker::Completion, explicit) {
+            self.cache
+                .set_detail_state(key, database, collection, LoadState::Pending);
+        }
+    }
+
+    /// Whether the list of `database`'s collections loaded, with
+    /// `collection` in it.
+    fn lists(&self, key: &MetaKey, database: &str, collection: &str) -> bool {
+        self.cache.schema_state(key, database) == Some(&LoadState::Loaded)
+            && Catalog::new(&self.cache, key, None).lists(database, collection)
+    }
+
+    /// Why a collection that is listed was never sampled, for the list of
+    /// tab `tab_id`: its connection opens, was lost, or needs an explicit
+    /// load (see [`App::ensure_fields`]). `None` when it was sampled, or is
+    /// not listed.
+    pub(super) fn unsampled_status(
+        &self,
+        tab_id: u64,
+        key: &MetaKey,
+        (database, collection): (&str, &str),
+    ) -> Option<MetaStatus> {
+        let asked = self.cache.detail_state(key, database, collection).is_some();
+        if asked || !self.lists(key, database, collection) {
+            return None;
+        }
+        let tab = self.tabs.get(tab_id)?;
+        let worker_connecting = self.meta.get(key).is_some_and(|w| !w.connected);
+        Some(if tab.connecting {
+            MetaStatus::Loading
+        } else if tab.session_down {
+            MetaStatus::Failed
+        } else if worker_connecting {
+            MetaStatus::Loading
+        } else {
+            MetaStatus::NeedsLogin
+        })
+    }
+
+    /// A connection may be there now: the samples of `key` that stopped for
+    /// want of one are asked for again when next needed (see
+    /// [`App::ensure_fields`]). Those the server refused are not.
+    fn retry_lost_fields(&mut self, key: &MetaKey) {
+        let Some(load) = self.completion_loads.get_mut(key) else {
+            return;
+        };
+        let lost = &load.fields_conn_failed;
+        let retried = self
+            .cache
+            .details_where(key, |c, s| Retry::Login.allows(s, lost.contains(c)));
+        load.fields_again = retried.into_iter().collect();
+    }
+
+    /// Whether the tabs of connection `conn` give completion its catalog:
+    /// on MySQL, MariaDB and MongoDB the schema level of the metadata is
+    /// the database, and a tab's database is its search path (see
+    /// [`App::completion_catalog`]). The one place that says which kinds
+    /// those are. `false` for a connection that is not saved.
+    pub(in crate::app) fn catalog_from_tab(&self, conn: &str) -> bool {
+        self.store.get(conn).is_some_and(|c| {
+            matches!(
+                c.kind,
+                DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
+            )
+        })
+    }
+
     /// The metadata key completion uses for tab `tab_id`, and its search
-    /// path when the tab gives it: on MySQL and MariaDB, the tab's
-    /// database (the session's, else the one picked, else the
-    /// connection's default); elsewhere `None`
-    /// (the server's search path is loaded). `None` without a connection.
+    /// path when the tab gives it: on MySQL, MariaDB and MongoDB, the
+    /// tab's database (the session's, else the one picked, else the
+    /// connection's default; on MongoDB, else `test`, where the shell's
+    /// `db` points, so the path is never empty); elsewhere `None` (the
+    /// server's search path is loaded). `None` without a connection.
     pub fn completion_catalog(&self, tab_id: u64) -> Option<(MetaKey, Option<Vec<String>>)> {
         let tab = self.tabs.get(tab_id)?;
         let cfg = self.store.get(tab.connection_id.as_deref()?)?;
-        if matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb) {
+        if self.catalog_from_tab(&cfg.id) {
             // The connection's default database until the tab picks or
             // uses one, as the driver connects to it.
             let default = match &cfg.params {
@@ -189,12 +315,15 @@ impl App {
                 }
                 ConnectionParams::Sqlite { .. } => None,
             };
+            let mongo_default = (cfg.kind == DriverKind::Mongodb)
+                .then(|| crate::db::mongo::DEFAULT_DATABASE.to_string());
             let database = tab
-                .use_pending
-                .clone()
+                .use_pending()
+                .cloned()
                 .or_else(|| tab.session_database.clone())
                 .or_else(|| tab.database.clone())
-                .or(default);
+                .or(default)
+                .or(mongo_default);
             let key = MetaKey::new(&cfg.id, None);
             return Some((key, Some(database.into_iter().collect())));
         }
@@ -233,12 +362,15 @@ impl App {
         interactive: bool,
         retry: Retry,
     ) {
-        let Some(cfg) = self.store.get(&key.conn) else {
+        if self.store.get(&key.conn).is_none() {
             return;
-        };
-        let from_tab = matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb);
+        }
+        let from_tab = self.catalog_from_tab(&key.conn);
         let load = self.completion_loads.entry(key.clone()).or_default();
         let fresh = load.path.is_none() && load.schemas.is_empty();
+        if retry != Retry::None {
+            self.retry_lost_fields(key);
+        }
         // A new generation takes an interactive worker itself, sending
         // it what was not answered once (at the new generation).
         let restarted = self.restart(key, interactive, retry);
@@ -358,21 +490,28 @@ impl App {
         for s in &retried {
             self.cache.set_schema_state(key, s, LoadState::Pending);
         }
-        self.new_generation(key, interactive);
+        self.new_generation(key, interactive, false);
         true
     }
 
     /// Starts a new generation of `key` (see [`MetadataCache::refresh`]):
     /// what its worker has not answered yet is asked again at the new
     /// generation (older answers are dropped), and every schema
-    /// completion tracks that is now loading is asked for again.
+    /// completion tracks that is now loading is asked for again. The
+    /// answer about a single table does not depend on the lists: only
+    /// after a `ddl`, which may have changed it, is it asked again, and
+    /// what loaded or failed of the others forgotten.
     ///
     /// [`MetadataCache::refresh`]: crate::metadata::MetadataCache::refresh
-    fn new_generation(&mut self, key: &MetaKey, interactive: bool) {
+    fn new_generation(&mut self, key: &MetaKey, interactive: bool, ddl: bool) {
         let generation = self.cache.refresh(key);
+        if ddl {
+            self.cache.forget_details(key);
+        }
+        let cache = &self.cache;
         let mut stale = Vec::new();
         for a in self.meta_unanswered.entry(key.clone()).or_default() {
-            if a.generation < generation {
+            if !cache.takes(key, a.generation, &a.request) {
                 a.generation = generation;
                 stale.push(a.request.clone());
             }
@@ -416,22 +555,40 @@ impl App {
     }
 
     /// Marks `schema` of `key` as loading and asks for its tables, columns
-    /// and foreign keys.
+    /// and foreign keys. On MongoDB only the collection names: the key is
+    /// marked [`set_tables_only`] and only its tables are asked for. Fields
+    /// come from a sample of the documents, taken only of the collection a
+    /// statement names (see [`App::ensure_fields`]).
+    ///
+    /// [`set_tables_only`]: crate::metadata::MetadataCache::set_tables_only
     fn ask_schema(&mut self, key: &MetaKey, schema: &str, interactive: bool) {
+        let mongo = self
+            .store
+            .get(&key.conn)
+            .is_some_and(|c| c.kind == DriverKind::Mongodb);
+        if mongo {
+            self.cache.set_tables_only(key);
+        }
         self.cache.set_schema_state(key, schema, LoadState::Pending);
         if let Some(load) = self.completion_loads.get_mut(key) {
             load.schemas.insert(schema.to_string());
         }
         let schema = schema.to_string();
-        for request in [
-            MetadataRequest::Tables {
-                schema: schema.clone(),
-            },
-            MetadataRequest::Columns {
-                schema: schema.clone(),
-            },
-            MetadataRequest::ForeignKeys { schema },
-        ] {
+        let tables = MetadataRequest::Tables {
+            schema: schema.clone(),
+        };
+        let requests = if mongo {
+            vec![tables]
+        } else {
+            vec![
+                tables,
+                MetadataRequest::Columns {
+                    schema: schema.clone(),
+                },
+                MetadataRequest::ForeignKeys { schema },
+            ]
+        };
+        for request in requests {
             self.send_meta(key, request, Asker::Completion, interactive);
         }
     }
@@ -453,10 +610,9 @@ impl App {
         let Some(load) = self.completion_loads.get(key) else {
             return;
         };
-        let from_tab = self
-            .store
-            .get(&key.conn)
-            .is_some_and(|c| matches!(c.kind, DriverKind::Mysql | DriverKind::Mariadb));
+        // A MongoDB tab's path is never empty: its path never waits on
+        // the list of databases (only MySQL and MariaDB get there).
+        let from_tab = self.catalog_from_tab(&key.conn);
         let path_pending = load.path == Some(LoadState::Pending);
         match (request, result) {
             (MetadataRequest::SearchPath, Ok(MetadataResponse::SearchPath(path))) if !from_tab => {
@@ -494,6 +650,21 @@ impl App {
                 let schema = schema.clone();
                 self.note(key, &schema, &msg);
             }
+            (MetadataRequest::Table { schema, table }, Err(e))
+                if self.cache.detail_state(key, schema, table) == Some(&LoadState::Pending) =>
+            {
+                if matches!(e, DbError::ConnectionLost(_)) {
+                    // As the worker, which ends now, fails what it never answered.
+                    let sample = (schema.clone(), table.clone());
+                    if let Some(load) = self.completion_loads.get_mut(key) {
+                        load.fields_conn_failed.insert(sample);
+                    }
+                }
+                let msg = e.localized();
+                self.cache
+                    .set_detail_state(key, schema, table, LoadState::Failed(msg.clone()));
+                self.note(key, &format!("{schema}.{table}"), &msg);
+            }
             _ => {}
         }
     }
@@ -523,9 +694,17 @@ impl App {
         for s in &waiting {
             self.cache.set_schema_state(key, s, state.clone());
         }
+        let samples = self
+            .cache
+            .details_where(key, |_, s| *s == LoadState::Pending);
+        for (schema, table) in &samples {
+            self.cache
+                .set_detail_state(key, schema, table, state.clone());
+        }
+        let waited = path || !waiting.is_empty() || !samples.is_empty();
+        load.fields_conn_failed.extend(samples);
         // An explicit load reports why it stopped.
-        if let (true, true, LoadState::Failed(msg)) = (explicit, path || !waiting.is_empty(), state)
-        {
+        if let (true, true, LoadState::Failed(msg)) = (explicit, waited, state) {
             self.note_connection(key, msg);
         }
     }
@@ -563,6 +742,12 @@ impl App {
         for s in &waiting {
             self.cache.forget_state(key, s);
         }
+        let samples = self
+            .cache
+            .details_where(key, |_, s| *s == LoadState::Pending);
+        for (schema, table) in &samples {
+            self.cache.forget_detail_state(key, schema, table);
+        }
     }
 
     /// The metadata worker of `key` connected: what needed a login loads
@@ -587,8 +772,14 @@ impl App {
     }
 
     /// The password dialog brought a password for an explicit load of
-    /// `key`: it loads again, now able to ask.
-    pub(in crate::app) fn completion_resume(&mut self, key: &MetaKey) {
+    /// `key`: it loads again, now able to ask. So do the `samples` that a
+    /// `Ctrl+Space` asked for, by (database, collection), wherever the
+    /// cursor is now.
+    pub(in crate::app) fn completion_resume(
+        &mut self,
+        key: &MetaKey,
+        samples: &[(String, String)],
+    ) {
         let active = self.tabs.active().id;
         let path = match self.completion_catalog(active) {
             Some((k, path)) if k == *key => path,
@@ -598,6 +789,14 @@ impl App {
         load.ask_password = true;
         load.explicit = true;
         self.load_key(key, path, true, Retry::All);
+        if self
+            .completion_catalog(active)
+            .is_some_and(|(k, _)| k == *key)
+        {
+            for (database, collection) in samples {
+                self.ensure_fields(active, key, (database, collection), Trigger::Explicit);
+            }
+        }
     }
 
     /// The session of tab `tab_id` connected: its metadata loads quietly,
@@ -605,8 +804,17 @@ impl App {
     /// now) and what stopped for want of a connection (the server is
     /// reachable now). Once per `Connected`: a quiet worker that fails
     /// again waits for the next one.
+    ///
+    /// Typing starts no worker for a sample, so the samples that stopped
+    /// have theirs started here.
     pub(in crate::app) fn completion_tab_connected(&mut self, tab_id: u64) {
         self.load_tab(tab_id, false, Retry::Login);
+        if let Some((key, _)) = self.completion_catalog(tab_id) {
+            let load = self.completion_loads.get(&key);
+            if load.is_some_and(|l| !l.fields_again.is_empty()) {
+                self.meta_worker(&key, false);
+            }
+        }
     }
 
     /// The session of tab `tab_id` moved to another database (MySQL
@@ -619,7 +827,7 @@ impl App {
     /// now, or in manual mode once the transaction commits. MySQL and
     /// MariaDB commit DDL implicitly: there it refreshes now in any mode.
     pub(in crate::app) fn after_ddl(&mut self, tab_id: u64) {
-        let implicit_commit = self.tab_dialect(tab_id) == Some(Dialect::Mysql);
+        let implicit_commit = self.sql_dialect_of(tab_id) == Some(Dialect::Mysql);
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return;
         };
@@ -630,18 +838,31 @@ impl App {
         self.refresh_completion(tab_id);
     }
 
-    /// The SQL dialect of tab `tab_id`'s connection.
-    pub(super) fn tab_dialect(&self, tab_id: u64) -> Option<Dialect> {
+    /// The saved configuration of tab `tab_id`'s connection, if it has one
+    /// that is still saved.
+    fn tab_config(&self, tab_id: u64) -> Option<&ConnectionConfig> {
         let conn = self.tabs.get(tab_id)?.connection_id.as_deref()?;
-        Some(Dialect::for_kind(self.store.get(conn)?.kind))
+        self.store.get(conn)
     }
 
-    /// The dialect the tab's text is lexed and formatted with: its
-    /// connection's, or [`Dialect::Generic`] without one. Every consumer
-    /// of the tab's token cache goes through this, so they never disagree
-    /// (a disagreement would re-lex the whole file on every key).
-    pub(in crate::app) fn dialect_of(&self, tab_id: u64) -> Dialect {
-        self.tab_dialect(tab_id).unwrap_or(Dialect::Generic)
+    /// The language of tab `tab_id`'s connection.
+    pub(super) fn tab_language(&self, tab_id: u64) -> Option<Language> {
+        self.tab_config(tab_id).map(|c| language_for(Some(c)))
+    }
+
+    /// The language the tab's text is lexed with: its connection's, or
+    /// [`Language::GENERIC`] without one. Every consumer of the tab's token
+    /// cache goes through this, so they never disagree (a disagreement
+    /// would re-lex the whole file on every key).
+    pub(in crate::app) fn language_of(&self, tab_id: u64) -> Language {
+        language_for(self.tab_config(tab_id))
+    }
+
+    /// The SQL dialect of the tab's language, for the features that only
+    /// exist for SQL (formatting, SQL completion, parameters); `None` when
+    /// the tab does not speak SQL.
+    pub(in crate::app) fn sql_dialect_of(&self, tab_id: u64) -> Option<Dialect> {
+        self.language_of(tab_id).sql_dialect()
     }
 
     /// Whether statement `index` of run `run_id` of tab `tab_id` ends the
@@ -653,7 +874,7 @@ impl App {
         run_id: u64,
         index: usize,
     ) -> Option<TxOp> {
-        let dialect = self.tab_dialect(tab_id)?;
+        let lang = self.tab_language(tab_id)?;
         let tab = self.tabs.get(tab_id)?;
         let run = tab
             .pending
@@ -665,10 +886,10 @@ impl App {
             return None;
         }
         let sql = &run.statements.get(index)?.sql;
-        if classify(sql, dialect) != StatementKind::Transaction {
+        if classify(sql, lang) != StatementKind::Transaction {
             return None;
         }
-        let words: Vec<String> = tokenize(sql, dialect)
+        let words: Vec<String> = tokenize(sql, lang)
             .into_iter()
             .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
             .take(4)
@@ -701,7 +922,8 @@ impl App {
 
     /// Refreshes, on the worker already there, the metadata completion
     /// loaded for tab `tab_id`: the cached data answers until the new
-    /// answers replace it.
+    /// answers replace it. The fields of a collection are sampled again
+    /// only when next needed.
     fn refresh_completion(&mut self, tab_id: u64) {
         let Some((key, _)) = self.completion_catalog(tab_id) else {
             return;
@@ -710,12 +932,8 @@ impl App {
             return;
         }
         let interactive = self.meta.get(&key).is_some_and(|w| w.interactive);
-        self.new_generation(&key, interactive);
-        let from_tab = self
-            .store
-            .get(&key.conn)
-            .is_some_and(|c| matches!(c.kind, DriverKind::Mysql | DriverKind::Mariadb));
-        if !from_tab {
+        self.new_generation(&key, interactive, true);
+        if !self.catalog_from_tab(&key.conn) {
             self.send_meta(
                 &key,
                 MetadataRequest::SearchPath,

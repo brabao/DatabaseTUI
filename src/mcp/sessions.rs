@@ -101,7 +101,25 @@ impl Sessions {
         database: Option<&str>,
         deadline: Instant,
         stop: impl Future<Output = ()>,
+        f: F,
+    ) -> Result<T, CliError>
+    where
+        F: for<'a> FnMut(&'a mut dyn Session) -> BoxFut<'a, T>,
+    {
+        self.with_read_unless(target, database, deadline, stop, f, |_| false)
+            .await
+    }
+
+    /// [`Sessions::with_read`] that also closes the session after an answer `spent` says it
+    /// cannot be used again after.
+    pub async fn with_read_unless<T, F>(
+        &self,
+        target: &Target,
+        database: Option<&str>,
+        deadline: Instant,
+        stop: impl Future<Output = ()>,
         mut f: F,
+        spent: impl Fn(&T) -> bool,
     ) -> Result<T, CliError>
     where
         F: for<'a> FnMut(&'a mut dyn Session) -> BoxFut<'a, T>,
@@ -137,10 +155,11 @@ impl Sessions {
             *slot.last_used.lock().unwrap_or_else(|p| p.into_inner()) = std::time::Instant::now();
             match result {
                 Err(e)
-                    if matches!(
-                        e.code,
-                        ErrorCode::Connection | ErrorCode::Timeout | ErrorCode::Interrupted
-                    ) =>
+                    if e.cancel_pending
+                        || matches!(
+                            e.code,
+                            ErrorCode::Connection | ErrorCode::Timeout | ErrorCode::Interrupted
+                        ) =>
                 {
                     *guard = None;
                     if e.code == ErrorCode::Connection && reused && !retried {
@@ -149,7 +168,13 @@ impl Sessions {
                     }
                     return Err(e);
                 }
-                other => return other,
+                Ok(answer) => {
+                    if spent(&answer) {
+                        *guard = None;
+                    }
+                    return Ok(answer);
+                }
+                Err(e) => return Err(e),
             }
         }
     }

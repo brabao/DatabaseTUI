@@ -170,6 +170,18 @@ impl App {
         if !self.mouse_enabled {
             return Control::Continue;
         }
+        let (tab, count) = (self.tabs.active().id, self.status_count);
+        let control = self.mouse_event(ev);
+        // What the bar said may be about the tab that was active (the keys
+        // that end its transaction), so it goes as it does with a key.
+        if self.tabs.active().id != tab && self.status_count == count {
+            self.status = None;
+        }
+        control
+    }
+
+    /// Does what [`App::on_mouse`] says.
+    fn mouse_event(&mut self, ev: MouseEvent) -> Control {
         let now = self.mouse_clock.unwrap_or_else(Instant::now);
         if self.modal.is_some() {
             return self.mouse_in_modal(ev, now);
@@ -717,11 +729,24 @@ impl App {
                 // Every press here counts, so that the next one of a double
                 // click is swallowed if this one closes the dialog.
                 self.mouse.from_modal = true;
-                if let Some(
+                let op_now = self.op_now();
+                let silent = self.modal.as_ref().is_some_and(|m| m.is_silent(op_now));
+                let asks = self.modal.as_ref().is_some_and(|m| m.asks_about_op());
+                if asks && target.is_none() {
+                    // Clicking away from the question is a no. While it is
+                    // silent the click was meant for what it covers.
+                    if !silent {
+                        self.answer_op_question(false);
+                    }
+                } else if let Some(
                     t @ (Target::ModalButton(_) | Target::ModalClose | Target::ModalField(_)),
                 ) = target
                 {
-                    self.mouse.press = Some(Press { target: t, count });
+                    // Nor does a press on its buttons count while it is
+                    // silent, even if released later.
+                    if !(silent && matches!(t, Target::ModalButton(_))) {
+                        self.mouse.press = Some(Press { target: t, count });
+                    }
                 } else if let Some(Target::ModalItem(i)) = target {
                     let conns = self.store.connections.len();
                     let chosen = self.modal.as_mut().is_some_and(|m| m.select_item(i, conns));
@@ -747,16 +772,17 @@ impl App {
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if target.is_some() => {
                 let scrolls = self.modal.as_ref().is_some_and(|m| {
-                    matches!(
-                        m,
-                        crate::ui::modal::Modal::Palette(_)
-                            | crate::ui::modal::Modal::ConnectionPicker { .. }
-                            | crate::ui::modal::Modal::DatabasePicker { .. }
-                            | crate::ui::modal::Modal::RunPart(_)
-                            | crate::ui::modal::Modal::AiModels(_)
-                            | crate::ui::modal::Modal::Help { .. }
-                            | crate::ui::modal::Modal::TextView(_)
-                    )
+                    m.asks_about_op()
+                        || matches!(
+                            m,
+                            crate::ui::modal::Modal::Palette(_)
+                                | crate::ui::modal::Modal::ConnectionPicker { .. }
+                                | crate::ui::modal::Modal::DatabasePicker { .. }
+                                | crate::ui::modal::Modal::RunPart(_)
+                                | crate::ui::modal::Modal::AiModels(_)
+                                | crate::ui::modal::Modal::Help { .. }
+                                | crate::ui::modal::Modal::TextView(_)
+                        )
                 });
                 if !scrolls {
                     return Control::Continue;

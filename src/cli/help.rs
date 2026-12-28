@@ -10,7 +10,7 @@ Commands (run without one to open the TUI):
   schemas       List the schemas of a connection
   tables        List the tables and views of a schema
   describe      Show a table's columns, keys and indexes
-  query         Run one SQL statement
+  query         Run one SQL statement (on MongoDB, a mongosh-style script)
   mcp           Serve these operations to MCP clients (Claude, Codex, Grok, ...)
   update        Install the latest release over this copy (--check: only check)
   help <cmd>    Show a command's options (same as <cmd> --help)
@@ -21,6 +21,21 @@ Access rules (query):
   --write --allow-production     also writes on production connections; destructive
                                  statements (DROP, TRUNCATE, DELETE/UPDATE without WHERE)
                                  are always refused on production
+  MongoDB                        the same flags. With --write, administrative operations
+                                 (runCommand other than reads, writes to admin, config,
+                                 local or system.*) are still refused; on production
+                                 also destructive ones (drop, dropDatabase, dropIndex,
+                                 renameCollection, deleteMany({}), updateMany({}, ...),
+                                 or a bulkWrite holding one of the last two)
+
+MongoDB: query takes a mongosh-style script (several statements; the result is the
+last one's, and what print wrote comes back as the log). A SELECT in it is translated
+to an aggregate, with its columns in the order written. With --write it runs in one
+transaction on a replica set or sharded cluster. On a standalone server, and for DDL
+(createCollection, createView, createIndex, drop*, renameCollection), $out, $merge and
+capped or time-series collections, it does not: the result says \"atomic\": false
+(see 'query --help'). describe takes the whole collection name (a.b is the collection
+a.b); the database comes from -d.
 
 Groups: saved connections can be in a group (a company or client folder).
   --group <name>                 only the connections of that group (any case): lists
@@ -66,6 +81,8 @@ Connection:
       --url <url>           ad-hoc connection instead: postgres://user@host:port/db,
                             mysql://..., mariadb://..., sqlite:<path>; options
                             ?sslmode=disable|prefer|require|verify-ca|verify-full.
+                            MongoDB: mongodb://[user@]host[:port]/[db] (port 27017 by
+                            default; one host only) or mongodb+srv://[user@]host/[db].
                             Counts as production unless --not-production. No password
                             in the URL: use DATABASETUI_PASSWORD or --password-stdin
       --not-production      the --url connection is not a production one
@@ -89,8 +106,9 @@ Tools:
   list_schemas       the schemas of a connection
   list_tables        the tables and views of a schema
   describe_table     a table's columns, keys and indexes
-  query              one read-only SQL statement
-  execute            one SQL statement that may write (only with --write)
+  query              one read-only SQL statement, or a MongoDB script that only reads
+  execute            one SQL statement that may write, or a MongoDB script that may write
+                     (only with --write)
 
 Options:
       --write               offer the execute tool (not on production connections)
@@ -159,16 +177,30 @@ Filter:
         CommandName::Describe => (
             "databasetui describe (-c <name> | --url <url>) <table | schema.table> [options]",
             "Shows a table's columns (type, nullable, default, primary key), its foreign\n\
-             keys in both directions and its indexes.",
+             keys in both directions and its indexes. On MongoDB, a collection's fields\n\
+             and indexes: give the whole collection name, and the database with -d.",
             "",
             "table, json, jsonl, csv, tsv, markdown",
-            "databasetui describe -c sales public.orders -f json",
+            "databasetui describe -c sales public.orders -f json\n  \
+             databasetui describe -c events orders -d shop",
         ),
         CommandName::Query => (
             "databasetui query (-c <name> | --url <url>) (<sql> | - | --file <path>) [options]",
             "Runs exactly one SQL statement, in its own transaction: committed when it\n\
              succeeds, rolled back on an error, a timeout or Ctrl+C. Read-only unless\n\
-             --write. Use - to read the SQL from standard input.",
+             --write. Use - to read the SQL from standard input.\n\n\
+             On MongoDB, runs a mongosh-style script: several statements, the result\n\
+             of the last one, and what print wrote as the log (\"log\" in JSON; above\n\
+             the table, or on stderr in the other formats). Documents come out as\n\
+             Extended JSON in json and jsonl. A SELECT is translated to an aggregate;\n\
+             no other SQL statement runs. It reads only, unless --write.\n\n\
+             A script that writes runs in one transaction on a replica set or sharded\n\
+             cluster: all or nothing. Not on a standalone server, nor createCollection,\n\
+             createView, createIndex, drop, dropIndex, dropDatabase, renameCollection,\n\
+             $out, $merge and writes to capped or time-series collections: what was\n\
+             written before one of these is committed first. The result of a script that\n\
+             tried to write says \"atomic\": true or false; after an error, true means\n\
+             nothing stayed and false that something may have (a note outside JSON).",
             "\
 Query:
       --limit <rows>        at most this many rows (default 200, 0 for no limit); a cut
@@ -180,7 +212,10 @@ Query:
 ",
             "table, json, jsonl, csv, tsv, markdown, sql, html",
             "databasetui query -c sales \"select * from orders where id = 42\"\n  \
-             databasetui query -c sales --write \"update orders set status = 'paid' where id = 42\"",
+             databasetui query -c sales --write \"update orders set status = 'paid' where id = 42\"\n  \
+             databasetui query -c events \"db.orders.find({status: 'paid'}).limit(5)\"\n  \
+             databasetui query -c events \"select status, count(*) from orders group by status\"\n  \
+             databasetui query -c events --write 'db.orders.updateOne({_id: 1}, {$set: {status: \"paid\"}})'",
         ),
         CommandName::Mcp => unreachable!("returned above"),
     };
@@ -207,6 +242,7 @@ Query:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::{Cli, Command, SqlSource};
 
     #[test]
     fn group_is_documented() {
@@ -219,11 +255,89 @@ mod tests {
     }
 
     #[test]
+    fn mongo_writes_are_documented() {
+        let query = command_help(CommandName::Query);
+        assert!(!query.contains("always read-only"), "{query}");
+        assert!(!COMMANDS.contains("always read-only"), "{COMMANDS}");
+        for word in [
+            "--write",
+            "MongoDB",
+            "\"atomic\"",
+            "standalone",
+            "createIndex",
+            "drop",
+            "$out",
+            "capped",
+            "time-series",
+        ] {
+            assert!(query.contains(word), "{word}: {query}");
+        }
+        assert!(COMMANDS.contains("MongoDB                        the same flags"));
+        for word in ["--write", "deleteMany({})", "administrative", "\"atomic\""] {
+            assert!(COMMANDS.contains(word), "{word}: {COMMANDS}");
+        }
+        for text in [query.as_str(), COMMANDS] {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let text = words.join(" ");
+            assert!(text.contains("is translated to an aggregate"), "{text}");
+        }
+        // Both tools of `mcp` take scripts.
+        for tool in [
+            "one read-only SQL statement",
+            "one SQL statement that may write",
+        ] {
+            let line = MCP_HELP.lines().find(|l| l.contains(tool));
+            assert!(line.is_some_and(|l| l.contains("MongoDB")), "{tool}");
+        }
+    }
+
+    /// The examples of `query --help`, split as a shell splits them, are command lines the
+    /// parser takes, and the script of the MongoDB write reaches it whole.
+    #[test]
+    fn query_examples_parse() {
+        let help = command_help(CommandName::Query);
+        let examples = help.split_once("Example:\n").unwrap().1;
+        let mut scripts = Vec::new();
+        for line in examples.lines() {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "databasetui() {{ printf '%s\\0' \"$@\"; }}\n{}",
+                    line.trim()
+                ))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{line}");
+            let args: Vec<String> = String::from_utf8(out.stdout)
+                .unwrap()
+                .split_terminator('\0')
+                .map(str::to_owned)
+                .collect();
+            match crate::cli::parse(&args) {
+                Ok(Cli::Command(Command::Query {
+                    sql: SqlSource::Arg(sql),
+                    ..
+                })) => scripts.push(sql),
+                other => panic!("{line}: {other:?}"),
+            }
+        }
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s == "db.orders.updateOne({_id: 1}, {$set: {status: \"paid\"}})"),
+            "{scripts:?}"
+        );
+    }
+
+    #[test]
     fn every_command_has_help() {
         for c in CommandName::ALL {
             let text = command_help(c);
             assert!(text.contains(c.as_str()), "{text}");
             assert!(text.contains("Example"), "{text}");
         }
+        // MongoDB takes the whole collection name and the database with -d.
+        assert!(command_help(CommandName::Describe)
+            .contains("\n  databasetui describe -c events orders -d shop"));
     }
 }

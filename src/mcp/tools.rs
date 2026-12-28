@@ -64,7 +64,7 @@ pub enum Call {
     Query {
         /// The connection.
         conn: Conn,
-        /// One statement.
+        /// One SQL statement, or a MongoDB script (`sql` or `script`).
         sql: String,
         /// Rows to return.
         limit: usize,
@@ -73,7 +73,7 @@ pub enum Call {
     Execute {
         /// The connection.
         conn: Conn,
-        /// One statement.
+        /// One SQL statement, or a MongoDB script (`sql` or `script`).
         sql: String,
         /// Rows to return (`RETURNING`).
         limit: usize,
@@ -87,6 +87,14 @@ const GROUP: &str = "Group (company or client folder) of the connection, as list
                      a name.";
 const DATABASE: &str =
     "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).";
+const TABLE: &str = "Table, or schema.table when schema is not given. On MongoDB, the whole \
+                     collection name (dots included); the database goes in schema.";
+const SQL: &str = "Exactly one SQL statement, in the connection's dialect. On MongoDB, a \
+                   mongosh-style script (see script).";
+const SCRIPT: &str = "A mongosh-style script for a MongoDB connection (several statements \
+                      allowed; the last one's result is returned). A SELECT in it is \
+                      translated to an aggregate; other SQL does not run. A synonym of sql: \
+                      give one of the two.";
 
 fn string(description: &str) -> Json {
     json!({ "type": "string", "description": description })
@@ -137,8 +145,9 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
         Tool::new(
             "list_connections",
             "List the saved connections this server can use: name, group, engine, target, \
-             database, whether it is a production connection, and \"access\": \"read\" or \
-             \"write\" (what this server allows on it). Start here. Never shows a password.",
+             database, whether it is a production connection, \"access\": \"read\" or \
+             \"write\" (what this server allows on it), and \"language\": \"sql\" or \
+             \"mongodb-shell\" (what query takes). Start here. Never shows a password.",
             schema(
                 &[("group", string("Only the connections of this group."))],
                 &[],
@@ -176,7 +185,7 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
                 &[
                     conn.clone(),
                     group.clone(),
-                    ("table", string("Table or view name; schema.table also works.")),
+                    ("table", string(TABLE)),
                     ("schema", string("Schema name (optional).")),
                     db.clone(),
                 ],
@@ -186,18 +195,21 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
         .annotate(read_only()),
         Tool::new(
             "query",
-            "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...) and return \
-             its columns and rows as JSON. The database itself enforces read-only: a statement \
-             that writes is refused before it runs. Select only the columns you need.",
+            "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...), or on a \
+             MongoDB connection a mongosh-style JavaScript script, and return its columns and \
+             rows as JSON. On SQL the database itself enforces read-only; a MongoDB script that \
+             writes is refused before the write is sent. On MongoDB a SELECT is translated to an \
+             aggregate. Select only the columns you need.",
             schema(
                 &[
                     conn.clone(),
                     group.clone(),
-                    ("sql", string("Exactly one SQL statement, in the connection's dialect.")),
+                    ("sql", string(SQL)),
+                    ("script", string(SCRIPT)),
                     db.clone(),
                     ("limit", limit(p.max_rows)),
                 ],
-                &["connection", "sql"],
+                &["connection"],
             ),
         )
         .annotate(read_only()),
@@ -205,7 +217,9 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
     if p.write {
         let production = if p.allow_production {
             "Production connections are writable too, but destructive statements (DROP, \
-             TRUNCATE, DELETE or UPDATE without WHERE) are refused there."
+             TRUNCATE, DELETE or UPDATE without WHERE; on MongoDB drop, dropDatabase, \
+             dropIndex, renameCollection, deleteMany({}), updateMany({}, ...) and a bulkWrite \
+             with one of the last two) are refused there."
         } else {
             "Production connections are read-only here."
         };
@@ -213,20 +227,40 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
             Tool::new(
                 "execute",
                 format!(
-                    "Run exactly one SQL statement that may write (INSERT, UPDATE, DELETE, DDL), in \
-                     its own transaction: committed when it succeeds, rolled back on an error or a \
-                     timeout. Returns rows_affected, and the rows of a RETURNING clause. {production} \
-                     Use query for reads."
+                    "Run a statement that may write. SQL: exactly one statement (INSERT, UPDATE, \
+                     DELETE, DDL), in its own transaction: committed when it succeeds, rolled back \
+                     on an error or a timeout; returns rows_affected, and the rows of a RETURNING \
+                     clause. MongoDB: a mongosh-style script; returns rows_affected, the last \
+                     statement's result and, in log, what print() wrote. On a replica set or \
+                     sharded cluster the whole script is one transaction: committed at its end, \
+                     rolled back on an error or a timeout, even if the script catches the error of \
+                     an operation in it. Some reads (getIndexes, estimatedDocumentCount, stats, collection \
+                     listings, a read runCommand, db.aggregate or a pipeline with a stage such as \
+                     $indexStats or $unionWith, and distinct on a sharded cluster) run outside the \
+                     transaction and may not see what the script has not committed yet. Some \
+                     operations cannot be in a transaction: \
+                     createCollection, createView, createIndex, drop, dropIndex, dropDatabase, \
+                     renameCollection, $out, $merge and writes to capped or time-series \
+                     collections; a standalone server has no transactions at all. What the script \
+                     wrote before one of these is committed first, and stays even if the script \
+                     fails later. An answer or error of a script that sent a write has \"atomic\": \
+                     true when every write was in the transaction (in an error: nothing stayed) or \
+                     false when not (in an error: part of what it wrote may have stayed, so check \
+                     the data before running the script again). An error saying the server did not \
+                     confirm the commit has no atomic: the writes may have been applied, so check \
+                     too. Administrative commands (runCommand other than reads, writes to admin, \
+                     config, local or system.*) never run. {production} Use query for reads."
                 ),
                 schema(
                     &[
                         conn,
                         group,
-                        ("sql", string("Exactly one SQL statement, in the connection's dialect.")),
+                        ("sql", string(SQL)),
+                        ("script", string(SCRIPT)),
                         db,
                         ("limit", limit(p.max_rows)),
                     ],
-                    &["connection", "sql"],
+                    &["connection"],
                 ),
             )
             .annotate(
@@ -254,9 +288,16 @@ pub fn instructions(p: &Policy, groups: &[String]) -> String {
                           connections are read-only here."
             .to_owned(),
         (true, true) => "The execute tool writes on every connection; on production ones, \
-                         destructive statements (DROP, TRUNCATE, DELETE or UPDATE without WHERE) \
-                         are refused."
+                         destructive statements (DROP, TRUNCATE, DELETE or UPDATE without WHERE, \
+                         and on MongoDB drop, deleteMany({}) and the like) are refused."
             .to_owned(),
+    };
+    let mongo_writes = if p.write {
+        "MongoDB scripts write only through execute. A failed one can leave writes behind: when \
+         its error says \"atomic\": false, or that the commit was not confirmed, check the data \
+         before running it again."
+    } else {
+        "query never writes."
     };
     let scope = match groups {
         [] => String::new(),
@@ -267,13 +308,16 @@ pub fn instructions(p: &Policy, groups: &[String]) -> String {
         ),
     };
     format!(
-        "SQL databases, through the user's saved connections. Connections are organized in \
-         groups (usually a company or client): when the user names a group, pass it as group.\
-         {scope} Start with list_connections; \
-         explore with list_schemas, list_tables and describe_table before writing SQL. One \
-         statement per call, each in its own transaction. {access} Select only the columns you \
-         need and keep limit small (default {DEFAULT_LIMIT}). Errors come back as \
-         {{\"error\": {{\"code\", \"message\", \"hint\"}}}}: follow the hint."
+        "SQL and MongoDB databases, through the user's saved connections. Connections are \
+         organized in groups (usually a company or client): when the user names a group, pass \
+         it as group.{scope} Start with list_connections: each connection says its language, \
+         \"sql\" or \"mongodb-shell\". Explore with list_schemas, list_tables and \
+         describe_table before writing a statement. SQL: one statement per call, each in its \
+         own transaction. MongoDB: pass a mongosh-style script (in script or sql); it may have \
+         several statements, runs in a fresh context on every call, and returns the last \
+         statement's result plus what print() wrote in log. {mongo_writes} {access} Select \
+         only the columns you need and keep limit small (default {DEFAULT_LIMIT}). Errors come \
+         back as {{\"error\": {{\"code\", \"message\", \"hint\"}}}}: follow the hint."
     )
 }
 
@@ -289,8 +333,8 @@ pub fn parse(name: &str, args: Option<&Map<String, Json>>, p: &Policy) -> Result
         "list_schemas" => &["connection", "group", "database"],
         "list_tables" => &["connection", "group", "schema", "database"],
         "describe_table" => &["connection", "group", "table", "schema", "database"],
-        "query" => &["connection", "group", "sql", "database", "limit"],
-        "execute" if p.write => &["connection", "group", "sql", "database", "limit"],
+        "query" => &["connection", "group", "sql", "script", "database", "limit"],
+        "execute" if p.write => &["connection", "group", "sql", "script", "database", "limit"],
         _ => return Err(format!("unknown tool '{name}'")),
     };
     if let Some(extra) = a.map.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -319,12 +363,12 @@ pub fn parse(name: &str, args: Option<&Map<String, Json>>, p: &Policy) -> Result
         },
         "query" => Call::Query {
             conn: conn()?,
-            sql: a.required("sql")?,
+            sql: a.statement()?,
             limit: a.limit(p.max_rows)?,
         },
         _ => Call::Execute {
             conn: conn()?,
-            sql: a.required("sql")?,
+            sql: a.statement()?,
             limit: a.limit(p.max_rows)?,
         },
     })
@@ -346,6 +390,17 @@ impl Args<'_> {
     fn required(&self, k: &str) -> Result<String, String> {
         self.optional(k)?
             .ok_or_else(|| format!("'{k}' is required (a non-empty string)"))
+    }
+
+    /// `sql` or its synonym `script`: exactly one of the two.
+    fn statement(&self) -> Result<String, String> {
+        match (self.optional("sql")?, self.optional("script")?) {
+            (Some(_), Some(_)) => Err("give either 'sql' or 'script', not both".into()),
+            (Some(s), None) | (None, Some(s)) => Ok(s),
+            (None, None) => {
+                Err("'sql' (or 'script') is required: the statement or script to run.".into())
+            }
+        }
     }
 
     fn limit(&self, max_rows: usize) -> Result<usize, String> {
@@ -527,6 +582,38 @@ mod tests {
     }
 
     #[test]
+    fn script_is_a_synonym_of_sql() {
+        let p = policy(false, false);
+        let args = |v: Json| v.as_object().cloned();
+        let a = parse(
+            "query",
+            args(json!({"connection": "m", "script": "db.c.find()"})).as_ref(),
+            &p,
+        )
+        .unwrap();
+        let b = parse(
+            "query",
+            args(json!({"connection": "m", "sql": "db.c.find()"})).as_ref(),
+            &p,
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(
+            parse(
+                "query",
+                args(json!({"connection": "m", "sql": "1", "script": "1"})).as_ref(),
+                &p
+            )
+            .unwrap_err(),
+            "give either 'sql' or 'script', not both"
+        );
+        assert_eq!(
+            parse("query", args(json!({"connection": "m"})).as_ref(), &p).unwrap_err(),
+            "'sql' (or 'script') is required: the statement or script to run."
+        );
+    }
+
+    #[test]
     fn small_max_rows_lowers_the_default() {
         let p = Policy {
             write: false,
@@ -571,5 +658,29 @@ mod tests {
         assert!(w.contains("production connections are read-only"), "{w}");
         let wp = instructions(&policy(true, true), &[]);
         assert!(wp.contains("destructive"), "{wp}");
+        assert!(ro.contains("query never writes."), "{ro}");
+        assert!(w.contains("write only through execute"), "{w}");
+        for text in [&ro, &w, &wp] {
+            assert!(!text.contains("only reads."), "{text}");
+        }
+    }
+
+    /// What an agent must know before it writes to MongoDB.
+    #[test]
+    fn execute_says_what_a_failed_script_leaves() {
+        let t = tools(&policy(true, false));
+        let execute = t.iter().find(|t| t.name == "execute").unwrap();
+        let d = execute.description.as_deref().unwrap();
+        for part in [
+            "one transaction",
+            "standalone server has no transactions",
+            "nothing stayed",
+            "may have stayed",
+            "did not confirm the commit",
+            "Administrative commands",
+        ] {
+            assert!(d.contains(part), "{part}: {d}");
+        }
+        assert!(!d.contains("only reads"), "{d}");
     }
 }

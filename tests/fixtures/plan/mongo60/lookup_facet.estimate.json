@@ -1,0 +1,156 @@
+{
+  "explainVersion": "1",
+  "stages": [
+    {
+      "$cursor": {
+        "queryPlanner": {
+          "namespace": "shop.orders",
+          "indexFilterSet": false,
+          "parsedQuery": {
+            "status": {
+              "$eq": "paid"
+            }
+          },
+          "queryHash": "6F186887",
+          "planCacheKey": "40AC69D5",
+          "maxIndexedOrSolutionsReached": false,
+          "maxIndexedAndSolutionsReached": false,
+          "maxScansToExplodeReached": false,
+          "winningPlan": {
+            "stage": "FETCH",
+            "inputStage": {
+              "stage": "IXSCAN",
+              "keyPattern": {
+                "status": 1,
+                "customer_id": 1
+              },
+              "indexName": "status_1_customer_id_1",
+              "isMultiKey": false,
+              "multiKeyPaths": {
+                "status": [],
+                "customer_id": []
+              },
+              "isUnique": false,
+              "isSparse": false,
+              "isPartial": false,
+              "indexVersion": 2,
+              "direction": "forward",
+              "indexBounds": {
+                "status": [
+                  "[\"paid\", \"paid\"]"
+                ],
+                "customer_id": [
+                  "[MinKey, MaxKey]"
+                ]
+              }
+            }
+          },
+          "rejectedPlans": []
+        }
+      }
+    },
+    {
+      "$lookup": {
+        "from": "customers",
+        "as": "customer",
+        "localField": "customer_id",
+        "foreignField": "_id"
+      }
+    },
+    {
+      "$facet": {
+        "by_city": [
+          {
+            "$internalFacetTeeConsumer": {}
+          },
+          {
+            "$group": {
+              "_id": "$customer.city",
+              "count": {
+                "$sum": {
+                  "$const": 1
+                }
+              }
+            }
+          },
+          {
+            "$sort": {
+              "sortKey": {
+                "count": -1
+              }
+            }
+          }
+        ],
+        "top": [
+          {
+            "$internalFacetTeeConsumer": {}
+          },
+          {
+            "$sort": {
+              "sortKey": {
+                "total": -1
+              },
+              "limit": 3
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "serverInfo": {
+    "host": "mongo",
+    "port": 27017,
+    "version": "6.0.28",
+    "gitVersion": "0000000000000000000000000000000000000000"
+  },
+  "serverParameters": {
+    "internalQueryFacetBufferSizeBytes": 104857600,
+    "internalQueryFacetMaxOutputDocSizeBytes": 104857600,
+    "internalLookupStageIntermediateDocumentMaxSizeBytes": 104857600,
+    "internalDocumentSourceGroupMaxMemoryBytes": 104857600,
+    "internalQueryMaxBlockingSortMemoryUsageBytes": 104857600,
+    "internalQueryProhibitBlockingMergeOnMongoS": 0,
+    "internalQueryMaxAddToSetBytes": 104857600,
+    "internalDocumentSourceSetWindowFieldsMaxMemoryBytes": 104857600
+  },
+  "command": {
+    "aggregate": "orders",
+    "pipeline": [
+      {
+        "$match": {
+          "status": "paid"
+        }
+      },
+      {
+        "$lookup": {
+          "from": "customers",
+          "localField": "customer_id",
+          "foreignField": "_id",
+          "as": "customer"
+        }
+      },
+      {
+        "$facet": {
+          "by_city": [
+            {
+              "$sortByCount": "$customer.city"
+            }
+          ],
+          "top": [
+            {
+              "$sort": {
+                "total": -1
+              }
+            },
+            {
+              "$limit": 3
+            }
+          ]
+        }
+      }
+    ],
+    "cursor": {},
+    "$db": "shop"
+  },
+  "ok": 1.0
+}

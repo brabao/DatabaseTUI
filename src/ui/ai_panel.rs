@@ -18,6 +18,7 @@ use crate::ai::conversation::{CallItem, CallStatus, Conversation, Item, Status};
 use crate::ai::guard::AgentMode;
 use crate::config::settings::ProviderKind;
 use crate::i18n::{text, textf, Locale, Msg};
+use crate::lang::Language;
 use crate::result::fit;
 use crate::ui::theme::Theme;
 
@@ -81,6 +82,8 @@ pub struct AiPanel<'a> {
     /// A statement of the agent waits for the user's consent, asked once
     /// this AI tab is focused.
     pub waiting_confirm: bool,
+    /// What a call of the agent that did not start waits for, if one does.
+    pub before_call: Option<Msg>,
     /// Why a question cannot be asked now, if so.
     pub blocker: Option<AiBlocker>,
     /// The text of the input line.
@@ -167,6 +170,11 @@ impl AiPanel<'_> {
                     line: Line::styled(self.t(Msg::AiInterrupted), Style::default().fg(th.dim)),
                     item: Some(i),
                 }),
+                Item::Writes(fates) => notice(
+                    &mut out,
+                    format!("⚠ {}", fates.for_user(self.locale)),
+                    Style::default().fg(th.warning),
+                ),
                 Item::Notice(m) => notice(
                     &mut out,
                     format!("⚠ {}", self.t(*m)),
@@ -387,7 +395,18 @@ impl AiPanel<'_> {
             },
             Some(Status::Sending) => (self.t(Msg::AiStatusSending).to_string(), th.accent),
             Some(Status::Thinking) => (self.t(Msg::AiStatusThinking).to_string(), th.accent),
-            Some(Status::RunningSql) => (self.t(Msg::AiStatusRunningSql).to_string(), th.accent),
+            Some(Status::RunningSql) => {
+                let script = self
+                    .conv
+                    .is_some_and(|c| c.language == Language::MongoShell);
+                let running = if script {
+                    Msg::AiStatusRunningScript
+                } else {
+                    Msg::AiStatusRunningSql
+                };
+                let running = self.before_call.unwrap_or(running);
+                (self.t(running).to_string(), th.accent)
+            }
             Some(Status::Failed(e)) => (
                 textf(self.locale, Msg::AiStatusError, &[("msg", &one_line(e))]),
                 th.error,
@@ -605,6 +624,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
             show_mode: true,
             waiting_confirm: false,
+            before_call: None,
             blocker,
             input: "e em dezembro?",
             focused: true,
@@ -662,7 +682,7 @@ mod tests {
             name: "run_sql".into(),
             input: json!({"sql": "DELETE FROM itens WHERE pedido_id = 1043"}),
         });
-        let refused = CallNote::Rejected(Rejection::NotReadOnly);
+        let refused = CallNote::Rejected(Rejection::NotReadOnly, Language::GENERIC);
         let out = output("d", &refused.for_model());
         c.finish_call(d, CallStatus::Refused(refused), &out);
         let e = c.on_call(&ToolCall {

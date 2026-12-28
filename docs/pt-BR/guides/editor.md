@@ -99,11 +99,12 @@ ocorrências são destacadas.
 
 ## Paleta de comandos
 
-`Ctrl+P` abre uma lista com busca aproximada de todas as ações; `Enter` executa. Digitar
-`exp` acha "Exportar…", por exemplo. Com a [lista do autocomplete](autocomplete-snippets.md)
-aberta, `Ctrl+P` anda nela, e no modo inserção do vim ele abre a lista: aperte `Esc`
-antes para chegar à paleta. "Recarregar metadados" e "Recarregar snippets" também estão
-na paleta.
+`Ctrl+P` abre uma lista com busca aproximada das ações; `Enter` executa a escolhida. Algumas
+dependem da conexão da aba: "Mostrar o JavaScript gerado" só está lá no
+[MongoDB](mongodb-sql.md#ver-o-javascript-de-um-select). Digitar `exp` acha "Exportar…", por
+exemplo. Com a [lista do autocomplete](autocomplete-snippets.md) aberta, `Ctrl+P` anda nela, e
+no modo inserção do vim ele abre a lista: aperte `Esc` antes para chegar à paleta. "Recarregar
+metadados" e "Recarregar snippets" também estão na paleta.
 
 ![Usando a paleta de comandos](../../media/palette.gif)
 

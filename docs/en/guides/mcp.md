@@ -68,11 +68,38 @@ databasetui` prints it). The options below go after `mcp`, as more arguments.
 | `databasetui mcp --write` | writes allowed, through `execute` | read-only |
 | `databasetui mcp --write --allow-production` | writes allowed | writes allowed, except destructive statements |
 
-Reads always run in a read-only session, so the database itself refuses a write sent to
-`query`. Destructive statements (`DROP`, `TRUNCATE`, and `DELETE`/`UPDATE` without
-`WHERE`) never run on production through MCP: run them from the TUI, which asks for
-confirmation. Each call is one statement in its own transaction: committed when it
-succeeds, rolled back on an error, a timeout or a cancel.
+Reads always run in a read-only session. On SQL the database itself enforces read-only; a
+MongoDB script that writes is refused before the write is sent. Destructive statements
+(`DROP`, `TRUNCATE`, and `DELETE`/`UPDATE` without `WHERE`) never run on production
+through MCP: run them from the TUI, which asks for confirmation. Each SQL call is one
+statement in its own transaction: committed when it succeeds, rolled back on an error, a
+timeout or a cancel.
+
+On MongoDB connections `query` only reads too: a script that writes (`insertOne`,
+`updateMany`, `drop` and the like, even inside `try`/`catch`) is refused before the write
+reaches the server, with the code `read_only`. `execute` writes, as the table above says.
+On production, destructive operations (`drop`, `dropDatabase`, `dropIndex`,
+`renameCollection`, `deleteMany({})`, `updateMany({}, …)`, a `bulkWrite` with one of the
+last two) are refused with `destructive`; administrative ones (a `runCommand` other than a
+read, writes to `admin`, `config`, `local` or a `system.*` collection) are refused with
+`rejected` on any connection. No question is ever asked. A refusal stops the script there.
+
+On a replica set or a sharded cluster an `execute` script runs in one transaction, committed
+at its end: an error that ends the script, the error of an operation in the transaction
+(even one the script catches), a timeout or a cancel undoes what it wrote. A standalone
+server has no transactions, and some operations cannot run in one (see
+[Writing to MongoDB](cli.md#writing-to-mongodb), also for what changes in a transaction): what was
+written outside the transaction, or committed before such an operation, stays. The answer of
+a script that sent a write says which in `atomic`, and so does its error: `true` means every
+write was in the transaction (in an error, nothing stayed), `false` that not all were (in an
+error, something may have stayed, so check the data before running the script again). When
+the server does not confirm a commit, the error says so and has no `atomic`: the writes may
+have been applied.
+
+When the client closes the connection, the server interrupts the calls still running, undoes
+what they were writing in a transaction and exits. A script or a client of your own must keep
+the input open until the answers arrive: a call sent right before closing it is answered as
+interrupted.
 
 Other options:
 
@@ -118,12 +145,12 @@ group.
 
 | Tool | What it does |
 |---|---|
-| `list_connections` | the connections the server sees, and `"access": "read"` or `"write"` for each; `docker` names the container a connection follows (see [Docker containers](connections.md#docker-containers)) |
-| `list_schemas` | the schemas of a connection (the databases, on MySQL and MariaDB) |
-| `list_tables` | the tables and views of a schema (default: the connection's default schema) |
-| `describe_table` | a table's columns, foreign keys in both directions and indexes |
-| `query` | one read-only statement; returns the columns and rows |
-| `execute` | one statement that may write (only with `--write`); returns `rows_affected` |
+| `list_connections` | the connections the server sees, with `"access": "read"` or `"write"` and `"language": "sql"` or `"mongodb-shell"` (what `query` takes) for each; `docker` names the container a connection follows (see [Docker containers](connections.md#docker-containers)) |
+| `list_schemas` | the schemas of a connection (the databases, on MySQL, MariaDB and MongoDB) |
+| `list_tables` | the tables and views of a schema, or a MongoDB database's collections (default: the connection's default schema) |
+| `describe_table` | a table's columns, foreign keys in both directions and indexes; on MongoDB, a collection's fields and indexes |
+| `query` | one read-only statement, or a MongoDB script, in `sql` or `script`; returns the columns and rows |
+| `execute` | one statement, or a MongoDB script, that may write (only with `--write`), in `sql` or `script`; returns `rows_affected` |
 
 Each tool takes `connection` (a saved connection's name, in any case, or its id), an
 optional `group` (when two groups have a connection with that name) and an optional
@@ -155,9 +182,23 @@ and a host already in `known_hosts`. The server asks no questions.
 ## History
 
 `query` and `execute` runs go to the TUI's [Output](output-history.md), marked `[MCP]`.
-Statements refused by the rules never reach the database and are not recorded.
+SQL statements refused by the rules never reach the database and are not recorded. A
+MongoDB script is refused only when it gets to the operation, so it is recorded, as failed.
 
 ## Keep in mind
+
+On MongoDB, `query` and `execute` take a mongosh-style script, as `script` or `sql`: its
+statements run in order, and the result is the last one's, with what `print` wrote in a
+`log` array. Each call starts with a fresh JavaScript context on the connection's database,
+so a variable or a `use` does not carry over to the next call. A reply's `log` keeps its
+first lines up to 16 KiB, then a line saying it was cut (in an error, the "Write operations
+completed before the error…" line may still follow that one). Documents come back as relaxed
+Extended JSON (`{"$oid": ...}`, `{"$date": ...}`), with their fields in the document's
+order. `describe_table` takes the whole collection name (`a.b` is the collection `a.b`,
+never `b` in a database `a`); the database goes in `schema` or `database`. To see how the
+server runs a query, the script can end with `cursor.explain()` (see
+[EXPLAIN](explain.md#mongodb)). A `SELECT` runs too, translated to the shell's JavaScript (see
+[SQL on MongoDB](mongodb-sql.md)).
 
 The permissions stop an agent from writing where you did not allow it, and a password
 kept in the keyring or in the client's configuration stays out of the agent's

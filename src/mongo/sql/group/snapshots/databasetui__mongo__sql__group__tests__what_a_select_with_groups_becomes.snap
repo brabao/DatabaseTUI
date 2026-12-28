@@ -1,0 +1,129 @@
+---
+source: src/mongo/sql/group/tests.rs
+expression: all
+---
+SELECT status, COUNT(*) FROM pedidos GROUP BY status
+-- status | COUNT(*)
+db.pedidos.aggregate([
+  {$group: {_id: {k0: {$ifNull: ["$status", null]}}, a0: {$sum: 1}}},
+  {$project: {_id: 0, status: "$_id.k0", "COUNT(*)": "$a0"}}
+])
+
+SELECT p.status, COUNT(*) AS pedidos, SUM(p.total) AS total FROM pedidos p WHERE p.criado_em >= DATE '2026-01-01' GROUP BY p.status HAVING COUNT(*) > 10 ORDER BY total DESC LIMIT 20
+-- status | pedidos | total
+db.pedidos.aggregate([
+  {$match: {criado_em: {$gte: ISODate("2026-01-01T00:00:00Z")}}},
+  {$group: {_id: {k0: {$ifNull: ["$status", null]}}, a0: {$sum: 1}, a1: {$sum: "$total"}}},
+  {$match: {a0: {$gt: 10}}},
+  {$sort: {a1: -1}},
+  {$limit: 20},
+  {$project: {_id: 0, status: "$_id.k0", pedidos: "$a0", total: "$a1"}}
+])
+
+SELECT uf, cidade, AVG(total), MIN(total), MAX(total) FROM t GROUP BY uf, cidade
+-- uf | cidade | AVG(total) | MIN(total) | MAX(total)
+db.t.aggregate([
+  {$group: {_id: {k0: {$ifNull: ["$uf", null]}, k1: {$ifNull: ["$cidade", null]}}, a0: {$avg: "$total"}, a1: {$min: "$total"}, a2: {$max: "$total"}}},
+  {$project: {_id: 0, uf: "$_id.k0", cidade: "$_id.k1", "AVG(total)": "$a0", "MIN(total)": "$a1", "MAX(total)": "$a2"}}
+])
+
+SELECT uf, COUNT(nome) AS nomes, COUNT(DISTINCT nome) AS diferentes FROM t GROUP BY uf
+-- uf | nomes | diferentes
+db.t.aggregate([
+  {$group: {_id: {k0: {$ifNull: ["$uf", null]}}, a0: {$sum: {$cond: [{$gt: ["$nome", null]}, 1, 0]}}, a1: {$addToSet: {$ifNull: ["$nome", "$$REMOVE"]}}}},
+  {$set: {a1: {$size: "$a1"}}},
+  {$project: {_id: 0, uf: "$_id.k0", nomes: "$a0", diferentes: "$a1"}}
+])
+
+SELECT YEAR(criado_em) AS ano, SUM(total) / COUNT(*) AS media FROM t GROUP BY ano
+-- ano | media
+db.t.aggregate([
+  {$group: {_id: {k0: {$ifNull: [{$year: "$criado_em"}, null]}}, a0: {$sum: "$total"}, a1: {$sum: 1}}},
+  {$project: {_id: 0, ano: "$_id.k0", media: {$divide: ["$a0", "$a1"]}}}
+])
+
+SELECT YEAR(d), MONTH(d), COUNT(*) FROM t GROUP BY 1, 2 ORDER BY 1 DESC, 2
+-- YEAR(d) | MONTH(d) | COUNT(*)
+db.t.aggregate([
+  {$group: {_id: {k0: {$ifNull: [{$year: "$d"}, null]}, k1: {$ifNull: [{$month: "$d"}, null]}}, a0: {$sum: 1}}},
+  {$sort: {"_id.k0": -1, "_id.k1": 1}},
+  {$project: {_id: 0, "YEAR(d)": "$_id.k0", "MONTH(d)": "$_id.k1", "COUNT(*)": "$a0"}}
+])
+
+SELECT uf FROM t GROUP BY uf HAVING MAX(total) >= 100 AND uf <> 'SP' ORDER BY COUNT(*) DESC
+-- uf
+db.t.aggregate([
+  {$group: {_id: {k0: {$ifNull: ["$uf", null]}}, a0: {$max: "$total"}, a1: {$sum: 1}}},
+  {$match: {a0: {$gte: 100}, "_id.k0": {$nin: ["SP", null]}}},
+  {$sort: {a1: -1}},
+  {$project: {_id: 0, uf: "$_id.k0"}}
+])
+
+SELECT COUNT(*) FROM t
+-- COUNT(*)
+db.t.aggregate([
+  {$group: {_id: null, a0: {$sum: 1}}},
+  {$facet: {r: [{$limit: 1}]}},
+  {$replaceWith: {$ifNull: [{$first: "$r"}, {a0: 0}]}},
+  {$project: {_id: 0, "COUNT(*)": "$a0"}}
+])
+
+SELECT COUNT(*), COUNT(a), COUNT(DISTINCT a), SUM(a), AVG(a), MIN(a), MAX(a) FROM t WHERE b = 1
+-- COUNT(*) | COUNT(a) | COUNT(DISTINCT a) | SUM(a) | AVG(a) | MIN(a) | MAX(a)
+db.t.aggregate([
+  {$match: {b: 1}},
+  {$group: {_id: null, a0: {$sum: 1}, a1: {$sum: {$cond: [{$gt: ["$a", null]}, 1, 0]}}, a2: {$addToSet: {$ifNull: ["$a", "$$REMOVE"]}}, a3: {$sum: "$a"}, a4: {$avg: "$a"}, a5: {$min: "$a"}, a6: {$max: "$a"}}},
+  {$set: {a2: {$size: "$a2"}}},
+  {$facet: {r: [{$limit: 1}]}},
+  {$replaceWith: {$ifNull: [{$first: "$r"}, {a0: 0, a1: 0, a2: 0, a3: 0, a4: null, a5: null, a6: null}]}},
+  {$project: {_id: 0, "COUNT(*)": "$a0", "COUNT(a)": "$a1", "COUNT(DISTINCT a)": "$a2", "SUM(a)": "$a3", "AVG(a)": "$a4", "MIN(a)": "$a5", "MAX(a)": "$a6"}}
+])
+
+SELECT SUM(a) AS s FROM t HAVING COUNT(*) > 0 ORDER BY s LIMIT 5
+-- s
+db.t.aggregate([
+  {$group: {_id: null, a0: {$sum: "$a"}, a1: {$sum: 1}}},
+  {$facet: {r: [{$limit: 1}]}},
+  {$replaceWith: {$ifNull: [{$first: "$r"}, {a0: 0, a1: 0}]}},
+  {$match: {a1: {$gt: 0}}},
+  {$sort: {a0: 1}},
+  {$limit: 5},
+  {$project: {_id: 0, s: "$a0"}}
+])
+
+SELECT COUNT(*) AS n FROM t LIMIT 0
+-- n
+db.t.aggregate([
+  {$match: {_id: {$in: []}}},
+  {$group: {_id: null, a0: {$sum: 1}}},
+  {$facet: {r: [{$limit: 1}]}},
+  {$replaceWith: {$ifNull: [{$first: "$r"}, {a0: 0}]}},
+  {$match: {_id: {$in: []}}},
+  {$project: {_id: 0, n: "$a0"}}
+])
+
+SELECT DISTINCT uf FROM t
+-- uf
+db.t.aggregate([
+  {$group: {_id: {k0: {$ifNull: ["$uf", null]}}}},
+  {$project: {_id: 0, uf: "$_id.k0"}}
+])
+
+SELECT DISTINCT uf, cliente.cidade AS cidade FROM t WHERE a = 1 ORDER BY cidade, uf LIMIT 5
+-- uf | cidade
+db.t.aggregate([
+  {$match: {a: 1}},
+  {$group: {_id: {k0: {$ifNull: ["$uf", null]}, k1: {$ifNull: ["$cliente.cidade", null]}}}},
+  {$sort: {"_id.k1": 1, "_id.k0": 1}},
+  {$limit: 5},
+  {$project: {_id: 0, uf: "$_id.k0", cidade: "$_id.k1"}}
+])
+
+SELECT DISTINCT COUNT(*) AS n FROM t GROUP BY uf ORDER BY n DESC
+-- n
+db.t.aggregate([
+  {$group: {_id: {k0: {$ifNull: ["$uf", null]}}, a0: {$sum: 1}}},
+  {$group: {_id: {k0: {$ifNull: ["$a0", null]}}}},
+  {$sort: {"_id.k0": -1}},
+  {$project: {_id: 0, n: "$_id.k0"}}
+])

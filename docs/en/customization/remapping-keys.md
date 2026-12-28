@@ -117,6 +117,7 @@ The names, by table (the list order decides between two of your keys):
 | `[keys]` | `toggle_buttons` | Show/hide buttons |
 | `[keys]` | `toggle_tx_mode` | Toggle autocommit/manual |
 | `[keys]` | `reload_snippets` | Reload snippets |
+| `[keys]` | `show_javascript` | Show generated JavaScript |
 | `[keys]` | `toggle_ai` | AI: show, focus, hide |
 | `[keys]` | `set_ai_key` | AI: set the API key |
 | `[keys]` | `choose_ai_model` | AI: choose the model |
@@ -144,6 +145,7 @@ The names, by table (the list order decides between two of your keys):
 | `[keys.result]` | `search` | Search the grid |
 | `[keys.result]` | `next_match` | Next match |
 | `[keys.result]` | `prev_match` | Previous match |
+| `[keys.result]` | `text` | Result: grid or text |
 | `[keys.plan]` | `prev_tab` | Previous result |
 | `[keys.plan]` | `next_tab` | Next result |
 | `[keys.plan]` | `toggle` | Expand / collapse plan node |

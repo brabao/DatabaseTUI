@@ -9,10 +9,7 @@ use crate::secrets::Secret;
 
 /// The engine's default port.
 pub fn default_port(kind: DriverKind) -> u16 {
-    match kind {
-        DriverKind::Postgres => 5432,
-        DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Sqlite => 3306,
-    }
+    kind.caps().default_port.unwrap_or(3306)
 }
 
 /// The engine a container runs: by its image's name, else by the port it
@@ -36,8 +33,14 @@ pub fn engine(c: &Container) -> Option<DriverKind> {
     if base.contains("mysql") || base.contains("percona") {
         return Some(DriverKind::Mysql);
     }
+    if base.contains("mongo") {
+        return Some(DriverKind::Mongodb);
+    }
     if c.exposes(5432) {
         return Some(DriverKind::Postgres);
+    }
+    if c.exposes(27017) {
+        return Some(DriverKind::Mongodb);
     }
     if c.exposes(3306) {
         return Some(if c.has_env_prefix("MARIADB_") {
@@ -71,7 +74,7 @@ fn first<'a>(c: &'a Container, keys: &[&'static str]) -> Option<(&'a str, &'stat
 /// Credentials the variables give: user, password and database, each with
 /// the variable it came from.
 struct Creds {
-    user: (String, Option<&'static str>),
+    user: Option<(String, Option<&'static str>)>,
     password: Option<(String, &'static str)>,
     database: Option<(String, Option<&'static str>)>,
 }
@@ -88,7 +91,7 @@ fn creds(c: &Container, kind: DriverKind) -> Creds {
             let database = first(c, &["POSTGRES_DB", "POSTGRESQL_DATABASE"])
                 .map_or((user.0.clone(), None), |(v, k)| (v.to_string(), Some(k)));
             Creds {
-                user,
+                user: Some(user),
                 password,
                 database: Some(database),
             }
@@ -116,9 +119,25 @@ fn creds(c: &Container, kind: DriverKind) -> Creds {
                 None => (("root".to_string(), None), first(c, roots).map(own)),
             };
             Creds {
-                user,
+                user: Some(user),
                 password,
                 database: first(c, dbs).map(|(v, k)| (v.to_string(), Some(k))),
+            }
+        }
+        // The image creates the root user only when both variables are set;
+        // a bare container has no authentication (no user).
+        DriverKind::Mongodb => {
+            let user = first(c, &["MONGO_INITDB_ROOT_USERNAME"]);
+            let password = first(c, &["MONGO_INITDB_ROOT_PASSWORD"]);
+            let database = first(c, &["MONGO_INITDB_DATABASE"]);
+            let (user, password) = match (user, password) {
+                (Some(u), Some(p)) => (Some((u.0.to_string(), Some(u.1))), Some(own(p))),
+                _ => (None, None),
+            };
+            Creds {
+                user,
+                password,
+                database: database.map(|(v, k)| (v.to_string(), Some(k))),
             }
         }
     }
@@ -160,6 +179,9 @@ pub fn candidate(c: &Container) -> Option<Candidate> {
         ),
     };
     let creds = creds(c, kind);
+    // Root credentials of the Mongo image live in the `admin` database.
+    let auth_source =
+        (kind == DriverKind::Mongodb && creds.user.is_some()).then(|| "admin".to_string());
     Some(Candidate {
         kind,
         label,
@@ -169,12 +191,13 @@ pub fn candidate(c: &Container) -> Option<Candidate> {
         host,
         port,
         selectable,
-        user: Some(creds.user.0),
-        user_from: creds.user.1,
+        user_from: creds.user.as_ref().and_then(|u| u.1),
+        user: creds.user.map(|u| u.0),
         password_from: creds.password.as_ref().map(|p| p.1),
         password: creds.password.map(|p| Secret::new(p.0)),
         database_from: creds.database.as_ref().and_then(|d| d.1),
         database: creds.database.map(|d| d.0),
+        auth_source,
         link: DockerLink {
             target,
             container_port: (port_in != default_port(kind)).then_some(port_in),

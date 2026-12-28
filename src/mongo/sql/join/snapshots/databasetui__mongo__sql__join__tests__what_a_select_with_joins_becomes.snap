@@ -1,0 +1,117 @@
+---
+source: src/mongo/sql/join/tests.rs
+expression: all
+---
+SELECT p.status, COUNT(*) AS pedidos, SUM(p.total) AS total FROM pedidos p JOIN clientes c ON c._id = p.cliente_id WHERE c.uf = 'SP' AND p.criado_em >= DATE '2026-01-01' GROUP BY p.status HAVING COUNT(*) > 10 ORDER BY total DESC LIMIT 20
+-- status | pedidos | total
+db.pedidos.aggregate([
+  {$match: {criado_em: {$gte: ISODate("2026-01-01T00:00:00Z")}}},
+  {$replaceWith: {p: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "p.cliente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "c"}},
+  {$unwind: "$c"},
+  {$match: {"c.uf": "SP"}},
+  {$group: {_id: {k0: {$ifNull: ["$p.status", null]}}, a0: {$sum: 1}, a1: {$sum: "$p.total"}}},
+  {$match: {a0: {$gt: 10}}},
+  {$sort: {a1: -1}},
+  {$limit: 20},
+  {$project: {_id: 0, status: "$_id.k0", pedidos: "$a0", total: "$a1"}}
+])
+
+SELECT p.total, c.nome FROM pedidos p LEFT JOIN clientes c ON p.cliente_id = c._id
+-- total | nome
+db.pedidos.aggregate([
+  {$replaceWith: {p: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "p.cliente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "c"}},
+  {$unwind: {path: "$c", preserveNullAndEmptyArrays: true}},
+  {$project: {_id: 0, total: "$p.total", nome: "$c.nome"}}
+])
+
+SELECT p._id, c.nome, r.nome AS regiao FROM pedidos p JOIN clientes c ON c._id = p.cliente_id LEFT OUTER JOIN regioes r ON c.regiao.id = r._id
+-- _id | nome | regiao
+db.pedidos.aggregate([
+  {$replaceWith: {p: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "p.cliente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "c"}},
+  {$unwind: "$c"},
+  {$lookup: {from: "regioes", localField: "c.regiao.id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "r"}},
+  {$unwind: {path: "$r", preserveNullAndEmptyArrays: true}},
+  {$project: {_id: "$p._id", nome: "$c.nome", regiao: "$r.nome"}}
+])
+
+SELECT p._id, c.nome FROM pedidos p JOIN clientes c ON c._id = p.cliente_id AND c.ativo = TRUE AND c.uf IN ('SP', 'RJ')
+-- _id | nome
+db.pedidos.aggregate([
+  {$replaceWith: {p: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "p.cliente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}, ativo: true, uf: {$in: ["SP", "RJ"]}}}], as: "c"}},
+  {$unwind: "$c"},
+  {$project: {_id: "$p._id", nome: "$c.nome"}}
+])
+
+SELECT p._id, c.nome FROM pedidos p LEFT JOIN clientes c ON c._id = p.cliente_id AND p.status = 'pago' AND c.uf = p.uf
+-- _id | nome
+db.pedidos.aggregate([
+  {$replaceWith: {p: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "p.cliente_id", foreignField: "_id", let: {v0: "$p"}, pipeline: [{$match: {_id: {$ne: null}, $expr: {$and: [{$eq: ["$$v0.status", "pago"]}, {$gt: ["$uf", null]}, {$gt: ["$$v0.uf", null]}, {$eq: ["$uf", "$$v0.uf"]}]}}}], as: "c"}},
+  {$unwind: {path: "$c", preserveNullAndEmptyArrays: true}},
+  {$project: {_id: "$p._id", nome: "$c.nome"}}
+])
+
+SELECT e.nome, g.nome AS gerente FROM pessoas e LEFT JOIN pessoas g ON g._id = e.gerente_id WHERE e.ativo = TRUE AND g._id IS NULL
+-- nome | gerente
+db.pessoas.aggregate([
+  {$match: {ativo: true}},
+  {$replaceWith: {e: "$$ROOT"}},
+  {$lookup: {from: "pessoas", localField: "e.gerente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "g"}},
+  {$unwind: {path: "$g", preserveNullAndEmptyArrays: true}},
+  {$match: {"g._id": null}},
+  {$project: {_id: 0, nome: "$e.nome", gerente: "$g.nome"}}
+])
+
+SELECT * FROM pedidos p JOIN clientes c ON c._id = p.cliente_id
+-- p | c
+db.pedidos.aggregate([
+  {$replaceWith: {p: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "p.cliente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "c"}},
+  {$unwind: "$c"}
+])
+
+SELECT p.*, c.nome FROM pedidos p LEFT JOIN clientes c ON c._id = p.cliente_id
+-- *
+db.pedidos.aggregate([
+  {$replaceWith: {p: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "p.cliente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "c"}},
+  {$unwind: {path: "$c", preserveNullAndEmptyArrays: true}},
+  {$replaceWith: {$mergeObjects: ["$p", {nome: {$ifNull: ["$c.nome", null]}}]}}
+])
+
+SELECT p.data, p.total, c.nome FROM pedidos p LEFT JOIN clientes c ON c._id = p.cliente_id ORDER BY p.data DESC LIMIT 20
+-- data | total | nome
+db.pedidos.aggregate([
+  {$sort: {data: -1}},
+  {$replaceWith: {p: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "p.cliente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "c"}},
+  {$unwind: {path: "$c", preserveNullAndEmptyArrays: true}},
+  {$limit: 20},
+  {$project: {_id: 0, data: "$p.data", total: "$p.total", nome: "$c.nome"}}
+])
+
+SELECT p.data, c.nome FROM pedidos p JOIN clientes c ON c._id = p.cliente_id ORDER BY c.nome, p.data DESC LIMIT 20
+-- data | nome
+db.pedidos.aggregate([
+  {$replaceWith: {p: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "p.cliente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "c"}},
+  {$unwind: "$c"},
+  {$sort: {"c.nome": 1, "p.data": -1}},
+  {$limit: 20},
+  {$project: {_id: 0, data: "$p.data", nome: "$c.nome"}}
+])
+
+SELECT DISTINCT c.uf FROM app.pedidos JOIN clientes c ON c._id = pedidos.cliente_id ORDER BY c.uf
+-- uf
+db.getCollection("app.pedidos").aggregate([
+  {$replaceWith: {pedidos: "$$ROOT"}},
+  {$lookup: {from: "clientes", localField: "pedidos.cliente_id", foreignField: "_id", pipeline: [{$match: {_id: {$ne: null}}}], as: "c"}},
+  {$unwind: "$c"},
+  {$group: {_id: {k0: {$ifNull: ["$c.uf", null]}}}},
+  {$sort: {"_id.k0": 1}},
+  {$project: {_id: 0, uf: "$_id.k0"}}
+])

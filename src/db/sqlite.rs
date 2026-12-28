@@ -644,6 +644,7 @@ impl Session for SqliteSession {
                 name,
                 columns: cols,
                 unique: r.get::<i64, _>("uniq") != 0,
+                ..Default::default()
             });
         }
         let foreign_keys = self.table_fks(schema, table).await?;

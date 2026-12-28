@@ -1,7 +1,21 @@
 //! Errors of the CLI mode: a stable code (for scripts and agents), a
 //! message and an optional hint saying what to do.
 
+use crate::db::mongo::barrier::{OpClass, Policy};
+use crate::db::types::StatementKind;
 use crate::db::DbError;
+
+/// The hint of a write without `--write`.
+pub(crate) const USE_WRITE: &str = "Run it again with --write to allow writes.";
+
+/// The hint of a write on a production connection without `--allow-production`.
+pub(crate) const USE_ALLOW_PRODUCTION: &str =
+    "Add --allow-production (with --write) to allow writes on production.";
+
+/// The hint of an operation a session that writes from outside the app
+/// refuses (administrative, or destructive on production).
+pub const MONGO_USE_THE_APP: &str = "Use the TUI for it: it asks before destructive and \
+administrative operations on production.";
 
 /// The kind of a CLI error. [`ErrorCode::as_str`] is part of the CLI's
 /// interface: agents and scripts match on it.
@@ -81,6 +95,20 @@ pub struct CliError {
     pub message: String,
     /// One line saying what to do instead.
     pub hint: Option<String>,
+    /// What a MongoDB script printed before it failed (empty otherwise).
+    pub log: Vec<String>,
+    /// What became of what a MongoDB script wrote before it failed: `true`, nothing stayed;
+    /// `false`, some of it ran outside a transaction, where it stays if it changed anything.
+    /// `None` when it wrote nothing, when nobody knows, and for every other error.
+    pub atomic: Option<bool>,
+    /// What [`CliError::may_have_stayed`] answers (`false` for every other error).
+    pub stayed: bool,
+    /// The strongest kind of write a MongoDB script sent before it failed (`None` when it
+    /// sent none, and for every other error).
+    pub kind: Option<StatementKind>,
+    /// As [`QueryOutcome::cancel_pending`](super::run::QueryOutcome::cancel_pending), of a
+    /// statement that failed.
+    pub cancel_pending: bool,
 }
 
 impl CliError {
@@ -90,6 +118,11 @@ impl CliError {
             code,
             message: message.into(),
             hint: None,
+            log: Vec::new(),
+            atomic: None,
+            stayed: false,
+            kind: None,
+            cancel_pending: false,
         }
     }
 
@@ -99,6 +132,43 @@ impl CliError {
         self
     }
 
+    /// The same error with what the script printed before it failed.
+    pub fn with_log(mut self, log: Vec<String>) -> Self {
+        self.log = log;
+        self
+    }
+
+    /// The same error with what became of what the script wrote.
+    pub fn with_atomic(mut self, atomic: Option<bool>) -> Self {
+        self.atomic = atomic;
+        self
+    }
+
+    /// The same error with the kind of what the script sent.
+    pub fn with_kind(mut self, kind: Option<StatementKind>) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// The same error saying whether something the script wrote stayed, or may have.
+    pub fn with_stayed(mut self, stayed: bool) -> Self {
+        self.stayed = stayed;
+        self
+    }
+
+    /// The same error saying whether a cancel is still on its way.
+    pub(crate) fn with_cancel_pending(mut self, pending: bool) -> Self {
+        self.cancel_pending = pending;
+        self
+    }
+
+    /// Whether a script failed leaving some of what it wrote on the server, or maybe so. A
+    /// write outside a transaction that changed nothing leaves nothing, though it was not
+    /// [`atomic`](CliError::atomic).
+    pub fn may_have_stayed(&self) -> bool {
+        self.stayed
+    }
+
     /// A database-layer error.
     pub fn from_db(e: DbError) -> Self {
         let code = match &e {
@@ -106,17 +176,42 @@ impl CliError {
                 ErrorCode::Connection
             }
             DbError::PasswordRequired => ErrorCode::PasswordRequired,
+            DbError::OpRefused { class, policy, .. } => match (policy, class) {
+                (Policy::Unattended | Policy::UnattendedProduction, OpClass::Admin) => {
+                    ErrorCode::Rejected
+                }
+                (Policy::UnattendedProduction, OpClass::Destructive) => ErrorCode::Destructive,
+                // No flag lets one run. The agent's policies, which are not of a session of
+                // these, refuse nothing.
+                (Policy::Explain | Policy::Agent | Policy::AgentProduction, _) => {
+                    ErrorCode::Rejected
+                }
+                _ => ErrorCode::ReadOnly,
+            },
+            DbError::OpDeclined { .. } => ErrorCode::Rejected,
             DbError::Ssh(_) => ErrorCode::Ssh,
             DbError::Docker(_) => ErrorCode::Docker,
             DbError::Timeout => ErrorCode::Timeout,
-            DbError::Cancelled => ErrorCode::Interrupted,
+            DbError::Cancelled | DbError::CancelledAfterWrites { .. } => ErrorCode::Interrupted,
             DbError::Query { .. }
             | DbError::Unsupported(_)
             | DbError::Refused(_)
+            | DbError::TxExpired(_)
             | DbError::CancelFailed(_)
             | DbError::CancelTimeout => ErrorCode::Database,
         };
-        CliError::new(code, e.localized())
+        let error = CliError::new(code, e.localized());
+        match e {
+            DbError::OpRefused {
+                policy: Policy::Explain | Policy::Agent | Policy::AgentProduction,
+                ..
+            } => error,
+            DbError::OpRefused { .. } => match code {
+                ErrorCode::Rejected | ErrorCode::Destructive => error.with_hint(MONGO_USE_THE_APP),
+                _ => error.with_hint(USE_WRITE),
+            },
+            _ => error,
+        }
     }
 }
 
@@ -129,6 +224,7 @@ impl std::fmt::Display for CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::mongo::barrier::Policy;
 
     #[test]
     fn exit_codes() {
@@ -167,6 +263,64 @@ mod tests {
     }
 
     #[test]
+    fn refusals_of_the_policies_have_their_codes() {
+        use crate::db::mongo::barrier::OpClass::{self, Admin, Write};
+        use ErrorCode::*;
+        let refused = |policy, class| {
+            CliError::from_db(DbError::OpRefused {
+                op: "db.c.x".into(),
+                class,
+                policy,
+            })
+        };
+        for (policy, class, code, hint) in [
+            (Policy::Unattended, Admin, Rejected, MONGO_USE_THE_APP),
+            (
+                Policy::UnattendedProduction,
+                OpClass::Destructive,
+                Destructive,
+                MONGO_USE_THE_APP,
+            ),
+            (
+                Policy::UnattendedProduction,
+                Admin,
+                Rejected,
+                MONGO_USE_THE_APP,
+            ),
+            (Policy::ReadOnly, Write, ReadOnly, USE_WRITE),
+            (Policy::ReadOnly, Admin, ReadOnly, USE_WRITE),
+            (Policy::ReadOnly, OpClass::Destructive, ReadOnly, USE_WRITE),
+        ] {
+            let e = refused(policy, class);
+            assert_eq!(e.code, code, "{policy:?} {class:?}");
+            assert_eq!(e.hint.as_deref(), Some(hint), "{policy:?} {class:?}");
+        }
+        // No flag of the CLI would change these.
+        for policy in [Policy::Explain, Policy::Agent, Policy::AgentProduction] {
+            let e = refused(policy, Write);
+            assert_eq!((e.code, e.hint), (Rejected, None), "{policy:?}");
+        }
+        let e = CliError::from_db(DbError::OpDeclined {
+            op: "db.c.x".into(),
+        });
+        assert_eq!((e.code, e.hint), (Rejected, None));
+    }
+
+    #[test]
+    fn op_refused_says_how_to_write() {
+        let e = CliError::from_db(DbError::OpRefused {
+            op: "db.c.insertOne".into(),
+            class: crate::db::mongo::barrier::OpClass::Write,
+            policy: Policy::ReadOnly,
+        });
+        assert_eq!(e.code, ErrorCode::ReadOnly);
+        assert_eq!(e.hint.as_deref(), Some(USE_WRITE));
+        assert!(e.log.is_empty());
+        // Other errors keep no hint.
+        assert_eq!(CliError::from_db(DbError::Timeout).hint, None);
+    }
+
+    #[test]
     fn db_errors_map_to_codes() {
         use ErrorCode::*;
         let cases = [
@@ -176,6 +330,23 @@ mod tests {
             (DbError::PasswordRequired, PasswordRequired),
             (DbError::Timeout, Timeout),
             (DbError::Cancelled, Interrupted),
+            (
+                DbError::CancelledAfterWrites {
+                    done: 1,
+                    in_flight: false,
+                    kind: crate::db::types::StatementKind::Insert,
+                    affected: Some(1),
+                },
+                Interrupted,
+            ),
+            (
+                DbError::OpRefused {
+                    op: "db.c.drop".into(),
+                    class: crate::db::mongo::barrier::OpClass::Destructive,
+                    policy: Policy::ReadOnly,
+                },
+                ReadOnly,
+            ),
             (
                 DbError::Docker(crate::docker::LinkError::NotRunning("x".into())),
                 Docker,

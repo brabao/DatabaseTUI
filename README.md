@@ -9,7 +9,7 @@
 server for your AI.</strong></p>
 
 <p align="center">
-PostgreSQL, MySQL, MariaDB and SQLite, in one binary: <code>databasetui</code>.
+PostgreSQL, MySQL, MariaDB, SQLite and MongoDB, in one binary: <code>databasetui</code>.
 </p>
 
 <p align="center">
@@ -24,10 +24,10 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
 ### TUI: a SQL IDE in your terminal
 
-PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH
-tunnels and vim mode. A SQL editor with tabs, surrounded by a Files panel, a Databases panel
-(the connection tree), an Output panel (the execution history) and a paged Result grid.
-[Overview](docs/en/overview.md)
+PostgreSQL, MySQL, MariaDB, SQLite and MongoDB — with an AI agent, autocomplete, EXPLAIN
+plans, SSH tunnels and vim mode. A SQL editor with tabs, surrounded by a Files panel, a
+Databases panel (the connection tree), an Output panel (the execution history) and a paged
+Result grid. [Overview](docs/en/overview.md)
 
 ![The SQL IDE: a query in the editor, completion of table names and the plan of an EXPLAIN ANALYZE](docs/media/overview.gif)
 
@@ -55,20 +55,36 @@ claude mcp add databasetui -- databasetui mcp
 
 ![An AI agent with the MCP server: it lists the tables, asks for the top customers and asks for approval before it writes a note on an order](docs/media/mcp.gif)
 
+## MongoDB
+
+A MongoDB connection speaks mongosh-style JavaScript: `db.orders.find({status: "paid"})` in
+the editor, the documents in the grid or as Extended JSON text, each collection's fields and
+indexes in the Databases tree, and the same scripts from the command line and MCP. Autocomplete
+knows the fields and the `$` operators, `Ctrl+E` shows a query's plan, and the AI agent works
+there too. On a replica set, what you write can wait in a transaction until you commit it. On
+production the TUI asks before an operation that drops or empties something, and the command
+line and MCP only write when you allow it. If you know SQL, write a `SELECT`: it runs as an
+`aggregate`, and a command shows you its JavaScript. MongoDB 6.0 or newer, `mongodb+srv://` and SSH
+tunnels included.
+[MongoDB](docs/en/guides/mongodb.md), [SQL on MongoDB](docs/en/guides/mongodb-sql.md)
+
+![A MongoDB connection: a collection's fields and indexes in the tree, a find completed and run into the grid, the documents as text, and a count from the command line](docs/media/mongodb.gif)
+
 ## What's inside
 
 - **Editor:** tabs and consoles, run the statement under the cursor or a selection, query parameters (`${id}`, `:name`, `$1`, `?`) asked when a query pasted from code runs, run just the subquery or CTE under the cursor, find and replace, a command palette. [Editor](docs/en/guides/editor.md)
 - **Results:** one result tab per statement, range selection, copy in eight formats and export. [Results](docs/en/guides/results.md)
 - **Connections:** SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+, with TLS and a real server-side cancel. [Connections](docs/en/guides/connections.md)
+- **MongoDB:** MongoDB 6.0+ with mongosh-style scripts, `SELECT` in SQL, documents in the grid or as Extended JSON text, transactions, query plans, and writes that ask first on production when they are destructive. [MongoDB](docs/en/guides/mongodb.md), [SQL on MongoDB](docs/en/guides/mongodb-sql.md)
 - **SSH tunnels:** reach a database through a bastion or a chain of them. [SSH tunnels](docs/en/guides/ssh-tunnels.md)
-- **Docker containers:** pick a PostgreSQL, MySQL or MariaDB container and the connection is filled in; its published port is looked up again on every connect. [Docker containers](docs/en/guides/connections.md#docker-containers)
+- **Docker containers:** pick a PostgreSQL, MySQL, MariaDB or MongoDB container and the connection is filled in; its published port is looked up again on every connect. [Docker containers](docs/en/guides/connections.md#docker-containers)
 - **Transactions:** autocommit or manual mode per tab, with commit and rollback keys. [Transactions](docs/en/guides/transactions.md)
 - **Production safety:** production connections confirm destructive statements. [Production safety](docs/en/guides/production-safety.md)
-- **Autocomplete and snippets:** keywords, functions, schemas, tables, columns, aliases and `JOIN … ON` clauses. [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md)
-- **EXPLAIN:** the plan of a statement as a tree, with `EXPLAIN ANALYZE` that always rolls back. [EXPLAIN](docs/en/guides/explain.md)
+- **Autocomplete and snippets:** keywords, functions, schemas, tables, columns, aliases and `JOIN … ON` clauses, and the fields and operators of MongoDB. [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md)
+- **EXPLAIN:** the plan of a statement as a tree, with `EXPLAIN ANALYZE` that always rolls back (on MongoDB, an explain only reads). [EXPLAIN](docs/en/guides/explain.md)
 - **Format SQL:** lays out the file or the selected lines, changing only whitespace and keyword case. [Format SQL](docs/en/guides/format-sql.md)
 - **Output and session:** execution history, and tabs, connections and cursors that come back when you reopen the app. [Output and history](docs/en/guides/output-history.md)
-- **AI agent:** ask about your data in plain language; the agent explores the database and runs SQL read-only, or in a transaction only you commit. Runs on Claude, GPT or Grok with your own key, on hundreds of models through OpenRouter, or on a local model with Ollama. [AI agent](docs/en/guides/ai-agent.md)
+- **AI agent:** ask about your data in plain language; the agent explores the database and runs SQL, or MongoDB scripts, read-only, or in a transaction only you commit. Runs on Claude, GPT or Grok with your own key, on hundreds of models through OpenRouter, or on a local model with Ollama. [AI agent](docs/en/guides/ai-agent.md)
 - **Command line and AI agents:** `databasetui query -c <connection> "select …"` and `connections`, `tables`, `describe`, read-only by default, JSON for agents. [Command line](docs/en/guides/cli.md)
 - **MCP server:** `databasetui mcp` serves your saved connections to Claude, Codex, ChatGPT, Grok and other MCP clients; writes only if you allow them. [MCP server](docs/en/guides/mcp.md)
 - **Vim mode and mouse:** an optional vim keymap for the editor, with vim navigation in the panels; clicks, drags and the wheel in the panels and the editor. [Vim mode](docs/en/guides/vim-mode.md), [Mouse](docs/en/guides/mouse.md)
@@ -113,14 +129,16 @@ this README, so read the pages there.
 
 **Guides**
 
-- [Connections](docs/en/guides/connections.md) — SQLite, PostgreSQL, MySQL and MariaDB: the connection form, TLS, passwords, testing a connection.
+- [Connections](docs/en/guides/connections.md) — SQLite, PostgreSQL, MySQL, MariaDB and MongoDB: the connection form, TLS, passwords, testing a connection.
+- [MongoDB](docs/en/guides/mongodb.md) — connecting with a URI or Atlas, the shell's methods, documents as a grid or text, transactions, query plans, the AI agent, what may run, the command line and MCP.
+- [SQL on MongoDB](docs/en/guides/mongodb-sql.md) — what a `SELECT` may have on MongoDB, its JavaScript, and what is different from a SQL database.
 - [SSH tunnels](docs/en/guides/ssh-tunnels.md) — reach a database through a bastion host with the built-in SSH client.
 - [Transactions](docs/en/guides/transactions.md) — autocommit and manual modes, commit, rollback and closing with a transaction open.
 - [Production safety](docs/en/guides/production-safety.md) — mark connections as production and see where errors happened.
 - [Editor](docs/en/guides/editor.md) — tabs, running statements, query parameters, running part of a statement, find and replace, command palette, session and drafts.
 - [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md) — what is suggested and when, and snippets, built-in and your own.
 - [Results](docs/en/guides/results.md) — result tabs, selection, copy and export, filtering and searching, the value viewer.
-- [EXPLAIN](docs/en/guides/explain.md) — query plans as a tree, and `EXPLAIN ANALYZE` that rolls back.
+- [EXPLAIN](docs/en/guides/explain.md) — query plans as a tree, and `EXPLAIN ANALYZE` that rolls back (on MongoDB, it only reads).
 - [Format SQL](docs/en/guides/format-sql.md) — lay out SQL without changing what it means.
 - [Output and history](docs/en/guides/output-history.md) — every run recorded, with row counts, filters and search.
 - [AI agent](docs/en/guides/ai-agent.md) — the AI tab: the API key, choosing the model (Anthropic, OpenAI, xAI, OpenRouter or a local one with Ollama), Read-only and Free modes, what goes to the provider and the limits.

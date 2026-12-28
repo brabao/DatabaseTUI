@@ -72,6 +72,11 @@ async fn run(s: &mut Box<dyn Session>, sql: &str) -> Result<Outcome, DbError> {
             match m {
                 SinkMsg::Columns(c) => cols = Some(c),
                 SinkMsg::Rows(r) => rows.extend(r),
+                SinkMsg::MoreColumns(_) => unreachable!("SQL drivers never send late columns"),
+                SinkMsg::Log(_) => unreachable!("SQL drivers never print"),
+                SinkMsg::Confirm(_) => unreachable!("SQL drivers never ask"),
+                SinkMsg::Wrote(_) => unreachable!("SQL drivers never say it"),
+                SinkMsg::Database(_) => unreachable!("SQL drivers never say it here"),
             }
         }
         (cols, rows)
@@ -137,6 +142,8 @@ fn start_with(rt: &Runtime, cfg: ConnectionConfig) -> (SessionHandle, Events, Se
         version,
         has_database_level,
         database,
+        manual_tx: Some(true),
+        tx_limit: None,
     } = &ev[0]
     else {
         panic!("{name}: {ev:?}");
@@ -831,7 +838,8 @@ fn metadata_lists() {
                 [IndexInfo {
                     name: "ci".into(),
                     columns: vec!["p_id".into()],
-                    unique: false
+                    unique: false,
+                    ..Default::default()
                 }]
             );
             let fk = ForeignKey {
@@ -897,7 +905,8 @@ fn metadata_composite_keys_in_order() {
                 [IndexInfo {
                     name: "PRIMARY".into(),
                     columns: vec!["b".into(), "a".into()],
-                    unique: true
+                    unique: true,
+                    ..Default::default()
                 }]
             );
             assert!(p.columns.iter().all(|c| c.primary_key));
@@ -2180,4 +2189,41 @@ fn agent_sessions_bound_lock_waits_and_idle_transactions() {
             h.send(SessionCommand::Close);
         }
     }
+}
+
+/// When the server does not say where a `USE` left the session, the old name is not kept as if
+/// it were sure: the session asks again until the server says.
+#[test]
+fn a_use_whose_outcome_is_not_told_leaves_no_name() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            fresh_database(&t, "it_untold").await;
+            let mut s = open(&t).await;
+            // Every read of the server gives no row.
+            query(&mut s, "set sql_select_limit = 0").await.unwrap();
+            query(&mut s, "use it_untold").await.unwrap();
+            assert_eq!(s.current_database(), Some("dbtui"));
+            for _ in 0..2 {
+                assert!(s.sync_after(), "{}", t.name);
+                s.sync_state().await.unwrap_err();
+                assert_eq!(s.current_database(), None, "{}", t.name);
+            }
+            query(&mut s, "set sql_select_limit = default")
+                .await
+                .unwrap();
+            assert!(s.sync_after(), "{}", t.name);
+            s.sync_state().await.unwrap();
+            assert_eq!(s.current_database(), Some("it_untold"), "{}", t.name);
+            assert!(!s.sync_after(), "{}", t.name);
+            // A choice says where it goes.
+            query(&mut s, "set sql_select_limit = 0").await.unwrap();
+            query(&mut s, "use it_untold").await.unwrap();
+            s.sync_state().await.unwrap_err();
+            s.use_database("dbtui").await.unwrap();
+            assert_eq!(s.current_database(), Some("dbtui"), "{}", t.name);
+            query(&mut s, "select 1").await.unwrap();
+            assert!(!s.sync_after(), "{}", t.name);
+        }
+    });
 }

@@ -14,6 +14,17 @@ também (com o erro). Um statement sem linhas só mantém a aba (o resumo) se fo
 nenhuma outra aba sobrar. Uma execução nova substitui todas as abas de resultado da aba de
 editor; as abas de resultado não são salvas na sessão.
 
+`t` no painel Result (ou o botão `¶` Texto na borda de cima) alterna uma aba de resultado
+entre a grade e uma visão de texto: o que o statement imprimiu e depois cada linha carregada
+como JSON indentado (documentos do MongoDB em Extended JSON relaxado). Um statement que
+imprimiu algo e depois falhou já abre em texto, no final: o que ele imprimiu, seguido do
+erro. Rolar além do fim carrega mais linhas, como na grade, e `y` copia o texto inteiro; `t`
+de novo volta para a grade. Um statement do MongoDB que só imprime, ou cujo valor é a
+resposta de uma escrita (`insertOne`, `updateMany`…), já abre em texto; o nome que o
+`createIndex` devolve e o `true` do `drop` ficam na grade. As ações próprias da grade
+(busca, seleção, Copiar como, Ver valor, os modos visuais do vim) só dizem qual tecla volta
+para a grade, e mostrar o texto encerra um modo visual.
+
 ## Totais da seleção
 
 Selecione várias células (arrastando, com `Shift`+clique ou `Shift` mais as setas,

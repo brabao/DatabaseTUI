@@ -571,6 +571,29 @@ fn exits_on_stdin_close() {
 }
 
 #[test]
+fn closing_stdin_undoes_a_running_write() {
+    let h = Home::new();
+    let mut m = Mcp::legacy(&h, &["--write"]);
+    let long = "insert into t (b) \
+                with recursive c(x) as (select 1 union all select x + 1 from c where x < 100000000) \
+                select 'x' from c where x % 1000 = 0";
+    m.start(
+        "tools/call",
+        json!({"name": "execute", "arguments": {"connection": "demo", "sql": long}}),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    assert_eq!(m.finish(), Some(0));
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(scalar(&h.db("demo"), "select count(*) from t"), 5);
+    let hist = h.home().join("data").join("history.sqlite");
+    assert_eq!(
+        scalar(&hist, "select count(*) from history where source = 'mcp'"),
+        1
+    );
+}
+
+#[test]
 fn missing_password_names_the_variable() {
     let h = Home::new();
     let toml = h.home().join("config").join("connections.toml");
@@ -724,4 +747,27 @@ fn instructions_name_the_groups() {
         "{i}"
     );
     assert!(!i.contains("Gestcom"), "{i}");
+}
+
+const MONGO_TOML: &str = "\n[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind = \"mongodb\"\n\
+    host = \"fake://cli-mongo\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n";
+
+#[test]
+fn mcp_lists_mongodb_with_its_language_and_rejects_an_empty_script() {
+    let h = Home::new();
+    let path = h.home().join("config").join("connections.toml");
+    let mut toml = std::fs::read_to_string(&path).unwrap();
+    toml.push_str(MONGO_TOML);
+    std::fs::write(&path, toml).unwrap();
+    let mut m = Mcp::legacy(&h, &["--write"]);
+    let r = m.call("list_connections", json!({}));
+    let list = ok(&r)["connections"].as_array().unwrap().clone();
+    let mongo = list.iter().find(|c| c["name"] == "mongo").unwrap();
+    assert_eq!(mongo["language"], "mongodb-shell");
+    assert_eq!(mongo["access"], "write");
+    let r = m.call("query", json!({"connection": "mongo", "script": "// nada"}));
+    assert_eq!(
+        tool_err(&r)["message"],
+        "Nothing to run: the script has no statement."
+    );
 }

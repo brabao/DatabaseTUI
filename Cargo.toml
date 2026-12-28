@@ -61,7 +61,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 # build fail to resolve. Bump it together with sqlx.
 libsqlite3-sys = "0.40"
 ropey = { version = "1.6", default-features = false, features = ["simd"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 directories = "6"
@@ -99,6 +99,21 @@ reqwest = { version = "0.12", default-features = false, features = [
 # Builds that `ClientConfig`; same version and provider as sqlx and russh use.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+# MongoDB values and Extended JSON (`serde` + `serde_json-1` give `Bson::into_relaxed_extjson`, used
+# for one-key leaves only: db::mongo::convert writes documents itself to keep key order).
+bson = { version = "3.1", features = ["serde", "serde_json-1"] }
+# The official MongoDB driver. Pinned to 3.10.x: its `rustls-tls` uses the ring provider
+# (3.11 hard-codes aws-lc and needs Rust 1.94.1); system roots go in through `tlsCAFile`
+# (db::mongo::connect). No default features: no bson 2, no OpenSSL. `compat-3-3-0` is
+# required by the crate.
+mongodb = { version = "~3.10.2", default-features = false, features = ["rustls-tls", "dns-resolver", "socks5-proxy", "compat-3-3-0", "bson-3"] }
+# mongodb 3.10.2 asks for `^3.10.2` of its macros, which resolves to 3.11.0
+# (rust-version 1.94.1); keep it on the driver's line.
+mongodb-internal-macros = "~3.10.2"
+# The embedded JavaScript engine of MongoDB connections (QuickJS-ng). No `macro`: the
+# shell API is a JS prelude over plain host functions. Never `rust-alloc` or
+# `allocator`: they turn the memory limit off.
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
 # The MCP server (`databasetui mcp`): the official SDK, which speaks both
 # protocol eras (the `initialize` handshake up to 2025-11-25 and the stateless
 # 2026-07-28 revision). No macros; no `chrono` (RUSTSEC-2026-0543).
