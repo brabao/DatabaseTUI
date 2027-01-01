@@ -84,7 +84,7 @@ ec4rs = "1.2"
 zeroize = "1"
 # SSH tunnels: the protocol, keys and the agent client. The `ring` backend is
 # the one rustls already uses (no aws-lc/cmake); `rsa` adds RSA keys and hosts.
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "rsa"] }
 # HMAC-SHA1 of hashed `known_hosts` names and the salt of new ones. Already in
 # the tree through rustls and russh; same version.
 ring = "0.17"
@@ -128,7 +128,7 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 # The static Linux release builds (musl): musl's own allocator is slow under
 # the editor's and formatter's allocation patterns (numbers in docs/RELEASING.md).
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
 
 [dev-dependencies]
 insta = "1"
